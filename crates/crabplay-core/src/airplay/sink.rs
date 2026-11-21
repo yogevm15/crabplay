@@ -925,7 +925,7 @@ impl<S: ControlStream> MirrorSink<S> {
             video_codecs: vec![VideoCodec::H264],
             audio_formats,
             max_bitrate_kbps: Some(MAX_BITRATE_KBPS),
-            min_latency_ms: None,
+            min_latency_ms: Some(session.leads.video_ms),
         };
         info!(
             "airplay: {name}: session ready ({}, {}x{}@{fps}{}, audio {:?})",
@@ -2548,6 +2548,7 @@ mod tests {
         };
         let mut sink = connect(&fake, &opts);
         assert!(matches!(sink.session.timeline, Timeline::Ntp));
+        assert_eq!(sink.capabilities().min_latency_ms, Some(750));
         sink.start(&video_info(), Some(&audio_info())).unwrap();
         stream(&mut sink, 5);
         wait_for("sync", || !fake.rec().sync.is_empty());
@@ -2560,6 +2561,21 @@ mod tests {
             Some("NTP")
         );
         assert!(r.setup_bodies[0].get("timingPort").is_some());
+        let audio = &r.setup_bodies[1]
+            .get("streams")
+            .unwrap()
+            .as_array()
+            .unwrap()[0];
+        assert_eq!(
+            audio.get("latencyMax").and_then(Plist::as_i128),
+            Some(33_075)
+        );
+        let video = &r.setup_bodies[2]
+            .get("streams")
+            .unwrap()
+            .as_array()
+            .unwrap()[0];
+        assert_eq!(video.get("latencyMs").and_then(Plist::as_i128), Some(750));
         assert_eq!(&r.sync[0][..2], &[0x90, 0xd4]);
         assert_eq!(r.sync[0].len(), 20);
         let f = r.video.iter().find(|p| p.kind == 0).unwrap();

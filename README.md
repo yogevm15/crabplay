@@ -12,8 +12,8 @@ An AirPlay screen-mirroring sender in Rust, with native clients:
 
 The GNOME, Windows, and Android apps also mirror the screen.
 
-Audio playback on the LG OLED55C1PVA running webOS remains an open issue.
-See `PROGRESS.md` for receiver testing.
+Encrypted NTP audio defaults to a 750 ms playout lead. Explicit latency
+settings override the default. See `PROGRESS.md` for receiver testing.
 
 ## Building
 

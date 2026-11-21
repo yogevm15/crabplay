@@ -79,7 +79,7 @@ pub struct DeviceInfo {
     pub name: String,
     /// Its addresses, IPv4 first.
     pub addresses: Vec<IpAddr>,
-    /// Its model (`AppleTV6,2`, `OLED55C1PVA`), if it says.
+    /// Its reported model identifier.
     pub model: Option<String>,
     /// The `_airplay._tcp` service.
     pub airplay: Option<AirPlayService>,

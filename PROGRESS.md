@@ -107,3 +107,20 @@ Resume instructions: read this file, `git log`, then continue the first unchecke
   nine-second file test, and the sender wrote 1,124 audio frames.
   Audible output from the patched GNOME path on the LG still needs a
   listening check.
+
+### LG OLED55C1PVA playback
+
+- During a silent GNOME share, the monitor was active and outgoing audio
+  RTP packets were visible on the sender's Wi-Fi interface. Live tone
+  tests on the TV were silent at 170 ms, audible with stutters at 500 ms,
+  and continuous at 750 ms. The tests at 500 and 750 ms also worked with
+  the original ALAC packet format and key exchange.
+- Encrypted NTP sessions with audio now default to a 750 ms playout lead
+  for both tracks. Video-only shares, legacy NTP, and PTP use their usual
+  defaults. An explicit latency setting takes precedence.
+- Initial volume handling uses the reported volume and mute state. It
+  preserves valid levels and applies a default to missing or invalid
+  values.
+- FFmpeg now has a one-microsecond Matroska interleave limit. Its previous
+  zero setting let audio wait for the next video packet even if the
+  display was still.

@@ -17,14 +17,11 @@ pub mod bit {
     pub const AUDIO_ALAC: u32 = 19;
     pub const AUDIO_AAC_LC: u32 = 20;
     pub const AUDIO_AAC_ELD: u32 = 21;
-    pub const THIRD_PARTY_A: u32 = 26;
     pub const SCREEN_1080P: u32 = 28;
     pub const VOLUME_CONTROL: u32 = 32;
     pub const PTP: u32 = 41;
     #[cfg(test)]
     pub const MULTI_CODEC: u32 = 42;
-    pub const THIRD_PARTY_TV: u32 = 49;
-    pub const THIRD_PARTY_B: u32 = 51;
     pub const STREAM_CONNECTIONS: u32 = 59;
     pub const MEDIA_DATA_CONTROL: u32 = 60;
     pub const RFC2198: u32 = 61;
@@ -233,6 +230,13 @@ impl Leads {
         l
     }
 
+    /// Encrypted NTP audio can require a larger playout window even when
+    /// the receiver reports zero latency. Explicit settings take precedence.
+    pub fn for_transport(explicit_ms: Option<u32>, audio: bool, encrypted_ntp: bool) -> Leads {
+        let automatic = (audio && encrypted_ntp).then_some(750);
+        Self::for_session(explicit_ms.or(automatic), audio)
+    }
+
     /// `latencyMax`: the audio lead in 44.1 kHz samples, truncated.
     pub fn audio_samples(&self) -> u32 {
         ms_to_samples(self.audio_ms)
@@ -247,50 +251,7 @@ pub fn ms_to_samples(ms: u32) -> u32 {
 // Volume (§8.9)
 
 pub const VOLUME_DEFAULT: f64 = -20.0;
-pub const VOLUME_QUIET_TARGET: f64 = -27.0;
 pub const VOLUME_MUTE: f64 = -144.0;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Corrections {
-    quiet: bool,
-    loud: bool,
-    resend: bool,
-}
-
-fn family(info: &Info) -> Corrections {
-    let starts = |v: Option<&str>, p: &str| {
-        v.and_then(|s| s.get(..p.len()))
-            .is_some_and(|s| s.eq_ignore_ascii_case(p))
-    };
-    let model = info.model.as_deref();
-    let manufacturer = info.raw.get("manufacturer").and_then(Plist::as_str);
-    let third_party_tv = (has(info.features, bit::THIRD_PARTY_A)
-        || has(info.features, bit::THIRD_PARTY_B))
-        && has(info.features, bit::THIRD_PARTY_TV);
-    let quiet_only = starts(model, "AppleTV") || starts(model, "AirPort");
-    let invalid_only = starts(model, "AudioAccessory")
-        || (!quiet_only && starts(manufacturer, "Apple"))
-        || (!quiet_only && third_party_tv);
-    if invalid_only && !quiet_only {
-        Corrections {
-            quiet: false,
-            loud: false,
-            resend: false,
-        }
-    } else if quiet_only {
-        Corrections {
-            quiet: true,
-            loud: false,
-            resend: false,
-        }
-    } else {
-        Corrections {
-            quiet: true,
-            loud: true,
-            resend: true,
-        }
-    }
-}
 
 /// The receiver's initial volume from `/info`, if it says.
 pub fn info_volume(info: &Info) -> Option<f64> {
@@ -320,32 +281,15 @@ pub fn parse_volume(body: &[u8]) -> Option<f64> {
 /// The `SET_PARAMETER` value to send at start, if any (§8.9). `initial`
 /// is `/info`'s `initialVolume` (with `isMuted`) or the queried value.
 pub fn initial_volume(info: &Info, initial: Option<f64>) -> Option<f64> {
-    let fam = family(info);
-    let muted_flag = info
-        .raw
-        .get("isMuted")
-        .and_then(Plist::as_bool)
-        .unwrap_or(false);
-    let initial = if muted_flag {
-        Some(VOLUME_MUTE)
-    } else {
-        initial
-    };
-    let (value, corrected) = match initial.filter(|v| v.is_finite()) {
-        None => (VOLUME_DEFAULT, true),
-        Some(v) => {
-            let int = v.trunc();
-            if int >= 0.0 && fam.loud {
-                (VOLUME_DEFAULT, true)
-            } else if int <= -30.0 && fam.quiet {
-                (VOLUME_QUIET_TARGET, true)
-            } else {
-                (v, false)
-            }
-        }
-    };
-    let muted = !corrected && value == VOLUME_MUTE;
-    (corrected || muted || fam.resend).then(|| outgoing_volume(value))
+    if info.raw.get("isMuted").and_then(Plist::as_bool) == Some(true)
+        || initial == Some(VOLUME_MUTE)
+    {
+        return Some(VOLUME_MUTE);
+    }
+    match initial {
+        Some(volume) if (-30.0..=0.0).contains(&volume) => None,
+        _ => Some(VOLUME_DEFAULT),
+    }
 }
 
 /// Clamps an outgoing value: anything but −144 outside −30…0 is −20.
@@ -513,6 +457,15 @@ mod tests {
     }
 
     #[test]
+    fn encrypted_ntp_audio_defaults_to_a_larger_playout_window() {
+        let with_audio = Leads::for_transport(None, true, true);
+        assert_eq!((with_audio.video_ms, with_audio.audio_ms), (750, 750));
+        assert_eq!(Leads::for_transport(Some(100), true, true).audio_ms, 100);
+        assert_eq!(Leads::for_transport(None, false, true), Leads::WIRELESS);
+        assert_eq!(Leads::for_transport(None, true, false).audio_ms, 170);
+    }
+
+    #[test]
     fn missing_screen_format_uses_advertised_codec_bits() {
         let info = info_with(
             "TV",
@@ -524,33 +477,25 @@ mod tests {
 
     #[test]
     fn volume_policy() {
-        let atv = info_with("AppleTV6,2", 0, &[]);
-        assert_eq!(initial_volume(&atv, None), Some(-20.0));
-        assert_eq!(initial_volume(&atv, Some(f64::NAN)), Some(-20.0));
-        assert_eq!(initial_volume(&atv, Some(-35.0)), Some(-27.0));
-        assert_eq!(initial_volume(&atv, Some(-10.0)), None);
-        assert_eq!(initial_volume(&atv, Some(0.0)), None);
-        let homepod = info_with("AudioAccessory5,1", 0, &[]);
-        // Not corrected, so −144 means muted and is sent.
-        assert_eq!(initial_volume(&homepod, Some(-144.0)), Some(-144.0));
-        let tv_bits = 1 << bit::THIRD_PARTY_A | 1 << bit::THIRD_PARTY_TV;
-        let lg = info_with("OLED55", tv_bits, &[]);
-        assert_eq!(initial_volume(&lg, Some(-5.0)), None);
-        assert_eq!(initial_volume(&lg, None), Some(-20.0));
-        let other = info_with("Roku", 0, &[]);
-        assert_eq!(initial_volume(&other, Some(-5.0)), Some(-5.0));
-        assert_eq!(initial_volume(&other, Some(3.0)), Some(-20.0));
-        assert_eq!(initial_volume(&other, Some(-40.0)), Some(-27.0));
-        let muted = info_with("Roku", 0, &[("isMuted", Plist::Bool(true))]);
-        assert_eq!(initial_volume(&muted, Some(-5.0)), Some(-27.0));
-        let apple = info_with("Mac", 0, &[("manufacturer", Plist::from("Apple Inc."))]);
-        assert_eq!(initial_volume(&apple, Some(5.0)), None);
+        let receiver = info_with("Receiver", 0, &[]);
+        for volume in [None, Some(f64::NAN), Some(-35.0), Some(3.0)] {
+            assert_eq!(initial_volume(&receiver, volume), Some(VOLUME_DEFAULT));
+        }
+        for volume in [-30.0, -10.0, 0.0] {
+            assert_eq!(initial_volume(&receiver, Some(volume)), None);
+        }
+        assert_eq!(
+            initial_volume(&receiver, Some(VOLUME_MUTE)),
+            Some(VOLUME_MUTE)
+        );
+        let muted = info_with("Receiver", 0, &[("isMuted", Plist::Bool(true))]);
+        assert_eq!(initial_volume(&muted, Some(-5.0)), Some(VOLUME_MUTE));
         assert_eq!(volume_body(-20.0), b"volume: -20.000000\r\n");
         assert_eq!(parse_volume(b"Volume: -11.5\r\n"), Some(-11.5));
         assert_eq!(parse_volume(b"volume: x\r\n"), None);
         assert_eq!(outgoing_volume(-31.0), -20.0);
-        assert!(should_query_volume(&other, Some("120.2"), true));
-        assert!(!should_query_volume(&other, Some("120.1"), true));
-        assert!(!should_query_volume(&other, Some("120.2"), false));
+        assert!(should_query_volume(&receiver, Some("120.2"), true));
+        assert!(!should_query_volume(&receiver, Some("120.1"), true));
+        assert!(!should_query_volume(&receiver, Some("120.2"), false));
     }
 }

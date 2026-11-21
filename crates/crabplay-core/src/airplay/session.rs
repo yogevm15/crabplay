@@ -507,7 +507,7 @@ impl<S: ControlStream> Session<S> {
                 .map_err(|e| Error::io("airplay: clone timing socket", e))?;
             Some(NtpResponder::start(sock, peer.ip())?)
         };
-        let leads = Leads::for_session(opts.latency_ms, opts.audio);
+        let leads = Leads::for_transport(opts.latency_ms, opts.audio, hap && !ptp);
         let mut session = Session {
             control_sock: control.socket().try_clone().ok(),
             control: Arc::new(Mutex::new(control)),

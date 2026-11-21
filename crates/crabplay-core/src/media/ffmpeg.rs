@@ -644,11 +644,11 @@ pub fn build(
     if matches!(source, Source::Audio(_)) {
         a.push("-shortest");
     }
-    // Live Matroska on stdout: no cues, no interleaving delay, flush every
-    // packet (ffmpeg-formats(1), matroska muxer; ffmpeg(1) -max_interleave_delta).
+    // Use the smallest nonzero interleave limit. Zero makes ffmpeg wait
+    // for a packet on every track, which batches audio behind sparse video.
     a.extend([
         "-max_interleave_delta",
-        "0",
+        "1",
         "-muxdelay",
         "0",
         "-muxpreload",
@@ -968,7 +968,7 @@ pub(crate) mod tests {
              -preset veryfast -tune zerolatency -profile:v high -keyint_min 30 -sc_threshold 0 \
              -map 0:a:0? -ar:a:0 44100 -ac:a:0 2 -c:a:0 pcm_s16le -filter:a:0 aresample=44100,\
              aformat=sample_fmts=s16:sample_rates=44100:channel_layouts=stereo,asetnsamples=n=352:p=0 \
-             -max_interleave_delta 0 -muxdelay 0 -muxpreload 0 -f matroska -live 1 \
+             -max_interleave_delta 1 -muxdelay 0 -muxpreload 0 -f matroska -live 1 \
              -cluster_time_limit 0 -flush_packets 1 pipe:1"
         );
     }
