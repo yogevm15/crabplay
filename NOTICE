@@ -1,0 +1,6 @@
+crabplay
+
+Portions of this software are derived from tvpipe
+(https://github.com/mitsuhiko/tvpipe), Copyright Armin Ronacher and the
+tvpipe contributors, licensed under the Apache License, Version 2.0 (see
+LICENSE). Those files were modified.

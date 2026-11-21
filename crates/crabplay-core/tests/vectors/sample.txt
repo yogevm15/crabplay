@@ -1,0 +1,3 @@
+# Sample vector file used by util::vectors tests.
+name = sample
+data = 63726162 706c6179

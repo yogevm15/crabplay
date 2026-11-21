@@ -1,0 +1,15 @@
+[package]
+name = "crabplay-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "JNI bindings of crabplay-core for the Android client"
+
+[lib]
+name = "crabplay_jni"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+crabplay-core = { path = "../crabplay-core", default-features = false, features = ["airplay", "h264", "aac", "fairplay"] }
+jni = "0.21"

@@ -1,0 +1,22 @@
+[package]
+name = "crabplay-fairplay"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "FairPlay SAP for AirPlay mirroring (the LGPL part of crabplay; bytes in, bytes out)"
+license = "LGPL-3.0-or-later AND Apache-2.0"
+keywords = ["airplay", "fairplay", "mirroring"]
+categories = ["multimedia", "network-programming"]
+readme = "README.md"
+include = [
+    "/Cargo.toml",
+    "/README.md",
+    "/LICENSE-LGPL-3.0",
+    "/LICENSE-GPL-3.0",
+    "/LICENSE-APACHE-2.0",
+    "/src/",
+    "/tests/",
+]
+
+[dependencies]
+ring = "0.17"

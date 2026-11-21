@@ -1,0 +1,46 @@
+[package]
+name = "crabplay-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "AirPlay screen-mirroring sender: discovery, HAP pairing, mirroring sessions, and the media inputs that feed them (files through ffmpeg, raw frames, H.264). Extracted from crabplay."
+license = "Apache-2.0"
+readme = "README.md"
+
+[lib]
+name = "crabplay_core"
+
+[features]
+default = ["airplay", "ffmpeg", "h264", "aac"]
+# AirPlay mirroring: mDNS AirPlay records, pairing, mirroring, ALAC audio.
+airplay = []
+# The built-in AAC-LC encoder.
+aac = []
+# Passthrough of MP4/MOV/Matroska files without ffmpeg.
+files = []
+# Files, URLs and capture through an ffmpeg subprocess.
+ffmpeg = ["files"]
+# The built-in H.264 encoder (raw frames, the test pattern).
+h264 = []
+# Ctrl-C/SIGTERM as a stop request.
+signals = []
+# FairPlay SAP (the LGPL-3.0-or-later crabplay-fairplay crate; off by
+# default). Needed by receivers on the legacy profile (Apple TV 3rd gen,
+# UxPlay); HAP receivers (current Apple TVs, LG, Samsung) do without.
+fairplay = ["airplay", "dep:crabplay-fairplay"]
+# Screen capture through the desktop's ScreenCast portal and PipeWire
+# (Linux / Wayland). Links libpipewire-0.3.
+portal = ["ffmpeg", "dep:ashpd", "dep:pipewire", "dep:tokio"]
+
+[dependencies]
+ring = "0.17"
+crabplay-fairplay = { path = "../crabplay-fairplay", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.14.1", default-features = false, features = ["tokio", "screencast"], optional = true }
+pipewire = { version = "0.10.1", optional = true }
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "time"], optional = true }
+
+[[example]]
+name = "crabplay"
+required-features = ["signals"]
