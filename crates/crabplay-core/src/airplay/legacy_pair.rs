@@ -2,12 +2,9 @@
 //! `airplay-mirroring.md` Appendix A), and the connection choice between
 //! it and HAP.
 //!
-//! **Untested on hardware**: implemented from the spec and checked only
-//! against the spec's key vector and a fake receiver.
-//!
 //! - Raw pair-setup: `POST /pair-setup` with our 32-byte Ed25519 public
-//!   key; the receiver answers with its own. Unauthenticated; done once,
-//!   the key is stored (`pairing = raw` in the credential store).
+//!   key; the receiver answers with its own. Repeated on each connection. On first use,
+//!   the verified key is stored (`pairing = raw` in the credential store).
 //! - Raw pair-verify: V1 `01 00 00 00 ‖ X25519 pub ‖ Ed25519 pub` → V2
 //!   `X25519 pub ‖ enc(signature)`; `S = X25519`, AES-128-CTR key/IV =
 //!   SHA-512 of a label ‖ `S` (`keys::legacy_pair_verify_key_iv`); V3
@@ -17,7 +14,7 @@
 //! [`connect`] keeps HAP the default: a stored HAP pairing, or any
 //! receiver that is not a legacy candidate, goes through
 //! [`pair::connect`] unchanged. Only unpaired legacy candidates (no
-//! HAP pairing feature bit, or a third-party bit) try raw pair-setup
+//! discovery data, no HAP pairing feature bit, or a third-party bit) try raw pair-setup
 //! first, falling back to the HAP flow when that fails.
 //!
 //! Sources: docs/airplay-mirroring.md Appendix A, §2.1, §2.2, §10;
@@ -104,7 +101,7 @@ pub fn pair_verify(
     let theirs: [u8; 32] = v2[..32].try_into().unwrap_or([0; 32]);
     let secret = eph.agree(&theirs)?;
     let (key, iv) = legacy_pair_verify_key_iv(&secret);
-    let mut ctr = Ctr::with_key(&key, &iv)?;
+    let mut ctr = Ctr::new(&key, &iv);
     let mut sig = v2[32..96].to_vec();
     ctr.apply(&mut sig);
     ed25519_verify(receiver_key, &[&theirs[..], &ours[..]].concat(), &sig)
@@ -173,11 +170,10 @@ pub fn connect(target: &Target, store: &mut Store) -> Result<Connected> {
         // one round trip without a PIN) and verify the key it returns.
         let key = pair_setup(&mut client, &store.identity)?;
         if key != r.public_key {
-            info!("airplay: {} has a new raw pairing key", r.name);
-            let mut updated = r.clone();
-            updated.public_key = key;
-            store.upsert(updated);
-            store.save()?;
+            return Err(Error::auth(format!(
+                "{}: the saved receiver key changed; forget the pairing before connecting again",
+                r.name
+            )));
         }
         let secret = pair_verify(&mut client, &store.identity, &key)?;
         return Ok(Connected::Legacy {
@@ -187,7 +183,7 @@ pub fn connect(target: &Target, store: &mut Store) -> Result<Connected> {
         });
     }
     let candidate =
-        !has_hap_pairing(target, store) && txt_features(target).is_some_and(is_candidate);
+        !has_hap_pairing(target, store) && txt_features(target).is_none_or(is_candidate);
     if candidate {
         match raw_setup_and_verify(target, store) {
             Ok(c) => return Ok(c),
@@ -228,9 +224,9 @@ fn raw_setup_and_verify(target: &Target, store: &mut Store) -> Result<Connected>
         addr: Some(target.addr.to_string()),
         raw: true,
     };
+    let secret = pair_verify(&mut client, &store.identity, &key)?;
     store.upsert(record);
     store.save()?;
-    let secret = pair_verify(&mut client, &store.identity, &key)?;
     Ok(Connected::Legacy {
         client,
         addr: target.addr,
@@ -283,7 +279,7 @@ pub(crate) mod fake {
                     let ours = eph.public_key();
                     let s = eph.agree(&theirs).ok()?;
                     let (k, iv) = legacy_pair_verify_key_iv(&s);
-                    let mut ctr = Ctr::with_key(&k, &iv).ok()?;
+                    let mut ctr = Ctr::new(&k, &iv);
                     let mut sig = self.key.sign(&[&ours[..], &theirs[..]].concat()).to_vec();
                     ctr.apply(&mut sig);
                     self.verify = Some((s, ours, theirs, ctr));
@@ -326,14 +322,9 @@ mod tests {
         });
         let path = crate::storage::Storage::dir(temp_dir("legacy-connect"));
         let mut store = Store::open(&path).unwrap();
-        let mut dev = crate::net::device::tests::lan_devices()
-            .into_iter()
-            .find(|d| d.airplay.is_some())
-            .unwrap();
-        dev.airplay.as_mut().unwrap().txt.features = Some(1 << 7 | 1 << 26);
         let target = Target {
             addr: fake.addr,
-            device: Some(dev),
+            device: None,
         };
         for round in 0..2 {
             let Connected::Legacy {
@@ -372,6 +363,14 @@ mod tests {
                 "round {round}: pair-setup on every connection"
             );
         }
+        let mut saved = store.receivers[0].clone();
+        saved.public_key[0] ^= 1;
+        store.upsert(saved.clone());
+        store.save().unwrap();
+        let err = connect(&target, &mut store).err().unwrap();
+        assert_eq!(err.kind(), ErrorKind::Auth);
+        let reloaded = Store::open(&path).unwrap();
+        assert_eq!(reloaded.receivers[0].public_key, saved.public_key);
     }
 
     #[test]

@@ -39,10 +39,6 @@ impl<S: Read + Write> RtspClient<S> {
         &mut self.conn
     }
 
-    pub fn into_conn(self) -> Conn<S> {
-        self.conn
-    }
-
     /// Replaces the underlying connection (e.g. the same socket wrapped in
     /// the encrypted channel after pair-verify), keeping CSeq and session.
     pub fn replace_conn<T: Read + Write>(self, conn: Conn<T>) -> RtspClient<T> {
@@ -55,6 +51,7 @@ impl<S: Read + Write> RtspClient<S> {
     }
 
     /// The CSeq the next request will use.
+    #[cfg(test)]
     pub fn next_cseq(&self) -> u32 {
         self.cseq + 1
     }

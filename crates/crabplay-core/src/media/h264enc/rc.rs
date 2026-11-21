@@ -19,7 +19,6 @@ pub const QP_MAX: u8 = 51;
 pub struct RateControl {
     /// Average bits per frame.
     target: f64,
-    fps: f64,
     k_i: Option<f64>,
     k_p: Option<f64>,
     /// Bits sent above the nominal budget so far (VBV fullness).
@@ -50,7 +49,6 @@ impl RateControl {
         let qp0 = (26.0 - 6.0 * (bpp / 0.1).log2()).clamp(QP_MIN as f64 + 8.0, 44.0);
         RateControl {
             target,
-            fps,
             k_i: None,
             k_p: None,
             buffer: 0.0,
@@ -60,11 +58,6 @@ impl RateControl {
             cplx_p: None,
             cplx_now: 1.0,
         }
-    }
-
-    pub fn set_bitrate(&mut self, kbps: u32) {
-        self.target = kbps.max(1) as f64 * 1000.0 / self.fps;
-        self.buffer = 0.0;
     }
 
     fn qp_for(k: f64, bits: f64) -> f64 {

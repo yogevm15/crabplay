@@ -1,9 +1,8 @@
-//! Fanout: one encode to many sinks (PLAN §3 "fanout").
+//! Fanout: one encode to many sinks.
 //!
 //! Each sink gets a bounded queue and its own thread, so a slow receiver
-//! never stalls the demuxer or the other receivers. Policy per sink:
+//! never stalls the input or the other receivers. Policy per sink:
 //!
-//! - Audio of another [`AudioFamily`] is not queued.
 //! - A sink starts in "waiting for keyframe" state; video is dropped until
 //!   the next keyframe.
 //! - When the queue is full, the new frame is dropped; if it was video, the
@@ -13,15 +12,12 @@
 //!   new non-key video is dropped until the next keyframe.
 //! - [`SinkStatus::Finished`] or an error removes the sink; the others go on.
 //!
-//! Timing (ARCHITECTURE.md, "Several Receivers"): the fanout owns the session's [`MediaClock`]
-//! and hands it to every sink ([`Sink::set_clock`]) before `start()`.
+//! Timing: the fanout owns the session's [`MediaClock`] and hands it to
+//! every sink ([`Sink::set_clock`]) before `start()`.
 //! Each frame is scheduled on it as it leaves the input
 //! ([`MediaClock::schedule`]: anchored on the first frame, re-anchored
 //! after a stall or a jump), before any per-sink queueing, so every
 //! receiver gets the same capture instant for the same frame.
-//!
-//! Sources: PLAN §3, §5.1 (no keyframes on demand: skip to the next IDR),
-//! §5.3 (one budget for every receiver).
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -31,8 +27,7 @@ use std::time::{Duration, Instant};
 use crate::error::{Error, Result};
 use crate::events::{Events, ReceiverState};
 use crate::media::clock::{MediaClock, SessionClock, Tolerance};
-use crate::types::StreamInfo;
-use crate::types::{AudioFamily, EncodedFrame, Sink, SinkStatus, TrackKind, VIDEO_CLOCK_RATE};
+use crate::types::{EncodedFrame, Sink, SinkStatus, StreamInfo, TrackKind, VIDEO_CLOCK_RATE};
 use crate::util::stop::Stop;
 
 #[derive(Debug, Clone)]
@@ -41,6 +36,8 @@ pub struct FanoutConfig {
     pub max_frames: usize,
     /// Bytes queued per sink.
     pub max_bytes: usize,
+    /// Time a frame can wait behind a slow sink.
+    pub max_age: Duration,
     /// Where receiver state changes go.
     pub events: Events,
 }
@@ -50,6 +47,7 @@ impl Default for FanoutConfig {
         // About half a second of 60 fps video plus 10 ms audio.
         FanoutConfig {
             max_frames: 96,
+            max_age: Duration::from_millis(300),
             max_bytes: 16 << 20,
             events: Events::none(),
         }
@@ -67,6 +65,10 @@ pub struct SinkStats {
     pub dropped_full: u64,
     /// Video dropped while waiting for a keyframe.
     pub dropped_waiting: u64,
+    /// Frames discarded after exceeding the fanout queue time budget.
+    pub dropped_stale: u64,
+    /// Audio discarded before the audio timeline started.
+    pub audio_preroll: u64,
 }
 
 /// How a sink ended.
@@ -82,8 +84,9 @@ pub enum SinkEnd {
 
 /// A queued frame with the instant the session scheduled it at.
 struct Queued {
+    enqueued: Instant,
     frame: EncodedFrame,
-    /// `(rate, instant)`; `None` for audio of a family without a track.
+    /// `(rate, instant)`; `None` for audio without an audio track.
     at: Option<(u32, Instant)>,
 }
 
@@ -107,6 +110,7 @@ struct State {
 }
 
 struct Shared {
+    max_age: Duration,
     state: Mutex<State>,
     cond: Condvar,
 }
@@ -119,7 +123,6 @@ impl Shared {
 
 struct Handle {
     name: String,
-    family: AudioFamily,
     shared: Arc<Shared>,
     thread: Option<JoinHandle<SinkEnd>>,
 }
@@ -128,26 +131,31 @@ pub struct Fanout {
     sinks: Vec<Handle>,
     config: FanoutConfig,
     clock: Arc<MediaClock>,
-    /// Sample rate per audio family (for scheduling audio on the clock).
-    audio_rates: Vec<(AudioFamily, u32)>,
+    /// The audio sample rate (for scheduling audio on the clock).
+    audio_rate: Option<u32>,
 }
 
 impl Fanout {
-    /// Starts one thread per sink; each calls `start()` with the video
-    /// info and the audio track of its family, then pushes frames.
+    /// Starts one thread per sink; each calls `start()` with the stream
+    /// info, then pushes frames.
     pub fn new(
         sinks: Vec<Box<dyn Sink>>,
         info: &StreamInfo,
         config: FanoutConfig,
     ) -> Result<Fanout> {
         let clock = Arc::new(MediaClock::new());
-        let mut handles = Vec::with_capacity(sinks.len());
+        let mut fanout = Fanout {
+            sinks: Vec::with_capacity(sinks.len()),
+            config,
+            clock: clock.clone(),
+            audio_rate: info.audio.as_ref().map(|a| a.sample_rate.max(1)),
+        };
         for mut sink in sinks {
             let view = SessionClock::new(clock.clone());
             sink.set_clock(view.clone());
             let name = sink.name().to_owned();
-            let family = sink.capabilities().audio_family;
             let shared = Arc::new(Shared {
+                max_age: fanout.config.max_age,
                 state: Mutex::new(State {
                     queue: VecDeque::new(),
                     bytes: 0,
@@ -162,9 +170,9 @@ impl Fanout {
                 cond: Condvar::new(),
             });
             let video = info.video.clone();
-            let audio = info.audio_for(family).cloned();
+            let audio = info.audio.clone();
             let thread_shared = shared.clone();
-            let events = config.events.clone();
+            let events = fanout.config.events.clone();
             let thread = std::thread::Builder::new()
                 .name(format!("sink-{name}"))
                 .spawn(move || {
@@ -180,52 +188,29 @@ impl Fanout {
                     end
                 })
                 .map_err(|e| Error::io("spawn sink thread", e))?;
-            handles.push(Handle {
+            fanout.sinks.push(Handle {
                 name,
-                family,
                 shared,
                 thread: Some(thread),
             });
         }
-        Ok(Fanout {
-            sinks: handles,
-            config,
-            clock,
-            audio_rates: info
-                .audio
-                .iter()
-                .map(|(f, a)| (*f, a.sample_rate.max(1)))
-                .collect(),
-        })
+        Ok(fanout)
     }
 
-    /// The session's media clock (the one every sink was given).
-    pub fn clock(&self) -> &Arc<MediaClock> {
-        &self.clock
-    }
-
-    /// Queues a frame for every sink that takes it. Never blocks on sinks.
+    /// Queues a frame for every sink. Never blocks on sinks.
     pub fn push(&self, frame: &EncodedFrame) {
         let rate = match frame.track {
             TrackKind::Video => Some(VIDEO_CLOCK_RATE),
-            TrackKind::Audio(f) => self
-                .audio_rates
-                .iter()
-                .find(|(family, _)| *family == f)
-                .map(|(_, r)| *r),
+            TrackKind::Audio => self.audio_rate,
         };
+        let now = Instant::now();
         let at = rate.map(|rate| {
             let t = self
                 .clock
-                .schedule(frame.pts, rate, Instant::now(), Tolerance::DEFAULT);
+                .schedule(frame.pts, rate, now, Tolerance::DEFAULT);
             (rate, t)
         });
         for h in &self.sinks {
-            if let TrackKind::Audio(f) = frame.track {
-                if f != h.family {
-                    continue;
-                }
-            }
             let mut st = h.shared.lock();
             if st.dead || st.closed {
                 continue;
@@ -252,6 +237,7 @@ impl Fanout {
             }
             st.bytes += frame.data.len();
             st.queue.push_back(Queued {
+                enqueued: now,
                 frame: frame.clone(),
                 at,
             });
@@ -307,6 +293,7 @@ impl Fanout {
     }
 
     /// Frames currently queued per sink.
+    #[cfg(test)]
     pub fn queued(&self) -> Vec<(String, usize)> {
         self.sinks
             .iter()
@@ -324,7 +311,7 @@ impl Fanout {
     /// Ends the stream: with `drain`, sinks get their queued frames first;
     /// otherwise queues are discarded (Ctrl-C). Then every sink's `stop()`
     /// runs and the threads are joined.
-    pub fn close(mut self, drain: bool) -> Vec<(String, SinkEnd)> {
+    pub fn close(&mut self, drain: bool) -> Vec<(String, SinkEnd)> {
         for h in &self.sinks {
             let mut st = h.shared.lock();
             st.closed = true;
@@ -379,11 +366,12 @@ fn run_sink(
     shared.cond.notify_all();
     if let Err(e) = started {
         error!("{name}: start failed: {e}");
-        events.receiver(&name, None, ReceiverState::Failed, Some(&e));
+        events.receiver(&name, ReceiverState::Failed, Some(&e));
         let _ = sink.stop();
         return SinkEnd::Failed(e);
     }
     let mut end = SinkEnd::Stopped;
+    let mut lost_video = false;
     loop {
         let frame = {
             let mut st = shared.lock();
@@ -398,10 +386,27 @@ fn run_sink(
                 st = shared.cond.wait(st).unwrap_or_else(|e| e.into_inner());
             }
         };
-        let Some(Queued { frame, at }) = frame else {
+        let Some(Queued {
+            frame,
+            at,
+            enqueued,
+        }) = frame
+        else {
             break;
         };
-        let wants_key = frame.track == TrackKind::Video && sink.wants_keyframe();
+        if enqueued.elapsed() > shared.max_age {
+            let mut st = shared.lock();
+            st.stats.dropped_stale += 1;
+            if frame.track == TrackKind::Video {
+                lost_video = true;
+                st.sink_wants_key = true;
+            }
+            continue;
+        }
+        if frame.track == TrackKind::Video && frame.keyframe {
+            lost_video = false;
+        }
+        let wants_key = frame.track == TrackKind::Video && (lost_video || sink.wants_keyframe());
         if frame.track == TrackKind::Video {
             shared.lock().sink_wants_key = wants_key && !frame.keyframe;
         }
@@ -439,6 +444,11 @@ fn run_sink(
         }
         match sink.push(&frame) {
             Ok(SinkStatus::Accepted) => shared.lock().stats.pushed += 1,
+            Ok(SinkStatus::AudioPreroll) => {
+                let mut st = shared.lock();
+                st.stats.pushed += 1;
+                st.stats.audio_preroll += 1;
+            }
             Ok(SinkStatus::Dropped) => {
                 let mut st = shared.lock();
                 st.stats.pushed += 1;
@@ -463,9 +473,9 @@ fn run_sink(
         }
     }
     match &end {
-        SinkEnd::Stopped => events.receiver(&name, None, ReceiverState::Stopped, None),
-        SinkEnd::Finished => events.receiver(&name, None, ReceiverState::Ended, None),
-        SinkEnd::Failed(e) => events.receiver(&name, None, ReceiverState::Failed, Some(e)),
+        SinkEnd::Stopped => events.receiver(&name, ReceiverState::Stopped, None),
+        SinkEnd::Finished => events.receiver(&name, ReceiverState::Ended, None),
+        SinkEnd::Failed(e) => events.receiver(&name, ReceiverState::Failed, Some(e)),
     }
     end
 }
@@ -537,29 +547,25 @@ mod tests {
         }
     }
 
-    fn caps(family: AudioFamily) -> Capabilities {
+    fn caps() -> Capabilities {
         Capabilities {
             max_width: 1920,
             max_height: 1080,
             max_fps: Ratio::integer(60),
             video_codecs: vec![VideoCodec::H264],
             audio_formats: vec![],
-            audio_family: family,
             max_bitrate_kbps: None,
-            max_pixels_per_second: None,
             min_latency_ms: None,
-            preferred_latency_ms: None,
-            display_aspect: None,
         }
     }
 
-    fn mock(name: &str, family: AudioFamily) -> (MockSink, Arc<Log>, Arc<AtomicBool>) {
+    fn mock(name: &str) -> (MockSink, Arc<Log>, Arc<AtomicBool>) {
         let log = Arc::new(Log::default());
         let wants = Arc::new(AtomicBool::new(false));
         (
             MockSink {
                 name: name.into(),
-                caps: caps(family),
+                caps: caps(),
                 log: log.clone(),
                 gate: None,
                 wants_key: wants.clone(),
@@ -571,8 +577,8 @@ mod tests {
     }
 
     fn info() -> StreamInfo {
-        let audio = |codec| AudioInfo {
-            codec,
+        let audio = AudioInfo {
+            codec: AudioCodec::PcmS16le,
             sample_rate: 48_000,
             channels: 2,
             frame_samples: 480,
@@ -586,10 +592,7 @@ mod tests {
                 fps: Ratio::integer(30),
                 avcc: vec![1],
             },
-            audio: vec![
-                (AudioFamily::AirPlay, audio(AudioCodec::PcmS16le)),
-                (AudioFamily::Cast, audio(AudioCodec::Opus)),
-            ],
+            audio: Some(audio),
         }
     }
 
@@ -602,9 +605,9 @@ mod tests {
         }
     }
 
-    fn audio(family: AudioFamily, pts: u64) -> EncodedFrame {
+    fn audio(pts: u64) -> EncodedFrame {
         EncodedFrame {
-            track: TrackKind::Audio(family),
+            track: TrackKind::Audio,
             pts,
             keyframe: true,
             data: Arc::from(vec![0u8; 10]),
@@ -622,10 +625,10 @@ mod tests {
     }
 
     #[test]
-    fn routes_audio_and_waits_for_first_keyframe() {
-        let (a, alog, _) = mock("airplay", AudioFamily::AirPlay);
-        let (c, clog, _) = mock("cast", AudioFamily::Cast);
-        let f = Fanout::new(
+    fn every_sink_gets_audio_and_waits_for_first_keyframe() {
+        let (a, alog, _) = mock("a");
+        let (c, clog, _) = mock("c");
+        let mut f = Fanout::new(
             vec![Box::new(a), Box::new(c)],
             &info(),
             FanoutConfig::default(),
@@ -633,8 +636,7 @@ mod tests {
         .unwrap();
         f.push(&video(0, false)); // before the first keyframe: dropped
         f.push(&video(1, true));
-        f.push(&audio(AudioFamily::AirPlay, 10));
-        f.push(&audio(AudioFamily::Cast, 20));
+        f.push(&audio(10));
         f.push(&video(2, false));
         let ends = f.close(true);
         assert!(ends.iter().all(|(_, e)| matches!(e, SinkEnd::Stopped)));
@@ -650,20 +652,21 @@ mod tests {
                 .collect()
         };
         assert_eq!(audio_pts(&alog), [10]);
-        assert_eq!(audio_pts(&clog), [20]);
-        assert_eq!(
-            *alog.started_audio.lock().unwrap(),
-            Some(AudioCodec::PcmS16le)
-        );
-        assert_eq!(*clog.started_audio.lock().unwrap(), Some(AudioCodec::Opus));
+        assert_eq!(audio_pts(&clog), [10]);
+        for log in [&alog, &clog] {
+            assert_eq!(
+                *log.started_audio.lock().unwrap(),
+                Some(AudioCodec::PcmS16le)
+            );
+        }
         assert!(alog.stopped.load(Ordering::SeqCst));
     }
 
     #[test]
     fn every_sink_gets_the_session_clock() {
-        let (a, alog, _) = mock("airplay", AudioFamily::AirPlay);
-        let (c, clog, _) = mock("cast", AudioFamily::Cast);
-        let f = Fanout::new(
+        let (a, alog, _) = mock("a");
+        let (c, clog, _) = mock("c");
+        let mut f = Fanout::new(
             vec![Box::new(a), Box::new(c)],
             &info(),
             FanoutConfig::default(),
@@ -672,8 +675,8 @@ mod tests {
         let t0 = Instant::now();
         f.push(&video(9_000, true));
         let t1 = Instant::now();
-        // Audio of a family is scheduled at its rate: 48 kHz, 100 ms.
-        f.push(&audio(AudioFamily::Cast, 4_800));
+        // Audio is scheduled at its rate: 48 kHz, 100 ms.
+        f.push(&audio(4_800));
         f.push(&video(12_000, false));
         let ends = f.close(true);
         assert!(ends.iter().all(|(_, e)| matches!(e, SinkEnd::Stopped)));
@@ -691,16 +694,16 @@ mod tests {
 
     #[test]
     fn slow_sink_skips_to_next_keyframe_without_blocking_others() {
-        let (mut slow, slog, _) = mock("slow", AudioFamily::AirPlay);
+        let (mut slow, slog, _) = mock("slow");
         let (gate_tx, gate_rx) = mpsc::channel();
         slow.gate = Some(gate_rx);
-        let (fast, flog, _) = mock("fast", AudioFamily::Cast);
+        let (fast, flog, _) = mock("fast");
         let cfg = FanoutConfig {
             max_frames: 3,
             max_bytes: 1 << 20,
             ..FanoutConfig::default()
         };
-        let f = Fanout::new(vec![Box::new(slow), Box::new(fast)], &info(), cfg).unwrap();
+        let mut f = Fanout::new(vec![Box::new(slow), Box::new(fast)], &info(), cfg).unwrap();
         let wait_for = |log: &Log, n: usize| {
             while videos(log).len() < n {
                 std::thread::yield_now();
@@ -746,11 +749,39 @@ mod tests {
     }
 
     #[test]
+    fn expired_video_resumes_at_a_fresh_keyframe() {
+        let (mut sink, log, _) = mock("slow");
+        let (release, gate) = mpsc::channel();
+        sink.gate = Some(gate);
+        let mut fanout =
+            Fanout::new(vec![Box::new(sink)], &info(), FanoutConfig::default()).unwrap();
+        fanout.push(&video(0, true));
+        while fanout.queued()[0].1 != 0 {
+            std::thread::yield_now();
+        }
+        fanout.push(&video(1, false));
+        fanout.sinks[0]
+            .shared
+            .lock()
+            .queue
+            .front_mut()
+            .unwrap()
+            .enqueued -= Duration::from_secs(1);
+        fanout.push(&video(2, false));
+        fanout.push(&video(3, true));
+        drop(release);
+        fanout.close(true);
+        assert_eq!(videos(&log), [0, 3]);
+        let stats = &fanout.stats()[0].1;
+        assert_eq!((stats.dropped_stale, stats.dropped_waiting), (1, 1));
+    }
+
+    #[test]
     fn wants_keyframe_drops_queued_and_new_deltas() {
-        let (mut s, log, wants) = mock("pli", AudioFamily::Cast);
+        let (mut s, log, wants) = mock("pli");
         let (gate_tx, gate_rx) = mpsc::channel();
         s.gate = Some(gate_rx);
-        let f = Fanout::new(vec![Box::new(s)], &info(), FanoutConfig::default()).unwrap();
+        let mut f = Fanout::new(vec![Box::new(s)], &info(), FanoutConfig::default()).unwrap();
         // A new sink waits for its first keyframe.
         assert!(f.keyframe_wanted());
         f.push(&video(0, true));
@@ -772,7 +803,7 @@ mod tests {
                 assert!(f.keyframe_wanted());
             }
         }
-        f.push(&audio(AudioFamily::Cast, 99));
+        f.push(&audio(99));
         for _ in 0..20 {
             let _ = gate_tx.send(());
         }
@@ -789,10 +820,10 @@ mod tests {
 
     #[test]
     fn finished_sink_is_removed_and_abort_discards() {
-        let (mut s, log, _) = mock("done", AudioFamily::Cast);
+        let (mut s, log, _) = mock("done");
         s.finish_after = Some(2);
-        let (other, olog, _) = mock("other", AudioFamily::AirPlay);
-        let f = Fanout::new(
+        let (other, olog, _) = mock("other");
+        let mut f = Fanout::new(
             vec![Box::new(s), Box::new(other)],
             &info(),
             FanoutConfig::default(),
@@ -848,12 +879,12 @@ mod tests {
     fn waits_for_sinks_to_start() {
         let slow = |ms, fail| -> Box<dyn Sink> {
             Box::new(SlowStart {
-                caps: caps(AudioFamily::Cast),
+                caps: caps(),
                 delay: Duration::from_millis(ms),
                 fail,
             })
         };
-        let f = Fanout::new(
+        let mut f = Fanout::new(
             vec![slow(150, false), slow(10, false)],
             &info(),
             FanoutConfig::default(),
@@ -869,10 +900,10 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_secs(2));
         f.close(false);
         // A failed start counts as done; a hanging one times out.
-        let f = Fanout::new(vec![slow(20, true)], &info(), FanoutConfig::default()).unwrap();
+        let mut f = Fanout::new(vec![slow(20, true)], &info(), FanoutConfig::default()).unwrap();
         assert!(f.wait_started(Duration::from_secs(5), &Stop::new()));
         f.close(false);
-        let f = Fanout::new(vec![slow(400, false)], &info(), FanoutConfig::default()).unwrap();
+        let mut f = Fanout::new(vec![slow(400, false)], &info(), FanoutConfig::default()).unwrap();
         let t0 = Instant::now();
         assert!(!f.wait_started(Duration::from_millis(100), &Stop::new()));
         assert!(t0.elapsed() < Duration::from_millis(300));

@@ -93,6 +93,7 @@ impl BitSink for BitWriter {
 }
 
 impl BitWriter {
+    #[cfg(test)]
     pub fn new() -> BitWriter {
         BitWriter::default()
     }
@@ -112,6 +113,7 @@ impl BitWriter {
     }
 
     /// Bits written so far.
+    #[cfg(test)]
     pub fn bit_len(&self) -> usize {
         self.buf.len() * 8 + self.n as usize
     }
@@ -123,10 +125,6 @@ impl BitWriter {
             self.buf.push((self.acc >> self.n) as u8);
         }
         self.acc &= (1u64 << self.n) - 1;
-    }
-
-    pub fn is_aligned(&self) -> bool {
-        self.n % 8 == 0
     }
 
     /// rbsp_trailing_bits(): a one bit, then zeros to the byte boundary.

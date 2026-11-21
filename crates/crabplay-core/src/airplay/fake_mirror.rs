@@ -23,10 +23,11 @@ use std::time::{Duration, Instant};
 use crate::airplay::keys;
 use crate::airplay::secure::SecureStream;
 use crate::codec::bplist::Plist;
-use crate::crypto::aes::Aes;
+use crate::crypto::modes::Aes;
 use crate::crypto::modes::{cbc_decrypt, Ctr};
 use crate::crypto::ring::{nonce_counter, ChaCha20Poly1305};
 use crate::net::http::{Conn, Request, Response};
+use aes::cipher::KeyInit;
 
 /// The Apple TV's features without FairPlay (the fake cannot do it).
 pub const FEATURES: u64 = 0x3c17_7fde_4a7f_dfd5 & !(1 << 14);
@@ -64,6 +65,7 @@ pub struct Recorded {
 /// How the fake behaves.
 #[derive(Debug, Clone)]
 pub struct Behaviour {
+    pub close_first_record: bool,
     /// Refuse the control-first SETUP with this status (media-first).
     pub refuse_session_setup: Option<u16>,
     /// Close the data connection after this many video packets.
@@ -102,6 +104,9 @@ pub struct Behaviour {
     /// decoder-maximum pixels and `maxFPS` (default: the dev Apple TV's
     /// 1280x720, 3840x2160 max, 60 fps).
     pub display: Display,
+    /// Report the display in `GET /info` before a session too (the LG
+    /// does; Apple TVs do not).
+    pub display_before_session: bool,
 }
 
 /// A display in `/info` (`displays[0]`).
@@ -125,6 +130,7 @@ impl Default for Display {
 impl Default for Behaviour {
     fn default() -> Behaviour {
         Behaviour {
+            close_first_record: false,
             refuse_session_setup: None,
             close_after_packets: None,
             nack_after: Some(5),
@@ -140,6 +146,7 @@ impl Default for Behaviour {
             hang_feedback: false,
             fairplay_bit: false,
             display: Display::default(),
+            display_before_session: false,
         }
     }
 }
@@ -218,11 +225,6 @@ impl FakeMirror {
         self.ctx.generation.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// Closes new connections at once (an address nobody serves).
-    pub fn set_refusing(&self, refusing: bool) {
-        self.ctx.refusing.store(refusing, Ordering::Release);
-    }
-
     pub fn rec(&self) -> std::sync::MutexGuard<'_, Recorded> {
         self.rec.lock().unwrap()
     }
@@ -293,6 +295,20 @@ fn serve(stream: TcpStream, ctx: &Arc<Ctx>) -> crate::error::Result<()> {
             .unwrap()
             .requests
             .push(format!("{} {}", req.method, req.target));
+        if req.method == "RECORD"
+            && ctx.behaviour.close_first_record
+            && ctx
+                .rec
+                .lock()
+                .unwrap()
+                .requests
+                .iter()
+                .filter(|r| r.starts_with("RECORD "))
+                .count()
+                == 1
+        {
+            return Ok(());
+        }
         if ctx.behaviour.hang_feedback && req.target == "/feedback" {
             thread::sleep(Duration::from_secs(40));
             return Ok(());
@@ -337,8 +353,7 @@ fn handle(req: &Request, ctx: &Arc<Ctx>) -> Response {
             req,
             200,
             Some(info(
-                ctx.session
-                    .load(Ordering::Acquire)
+                (ctx.behaviour.display_before_session || ctx.session.load(Ordering::Acquire))
                     .then_some(ctx.behaviour.display),
                 ctx.behaviour.fairplay_bit,
             )),
@@ -526,7 +541,7 @@ fn data_server(ctx: &Arc<Ctx>, stream_id: u64, shk: [u8; 16]) -> u16 {
         // Legacy: the receiver derives the CTR key from the `shk` it got.
         let mut ctr = ctx.behaviour.legacy.map(|_| {
             let (key, iv) = keys::legacy_video_key_iv(&shk, stream_id);
-            Ctr::with_key(&key, &iv).unwrap()
+            Ctr::new(&key, &iv)
         });
         let mut counter = 0u64;
         let mut n = 0usize;
@@ -606,7 +621,7 @@ fn audio_server(ctx: &Arc<Ctx>, sender_control: u16) -> (u16, u16) {
                 .behaviour
                 .legacy
                 .filter(|_| !ctx.behaviour.legacy_no_fairplay)
-                .map(|(k, iv)| (Aes::new(&k).unwrap(), iv));
+                .map(|(k, iv)| (Aes::new((&k).into()), iv));
             let mut buf = [0u8; 2048];
             let mut n = 0usize;
             // Where our sender's audio comes from: the source of the first

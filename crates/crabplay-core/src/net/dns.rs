@@ -25,7 +25,6 @@ pub const TYPE_TXT: u16 = 16;
 pub const TYPE_AAAA: u16 = 28;
 pub const TYPE_SRV: u16 = 33;
 pub const TYPE_NSEC: u16 = 47;
-pub const TYPE_ANY: u16 = 255;
 
 pub const CLASS_IN: u16 = 1;
 
@@ -35,10 +34,8 @@ const CLASS_FLAG: u16 = 0x8000;
 
 /// Header flag bits (RFC 1035 §4.1.1).
 pub const FLAG_QR: u16 = 0x8000;
+#[cfg(test)]
 pub const FLAG_AA: u16 = 0x0400;
-pub const FLAG_TC: u16 = 0x0200;
-pub const FLAG_RD: u16 = 0x0100;
-pub const FLAG_RA: u16 = 0x0080;
 
 const MAX_NAME_WIRE: usize = 255;
 const MAX_LABEL: usize = 63;
@@ -59,6 +56,7 @@ impl Name {
     }
 
     /// Builds a name from raw labels, validating lengths.
+    #[cfg(test)]
     pub fn from_labels<I, L>(labels: I) -> Result<Name>
     where
         I: IntoIterator<Item = L>,
@@ -138,6 +136,7 @@ impl Name {
     }
 
     /// `label` prepended to this name (e.g. an instance under a service).
+    #[cfg(test)]
     pub fn child(&self, label: &[u8]) -> Result<Name> {
         let mut name = Name::from_labels([label])?;
         for l in &self.labels {
@@ -146,6 +145,7 @@ impl Name {
         Ok(name)
     }
 
+    #[cfg(test)]
     pub fn labels(&self) -> &[Vec<u8>] {
         &self.labels
     }
@@ -155,18 +155,16 @@ impl Name {
     }
 
     /// The name without its first label.
+    #[cfg(test)]
     pub fn parent(&self) -> Name {
         Name {
             labels: self.labels.iter().skip(1).cloned().collect(),
         }
     }
 
-    pub fn is_root(&self) -> bool {
-        self.labels.is_empty()
-    }
-
     /// Whether `suffix` is this name or one of its ancestors (ASCII case
     /// insensitive).
+    #[cfg(test)]
     pub fn ends_with(&self, suffix: &Name) -> bool {
         self.labels.len() >= suffix.labels.len()
             && self.labels[self.labels.len() - suffix.labels.len()..]
@@ -304,6 +302,7 @@ pub struct Record {
 impl Record {
     /// A record whose type is taken from `data` (`Other` needs `rtype`
     /// set by the caller afterwards).
+    #[cfg(test)]
     pub fn new(name: Name, ttl: u32, data: RData) -> Record {
         let rtype = match data {
             RData::A(_) => TYPE_A,
@@ -348,14 +347,6 @@ impl Message {
 
     pub fn is_response(&self) -> bool {
         self.flags & FLAG_QR != 0
-    }
-
-    pub fn is_truncated(&self) -> bool {
-        self.flags & FLAG_TC != 0
-    }
-
-    pub fn opcode(&self) -> u8 {
-        ((self.flags >> 11) & 0xf) as u8
     }
 
     pub fn rcode(&self) -> u8 {

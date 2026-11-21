@@ -1,20 +1,17 @@
 //! Reconnecting receivers that drop out mid-session (`--reconnect`).
 //!
-//! Every Cast and AirPlay sink of a session is wrapped in a
-//! [`Rejoining`] sink. When the inner sink fails with a connection error
+//! Every sink of a session is wrapped in a [`Rejoining`] sink. When the inner sink fails with a connection error
 //! (the control channel broke, writes or feedback timed out: the
 //! receiver left the network or changed its address), the wrapper keeps
 //! its place in the fanout and a worker thread connects again with
 //! backoff ([`Backoff`]) for at most [`Rejoin::window`]:
 //!
 //! - a receiver given by name is looked up again (mDNS; it may have a new
-//!   address), with the same protocol (`cast:NAME` / `airplay:NAME`); one
-//!   given as an address is retried at that address;
-//! - the connection uses the session's options (Cast: the OFFER of the
-//!   session, its audio restricted to the running track; AirPlay:
-//!   pair-verify with the stored credentials, FairPlay, SETUP);
+//!   address); one given as an address is retried at that address;
+//! - the connection uses the session's options (pair-verify with the
+//!   stored credentials, FairPlay, SETUP);
 //! - the new sink must take the running stream ([`compatible`]: codec,
-//!   size, frame rate, audio family); otherwise it stays dropped;
+//!   size, frame rate); otherwise it stays dropped;
 //! - it gets the session's clock and the running stream's
 //!   [`VideoInfo`]/[`AudioInfo`], so it joins the shared timeline, and
 //!   its first video frame is a keyframe (the wrapper asks the fanout for
@@ -23,8 +20,7 @@
 //! While the receiver is away, frames are dropped for it; the other sinks
 //! are not affected (each has its own fanout thread). A receiver that
 //! ended the session itself ([`SinkStatus::Finished`]: the user stopped
-//! mirroring, the Cast app stopped, the AirPlay receiver closed the
-//! stream) is not reconnected, and neither is a sink that failed for
+//! mirroring, the receiver closed the stream) is not reconnected, and neither is a sink that failed for
 //! another reason (bad media, a protocol error).
 //!
 //! Logs (INFO): "lost X (reason); reconnecting…", "X back after N s",
@@ -35,22 +31,19 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::{address_target, parse_target, resolve_target, Target};
+use crate::airplay::pair::Target;
 use crate::airplay::MirrorOptions;
-use crate::cast::CastOptions;
 use crate::ctx::Ctx;
 use crate::error::{Error, ErrorKind, Result};
 use crate::events::{Events, ReceiverState};
 use crate::media::clock::SessionClock;
-use crate::types::{
-    AudioFamily, AudioInfo, Capabilities, EncodedFrame, Sink, SinkStatus, TrackKind, VideoInfo,
-};
+use crate::types::{AudioInfo, Capabilities, EncodedFrame, Sink, SinkStatus, TrackKind, VideoInfo};
 
-/// Looks a `--to` up (`cast:NAME`, `airplay:NAME`, an address).
+/// Looks a receiver up by name or address.
 pub(super) type Resolve = Arc<dyn Fn(&str) -> Result<Target> + Send + Sync>;
 /// Connects a target (like [`super::connect_one`]).
 pub(super) type Connect =
-    Arc<dyn Fn(&Target, &CastOptions, &MirrorOptions) -> Result<Box<dyn Sink>> + Send + Sync>;
+    Arc<dyn Fn(&Target, &MirrorOptions) -> Result<Box<dyn Sink>> + Send + Sync>;
 
 /// Retry delays: `first`, doubled up to `max`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,43 +82,33 @@ impl Rejoin {
         Rejoin {
             window,
             backoff: Backoff::DEFAULT,
-            resolve: Arc::new(resolve_target),
+            resolve: Arc::new(crate::airplay::pair::resolve),
             events: ctx.events.clone(),
-            connect: Arc::new(move |t, o, m| super::connect_one(t, o, m, &ctx)),
+            connect: Arc::new(move |t, m| super::connect_one(t, m, &ctx)),
         }
     }
 }
 
-/// Wraps a connected sink so it is reconnected when it drops out; the
-/// browser player and sessions without `--reconnect` stay as they are.
+/// Retries one closed RECORD during setup and reconnects lost receivers
+/// during playback when a reconnect window is configured.
 pub(super) fn wrap(
     target: &Target,
-    sink: Box<dyn Sink>,
+    initial: Result<Box<dyn Sink>>,
     rejoin: &Rejoin,
-    cast: &CastOptions,
     mirror: &MirrorOptions,
-) -> Box<dyn Sink> {
-    let (proto, name) = match target {
-        Target::Cast { name, .. } => ("cast", name),
-        Target::AirPlay { name, .. } => ("airplay", name),
-        Target::Browser(_) => return sink,
+) -> Result<Box<dyn Sink>> {
+    let (sink, retry_record) = match initial {
+        Err(e) if e.code() == Some("record-closed") => ((rejoin.connect)(target, mirror)?, false),
+        result => (result?, true),
     };
-    if rejoin.window.is_zero() {
-        return sink;
-    }
-    let query = format!("{proto}:{name}");
-    let (forced, rest) = parse_target(&query);
-    let by_name = address_target(forced, rest).is_none();
-    Box::new(Rejoining {
+    Ok(Box::new(Rejoining {
+        retry_record,
         name: sink.name().to_owned(),
         caps: sink.capabilities().clone(),
         job: Arc::new(Job {
             name: sink.name().to_owned(),
-            query,
-            by_name,
             target: target.clone(),
             rejoin: rejoin.clone(),
-            cast: cast.clone(),
             mirror: mirror.clone(),
         }),
         clock: None,
@@ -134,7 +117,7 @@ pub(super) fn wrap(
             sink,
             need_key: false,
         },
-    })
+    }))
 }
 
 /// Whether a sink's error means the receiver is out of reach (and might
@@ -149,11 +132,7 @@ pub(super) fn is_loss(e: &Error) -> bool {
 /// Whether a (re)connected receiver takes the running stream: its limits
 /// may have changed (another device answers at that name, a different
 /// screen), and the session's encode does not change for one receiver.
-pub(super) fn compatible(
-    caps: &Capabilities,
-    video: &VideoInfo,
-    family: AudioFamily,
-) -> Result<()> {
+pub(super) fn compatible(caps: &Capabilities, video: &VideoInfo) -> Result<()> {
     if !caps.video_codecs.contains(&video.codec) {
         return Err(Error::unsupported(format!(
             "it no longer takes {:?} (it offers {:?})",
@@ -173,12 +152,6 @@ pub(super) fn compatible(
             video.fps
         )));
     }
-    if caps.audio_family != family {
-        return Err(Error::unsupported(format!(
-            "it now takes {:?} audio instead of {family:?}",
-            caps.audio_family
-        )));
-    }
     Ok(())
 }
 
@@ -186,13 +159,10 @@ pub(super) fn compatible(
 struct Job {
     /// For logs.
     name: String,
-    /// `cast:NAME` / `airplay:NAME` (or the address).
-    query: String,
-    /// Looked up again (else `target` is retried).
-    by_name: bool,
+    /// A discovered receiver is looked up again by name (it may have a
+    /// new address); one given as an address is retried there.
     target: Target,
     rejoin: Rejoin,
-    cast: CastOptions,
     mirror: MirrorOptions,
 }
 
@@ -222,6 +192,7 @@ enum State {
 
 /// A sink that reconnects its receiver (module docs).
 pub(super) struct Rejoining {
+    retry_record: bool,
     name: String,
     /// The first connection's, which the fanout planned with.
     caps: Capabilities,
@@ -249,13 +220,12 @@ impl Rejoining {
         self.job
             .rejoin
             .events
-            .receiver(&self.name, None, ReceiverState::Lost, Some(&e));
+            .receiver(&self.name, ReceiverState::Lost, Some(&e));
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let worker = Worker {
             job: self.job.clone(),
             clock: self.clock.clone(),
-            family: self.caps.audio_family,
             video,
             audio,
             cancel: cancel.clone(),
@@ -289,7 +259,7 @@ impl Rejoining {
                 self.job
                     .rejoin
                     .events
-                    .receiver(&self.name, None, ReceiverState::Reconnected, None);
+                    .receiver(&self.name, ReceiverState::Reconnected, None);
                 self.state = State::Live {
                     sink,
                     need_key: true,
@@ -306,7 +276,7 @@ impl Rejoining {
                 self.job
                     .rejoin
                     .events
-                    .receiver(&self.name, None, ReceiverState::GaveUp, Some(&e));
+                    .receiver(&self.name, ReceiverState::GaveUp, Some(&e));
                 Err(e)
             }
             Ok(Outcome::Incompatible(e)) => {
@@ -363,7 +333,20 @@ impl Sink for Rejoining {
         let State::Live { sink, .. } = &mut self.state else {
             return Err(Error::protocol("rejoin: start after a loss"));
         };
-        sink.start(video, audio)?;
+        if let Err(e) = sink.start(video, audio) {
+            if !self.retry_record || e.code() != Some("record-closed") {
+                return Err(e);
+            }
+            self.retry_record = false;
+            let _ = sink.stop();
+            let mut replacement = (self.job.rejoin.connect)(&self.job.target, &self.job.mirror)?;
+            compatible(replacement.capabilities(), video)?;
+            if let Some(clock) = &self.clock {
+                replacement.set_clock(clock.clone());
+            }
+            replacement.start(video, audio)?;
+            *sink = replacement;
+        }
         self.media = Some((video.clone(), audio.cloned()));
         Ok(())
     }
@@ -386,7 +369,7 @@ impl Sink for Rejoining {
             State::Gone => return Err(Error::closed(format!("{} is gone", self.name))),
         };
         match r {
-            Err(e) if is_loss(&e) && self.media.is_some() => {
+            Err(e) if !self.job.rejoin.window.is_zero() && is_loss(&e) && self.media.is_some() => {
                 self.lose(e);
                 Ok(SinkStatus::Dropped)
             }
@@ -424,7 +407,6 @@ impl Drop for Rejoining {
 struct Worker {
     job: Arc<Job>,
     clock: Option<SessionClock>,
-    family: AudioFamily,
     video: VideoInfo,
     audio: Option<AudioInfo>,
     cancel: Arc<AtomicBool>,
@@ -494,45 +476,24 @@ impl Worker {
 
     fn attempt(&self) -> Attempt {
         let job = &self.job;
-        let target = if job.by_name {
-            match (job.rejoin.resolve)(&job.query) {
+        let target = match &job.target.device {
+            Some(d) => match (job.rejoin.resolve)(&d.name) {
                 Ok(t) => t,
                 Err(e) => return Attempt::Failed(e),
-            }
-        } else {
-            job.target.clone()
+            },
+            None => job.target.clone(),
         };
-        match (&job.target, &target) {
-            (Target::Cast { addr: a, .. }, Target::Cast { addr: b, .. })
-            | (Target::AirPlay { addr: a, .. }, Target::AirPlay { addr: b, .. }) => {
-                if a != b {
-                    debug!("{}: now at {b} (was {a})", job.name);
-                }
-            }
-            _ => {
-                return Attempt::Failed(Error::not_found(format!(
-                    "{} resolved to another protocol",
-                    job.name
-                )))
-            }
+        if target.addr != job.target.addr {
+            debug!(
+                "{}: now at {} (was {})",
+                job.name, target.addr, job.target.addr
+            );
         }
-        // The OFFER of the session, with the running audio track only
-        // (the receiver must not pick another codec).
-        let mut cast = job.cast.clone();
-        if let Some(a) = self
-            .audio
-            .as_ref()
-            .filter(|_| self.family == AudioFamily::Cast)
-        {
-            cast.audio_codecs = vec![a.codec];
-            cast.audio_sample_rate = a.sample_rate;
-            cast.audio_channels = a.channels;
-        }
-        let mut sink = match (job.rejoin.connect)(&target, &cast, &job.mirror) {
+        let mut sink = match (job.rejoin.connect)(&target, &job.mirror) {
             Ok(s) => s,
             Err(e) => return Attempt::Failed(e),
         };
-        if let Err(e) = compatible(sink.capabilities(), &self.video, self.family) {
+        if let Err(e) = compatible(sink.capabilities(), &self.video) {
             let _ = sink.stop();
             return Attempt::Incompatible(e);
         }
@@ -556,7 +517,7 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{AudioFormat, VideoCodec};
+    use crate::types::VideoCodec;
     use crate::util::ratio::Ratio;
 
     #[test]
@@ -589,17 +550,9 @@ mod tests {
             max_height: 720,
             max_fps: Ratio::integer(30),
             video_codecs: vec![VideoCodec::H264],
-            audio_formats: vec![AudioFormat {
-                codec: crate::types::AudioCodec::Opus,
-                sample_rate: 48_000,
-                channels: 2,
-            }],
-            audio_family: AudioFamily::Cast,
+            audio_formats: Vec::new(),
             max_bitrate_kbps: None,
-            max_pixels_per_second: None,
             min_latency_ms: None,
-            preferred_latency_ms: None,
-            display_aspect: None,
         };
         let video = VideoInfo {
             codec: VideoCodec::H264,
@@ -608,25 +561,83 @@ mod tests {
             fps: Ratio::new(30000, 1001),
             avcc: Vec::new(),
         };
-        assert!(compatible(&caps, &video, AudioFamily::Cast).is_ok());
-        let e = compatible(&caps, &video, AudioFamily::AirPlay).unwrap_err();
-        assert_eq!(e.kind(), ErrorKind::Unsupported);
+        assert!(compatible(&caps, &video).is_ok());
         let big = VideoInfo {
             width: 1920,
             height: 1080,
             ..video.clone()
         };
-        let e = compatible(&caps, &big, AudioFamily::Cast).unwrap_err();
+        let e = compatible(&caps, &big).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Unsupported);
         assert!(e.to_string().contains("1920x1080"), "{e}");
         let fast = VideoInfo {
             fps: Ratio::integer(60),
             ..video.clone()
         };
-        assert!(compatible(&caps, &fast, AudioFamily::Cast).is_err());
+        assert!(compatible(&caps, &fast).is_err());
         let hevc = Capabilities {
             video_codecs: vec![VideoCodec::Hevc],
             ..caps.clone()
         };
-        assert!(compatible(&hevc, &video, AudioFamily::Cast).is_err());
+        assert!(compatible(&hevc, &video).is_err());
+    }
+    #[test]
+    fn record_eof_restarts_setup_once() {
+        use crate::airplay::fake_mirror::{Behaviour, FakeMirror};
+        use crate::airplay::sink::connect_with;
+        use crate::net::rtsp::RtspClient;
+        for audio in [true, false] {
+            let receiver = Arc::new(FakeMirror::start(Behaviour {
+                close_first_record: true,
+                ..Behaviour::default()
+            }));
+            let target = Target {
+                addr: receiver.addr,
+                device: None,
+            };
+            let mirror = MirrorOptions {
+                audio,
+                ..MirrorOptions::default()
+            };
+            let ctx = Ctx::new(crate::storage::Storage::memory());
+            let mut rejoin = Rejoin::system(Duration::ZERO, &ctx);
+            let fake = receiver.clone();
+            rejoin.connect = Arc::new(move |target, opts| {
+                let sink = connect_with("fake".into(), opts, |_| {
+                    let socket = std::net::TcpStream::connect(target.addr)?;
+                    Ok((
+                        RtspClient::new(socket),
+                        target.addr,
+                        fake.secret.clone(),
+                        true,
+                    ))
+                })?;
+                Ok(Box::new(sink))
+            });
+            let first = (rejoin.connect)(&target, &mirror);
+            let mut sink = wrap(&target, first, &rejoin, &mirror).unwrap();
+            let video = VideoInfo {
+                codec: VideoCodec::H264,
+                width: 320,
+                height: 180,
+                fps: Ratio::integer(30),
+                avcc: crate::util::vectors::load("airplay-mirror/video.txt")
+                    .into_iter()
+                    .find(|v| v.name() == "avcC record for codec packet")
+                    .unwrap()
+                    .hex("payload"),
+            };
+            sink.start(&video, None).unwrap();
+            sink.stop().unwrap();
+            assert_eq!(
+                receiver
+                    .rec()
+                    .requests
+                    .iter()
+                    .filter(|r| r.starts_with("RECORD "))
+                    .count(),
+                2
+            );
+        }
     }
 }

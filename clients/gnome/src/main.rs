@@ -13,10 +13,37 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use adw::prelude::*;
-use crabplay_core::{Device, Discovery, Event, Options, ScreenSource, Stopper};
+use crabplay_core::{Device, Discovery, DisplayLimits, Event, Options, ScreenSource, Stopper};
 use gtk::{gio, glib};
 
 const APP_ID: &str = "io.github.crabplay.Gnome";
+
+/// The screen-sharing frame rates; only those the selected receiver
+/// takes are offered.
+const FPS: &[(&str, u32)] = &[
+    ("30 fps", 30),
+    ("60 fps", 60),
+    ("120 fps", 120),
+    ("144 fps", 144),
+];
+/// The default of [`FPS`].
+const DEFAULT_FPS: u32 = 60;
+
+/// The resolution choices: a box the picture is scaled to fit (keeping its
+/// shape); `None` leaves it to the input and the receiver (at most 1080p).
+/// Only those the selected receiver takes are offered.
+const SIZES: &[(&str, Option<(u32, u32)>)] = &[
+    ("Automatic", None),
+    ("4K", Some((3840, 2160))),
+    ("1440p", Some((2560, 1440))),
+    ("1080p", Some((1920, 1080))),
+    ("720p", Some((1280, 720))),
+    ("540p", Some((960, 540))),
+];
+
+/// What is offered for a receiver that does not say what it takes (the
+/// safe mirroring default).
+const DEFAULT_LIMITS: (u32, u32, u32) = (1920, 1080, 60);
 
 /// From the worker threads to the UI.
 enum Msg {
@@ -27,6 +54,8 @@ enum Msg {
     Stats(String),
     /// The session ended (with an error message, if it failed).
     Ended(Option<String>),
+    /// What a receiver takes (`None`: it does not say).
+    Limits(String, Option<DisplayLimits>),
 }
 
 /// What to send.
@@ -64,6 +93,7 @@ struct Widgets {
     devices: gtk::StringList,
     device_row: adw::ComboRow,
     fps_row: adw::ComboRow,
+    size_row: adw::ComboRow,
     latency_row: adw::SpinRow,
     sound_row: adw::SwitchRow,
     pick_row: adw::SwitchRow,
@@ -117,8 +147,18 @@ fn build_ui(app: &adw::Application) {
     // Options.
     let fps_row = adw::ComboRow::builder()
         .title("Frame rate")
-        .subtitle("For screen sharing")
-        .model(&gtk::StringList::new(&["60 fps", "30 fps"]))
+        .subtitle("For screen sharing; the receiver may lower it")
+        .model(&gtk::StringList::new(
+            &FPS.iter().map(|(label, _)| *label).collect::<Vec<_>>(),
+        ))
+        .selected(FPS.iter().position(|&(_, f)| f == DEFAULT_FPS).unwrap_or(0) as u32)
+        .build();
+    let size_row = adw::ComboRow::builder()
+        .title("Resolution")
+        .subtitle("Largest picture sent; the receiver may lower it")
+        .model(&gtk::StringList::new(
+            &SIZES.iter().map(|(label, _)| *label).collect::<Vec<_>>(),
+        ))
         .build();
     let latency_row = adw::SpinRow::with_range(0.0, 1000.0, 10.0);
     latency_row.set_title("Latency");
@@ -134,6 +174,7 @@ fn build_ui(app: &adw::Application) {
         .build();
     let options_group = adw::PreferencesGroup::builder().title("Options").build();
     options_group.add(&fps_row);
+    options_group.add(&size_row);
     options_group.add(&latency_row);
     options_group.add(&sound_row);
     options_group.add(&pick_row);
@@ -176,6 +217,7 @@ fn build_ui(app: &adw::Application) {
         devices,
         device_row,
         fps_row,
+        size_row,
         latency_row,
         sound_row,
         pick_row,
@@ -184,6 +226,8 @@ fn build_ui(app: &adw::Application) {
         stop_button: stop_button.clone(),
         toasts,
     });
+    apply_limits(&w, None);
+    update_sensitive(&w, false);
 
     // Discovery: the receivers found so far, refreshed every second.
     match Discovery::start(&Options::new()) {
@@ -196,6 +240,16 @@ fn build_ui(app: &adw::Application) {
             });
         }
         Err(e) => w.device_row.set_subtitle(&format!("Discovery failed: {e}")),
+    }
+
+    // The choices follow the selected receiver. Deferred: the device list
+    // changes the selection while it holds `state`.
+    {
+        let (w2, state, tx) = (w.clone(), state.clone(), tx.clone());
+        w.device_row.connect_selected_notify(move |_| {
+            let (w, state, tx) = (w2.clone(), state.clone(), tx.clone());
+            glib::idle_add_local_once(move || probe_limits(&w, &state, &tx));
+        });
     }
 
     // Actions.
@@ -291,6 +345,7 @@ fn refresh_devices(w: &Widgets, state: &Rc<RefCell<State>>, discovery: &Discover
         _ => "",
     });
     st.devices = found;
+    update_sensitive(w, st.busy);
 }
 
 fn choose_file(w: &Widgets, title: &str, mime: &str, then: impl Fn(PathBuf) + 'static) {
@@ -334,7 +389,7 @@ fn start(w: &Widgets, state: &Rc<RefCell<State>>, tx: &async_channel::Sender<Msg
         }
     };
     state.borrow_mut().busy = true;
-    w.send_group.set_sensitive(false);
+    update_sensitive(w, true);
     w.status_row
         .set_title(&format!("Connecting to {}…", device.name));
     w.status_row.set_subtitle(match job {
@@ -344,7 +399,18 @@ fn start(w: &Widgets, state: &Rc<RefCell<State>>, tx: &async_channel::Sender<Msg
 
     let mut options = Options::new().to_device(&device);
     if matches!(job, Job::Screen(_)) {
-        options = options.fps(if w.fps_row.selected() == 1 { 30 } else { 60 });
+        let fps = FPS
+            .iter()
+            .find(|(l, _)| Some(*l) == selected_label(&w.fps_row).as_deref());
+        options = options.fps(fps.map_or(DEFAULT_FPS, |&(_, f)| f));
+    }
+    if !matches!(job, Job::Audio(_)) {
+        let size = SIZES
+            .iter()
+            .find(|(l, _)| Some(*l) == selected_label(&w.size_row).as_deref());
+        if let Some(&(_, Some((width, height)))) = size {
+            options = options.size(width, height);
+        }
     }
     let latency = w.latency_row.value().round() as u64;
     if latency > 0 {
@@ -425,7 +491,7 @@ fn handle(w: &Rc<Widgets>, state: &Rc<RefCell<State>>, msg: Msg) {
                 st.busy = false;
             }
             w.stop_button.set_sensitive(false);
-            w.send_group.set_sensitive(true);
+            update_sensitive(w, false);
             w.status_row.set_title("Idle");
             w.status_row.set_subtitle("");
             if let Some(e) = err {
@@ -433,7 +499,105 @@ fn handle(w: &Rc<Widgets>, state: &Rc<RefCell<State>>, msg: Msg) {
             }
         }
         Msg::Pin(name, back) => ask_pin(w, &name, back),
+        Msg::Limits(name, limits) => {
+            let selected = state
+                .borrow()
+                .devices
+                .get(w.device_row.selected() as usize)
+                .map(|d| d.name.clone());
+            if selected.as_deref() == Some(name.as_str()) {
+                apply_limits(w, limits);
+            }
+        }
     }
+}
+
+/// Sending and the receiver's choices need a selected receiver; sending
+/// also waits for the running session to end.
+fn update_sensitive(w: &Widgets, busy: bool) {
+    let has_receiver = w.device_row.selected() < w.devices.n_items();
+    w.send_group.set_sensitive(has_receiver && !busy);
+    w.fps_row.set_sensitive(has_receiver);
+    w.size_row.set_sensitive(has_receiver);
+}
+
+/// Offers the safe choices, then asks the selected receiver what it takes
+/// (on a worker thread; the answer comes as [`Msg::Limits`]).
+fn probe_limits(w: &Widgets, state: &Rc<RefCell<State>>, tx: &async_channel::Sender<Msg>) {
+    let Some(device) = state
+        .borrow()
+        .devices
+        .get(w.device_row.selected() as usize)
+        .cloned()
+    else {
+        return;
+    };
+    apply_limits(w, None);
+    let tx = tx.clone();
+    std::thread::spawn(move || {
+        let limits = crabplay_core::display_limits(&device).unwrap_or_else(|e| {
+            eprintln!("crabplay: {}: {e}", device.name);
+            None
+        });
+        let _ = tx.send_blocking(Msg::Limits(device.name, limits));
+    });
+}
+
+/// Offers the frame rates and resolutions within `limits`.
+fn apply_limits(w: &Widgets, limits: Option<DisplayLimits>) {
+    let (max_w, max_h, max_fps) = limits.map_or(DEFAULT_LIMITS, |l| (l.width, l.height, l.fps));
+    let fps: Vec<&str> = FPS
+        .iter()
+        .filter(|&&(_, f)| f <= max_fps)
+        .map(|(l, _)| *l)
+        .collect();
+    let fallback = FPS
+        .iter()
+        .filter(|&&(_, f)| f <= max_fps.min(DEFAULT_FPS))
+        .map(|(l, _)| *l)
+        .next_back()
+        .unwrap_or(FPS[0].0);
+    // At least the lowest rate, even for a receiver that says less.
+    let fps = if fps.is_empty() { vec![FPS[0].0] } else { fps };
+    set_choices(&w.fps_row, &fps, fallback);
+    let sizes: Vec<&str> = SIZES
+        .iter()
+        .filter(|(_, s)| s.is_none_or(|(sw, sh)| sw <= max_w && sh <= max_h))
+        .map(|(l, _)| *l)
+        .collect();
+    set_choices(&w.size_row, &sizes, SIZES[0].0);
+}
+
+/// Replaces `row`'s choices with `labels`, keeping the selected one if it
+/// is still there, else selecting `fallback`.
+fn set_choices(row: &adw::ComboRow, labels: &[&str], fallback: &str) {
+    let old = selected_label(row);
+    if old.is_some() && model_labels(row) == labels {
+        return;
+    }
+    let pick = old
+        .filter(|o| labels.contains(&o.as_str()))
+        .unwrap_or_else(|| fallback.to_owned());
+    row.set_model(Some(&gtk::StringList::new(labels)));
+    row.set_selected(labels.iter().position(|l| *l == pick).unwrap_or(0) as u32);
+}
+
+fn model_labels(row: &adw::ComboRow) -> Vec<String> {
+    row.model()
+        .and_downcast::<gtk::StringList>()
+        .map(|m| {
+            (0..m.n_items())
+                .filter_map(|i| m.string(i))
+                .map(Into::into)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn selected_label(row: &adw::ComboRow) -> Option<String> {
+    row.selected_item()
+        .and_downcast::<gtk::StringObject>()
+        .map(|s| s.string().into())
 }
 
 fn ask_pin(w: &Widgets, name: &str, back: mpsc::Sender<Option<String>>) {

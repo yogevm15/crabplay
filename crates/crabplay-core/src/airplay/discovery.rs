@@ -1,5 +1,4 @@
-//! AirPlay TXT record parsing for `_airplay._tcp` and `_raop._tcp`
-//! (PLAN §6).
+//! AirPlay TXT record parsing for `_airplay._tcp` and `_raop._tcp`.
 //!
 //! Key names, the feature-string format and the bit meanings follow pyatv
 //! (MIT): `pyatv/protocols/airplay/utils.py` (`parse_features`,
@@ -9,33 +8,8 @@
 //! Parsing is lenient: a malformed value is logged and left unset rather
 //! than dropping the whole service.
 
+use crate::airplay::policy::bit;
 use crate::error::{Error, Result};
-
-/// Feature bits from the `features` / `ft` TXT key (pyatv `AirPlayFlags`).
-pub mod features {
-    pub const VIDEO_V1: u64 = 1 << 0;
-    pub const PHOTO: u64 = 1 << 1;
-    pub const SCREEN: u64 = 1 << 7;
-    pub const AUDIO: u64 = 1 << 9;
-    pub const AUDIO_REDUNDANT: u64 = 1 << 11;
-    /// FairPlay authentication ("Authentication_4").
-    pub const FAIRPLAY_AUTH: u64 = 1 << 14;
-    /// RSA authentication ("Authentication_1").
-    pub const RSA_AUTH: u64 = 1 << 23;
-    /// MFi authentication ("Authentication_8").
-    pub const MFI_AUTH: u64 = 1 << 26;
-    pub const LEGACY_PAIRING: u64 = 1 << 27;
-    pub const UNIFIED_ADVERTISER_INFO: u64 = 1 << 30;
-    pub const UNIFIED_MEDIA_CONTROL: u64 = 1 << 38;
-    pub const BUFFERED_AUDIO: u64 = 1 << 40;
-    pub const PTP: u64 = 1 << 41;
-    pub const SCREEN_MULTI_CODEC: u64 = 1 << 42;
-    pub const SYSTEM_PAIRING: u64 = 1 << 43;
-    pub const HK_PAIRING_AND_ACCESS_CONTROL: u64 = 1 << 46;
-    pub const COREUTILS_PAIRING_AND_ENCRYPTION: u64 = 1 << 48;
-    pub const VIDEO_V2: u64 = 1 << 49;
-    pub const UNIFIED_PAIR_SETUP_AND_MFI: u64 = 1 << 51;
-}
 
 /// Status flag bits from the `flags` / `sf` TXT key (pyatv).
 pub mod status {
@@ -120,13 +94,15 @@ impl AirPlayTxt {
         txt
     }
 
-    pub fn has(&self, feature: u64) -> bool {
-        self.features.is_some_and(|f| f & feature == feature)
+    /// Whether feature bit `bit` (`airplay::policy::bit`) is set.
+    pub fn has(&self, bit: u32) -> bool {
+        self.features
+            .is_some_and(|f| crate::airplay::policy::has(f, bit))
     }
 
     /// Advertises screen mirroring (feature bit 7).
     pub fn supports_mirroring(&self) -> bool {
-        self.has(features::SCREEN)
+        self.has(bit::SCREEN_MIRRORING)
     }
 
     /// A password is required (`pw`, or status bit 0x80).
@@ -244,7 +220,7 @@ mod tests {
         );
         assert_eq!(txt.features, Some(0xBC17_7FDE_4A7F_DFD5));
         assert!(txt.supports_mirroring());
-        assert!(txt.has(features::PTP));
+        assert!(txt.has(bit::PTP));
         assert_eq!(txt.flags, Some(0x244));
         assert!(!txt.password_required());
         assert!(txt.pin_required()); // 0x200 set

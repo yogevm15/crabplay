@@ -1,18 +1,17 @@
 //! A program streaming its own frames and sound with the crabplay library:
-//! a moving test card drawn in software and a 440 Hz tone, to a browser
-//! tab (or the receivers named on the command line).
+//! a moving test card drawn in software and a 440 Hz tone, to the
+//! receivers named on the command line.
 //!
 //! ```text
-//! cargo run --release --example stream               # a browser tab
-//! cargo run --release --example stream -- "Living Room" browser
+//! cargo run --release --example stream -- "Living Room"
 //! ```
 //!
-//! It prints the player page's URL; open it to watch. Ctrl-C ends the
-//! program (dropping the stream stops the receivers).
+//! Ctrl-C ends the program (the receiver leaves mirroring mode by itself
+//! after a few seconds).
 
 use std::time::Duration;
 
-use crabplay_core::{Event, Options, PixelFormat, PlayerOptions, Written};
+use crabplay_core::{Event, Options, PixelFormat, Written};
 
 const W: usize = 640;
 const H: usize = 360;
@@ -20,15 +19,14 @@ const FPS: u64 = 30;
 const RATE: u32 = 48_000;
 
 fn main() -> crabplay_core::Result<()> {
-    let mut targets: Vec<String> = std::env::args().skip(1).collect();
+    let targets: Vec<String> = std::env::args().skip(1).collect();
     if targets.is_empty() {
-        targets.push("browser".into());
+        return Err(crabplay_core::Error::usage("name a receiver"));
     }
     let mut options = Options::new()
         .video(W as u32, H as u32, FPS as u32, PixelFormat::Rgba)
         .audio(RATE, 2)
-        .player(PlayerOptions::new().port(0))
-        // Pairing with an Apple TV that needs it, on the terminal.
+        // Pairing with a receiver that needs it, on the terminal.
         .on_pin(|req| {
             eprint!("PIN shown on {}: ", req.name);
             let mut line = String::new();
@@ -39,9 +37,6 @@ fn main() -> crabplay_core::Result<()> {
         options = options.to(t.as_str());
     }
     let mut s = crabplay_core::stream(options)?;
-    if let Some(url) = s.player_url() {
-        println!("watch at {url}");
-    }
 
     let mut frame = vec![0u8; W * H * 4];
     let mut pcm = Vec::new();
@@ -61,7 +56,7 @@ fn main() -> crabplay_core::Result<()> {
         s.write_audio(&pcm, pts)?;
         for e in s.poll_events() {
             match e {
-                Event::Receiver(r) => println!("{}: {}", r.name, r.state),
+                Event::Receiver(r) => println!("{}: {:?}", r.name, r.state),
                 Event::Stats(st) if st.elapsed_ms / 1000 % 5 == 0 => {
                     println!("{} s, {sent} frames queued", st.elapsed_ms / 1000)
                 }

@@ -41,11 +41,6 @@ pub fn fp_to_ns(fp: u64) -> u64 {
     (fp >> 32) * 1_000_000_000 + (((fp & 0xffff_ffff) * 1_000_000_000) >> 32)
 }
 
-/// 32.32 seconds as a duration.
-pub fn fp_to_duration(fp: u64) -> Duration {
-    Duration::from_nanos(fp_to_ns(fp))
-}
-
 /// `X-Apple-RequestReceivedTimestamp + X-Apple-ProcessingTime` (ms) as
 /// 32.32 seconds; `None` if either header is missing or unparsable.
 pub fn anchor_from_headers(headers: &Headers) -> Option<u64> {

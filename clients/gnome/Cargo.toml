@@ -7,11 +7,11 @@ license.workspace = true
 description = "CrabPlay for GNOME: mirror the screen, play video and audio files to AirPlay receivers"
 
 [[bin]]
-name = "crabplay"
+name = "crabplay-gnome"
 path = "src/main.rs"
 
 [dependencies]
-crabplay-core = { path = "../../crates/crabplay-core", features = ["portal", "signals", "fairplay"] }
+crabplay-core = { path = "../../crates/crabplay-core", features = ["portal", "fairplay"] }
 gtk = { package = "gtk4", version = "0.11", features = ["v4_12"] }
 adw = { package = "libadwaita", version = "0.9", features = ["v1_5"] }
 async-channel = "2"

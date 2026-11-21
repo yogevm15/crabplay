@@ -57,8 +57,8 @@ use crate::error::{Error, Result};
 use crate::media::clock::{SessionClock, SinkClock, Tolerance};
 use crate::media::h264::{self, AvcConfig};
 use crate::types::{
-    AudioCodec, AudioFamily, AudioFormat, AudioInfo, Capabilities, EncodedFrame, Sink, SinkStatus,
-    TrackKind, VideoCodec, VideoInfo, VIDEO_CLOCK_RATE,
+    AudioCodec, AudioFormat, AudioInfo, Capabilities, EncodedFrame, Sink, SinkStatus, TrackKind,
+    VideoCodec, VideoInfo, VIDEO_CLOCK_RATE,
 };
 use crate::util::ratio::Ratio;
 use crate::util::time::ticks_to_duration;
@@ -92,6 +92,8 @@ const MAX_STALE_AT_START: u32 = 128;
 /// Burst pacing: packets per window (§8.4).
 const BURST_PACKETS: u32 = 12;
 const BURST_WINDOW: Duration = Duration::from_millis(5);
+/// Highest frame rate offered to a receiver whatever its maxFPS says.
+const MAX_FPS: u32 = 240;
 /// Bitrate ceiling the reference uses (§6.6).
 const MAX_BITRATE_KBPS: u32 = 12_000;
 
@@ -301,7 +303,7 @@ const PRIVATE_CLOCK: Tolerance = Tolerance {
     early: MAX_EARLY,
 };
 
-/// Maps pts to capture instants (like the Cast sink): on the session's
+/// Maps pts to capture instants on the session's
 /// clock when there is one, else on the private one (early frames keep
 /// their future instants, frames far off re-anchor).
 fn capture_instant(clock: &SinkClock, pts: u64, rate: u32, now: Instant) -> Instant {
@@ -314,6 +316,8 @@ fn capture_instant(clock: &SinkClock, pts: u64, rate: u32, now: Instant) -> Inst
 enum Item {
     Codec(Vec<u8>),
     Frame {
+        queued: Instant,
+        deadline: Instant,
         payload: Vec<u8>,
         ts: u64,
         idr: bool,
@@ -397,13 +401,50 @@ fn write_packet(sock: &mut TcpStream, bytes: &[u8], timeout: Duration) -> Result
 }
 
 enum Next {
-    Item(Item),
+    Item(Item, usize),
     Heartbeat,
     Done,
 }
 
+/// Debug measurements at the socket, after a complete frame was written.
+#[derive(Default)]
+struct WriteTiming {
+    last: Option<Instant>,
+    start: Option<Instant>,
+    intervals_us: Vec<u64>,
+    max_queue_age: Duration,
+    max_queue_depth: usize,
+    missed: usize,
+}
+
+impl WriteTiming {
+    fn sent(&mut self, queued: Instant, deadline: Instant, depth: usize) {
+        let now = Instant::now();
+        if let Some(prev) = self.last.replace(now) {
+            self.intervals_us.push((now - prev).as_micros() as u64);
+        }
+        self.max_queue_age = self.max_queue_age.max(now - queued);
+        self.max_queue_depth = self.max_queue_depth.max(depth);
+        self.missed += usize::from(now > deadline);
+        if now - *self.start.get_or_insert(now) < DIAG_INTERVAL || self.intervals_us.is_empty() {
+            return;
+        }
+        self.intervals_us.sort_unstable();
+        let percentile =
+            |p: usize| self.intervals_us[(self.intervals_us.len() * p).div_ceil(100) - 1];
+        debug!("airplay: socket frame intervals p95 {} us p99 {} us; max enqueue-to-write {} us, queue {} packets, {} late writes",
+            percentile(95), percentile(99), self.max_queue_age.as_micros(), self.max_queue_depth, self.missed);
+        self.intervals_us.clear();
+        self.start = Some(now);
+        self.max_queue_age = Duration::ZERO;
+        self.max_queue_depth = 0;
+        self.missed = 0;
+    }
+}
+
 fn writer_loop(shared: &Shared, mut sock: TcpStream, mut cipher: VideoCipher, timeline: Timeline) {
     let mut next_heartbeat: Option<Instant> = None;
+    let mut timing = WriteTiming::default();
     let mut frames = 0u64;
     loop {
         let next = {
@@ -421,7 +462,7 @@ fn writer_loop(shared: &Shared, mut sock: TcpStream, mut cipher: VideoCipher, ti
                 }
                 if let Some(it) = q.items.pop_front() {
                     q.bytes -= it.len();
-                    break Next::Item(it);
+                    break Next::Item(it, q.items.len() + 1);
                 }
                 if q.closed {
                     break Next::Done;
@@ -447,14 +488,26 @@ fn writer_loop(shared: &Shared, mut sock: TcpStream, mut cipher: VideoCipher, ti
                 trace!("airplay: heartbeat");
                 write_packet(&mut sock, &mirror::heartbeat(), HEARTBEAT_WRITE_TIMEOUT)
             }
-            Next::Item(Item::Codec(p)) => {
+            Next::Item(Item::Codec(p), _) => {
                 debug!("airplay: codec packet ({} bytes)", p.len());
                 write_packet(&mut sock, &p, CODEC_WRITE_TIMEOUT)
             }
-            Next::Item(Item::Frame { payload, ts, idr }) => cipher
+            Next::Item(
+                Item::Frame {
+                    payload,
+                    ts,
+                    idr,
+                    queued,
+                    deadline,
+                },
+                depth,
+            ) => cipher
                 .frame_packet(payload, ts, idr, timeline.timeline_id())
                 .and_then(|pkt| {
                     write_packet(&mut sock, &pkt, FRAME_WRITE_TIMEOUT)?;
+                    if crate::log::enabled(crate::log::Level::Debug) {
+                        timing.sent(queued, deadline, depth);
+                    }
                     frames += 1;
                     if frames == 1 {
                         debug!("airplay: first video frame sent ({} bytes)", pkt.len());
@@ -570,15 +623,6 @@ struct AudioState {
     first_sync: bool,
     window: (Instant, u32),
     frames: u64,
-    /// AAC-LC instead of ALAC: PCM waiting for a whole 1024-sample frame.
-    aac: Option<AacState>,
-}
-
-struct AacState {
-    enc: crate::media::aacenc::Encoder,
-    pcm: Vec<i16>,
-    /// The RTP timestamp of the next access unit.
-    rtp: Option<u32>,
 }
 
 fn lock_pk(p: &Mutex<Packetizer>) -> MutexGuard<'_, Packetizer> {
@@ -634,14 +678,16 @@ impl AudioState {
         let capture = capture_instant(clock, frame.pts, SAMPLE_RATE, now);
         if !self.started {
             // §8.8: drop frames that would arrive too late.
-            if capture + self.lead <= now + Duration::from_millis(5) {
+            // Leave a send margin without consuming the whole 5 ms minimum lead.
+            let margin = (self.lead / 2).min(Duration::from_millis(5));
+            if capture + self.lead <= now + margin {
                 self.stale += 1;
                 if self.stale >= MAX_STALE_AT_START {
                     return Err(Error::protocol(
                         "airplay: audio frames keep arriving too late to play",
                     ));
                 }
-                return Ok(SinkStatus::Dropped);
+                return Ok(SinkStatus::AudioPreroll);
             }
             self.started = true;
             self.offset = ALAC_FRAME_SAMPLES.wrapping_sub(frame.pts as u32);
@@ -686,35 +732,12 @@ impl AudioState {
         if due {
             self.send_sync(timeline, rtp, capture);
         }
-        let mut units: Vec<(u32, Vec<u8>)> = Vec::new();
-        match self.aac.as_mut() {
-            None => units.push((rtp, alac_verbatim(&frame.data, self.channels)?)),
-            Some(a) => {
-                let next = *a.rtp.get_or_insert(rtp);
-                let _ = next;
-                a.pcm.extend(
-                    frame
-                        .data
-                        .chunks_exact(2)
-                        .map(|b| i16::from_le_bytes([b[0], b[1]])),
-                );
-                let want = crate::media::aacenc::FRAME_LEN * self.channels as usize;
-                while a.pcm.len() >= want {
-                    let au = a.enc.encode(&a.pcm[..want])?;
-                    a.pcm.drain(..want);
-                    let ts = a.rtp.unwrap_or(rtp);
-                    a.rtp = Some(ts.wrapping_add(crate::media::aacenc::FRAME_LEN as u32));
-                    units.push((ts, au));
-                }
-            }
-        }
-        for (ts, payload) in units {
-            let packets = lock_pk(&self.packetizer).frame(ts, &payload)?;
-            for p in packets {
-                self.pace();
-                if let Err(e) = self.data.send(&p) {
-                    debug!("airplay: audio send: {e}");
-                }
+        let payload = alac_verbatim(&frame.data, self.channels)?;
+        let packets = lock_pk(&self.packetizer).frame(rtp, &payload)?;
+        for p in packets {
+            self.pace();
+            if let Err(e) = self.data.send(&p) {
+                debug!("airplay: audio send: {e}");
             }
         }
         self.frames += 1;
@@ -869,11 +892,11 @@ pub struct MirrorSink<S: ControlStream> {
 impl<S: ControlStream> MirrorSink<S> {
     pub fn new(name: String, session: Session<S>, opts: &MirrorOptions) -> MirrorSink<S> {
         let c = session.canvas;
-        let fps = c.max_fps.unwrap_or(60).clamp(1, 60);
+        // The receiver's maxFPS (a 120 Hz TV may say 120); 60 if unknown.
+        let fps = c.max_fps.unwrap_or(60).clamp(1, MAX_FPS);
         let audio_formats = if opts.audio && session.audio.ports.is_some() {
             match session.audio.codec {
-                // AAC-LC is encoded here from the same PCM.
-                AudioCodecId::Alac | AudioCodecId::AacLc => vec![AudioFormat {
+                AudioCodecId::Alac => vec![AudioFormat {
                     codec: AudioCodec::Alac,
                     sample_rate: SAMPLE_RATE,
                     channels: 2,
@@ -901,14 +924,8 @@ impl<S: ControlStream> MirrorSink<S> {
             max_fps: Ratio::integer(fps),
             video_codecs: vec![VideoCodec::H264],
             audio_formats,
-            audio_family: AudioFamily::AirPlay,
             max_bitrate_kbps: Some(MAX_BITRATE_KBPS),
-            max_pixels_per_second: None,
             min_latency_ms: None,
-            preferred_latency_ms: Some(session.leads.video_ms),
-            // The canvas from SETUP is the screen's shape.
-            display_aspect: crate::types::aspect_of(c.width, c.height)
-                .or(Some(crate::types::DEFAULT_DISPLAY_ASPECT)),
         };
         info!(
             "airplay: {name}: session ready ({}, {}x{}@{fps}{}, audio {:?})",
@@ -946,18 +963,17 @@ impl<S: ControlStream> MirrorSink<S> {
         }
     }
 
-    pub fn session(&self) -> &Session<S> {
-        &self.session
-    }
-
     fn audio_state(&self, audio: Option<&AudioInfo>) -> Result<Option<AudioState>> {
         let (Some(info), Some(ports)) = (audio, self.session.audio.ports) else {
             return Ok(None);
         };
-        if info.codec != AudioCodec::PcmS16le || info.sample_rate != SAMPLE_RATE {
+        if info.codec != AudioCodec::PcmS16le
+            || info.sample_rate != SAMPLE_RATE
+            || !(1..=2).contains(&info.channels)
+        {
             return Err(Error::unsupported(format!(
-                "airplay: audio must be 44.1 kHz s16le PCM (got {:?} at {} Hz)",
-                info.codec, info.sample_rate
+                "airplay: audio must be 44.1 kHz mono or stereo s16le PCM (got {:?} at {} Hz, {} channels)",
+                info.codec, info.sample_rate, info.channels
             )));
         }
         if self.session.audio.codec == AudioCodecId::AacEld {
@@ -965,15 +981,6 @@ impl<S: ControlStream> MirrorSink<S> {
                 "airplay: AAC-ELD audio is not implemented",
             ));
         }
-        let aac = if self.session.audio.codec == AudioCodecId::AacLc {
-            Some(AacState {
-                enc: crate::media::aacenc::Encoder::new(SAMPLE_RATE, info.channels, 128_000)?,
-                pcm: Vec::new(),
-                rtp: None,
-            })
-        } else {
-            None
-        };
         let ip = self.session.peer.ip();
         let cipher = match (&self.session.audio.key, &self.session.fairplay) {
             (Some(k), _) => AudioCipher::chacha(k),
@@ -981,9 +988,7 @@ impl<S: ControlStream> MirrorSink<S> {
             (None, None) => AudioCipher::Clear,
         };
         let features = self.session.info.features;
-        let redundancy = if crate::airplay::policy::audio_experiment("single") {
-            Redundancy::None
-        } else if policy::has(features, bit::RFC2198) {
+        let redundancy = if policy::has(features, bit::RFC2198) {
             Redundancy::Rfc2198
         } else {
             Redundancy::Resend
@@ -1020,7 +1025,6 @@ impl<S: ControlStream> MirrorSink<S> {
             first_sync: true,
             window: (Instant::now(), 0),
             frames: 0,
-            aac,
         }))
     }
 
@@ -1061,7 +1065,19 @@ impl<S: ControlStream> MirrorSink<S> {
             let (k, iv) = keys::legacy_video_key_iv(&shk, self.session.video_id);
             VideoCipher::aes_ctr(&k, &iv)?
         };
-        let mut threads = Vec::new();
+        // Register resources before starting workers so stop() also
+        // cleans up when cloning a socket or spawning a worker fails.
+        let media = self.media.insert(Media {
+            diag: Diag::default(),
+            clock: self
+                .clock
+                .clone()
+                .map_or_else(|| SinkClock::private(PRIVATE_CLOCK), SinkClock::shared),
+            video: vstate,
+            audio: astate,
+            data_sock: data,
+            threads: Vec::new(),
+        });
         let clone = |s: &TcpStream| {
             s.try_clone()
                 .map_err(|e| Error::io("airplay: clone socket", e))
@@ -1071,9 +1087,9 @@ impl<S: ControlStream> MirrorSink<S> {
         // Writer.
         {
             let shared = self.shared.clone();
-            let sock = clone(&data)?;
+            let sock = clone(&media.data_sock)?;
             let timeline = self.session.timeline.clone();
-            Self::spawn(&mut threads, "airplay-video", move || {
+            Self::spawn(&mut media.threads, "airplay-video", move || {
                 writer_loop(&shared, sock, cipher, timeline)
             })?;
         }
@@ -1084,10 +1100,13 @@ impl<S: ControlStream> MirrorSink<S> {
         // kernel giving up on retransmissions) mean it is lost.
         {
             let shared = self.shared.clone();
-            let mut sock = clone(&data)?;
-            Self::spawn(&mut threads, "airplay-data", move || {
+            let mut sock = clone(&media.data_sock)?;
+            Self::spawn(&mut media.threads, "airplay-data", move || {
                 let mut buf = [0u8; 1024];
                 let error = loop {
+                    if shared.stopping.load(Ordering::Acquire) {
+                        return;
+                    }
                     match sock.read(&mut buf) {
                         Ok(0) => break None,
                         Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => break None,
@@ -1119,12 +1138,12 @@ impl<S: ControlStream> MirrorSink<S> {
             let shared = self.shared.clone();
             let control = self.session.control.clone();
             let timeline = self.session.timeline.clone();
-            Self::spawn(&mut threads, "airplay-feedback", move || {
+            Self::spawn(&mut media.threads, "airplay-feedback", move || {
                 feedback_loop(&shared, &control, &timeline)
             })?;
         }
         // Retransmits (§8.6).
-        if let Some(a) = &astate {
+        if let Some(a) = &media.audio {
             let shared = self.shared.clone();
             let sock = a
                 .control
@@ -1132,32 +1151,21 @@ impl<S: ControlStream> MirrorSink<S> {
                 .map_err(|e| Error::io("airplay: clone UDP", e))?;
             let pk = a.packetizer.clone();
             let ip = self.session.peer.ip();
-            Self::spawn(&mut threads, "airplay-rtcp", move || {
+            Self::spawn(&mut media.threads, "airplay-rtcp", move || {
                 rtcp_loop(&shared, &sock, &pk, ip)
             })?;
         }
         debug!(
             "airplay: {}: streaming {}x{} video{}",
             self.name,
-            vstate.width,
-            vstate.height,
-            if astate.is_some() {
+            media.video.width,
+            media.video.height,
+            if media.audio.is_some() {
                 " and ALAC audio"
             } else {
                 ""
             }
         );
-        self.media = Some(Media {
-            diag: Diag::default(),
-            clock: self
-                .clock
-                .clone()
-                .map_or_else(|| SinkClock::private(PRIVATE_CLOCK), SinkClock::shared),
-            video: vstate,
-            audio: astate,
-            data_sock: data,
-            threads,
-        });
         Ok(())
     }
 
@@ -1207,18 +1215,20 @@ impl<S: ControlStream> MirrorSink<S> {
             return Ok(SinkStatus::Dropped);
         }
         let capture = capture_instant(&m.clock, frame.pts, VIDEO_CLOCK_RATE, now);
-        m.diag.note_video(
-            ticks_to_duration(frame.pts, VIDEO_CLOCK_RATE),
-            p.data.len(),
-            p.idr,
-            now,
-        );
-        m.diag.note(
-            0,
-            ticks_to_duration(frame.pts, VIDEO_CLOCK_RATE),
-            now,
-            capture + Duration::from_millis(self.session.leads.video_ms as u64),
-        );
+        if crate::log::enabled(crate::log::Level::Debug) {
+            m.diag.note_video(
+                ticks_to_duration(frame.pts, VIDEO_CLOCK_RATE),
+                p.data.len(),
+                p.idr,
+                now,
+            );
+            m.diag.note(
+                0,
+                ticks_to_duration(frame.pts, VIDEO_CLOCK_RATE),
+                now,
+                capture + Duration::from_millis(self.session.leads.video_ms as u64),
+            );
+        }
         let ts = m
             .video
             .timestamp(self.session.timeline.at(capture).wrapping_add(m.video.lead));
@@ -1230,6 +1240,8 @@ impl<S: ControlStream> MirrorSink<S> {
             items.push(Item::Codec(pkt));
         }
         items.push(Item::Frame {
+            queued: now,
+            deadline: capture + Duration::from_millis(self.session.leads.video_ms as u64),
             payload: p.data,
             ts,
             idr: p.idr,
@@ -1257,17 +1269,19 @@ impl<S: ControlStream> MirrorSink<S> {
             return Ok(SinkStatus::Dropped);
         };
         if !self.shared.first_frame_sent.load(Ordering::Acquire) {
-            return Ok(SinkStatus::Dropped);
+            return Ok(SinkStatus::AudioPreroll);
         }
         let now = Instant::now();
         let r = a.push(frame, &m.clock, &self.session.timeline);
-        if let Some(capture) = m.clock.instant_for(frame.pts, SAMPLE_RATE) {
-            m.diag.note(
-                1,
-                ticks_to_duration(frame.pts, SAMPLE_RATE),
-                now,
-                capture + a.lead,
-            );
+        if crate::log::enabled(crate::log::Level::Debug) {
+            if let Some(capture) = m.clock.instant_for(frame.pts, SAMPLE_RATE) {
+                m.diag.note(
+                    1,
+                    ticks_to_duration(frame.pts, SAMPLE_RATE),
+                    now,
+                    capture + a.lead,
+                );
+            }
         }
         r
     }
@@ -1386,8 +1400,7 @@ impl<S: ControlStream> Sink for MirrorSink<S> {
         }
         match frame.track {
             TrackKind::Video => self.push_video(frame),
-            TrackKind::Audio(AudioFamily::AirPlay) => self.push_audio(frame),
-            TrackKind::Audio(_) => Ok(SinkStatus::Dropped),
+            TrackKind::Audio => self.push_audio(frame),
         }
     }
 
@@ -1453,7 +1466,7 @@ impl<S: ControlStream> Drop for MirrorSink<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::airplay::fake_mirror::{Behaviour, FakeMirror, CLOCK_ID};
+    use crate::airplay::fake_mirror::{Behaviour, Display, FakeMirror, CLOCK_ID};
     use crate::airplay::policy::Leads;
     use crate::codec::bplist::Plist;
     use crate::net::rtsp::RtspClient;
@@ -1578,7 +1591,7 @@ mod tests {
 
     fn audio(i: u64) -> EncodedFrame {
         EncodedFrame {
-            track: TrackKind::Audio(AudioFamily::AirPlay),
+            track: TrackKind::Audio,
             pts: i * 352,
             keyframe: true,
             data: pcm(i).into(),
@@ -1678,7 +1691,20 @@ mod tests {
         let mut sink = connect(&fake, &opts);
         let caps = sink.capabilities().clone();
         assert_eq!((caps.max_width, caps.max_height), (3840, 2160));
-        assert_eq!(caps.display_aspect, Some((16, 9)));
+        sink.stop().unwrap();
+    }
+
+    #[test]
+    fn a_receiver_above_60_fps_gets_its_rate() {
+        let fake = FakeMirror::start(Behaviour {
+            display: Display {
+                max_fps: 120,
+                ..Display::default()
+            },
+            ..Behaviour::default()
+        });
+        let mut sink = connect(&fake, &MirrorOptions::default());
+        assert_eq!(sink.capabilities().max_fps, Ratio::integer(120));
         sink.stop().unwrap();
     }
 
@@ -1690,7 +1716,6 @@ mod tests {
         let caps = sink.capabilities().clone();
         assert_eq!((caps.max_width, caps.max_height), (1280, 720));
         assert_eq!(caps.audio_formats.len(), 1);
-        assert_eq!(caps.audio_family, AudioFamily::AirPlay);
         sink.start(&video_info(), Some(&audio_info())).unwrap();
         let statuses = stream(&mut sink, 40);
         assert!(statuses.iter().all(|s| *s != SinkStatus::Finished));
@@ -1837,7 +1862,7 @@ mod tests {
         for i in 0.. {
             assert!(Instant::now() < until, "the sink never noticed");
             match sink.push(&video(i, &sps, &pps)) {
-                Ok(SinkStatus::Accepted | SinkStatus::Dropped) => {}
+                Ok(SinkStatus::Accepted | SinkStatus::Dropped | SinkStatus::AudioPreroll) => {}
                 other => return other,
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -2114,6 +2139,7 @@ mod tests {
         let err = loop {
             assert!(t0.elapsed() < Duration::from_secs(20), "never failed");
             match sink.push(&big(dropped % 15)) {
+                Ok(SinkStatus::AudioPreroll) => {}
                 Ok(SinkStatus::Dropped) => dropped += 1,
                 Ok(_) => {}
                 Err(e) => break e,

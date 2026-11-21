@@ -1,8 +1,7 @@
-//! Built-in encoding without ffmpeg: raw SLRW
-//! game frames, or a generated test pattern, converted to I420
-//! (`media::convert`), scaled to the plan size and encoded by
-//! `media::h264enc` with IDRs on demand. Audio takes the encoded-SLRW
-//! paths (docs/slrw.md): PCM for AirPlay, `media::aacenc` for Cast.
+//! Built-in encoding without ffmpeg: a program's raw frames (SLRW), or a
+//! generated test pattern, converted to I420 (`media::convert`), scaled to
+//! the plan size and encoded by `media::h264enc` with IDRs on demand. The
+//! program's PCM goes through as it is.
 //!
 //! Threads: a reader takes records from the game (or the pattern
 //! generator), cuts the video down to the plan's frame rate and hands
@@ -18,8 +17,7 @@
 //! photographing the TV next to a millisecond clock gives the end-to-end
 //! latency.
 //!
-//! Sources: docs/slrw.md; PLAN §5.2; ITU-R BT.709-6 (bar
-//! colours via `media::convert`).
+//! Sources: ITU-R BT.709-6 (bar colours via `media::convert`).
 
 use std::io::{self, Read};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -30,13 +28,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::error::{Error, Result};
 use crate::media::convert::{self, ColorSpec, PixelFormat, Yuv420Frame};
 use crate::media::h264enc;
-use crate::media::input::{
-    AudioOut, EncodedState, Input, Stop, KEYFRAME_REQUEST_INTERVAL, STOP_POLL,
-};
+use crate::media::input::{EncodedState, Input, Stop, KEYFRAME_REQUEST_INTERVAL, STOP_POLL};
 use crate::media::slrw::{self, Kind, Packet, SlrwReader};
 use crate::opts::{RawAudioSpec, RawVideoSpec, Size};
-use crate::types::StreamInfo;
-use crate::types::{AudioFamily, EncodedFrame};
+use crate::types::{EncodedFrame, StreamInfo};
 use crate::util::ratio::Ratio;
 
 /// Raw frames waiting for the encoder; more are dropped.
@@ -56,19 +51,14 @@ pub struct VideoOut {
 
 /// Options for [`BuiltinInput`].
 pub struct BuiltinOptions {
-    /// What the game sends (`--raw-video`).
+    /// What the program sends.
     pub video_in: RawVideoSpec,
     pub video_out: VideoOut,
+    /// The program's PCM, if the receivers take it
+    /// (`input::pcm_accepted`).
     pub audio: Option<RawAudioSpec>,
-    /// From `input::encoded_audio_families`.
-    pub audio_families: Vec<(AudioFamily, AudioOut)>,
     /// Encoder threads (0: automatic).
     pub threads: u32,
-}
-
-/// The pixel formats the built-in path converts (`--raw-video`).
-pub fn supported_pix_fmt(name: &str) -> bool {
-    PixelFormat::from_name(name).is_some()
 }
 
 /// Something that yields SLRW records: the game's stream or the pattern.
@@ -140,13 +130,6 @@ thread_local! {
     static FINISHED: std::cell::Cell<Option<Counts>> = const { std::cell::Cell::new(None) };
 }
 
-/// The counts of the last [`BuiltinInput`] finished on this thread (the
-/// session finishes its input on the caller's thread).
-#[cfg(test)]
-pub(crate) fn take_finished_counts() -> Option<Counts> {
-    FINISHED.with(|f| f.take())
-}
-
 /// Raw frames encoded in-process.
 pub struct BuiltinInput {
     rx: Receiver<io::Result<Option<Packet>>>,
@@ -181,14 +164,13 @@ impl BuiltinInput {
     }
 
     /// The generated test pattern at the plan's size and rate, with a
-    /// beep at `sample_rate` (stereo) when `audio` families are given.
+    /// beep at `sample_rate` (stereo) when `audio`.
     pub fn test_pattern(
         video_out: VideoOut,
         sample_rate: u32,
-        audio_families: Vec<(AudioFamily, AudioOut)>,
+        audio: bool,
         stop: Stop,
     ) -> Result<Self> {
-        let audio = pattern_audio(sample_rate);
         let pattern = TestPattern::new(video_out.size, video_out.fps, sample_rate, stop.clone())?;
         let opts = BuiltinOptions {
             video_in: RawVideoSpec {
@@ -197,8 +179,7 @@ impl BuiltinInput {
                 pix_fmt: "yuv420p".into(),
             },
             video_out,
-            audio: Some(audio),
-            audio_families,
+            audio: audio.then(|| RawAudioSpec::s16le(sample_rate, 2)),
             threads: 0,
         };
         BuiltinInput::start(pattern, opts, "test pattern", stop)
@@ -237,7 +218,7 @@ impl BuiltinInput {
             fps: out.fps,
             pix_fmt: crate::media::slrw::ENCODED_PIX_FMT.into(),
         };
-        let mut st = EncodedState::new(spec_out, opts.audio.clone(), &opts.audio_families, None)?;
+        let mut st = EncodedState::new(spec_out, opts.audio.clone(), None);
         st.set_origin(0);
         st.handle(Packet {
             kind: Kind::H264Config,
@@ -558,23 +539,6 @@ impl Input for BuiltinInput {
 
 // ---------------------------------------------------------------------------
 // Test pattern
-
-/// The pattern's audio: stereo s16le.
-pub fn pattern_audio(sample_rate: u32) -> RawAudioSpec {
-    RawAudioSpec {
-        sample_rate,
-        ..RawAudioSpec::session_pcm(false)
-    }
-}
-
-/// Sample rate for the pattern: AirPlay receivers take 44.1 kHz.
-pub fn pattern_sample_rate(airplay: bool) -> u32 {
-    if airplay {
-        44_100
-    } else {
-        48_000
-    }
-}
 
 /// 5x7 glyphs, one byte per row, bit 4 = leftmost column.
 fn glyph(c: char) -> [u8; 7] {
@@ -941,25 +905,13 @@ pub(crate) mod tests {
                 channels: 2,
                 sample_fmt: "s16le".into(),
             }),
-            audio_families: vec![
-                (AudioFamily::AirPlay, AudioOut::Pcm { frame_samples: 352 }),
-                (
-                    AudioFamily::Cast,
-                    AudioOut::AacLc {
-                        bitrate_bps: 128_000,
-                    },
-                ),
-            ],
             threads: 1,
         };
         let mut input = BuiltinInput::open_slrw(raw_stream(30, w, h), opts, never()).unwrap();
         let info = input.info().clone();
         assert_eq!((info.video.width, info.video.height), (64, 38));
         assert_eq!(info.video.fps, Ratio::integer(30));
-        assert_eq!(
-            info.audio_for(AudioFamily::Cast).unwrap().codec,
-            AudioCodec::AacLc
-        );
+        assert_eq!(info.audio.unwrap().codec, AudioCodec::PcmS16le);
         let mut frames = Vec::new();
         while let Some(f) = input.next_frame().unwrap() {
             frames.push(f);
@@ -995,7 +947,7 @@ pub(crate) mod tests {
         // between a record's video and its audio), in 352-sample frames.
         let pcm = frames
             .iter()
-            .filter(|f| f.track == TrackKind::Audio(AudioFamily::AirPlay))
+            .filter(|f| f.track == TrackKind::Audio)
             .count() as u64;
         let kept = 30 - c.early;
         assert!(
@@ -1027,7 +979,6 @@ pub(crate) mod tests {
                 gop: 0,
             },
             audio: None,
-            audio_families: vec![],
             threads: 1,
         };
         let e = BuiltinInput::open_slrw(io::Cursor::new(Vec::new()), opts("yuyv422"), never())
@@ -1199,7 +1150,7 @@ pub(crate) mod tests {
             bitrate_kbps: 500,
             gop: 30,
         };
-        let input = BuiltinInput::test_pattern(out, 48_000, vec![], never()).unwrap();
+        let input = BuiltinInput::test_pattern(out, 48_000, false, never()).unwrap();
         let c = assert_on_schedule(input, 15, 0, None);
         // The pattern made nothing before the session pulled.
         assert_eq!(c.early, 0, "{c:?}");
@@ -1226,7 +1177,6 @@ pub(crate) mod tests {
                 gop: 30,
             },
             audio: None,
-            audio_families: vec![],
             threads: 1,
         };
         // 0.8 s of game frames, starting right away.
@@ -1252,8 +1202,7 @@ pub(crate) mod tests {
             bitrate_kbps: 500,
             gop: 30,
         };
-        let fams = vec![(AudioFamily::AirPlay, AudioOut::Pcm { frame_samples: 352 })];
-        let mut input = BuiltinInput::test_pattern(out, 44_100, fams, soon.clone()).unwrap();
+        let mut input = BuiltinInput::test_pattern(out, 44_100, true, soon.clone()).unwrap();
         // Pull until the frame at media time 0.5 s (45000 ticks) arrives.
         let t0 = Instant::now();
         let mut video = Vec::new();

@@ -1,6 +1,4 @@
-//! What a mirroring connection is set up with ([`MirrorOptions`]): always
-//! compiled, so sessions can plan for AirPlay receivers without the
-//! `airplay` feature.
+//! Settings for establishing an AirPlay mirroring session.
 
 use std::time::Duration;
 

@@ -42,6 +42,7 @@ fn sha512_16(parts: &[&[u8]]) -> [u8; 16] {
 
 /// The stream master key `K = SHA-512(K_fp ‖ S)[0..16]`, or `K_fp` itself
 /// for an empty pair-verify secret (§2.2).
+#[cfg(any(test, feature = "fairplay"))]
 pub fn stream_master_key(fairplay_key: &[u8; 16], pair_secret: &[u8]) -> [u8; 16] {
     if pair_secret.is_empty() {
         return *fairplay_key;

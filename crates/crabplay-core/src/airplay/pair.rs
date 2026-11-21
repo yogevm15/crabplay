@@ -88,7 +88,7 @@ impl Target {
 }
 
 /// Parses `ip` or `ip:port` (IPv6 as `[addr]:port`).
-fn parse_addr(s: &str) -> Option<SocketAddr> {
+pub fn parse_addr(s: &str) -> Option<SocketAddr> {
     if let Ok(ip) = s.parse::<IpAddr>() {
         return Some(SocketAddr::new(ip, DEFAULT_PORT));
     }
@@ -221,6 +221,12 @@ pub fn connect_within(target: &Target, store: &Store, io: Duration) -> Result<Co
             false,
             io,
         ),
+        // A transient try is a failed authentication to such a receiver,
+        // and the LG doubles its pairing back-off on each one.
+        None if pin_required(target) => Err(pairing_required(
+            target,
+            "discovery says PIN pairing is required",
+        )),
         None => connect_auth(
             target.addr,
             &store.identity,
@@ -230,19 +236,32 @@ pub fn connect_within(target: &Target, store: &Store, io: Duration) -> Result<Co
         )
         .map_err(|e| {
             if e.kind() == ErrorKind::Auth {
-                Error::auth(format!(
-                    "{} requires pairing: run `crabplay pair {:?}` ({})",
-                    target.label(),
-                    target.label(),
-                    e.message()
-                ))
-                .with_code("pairing-required")
-                .with_device(target.label())
+                pairing_required(target, e.message())
             } else {
                 e
             }
         }),
     }
+}
+
+/// Whether discovery says the receiver takes only PIN pairing (status
+/// flag 0x8 or 0x200), so transient pair-setup cannot succeed.
+fn pin_required(target: &Target) -> bool {
+    target
+        .device
+        .as_ref()
+        .and_then(|d| d.airplay.as_ref().or(d.raop.as_ref()))
+        .is_some_and(|a| a.txt.pin_required())
+}
+
+fn pairing_required(target: &Target, why: &str) -> Error {
+    Error::auth(format!(
+        "{} requires pairing: run `crabplay pair {:?}` ({why})",
+        target.label(),
+        target.label(),
+    ))
+    .with_code("pairing-required")
+    .with_device(target.label())
 }
 
 /// Pairs with `target` and stores the credentials in `store`. With `pin`
@@ -347,16 +366,13 @@ pub fn pair(
 pub fn unpair(target: &str, ctx: &Ctx) -> Result<Vec<Unpaired>> {
     let mut store = Store::open(&ctx.storage)?;
     let removed = forget(&mut store, target, resolve)?;
-    let mut out = Vec::new();
-    for r in &removed {
-        let u = Unpaired {
+    Ok(removed
+        .iter()
+        .map(|r| Unpaired {
             name: r.name.clone(),
             id: r.id_display(),
-        };
-        ctx.events.emit(Event::Unpaired(u.clone()));
-        out.push(u);
-    }
-    Ok(out)
+        })
+        .collect())
 }
 
 /// Removes the pairings for `target` from `store` and saves it. Looks the
@@ -426,15 +442,49 @@ mod tests {
         assert!(matches!(control.auth, Auth::Verified(_)));
         assert_eq!(control.shared.secret().len(), 32);
         let info = get_info(&mut control.client).unwrap();
-        let caps = info.capabilities();
-        assert_eq!((caps.max_width, caps.max_height), (3840, 2160));
-        assert_eq!(caps.max_fps.num, 60);
+        assert_eq!(info.name.as_deref(), Some("Fake TV"));
         // A second request on the same encrypted connection.
         let resp = control.client.request("OPTIONS", "*", &[], None).unwrap();
         assert_eq!(resp.status, 404);
         let log = fake.log();
         assert!(log.contains(&"secure GET /info".to_string()), "{log:?}");
         assert!(log.contains(&"secure OPTIONS *".to_string()), "{log:?}");
+    }
+
+    #[test]
+    fn pin_pair_waits_out_backoff() {
+        // The LG asks to back off after failed transient tries.
+        let fake = FakeReceiver::start(Config {
+            allow_transient: false,
+            ..Config::default()
+        });
+        fake.state.lock().unwrap().pin_backoffs = 1;
+        let path = Storage::dir(temp_dir("pair-backoff"));
+        let mut store = Store::open(&path).unwrap();
+        let record = pair_with(&target(&fake), &mut store, None, || Ok("1234".into())).unwrap();
+        assert_eq!(record.id, fake.config.id);
+        assert_eq!(fake.state.lock().unwrap().pin_starts, 2);
+    }
+
+    #[test]
+    fn pin_required_skips_transient() {
+        let fake = FakeReceiver::start(Config::default());
+        let mut dev = crate::net::device::tests::lan_devices()
+            .into_iter()
+            .find(|d| d.airplay.is_some())
+            .unwrap();
+        dev.airplay.as_mut().unwrap().txt.flags = Some(0x244);
+        let target = Target {
+            addr: fake.addr,
+            device: Some(dev),
+        };
+        let path = Storage::dir(temp_dir("pair-pin-required"));
+        let store = Store::open(&path).unwrap();
+        let Err(e) = connect(&target, &store) else {
+            panic!("connected without pairing");
+        };
+        assert_eq!(e.code(), Some("pairing-required"));
+        assert!(fake.log().is_empty(), "{:?}", fake.log());
     }
 
     #[test]
@@ -468,7 +518,7 @@ mod tests {
         assert_eq!(control.auth, Auth::Transient);
         assert_eq!(control.shared.secret().len(), 64);
         let info = get_info(&mut control.client).unwrap();
-        assert_eq!(info.displays.len(), 1);
+        assert!(info.raw.get("displays").is_some());
         assert_eq!(
             fake.log(),
             [
@@ -694,7 +744,7 @@ mod hardware {
             .join("appletv-info-verified.bplist");
         std::fs::write(&out, &resp.body).unwrap();
         let info = crate::airplay::info::Info::parse(&resp.body).unwrap();
-        eprintln!("{:#?}", info.capabilities());
+        eprintln!("{info:#?}");
         eprintln!("saved {}", out.display());
     }
 }

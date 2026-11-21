@@ -1,11 +1,10 @@
-//! `crabplay screen --engine portal`: the screen or a window through the
-//! desktop's ScreenCast portal (xdg-desktop-portal) and PipeWire, without
-//! a browser. This is the native capture path on Wayland (GNOME, KDE,
+//! Screen capture through the desktop's ScreenCast portal
+//! (xdg-desktop-portal) and PipeWire: the capture path on Wayland (GNOME, KDE,
 //! wlroots), where ffmpeg's `x11grab` sees nothing.
 //!
 //! - The portal asks the user once (its own picker) and hands back a
 //!   PipeWire remote and a node; a restore token in the config directory
-//!   skips the picker next time (`--pick` asks again).
+//!   skips the picker next time (`ScreenTarget::Pick` asks again).
 //! - A PipeWire stream on a thread of its own receives raw frames (shared
 //!   memory, BGRx/BGRA/RGBx/RGBA) and keeps only the newest one: the
 //!   compositor sends frames only when something changes.
@@ -122,7 +121,7 @@ impl PortalCapture {
         let runtime = runtime()?;
         let token_path = token_path();
         let restore = match target {
-            // --pick: ask again.
+            // Pick: ask again.
             ScreenTarget::Pick => None,
             _ => token_path
                 .as_ref()
@@ -135,11 +134,7 @@ impl PortalCapture {
             ScreenTarget::Pick => SourceType::MONITOR | SourceType::WINDOW,
             _ => SourceType::MONITOR,
         };
-        if matches!(
-            target,
-            ScreenTarget::Window(_) | ScreenTarget::DisplayNamed(_)
-        ) || matches!(target, ScreenTarget::Display(n) if *n != 1)
-        {
+        if matches!(target, ScreenTarget::Window(_) | ScreenTarget::Display(2..)) {
             warn!("screen: the desktop's picker chooses the screen or window (the portal cannot be told which)");
         }
         info!("screen: asking the desktop's screen-sharing portal (answer its dialog)");
@@ -788,9 +783,9 @@ pub struct PortalReader {
     cap: PortalCapture,
     audio: Option<MonitorAudio>,
     stop: Stop,
-    interval: Duration,
-    /// The shortest gap between frames (a little under `interval`, so
-    /// a compositor at exactly the stream's rate is never held back).
+    /// The shortest gap between frames (a little under the frame
+    /// interval, so a compositor at exactly the stream's rate is never
+    /// held back).
     min_gap: Duration,
     /// How long the screen stays still before the newest frame is sent
     /// again (receivers and the encoder want frames now and then).
@@ -815,7 +810,6 @@ impl PortalReader {
             cap,
             audio,
             stop,
-            interval: Duration::from_nanos(1_000_000_000 / u64::from(fps.max(1))),
             min_gap: Duration::from_nanos(800_000_000 / u64::from(fps.max(1))),
             idle: Duration::from_nanos(3_000_000_000 / u64::from(fps.max(1)))
                 .max(Duration::from_millis(50)),

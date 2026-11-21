@@ -35,10 +35,6 @@ impl<'a> Reader<'a> {
         self.buf.len()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.buf.is_empty()
-    }
-
     pub fn remaining(&self) -> usize {
         self.buf.len() - self.pos
     }
@@ -54,6 +50,7 @@ impl<'a> Reader<'a> {
     }
 
     /// The bytes not yet consumed.
+    #[cfg(feature = "ffmpeg")]
     pub fn rest(&self) -> &'a [u8] {
         &self.buf[self.pos..]
     }
@@ -103,13 +100,12 @@ impl<'a> Reader<'a> {
     }
 
     read_int!(u16_be, u16, from_be_bytes);
-    read_int!(u16_le, u16, from_le_bytes);
     read_int!(u32_be, u32, from_be_bytes);
+    #[cfg(test)]
     read_int!(u32_le, u32, from_le_bytes);
     read_int!(u64_be, u64, from_be_bytes);
-    read_int!(u64_le, u64, from_le_bytes);
+    #[cfg(feature = "ffmpeg")]
     read_int!(i16_be, i16, from_be_bytes);
-    read_int!(i32_be, i32, from_be_bytes);
     read_int!(i64_be, i64, from_be_bytes);
 
     /// Big-endian unsigned integer of `n` bytes (`n <= 8`).

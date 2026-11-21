@@ -1,8 +1,5 @@
-//! Core types shared by every workstream (PLAN §3).
-//!
-//! **Frozen in M0.** Changing anything public here needs the lead's
-//! approval (ARCHITECTURE.md, "Code Conventions"). Adding helper methods
-//! is fine.
+//! Types the inputs, the fanout and the sinks share: frames, stream
+//! descriptions, receiver capabilities, the encode plan and [`Sink`].
 
 use std::sync::Arc;
 
@@ -12,23 +9,16 @@ use crate::util::ratio::Ratio;
 /// Video timestamps are always in this clock rate.
 pub const VIDEO_CLOCK_RATE: u32 = 90_000;
 
-/// Which audio encode a track belongs to. AirPlay and Cast want different
-/// audio codecs, so ffmpeg produces one audio track per family in use.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum AudioFamily {
-    AirPlay,
-    Cast,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TrackKind {
     Video,
-    Audio(AudioFamily),
+    Audio,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum VideoCodec {
     H264,
+    #[cfg_attr(not(feature = "ffmpeg"), allow(dead_code))]
     Hevc,
 }
 
@@ -36,11 +26,8 @@ pub enum VideoCodec {
 pub enum AudioCodec {
     /// Apple Lossless.
     Alac,
-    /// AAC-LC (raw access units, no ADTS).
-    AacLc,
-    /// AAC-ELD (AirPlay; needs libfdk_aac in ffmpeg).
+    /// AAC-ELD (some receivers ask for it; we cannot encode it).
     AacEld,
-    Opus,
     /// Signed 16-bit little-endian interleaved PCM.
     PcmS16le,
 }
@@ -75,11 +62,10 @@ pub struct AudioInfo {
     pub codec: AudioCodec,
     pub sample_rate: u32,
     pub channels: u8,
-    /// Samples per channel per frame (e.g. 352 for AirPlay ALAC, 480 for
-    /// 10 ms Opus at 48 kHz).
+    /// Samples per channel per frame (352 for AirPlay ALAC).
     pub frame_samples: u32,
-    /// Codec configuration (ALAC magic cookie, AudioSpecificConfig, Opus
-    /// header); empty if the codec has none.
+    /// Codec configuration (the ALAC magic cookie); empty if the codec has
+    /// none.
     pub config: Vec<u8>,
 }
 
@@ -91,8 +77,8 @@ pub struct AudioFormat {
     pub channels: u8,
 }
 
-/// What a connected receiver can take. Filled in by the sink after its
-/// connect/negotiation phase, before ffmpeg starts.
+/// What a connected receiver can take. Filled in by the sink once it is
+/// connected, before the input starts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Capabilities {
     pub max_width: u32,
@@ -102,111 +88,9 @@ pub struct Capabilities {
     pub video_codecs: Vec<VideoCodec>,
     /// Preferred first. Empty means the receiver takes no audio.
     pub audio_formats: Vec<AudioFormat>,
-    /// Which audio encode this receiver consumes.
-    pub audio_family: AudioFamily,
     pub max_bitrate_kbps: Option<u32>,
-    /// The most pixels per second it decodes (width × height × fps), if
-    /// it says (a Cast ANSWER's `maxPixelsPerSecond`). Page-encoded
-    /// streams (`share`) lower their size to fit it.
-    pub max_pixels_per_second: Option<u64>,
     /// The lowest playout delay the receiver accepts, if it says.
     pub min_latency_ms: Option<u32>,
-    /// The playout delay the receiver prefers, if it says.
-    pub preferred_latency_ms: Option<u32>,
-    /// The shape of the receiver's screen, reduced (e.g. `(16, 9)`): it
-    /// stretches pictures of another shape to fill it, so senders that
-    /// choose their own frame size (`share`) match it and pad.
-    /// TVs that do not say report [`DEFAULT_DISPLAY_ASPECT`]. `None`: any
-    /// shape, the receiver fits the picture into its window itself (the
-    /// browser player).
-    pub display_aspect: Option<(u32, u32)>,
-}
-
-/// The screen shape of a TV that does not say (TVs and projectors are
-/// 16:9).
-pub const DEFAULT_DISPLAY_ASPECT: (u32, u32) = (16, 9);
-
-/// A resolution for pages crabplay's browser renders (`share URL
-/// --resolution`, `game play`'s TV picture): the page keeps its CSS
-/// layout and is rendered at a device scale factor that fills this box.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Resolution {
-    /// What the receivers take, at most 1920x1080.
-    #[default]
-    Auto,
-    /// 1280x720.
-    P720,
-    /// 1920x1080.
-    P1080,
-    /// 3840x2160 (4K).
-    P2160,
-}
-
-/// The largest picture [`Resolution::Auto`] picks (4K only when chosen:
-/// it costs the computer much more).
-pub const AUTO_MAX: (u32, u32) = (1920, 1080);
-
-impl Resolution {
-    /// Every choice, in the order the launcher shows them.
-    pub const ALL: [Resolution; 4] = [
-        Resolution::Auto,
-        Resolution::P720,
-        Resolution::P1080,
-        Resolution::P2160,
-    ];
-
-    /// `auto`, `720p`, `1080p`, `2160p` (or `4k`).
-    pub fn parse(s: &str) -> Option<Resolution> {
-        match s {
-            "auto" => Some(Resolution::Auto),
-            "720p" => Some(Resolution::P720),
-            "1080p" => Some(Resolution::P1080),
-            "2160p" | "4k" | "4K" => Some(Resolution::P2160),
-            _ => None,
-        }
-    }
-
-    /// Its name on the API (`auto`, `720p`, `1080p`, `2160p`).
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Resolution::Auto => "auto",
-            Resolution::P720 => "720p",
-            Resolution::P1080 => "1080p",
-            Resolution::P2160 => "2160p",
-        }
-    }
-
-    /// The box the picture fits in (16:9; other shapes fit inside it).
-    pub fn bounds(self) -> (u32, u32) {
-        match self {
-            Resolution::Auto => AUTO_MAX,
-            Resolution::P720 => (1280, 720),
-            Resolution::P1080 => (1920, 1080),
-            Resolution::P2160 => (3840, 2160),
-        }
-    }
-
-    /// Chosen explicitly (not `Auto`): receivers may be asked for more
-    /// than their nominal screen (an AirPlay receiver's decoder maximum).
-    pub fn explicit(self) -> bool {
-        self != Resolution::Auto
-    }
-}
-
-/// `w:h` reduced (`(1920, 1080)` → `(16, 9)`); `None` for a zero side.
-pub fn aspect_of(w: u32, h: u32) -> Option<(u32, u32)> {
-    fn gcd(a: u32, b: u32) -> u32 {
-        if b == 0 {
-            a
-        } else {
-            gcd(b, a % b)
-        }
-    }
-    if w == 0 || h == 0 {
-        return None;
-    }
-    let g = gcd(w, h);
-    Some((w / g, h / g))
 }
 
 /// Which encoder makes the video: one of ffmpeg's, or our own.
@@ -217,8 +101,8 @@ pub enum Encoder {
     /// encoder when raw input has no ffmpeg).
     #[default]
     Auto,
-    /// `media::h264enc` in-process (raw SLRW input and the test pattern;
-    /// ARCHITECTURE.md). Never handed to ffmpeg.
+    /// `media::h264enc` in-process (raw frames and the test pattern).
+    /// Never handed to ffmpeg.
     Builtin,
     /// ffmpeg's libx264.
     X264,
@@ -235,6 +119,7 @@ pub enum Encoder {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(any(feature = "ffmpeg", feature = "h264"))]
 pub struct VideoPlan {
     pub codec: VideoCodec,
     pub encoder: Encoder,
@@ -247,8 +132,8 @@ pub struct VideoPlan {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(any(feature = "ffmpeg", feature = "h264"))]
 pub struct AudioPlan {
-    pub family: AudioFamily,
     pub codec: AudioCodec,
     pub sample_rate: u32,
     pub channels: u8,
@@ -256,13 +141,14 @@ pub struct AudioPlan {
     pub bitrate_kbps: Option<u32>,
 }
 
-/// What ffmpeg must produce. Built by `session.rs` from the intersection of
-/// all sinks' [`Capabilities`] and the user's options.
+/// What the encoder must produce. Built by `session.rs` from the
+/// intersection of all sinks' [`Capabilities`] and the program's options.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(any(feature = "ffmpeg", feature = "h264"))]
 pub struct EncodePlan {
     pub video: VideoPlan,
-    /// At most one entry per [`AudioFamily`]; empty for `--no-audio`.
-    pub audio: Vec<AudioPlan>,
+    /// `None`: video only.
+    pub audio: Option<AudioPlan>,
     /// Target playout delay shared by all sinks.
     pub latency_ms: u32,
 }
@@ -275,16 +161,19 @@ pub enum SinkStatus {
     /// The frame was dropped (congestion, or waiting for a keyframe). Not an
     /// error; the fanout keeps going.
     Dropped,
+    /// Audio discarded before the audio timeline started.
+    AudioPreroll,
     /// The receiver ended the session (user stopped mirroring on the TV).
     /// The session removes the sink.
     Finished,
 }
 
-/// A receiver we stream to. One implementation per protocol family.
+/// A receiver we stream to: the AirPlay mirroring sink, the reconnecting
+/// wrapper around it, and the tests' fakes.
 ///
-/// Lifecycle: construct + connect (protocol-specific, returns the sink) →
-/// `capabilities()` → `start()` once ffmpeg's stream info is known →
-/// `push()` for every frame → `stop()`.
+/// Lifecycle: connect (returns the sink) → `capabilities()` → `start()`
+/// once the input's stream info is known → `push()` for every frame →
+/// `stop()`.
 pub trait Sink: Send {
     /// Human-readable receiver name, for logs.
     fn name(&self) -> &str;
@@ -292,16 +181,14 @@ pub trait Sink: Send {
     /// Valid after connect.
     fn capabilities(&self) -> &Capabilities;
 
-    /// The session's media clock (ARCHITECTURE.md), handed over by the
-    /// fanout before [`Sink::start`]: the sink maps pts to instants on it
+    /// The session's media clock, handed over by the fanout before [`Sink::start`]: the sink maps pts to instants on it
     /// instead of anchoring a clock of its own on the first frame it gets,
     /// so every receiver shares one timeline. Wrappers must forward it.
     fn set_clock(&mut self, clock: crate::media::clock::SessionClock) {
         let _ = clock;
     }
 
-    /// Sets up the media streams. `audio` is the track of this sink's
-    /// [`AudioFamily`], if any.
+    /// Sets up the media streams; `audio` is `None` for video only.
     fn start(&mut self, video: &VideoInfo, audio: Option<&AudioInfo>) -> Result<()>;
 
     /// Hands over one frame. Must not block for long: queue internally and
@@ -324,18 +211,9 @@ impl Capabilities {
     }
 }
 
-/// What an input yields: the video and the audio track of each family.
+/// What an input yields: the video and, maybe, an audio track.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamInfo {
     pub video: VideoInfo,
-    pub audio: Vec<(AudioFamily, AudioInfo)>,
-}
-
-impl StreamInfo {
-    pub fn audio_for(&self, family: AudioFamily) -> Option<&AudioInfo> {
-        self.audio
-            .iter()
-            .find(|(f, _)| *f == family)
-            .map(|(_, a)| a)
-    }
+    pub audio: Option<AudioInfo>,
 }

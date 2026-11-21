@@ -35,30 +35,15 @@ pub mod tag {
     pub const ERROR: u8 = 0x07;
     /// Seconds to delay until retrying a setup code.
     pub const RETRY_DELAY: u8 = 0x08;
-    /// X.509 certificate.
-    pub const CERTIFICATE: u8 = 0x09;
     /// Ed25519 signature.
     pub const SIGNATURE: u8 = 0x0a;
-    /// Bit value describing permissions of the controller being added.
-    pub const PERMISSIONS: u8 = 0x0b;
-    /// Non-last fragment of data (fragmented pairing).
-    pub const FRAGMENT_DATA: u8 = 0x0c;
-    /// Last fragment of data (fragmented pairing).
-    pub const FRAGMENT_LAST: u8 = 0x0d;
     /// Pairing type flags.
     pub const FLAGS: u8 = 0x13;
-    /// Zero-length separator between items of the same type.
-    pub const SEPARATOR: u8 = 0xff;
 }
 
 /// Values of [`tag::METHOD`] (HAP "Methods" table).
 pub mod method {
     pub const PAIR_SETUP: u8 = 0;
-    pub const PAIR_SETUP_WITH_AUTH: u8 = 1;
-    pub const PAIR_VERIFY: u8 = 2;
-    pub const ADD_PAIRING: u8 = 3;
-    pub const REMOVE_PAIRING: u8 = 4;
-    pub const LIST_PAIRINGS: u8 = 5;
 }
 
 /// Values of [`tag::ERROR`] (HAP "Error Codes" table).
@@ -124,6 +109,7 @@ impl Tlv8 {
         self
     }
 
+    #[cfg(test)]
     pub fn items(&self) -> &[(u8, Vec<u8>)] {
         &self.items
     }
@@ -132,10 +118,7 @@ impl Tlv8 {
         self.items.iter().map(|(t, v)| (*t, v.as_slice()))
     }
 
-    pub fn len(&self) -> usize {
-        self.items.len()
-    }
-
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
@@ -146,6 +129,7 @@ impl Tlv8 {
     }
 
     /// All items of this type, in order (for separator-delimited lists).
+    #[cfg(test)]
     pub fn get_all(&self, tag: u8) -> impl Iterator<Item = &[u8]> {
         self.iter().filter(move |(t, _)| *t == tag).map(|(_, v)| v)
     }
@@ -164,16 +148,19 @@ impl Tlv8 {
             .ok_or_else(|| Error::protocol(format!("tlv8: missing item of type 0x{tag:02x}")))
     }
 
-    /// Like [`Tlv8::get_u8`] but missing or wrong-length is a protocol error.
-    pub fn require_u8(&self, tag: u8) -> Result<u8> {
-        self.get_u8(tag).ok_or_else(|| {
-            Error::protocol(format!("tlv8: missing one-byte item of type 0x{tag:02x}"))
-        })
-    }
-
     /// The pairing state ([`tag::STATE`]), if present.
     pub fn state(&self) -> Option<u8> {
         self.get_u8(tag::STATE)
+    }
+
+    /// The peer's [`tag::RETRY_DELAY`] in seconds (little-endian), if present.
+    pub fn retry_delay(&self) -> Option<u64> {
+        self.get(tag::RETRY_DELAY).map(|delay| {
+            delay
+                .iter()
+                .rev()
+                .fold(0u64, |acc, &b| (acc << 8) | b as u64)
+        })
     }
 
     /// Fails with an auth error if the peer sent a [`tag::ERROR`] item.
@@ -183,11 +170,7 @@ impl Tlv8 {
             Some(v) => {
                 let code = v.first().copied().unwrap_or(0);
                 let mut msg = format!("tlv8: peer error {code}: {}", errors::name(code));
-                if let Some(delay) = self.get(tag::RETRY_DELAY) {
-                    let secs = delay
-                        .iter()
-                        .rev()
-                        .fold(0u64, |acc, &b| (acc << 8) | b as u64);
+                if let Some(secs) = self.retry_delay() {
                     msg.push_str(&format!(" (retry in {secs} s)"));
                 }
                 Err(Error::auth(msg))
@@ -285,7 +268,8 @@ mod tests {
         let t = Tlv8::new()
             .with_u8(tag::STATE, 2)
             .with(tag::PUBLIC_KEY, vec![1, 2, 3])
-            .with(tag::SEPARATOR, Vec::new())
+            // The zero-length separator item.
+            .with(0xff, Vec::new())
             .with(tag::PUBLIC_KEY, vec![4]);
         assert_eq!(t.state(), Some(2));
         assert_eq!(t.get(tag::PUBLIC_KEY), Some(&[1u8, 2, 3][..]));

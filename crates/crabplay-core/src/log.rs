@@ -4,8 +4,7 @@
 //! crabplay's log lines installs a handler once with [`set_logger`]; until
 //! then a log statement costs one relaxed atomic load and a branch (the
 //! message is never formatted). The handler runs on whatever crabplay
-//! thread logs, so it must be quick. The CLI installs its own: stderr
-//! lines, or `log` events with `--machine`.
+//! thread logs, so it must be quick.
 //!
 //! Inside the crate: the macros `error!`, `warn!`, `info!`, `debug!`,
 //! `trace!`.
@@ -42,7 +41,7 @@ pub struct Record {
 }
 
 impl Level {
-    /// Parses a level's wire name (`as_str`).
+    /// Parses a level's name (`as_str`: `"debug"`, …).
     pub fn from_wire(s: &str) -> Option<Level> {
         [
             Level::Error,
@@ -55,7 +54,7 @@ impl Level {
         .find(|l| l.as_str() == s)
     }
 
-    /// The level in `log` events (`--machine`).
+    /// The level's lower-case name (`"warn"`).
     pub fn as_str(self) -> &'static str {
         match self {
             Level::Error => "error",
@@ -81,13 +80,6 @@ impl Level {
 impl std::fmt::Display for Level {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
-    }
-}
-
-impl Record {
-    /// The record as a machine-interface `log` event line.
-    pub fn to_json(&self) -> String {
-        crate::events::Event::Log(self.clone()).to_json()
     }
 }
 
@@ -149,8 +141,8 @@ pub fn to_stderr(level: Level) {
 pub fn write(level: Level, module: &str, args: std::fmt::Arguments<'_>) {
     let Some(logger) = LOGGER.get() else { return };
     let module = module.strip_prefix("crabplay_core::").unwrap_or(module);
-    // Messages quote peers (receiver names, pages over a tunnel): no
-    // terminal escape sequences get through to whoever prints them.
+    // Messages quote peers (receiver names, their errors): no terminal
+    // escape sequences get through to whoever prints them.
     let mut message = args.to_string();
     let bad = |c: char| c.is_control() && c != '\n' && c != '\t';
     if message.chars().any(bad) {

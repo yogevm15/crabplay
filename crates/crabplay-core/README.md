@@ -3,7 +3,7 @@
 An AirPlay screen-mirroring **sender** in Rust: find receivers (mDNS), pair
 (HAP, with a PIN when the TV asks; legacy pairing and FairPlay for older
 receivers with the `fairplay` feature), and stream H.264 video with audio,
-in process, without an async runtime.
+from a synchronous Rust API.
 
 What it sends:
 
@@ -55,13 +55,10 @@ fn main() -> crabplay_core::Result<()> {
 
 | Feature | Default | What |
 |---|---|---|
-| `airplay` | yes | The AirPlay sender. |
 | `ffmpeg` | yes | Files, URLs and screen capture through ffmpeg (found beside the program, via `$CRABPLAY_FFMPEG`, or on `PATH`). |
 | `h264` | yes | The built-in H.264 encoder for raw frames. |
-| `aac` | yes | The built-in AAC-LC encoder. |
 | `portal` | no | Wayland screen capture (xdg-desktop-portal + PipeWire; links libpipewire). |
 | `fairplay` | no | FairPlay SAP for legacy-profile receivers (Apple TV 3rd gen, UxPlay); the `crabplay-fairplay` crate is LGPL-3.0-or-later. |
-| `signals` | no | Ctrl-C/SIGTERM as a stop request. |
 
 Pairings and settings live in `crabplay`'s config directory
 (`$CRABPLAY_CONFIG_DIR` overrides it), or wherever

@@ -63,12 +63,14 @@ impl Instance {
     }
 
     /// SRV, TXT and at least one address are known.
+    #[cfg(test)]
     pub fn is_complete(&self) -> bool {
         self.port.is_some() && self.has_txt && !self.addrs.is_empty()
     }
 
     /// The best address to connect to: an IPv4 address of the host, else
     /// any address, else the packet source.
+    #[cfg(test)]
     pub fn addr(&self) -> Option<IpAddr> {
         self.addrs.first().copied().or(self.source)
     }
@@ -129,6 +131,7 @@ impl Cache {
         }
     }
 
+    #[cfg(test)]
     pub fn records(&self) -> &[Record] {
         &self.records
     }

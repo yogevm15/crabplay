@@ -1,7 +1,6 @@
 //! A 1 ms system timer on Windows, so timed waits keep their time.
 //!
-//! The Cast sender paces packets in 10 ms bursts and every receive loop
-//! polls with short socket timeouts. On Windows those waits
+//! Media pacing and receiver feedback use short timed waits. On Windows those waits
 //! (`Condvar::wait_timeout`, `SO_RCVTIMEO`, `thread::sleep`) end on the
 //! system timer tick, 15.6 ms by default: measured on Windows 11 ARM64 a
 //! 1 ms condvar or socket timeout took ~25 ms on average (up to ~75 ms),
@@ -62,7 +61,7 @@ mod tests {
     fn short_waits_stay_short() {
         raise_resolution();
         raise_resolution();
-        // A 1 ms condvar timeout, the kind of wait the Cast pacer does.
+        // A 1 ms condvar timeout, the kind of wait used by the media clock.
         // Without the 1 ms timer this took ~25 ms on Windows; the bound is
         // loose so a loaded machine passes.
         let m = std::sync::Mutex::new(());

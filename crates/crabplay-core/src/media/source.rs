@@ -7,9 +7,8 @@
 //! so audio pts advance by each frame's sample count and only resync to the
 //! container timestamp when it drifts by more than one container tick.
 //!
-//! Sources: RFC 9559 (CodecID, CodecPrivate, CodecDelay); ISO/IEC 14496-3
-//! §1.6.2.1 (AudioSpecificConfig); RFC 6716 §3.1 (Opus TOC byte); RFC 7845
-//! §5.1 (OpusHead); ISO/IEC 14496-15 §5.3.3.1; PLAN §3, §5.3.
+//! Sources: RFC 9559 (CodecID, CodecPrivate, CodecDelay); ISO/IEC 14496-15
+//! §5.3.3.1.
 
 use std::io::Read;
 use std::sync::Arc;
@@ -19,8 +18,7 @@ use crate::media::h264;
 use crate::media::mkv::{Demuxer, Track, TrackType};
 pub use crate::types::StreamInfo;
 use crate::types::{
-    AudioCodec, AudioFamily, AudioInfo, EncodedFrame, TrackKind, VideoCodec, VideoInfo,
-    VIDEO_CLOCK_RATE,
+    AudioCodec, AudioInfo, EncodedFrame, TrackKind, VideoCodec, VideoInfo, VIDEO_CLOCK_RATE,
 };
 use crate::util::ratio::Ratio;
 
@@ -30,19 +28,6 @@ pub struct TrackSpec {
     pub kind: TrackKind,
     /// Samples per frame the plan asked for (0 for video).
     pub frame_samples: u32,
-}
-
-/// A demuxed frame plus its container-level details (for debugging).
-#[derive(Debug, Clone)]
-pub struct DemuxedFrame {
-    pub frame: EncodedFrame,
-    /// Matroska track number.
-    pub track_number: u64,
-    /// The pts `ffprobe -show_packets` shows (Matroska ticks).
-    pub container_pts: i64,
-    /// The container's keyframe flag (for video `frame.keyframe` also
-    /// requires an IDR NAL unit).
-    pub container_keyframe: bool,
 }
 
 struct Mapped {
@@ -59,7 +44,6 @@ struct Mapped {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Codec {
     Video { length_size: usize, h264: bool },
-    Opus,
     Pcm { bytes_per_frame: usize },
     Other,
 }
@@ -76,13 +60,13 @@ pub struct MediaReader<R> {
 impl<R: Read> MediaReader<R> {
     /// Reads the Matroska header. `specs` describes the output tracks in
     /// order (from [`crate::media::ffmpeg::Invocation`]); when empty, the
-    /// first video track becomes `Video` and the first two audio tracks
-    /// `Audio(AirPlay)` and `Audio(Cast)`.
+    /// first video track becomes `Video` and the first audio track
+    /// `Audio`.
     pub fn new(input: R, specs: &[TrackSpec]) -> Result<MediaReader<R>> {
         let demux = Demuxer::new(input)?;
         let assigned = assign(demux.tracks(), specs)?;
         let mut video = None;
-        let mut audio = Vec::new();
+        let mut audio = None;
         let mut tracks = Vec::new();
         for (t, spec) in assigned {
             match spec.kind {
@@ -99,10 +83,9 @@ impl<R: Read> MediaReader<R> {
                         next_pts: None,
                     });
                 }
-                TrackKind::Audio(family) => {
+                TrackKind::Audio => {
                     let info = audio_info(t, spec.frame_samples)?;
                     let codec = match info.codec {
-                        AudioCodec::Opus => Codec::Opus,
                         AudioCodec::PcmS16le => Codec::Pcm {
                             bytes_per_frame: 2 * info.channels as usize,
                         },
@@ -116,14 +99,17 @@ impl<R: Read> MediaReader<R> {
                         codec,
                         next_pts: None,
                     });
-                    audio.push((family, info));
+                    audio = Some(info);
                 }
             }
         }
         let video = video.ok_or_else(|| Error::unsupported("media: input has no video track"))?;
+        // Only the tracks we read count: an unused track's codec delay
+        // must not shift the others.
         let origin_ns = demux
             .tracks()
             .iter()
+            .filter(|t| tracks.iter().any(|m| m.number == t.number))
             .map(|t| t.codec_delay_ns.min(10_000_000_000) as i64)
             .max()
             .unwrap_or(0);
@@ -140,17 +126,12 @@ impl<R: Read> MediaReader<R> {
         &self.info
     }
 
-    pub fn demuxer(&self) -> &Demuxer<R> {
-        &self.demux
-    }
-
     /// The next frame of a mapped track; `None` at the end of the stream.
-    pub fn next_frame(&mut self) -> Result<Option<DemuxedFrame>> {
+    pub fn next_frame(&mut self) -> Result<Option<EncodedFrame>> {
         loop {
             let Some(f) = self.demux.next_frame()? else {
                 return Ok(None);
             };
-            let container_pts = self.demux.ffprobe_pts(&f);
             let Some(idx) = self.tracks.iter().position(|t| t.number == f.track) else {
                 continue;
             };
@@ -171,9 +152,6 @@ impl<R: Read> MediaReader<R> {
                 }
                 codec => {
                     let samples = match codec {
-                        Codec::Opus => opus_packet_samples(&f.data)
-                            .map(|n| n as u64 * t.rate as u64 / 48_000)
-                            .unwrap_or(t.frame_samples as u64),
                         Codec::Pcm { bytes_per_frame } => (f.data.len() / bytes_per_frame) as u64,
                         _ => t.frame_samples as u64,
                     };
@@ -195,21 +173,17 @@ impl<R: Read> MediaReader<R> {
                     (pts, true, f.data)
                 }
             };
-            return Ok(Some(DemuxedFrame {
-                frame: EncodedFrame {
-                    track: t.kind,
-                    pts,
-                    keyframe,
-                    data: Arc::from(data),
-                },
-                track_number: f.track,
-                container_pts,
-                container_keyframe: f.keyframe,
+            return Ok(Some(EncodedFrame {
+                track: t.kind,
+                pts,
+                keyframe,
+                data: Arc::from(data),
             }));
         }
     }
 
     /// Frames dropped because their pts was before the stream start.
+    #[cfg(test)]
     pub fn dropped_negative(&self) -> u64 {
         self.dropped_negative
     }
@@ -232,16 +206,11 @@ fn assign<'a>(tracks: &'a [Track], specs: &[TrackSpec]) -> Result<Vec<(&'a Track
                 },
             ));
         }
-        let families = [AudioFamily::AirPlay, AudioFamily::Cast];
-        for (t, family) in tracks
-            .iter()
-            .filter(|t| t.track_type == TrackType::Audio)
-            .zip(families)
-        {
+        if let Some(a) = tracks.iter().find(|t| t.track_type == TrackType::Audio) {
             out.push((
-                t,
+                a,
                 TrackSpec {
-                    kind: TrackKind::Audio(family),
+                    kind: TrackKind::Audio,
                     frame_samples: 0,
                 },
             ));
@@ -269,7 +238,7 @@ fn assign<'a>(tracks: &'a [Track], specs: &[TrackSpec]) -> Result<Vec<(&'a Track
         .map(|(t, s)| {
             let ok = matches!(
                 (t.track_type, s.kind),
-                (TrackType::Video, TrackKind::Video) | (TrackType::Audio, TrackKind::Audio(_))
+                (TrackType::Video, TrackKind::Video) | (TrackType::Audio, TrackKind::Audio)
             );
             if ok {
                 Ok((t, *s))
@@ -410,20 +379,6 @@ fn audio_info(t: &Track, planned_samples: u32) -> Result<AudioInfo> {
                 .ok_or_else(|| Error::malformed("media: ALAC track without config"))?;
             (AudioCodec::Alac, n)
         }
-        // Unknown (0) unless planned: Opus packets carry their own duration.
-        "A_OPUS" => (AudioCodec::Opus, pick(0)),
-        "A_AAC" => {
-            let (aot, frame) = aac_config(&t.codec_private)?;
-            match aot {
-                2 => (AudioCodec::AacLc, frame),
-                39 => (AudioCodec::AacEld, frame),
-                n => {
-                    return Err(Error::unsupported(format!(
-                        "media: AAC object type {n} not supported"
-                    )))
-                }
-            }
-        }
         "A_PCM/INT/LIT" if t.bit_depth.unwrap_or(16) == 16 => (AudioCodec::PcmS16le, pick(0)),
         other => {
             return Err(Error::unsupported(format!(
@@ -440,72 +395,6 @@ fn audio_info(t: &Track, planned_samples: u32) -> Result<AudioInfo> {
     })
 }
 
-/// (audioObjectType, samples per frame) from an AudioSpecificConfig.
-fn aac_config(asc: &[u8]) -> Result<(u32, u32)> {
-    let bad = || Error::malformed("media: truncated AudioSpecificConfig");
-    let bit = |i: usize| -> Result<u32> {
-        asc.get(i / 8)
-            .map(|b| ((b >> (7 - i % 8)) & 1) as u32)
-            .ok_or_else(bad)
-    };
-    let bits = |at: &mut usize, n: usize| -> Result<u32> {
-        let mut v = 0;
-        for _ in 0..n {
-            v = (v << 1) | bit(*at)?;
-            *at += 1;
-        }
-        Ok(v)
-    };
-    let mut at = 0;
-    let mut aot = bits(&mut at, 5)?;
-    if aot == 31 {
-        aot = 32 + bits(&mut at, 6)?;
-    }
-    let freq_index = bits(&mut at, 4)?;
-    if freq_index == 15 {
-        bits(&mut at, 24)?;
-    }
-    let _channel_config = bits(&mut at, 4)?;
-    let frame = match aot {
-        // ELDSpecificConfig starts with frameLengthFlag: 1 = 480.
-        39 => {
-            if bits(&mut at, 1)? == 1 {
-                480
-            } else {
-                512
-            }
-        }
-        // GASpecificConfig frameLengthFlag: 1 = 960.
-        _ => {
-            if bits(&mut at, 1)? == 1 {
-                960
-            } else {
-                1024
-            }
-        }
-    };
-    Ok((aot, frame))
-}
-
-/// Samples (at 48 kHz) in an Opus packet, from its TOC byte (RFC 6716 §3.1).
-pub fn opus_packet_samples(packet: &[u8]) -> Option<u32> {
-    let toc = *packet.first()?;
-    let config = toc >> 3;
-    let per_frame = match config {
-        0..=11 => [480, 960, 1920, 2880][(config % 4) as usize],
-        12..=15 => [480, 960][(config % 2) as usize],
-        _ => [120, 240, 480, 960][(config % 4) as usize],
-    };
-    let frames = match toc & 3 {
-        0 => 1,
-        1 | 2 => 2,
-        _ => (*packet.get(1)? & 0x3f) as u32,
-    };
-    let total = per_frame * frames;
-    // At most 120 ms per packet.
-    (total > 0 && total <= 5760).then_some(total)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -519,23 +408,20 @@ mod tests {
         assert_eq!(info.video.codec, VideoCodec::H264);
         assert_eq!((info.video.width, info.video.height), (160, 120));
         assert_eq!(info.video.fps, Ratio::integer(30));
-        let alac = info.audio_for(AudioFamily::AirPlay).unwrap();
+        // The first audio track (ALAC); the fixture's Opus track is not
+        // read.
+        let alac = info.audio.as_ref().unwrap();
         assert_eq!(alac.codec, AudioCodec::Alac);
         assert_eq!(
             (alac.sample_rate, alac.channels, alac.frame_samples),
             (44100, 2, 4096)
         );
-        let opus = info.audio_for(AudioFamily::Cast).unwrap();
-        assert_eq!(opus.codec, AudioCodec::Opus);
-        assert_eq!(opus.sample_rate, 48000);
-        assert!(opus.config.starts_with(b"OpusHead"));
 
         let mut last: std::collections::HashMap<TrackKind, u64> = Default::default();
         let mut video_keys = 0;
         let mut first_video = None;
-        let mut opus_pts = Vec::new();
-        while let Some(f) = r.next_frame().unwrap() {
-            let fr = &f.frame;
+        let mut audio_pts = Vec::new();
+        while let Some(fr) = r.next_frame().unwrap() {
             if let Some(&prev) = last.get(&fr.track) {
                 assert!(fr.pts > prev, "{:?} not monotonic", fr.track);
             }
@@ -546,28 +432,25 @@ mod tests {
                     if fr.keyframe {
                         video_keys += 1;
                     }
-                    assert_eq!(fr.keyframe, f.container_keyframe);
                     assert!(h264::avcc_nals(&fr.data, 4).all(|n| n.is_ok()));
                 }
-                TrackKind::Audio(AudioFamily::Cast) => opus_pts.push(fr.pts),
-                _ => {}
+                TrackKind::Audio => audio_pts.push(fr.pts),
             }
         }
         // GOP of 15 at 30 fps for one second.
         assert_eq!(video_keys, 2);
-        // Opus: every packet is exactly 480 samples after the first, and the
-        // first starts at 0 once shifted by the 2.5 ms codec delay; video is
-        // shifted by the same 2.5 ms (225 ticks at 90 kHz).
-        assert_eq!(opus_pts[0], 0);
-        assert!(opus_pts.windows(2).all(|w| w[1] - w[0] == 480));
-        assert_eq!(first_video, Some(225));
+        // ALAC: 4096-sample frames from 0; the unread Opus track's 2.5 ms
+        // codec delay does not shift the video.
+        assert_eq!(audio_pts[0], 0);
+        assert!(audio_pts.windows(2).all(|w| w[1] - w[0] == 4096));
+        assert_eq!(first_video, Some(0));
         assert_eq!(r.dropped_negative(), 0);
     }
 
     /// Runs the real ffmpeg on the fixture with the default test plan.
     #[test]
     fn ffmpeg_encode_roundtrip() {
-        use crate::media::ffmpeg::{self, Output, Process, Source};
+        use crate::media::ffmpeg::{self, Process, Source};
         let Some((bin, probe)) = ffmpeg::tests::real_ffmpeg() else {
             return;
         };
@@ -576,29 +459,24 @@ mod tests {
         plan.video.height = 240;
         plan.video.bitrate_kbps = 500;
         // Resampled from the fixture's 44.1 kHz.
-        plan.audio[0].sample_rate = 48_000;
+        plan.audio.as_mut().unwrap().sample_rate = 48_000;
         let src = Source::Url {
             url: vectors::path("tests/fixtures/media/live.mkv").into(),
             realtime: false,
             looped: false,
         };
-        let inv = ffmpeg::build(&src, Output::Encode(&plan), &probe, "error").unwrap();
+        let inv = ffmpeg::build(&src, &plan, &probe, "error").unwrap();
         let mut proc = Process::spawn(&bin, &inv.args).unwrap();
         let mut r = MediaReader::new(proc.take_stdout().unwrap(), &inv.tracks).unwrap();
         let info = r.info().clone();
         assert_eq!((info.video.width, info.video.height), (320, 240));
-        let pcm = info.audio_for(AudioFamily::AirPlay).unwrap();
+        let pcm = info.audio.as_ref().unwrap();
         assert_eq!((pcm.codec, pcm.frame_samples), (AudioCodec::PcmS16le, 352));
-        assert_eq!(
-            info.audio_for(AudioFamily::Cast).unwrap().frame_samples,
-            480
-        );
         let mut counts = std::collections::HashMap::<TrackKind, Vec<u64>>::new();
         let mut keys = Vec::new();
         let mut pcm_sizes = Vec::new();
-        while let Some(f) = r.next_frame().unwrap() {
-            let fr = f.frame;
-            if fr.track == TrackKind::Audio(AudioFamily::AirPlay) {
+        while let Some(fr) = r.next_frame().unwrap() {
+            if fr.track == TrackKind::Audio {
                 pcm_sizes.push(fr.data.len());
             }
             if fr.track == TrackKind::Video && fr.keyframe {
@@ -617,31 +495,8 @@ mod tests {
         assert!(video
             .windows(2)
             .all(|w| w[1] - w[0] >= 2910 && w[1] - w[0] <= 3090));
-        let pcm = &counts[&TrackKind::Audio(AudioFamily::AirPlay)];
+        let pcm = &counts[&TrackKind::Audio];
         assert!(pcm.windows(2).all(|w| w[1] - w[0] == 352), "{pcm:?}");
-        let opus = &counts[&TrackKind::Audio(AudioFamily::Cast)];
-        assert!(opus.windows(2).all(|w| w[1] - w[0] == 480), "{opus:?}");
-        assert!(opus.len() >= 99);
-    }
-
-    #[test]
-    fn opus_toc() {
-        assert_eq!(opus_packet_samples(&[0xfc]), Some(960)); // CELT 20 ms
-        assert_eq!(opus_packet_samples(&[0xf0]), Some(480)); // CELT 10 ms
-        assert_eq!(opus_packet_samples(&[0x80 | 0x01]), Some(240)); // 2x2.5 ms
-        assert_eq!(opus_packet_samples(&[0x18 | 0x03, 3]), None); // 3x60 ms > 120 ms
-        assert_eq!(opus_packet_samples(&[0x03, 0]), None);
-        assert_eq!(opus_packet_samples(&[]), None);
-    }
-
-    #[test]
-    fn asc() {
-        // AAC-LC 44.1 kHz stereo: 0x1210.
-        assert_eq!(aac_config(&[0x12, 0x10]).unwrap(), (2, 1024));
-        // AAC-ELD (escape 31 + 7), 44.1 kHz, stereo, frameLengthFlag 1.
-        // bits: 11111 000111 0100 0010 1 -> f8 e8 50 (padded)
-        assert_eq!(aac_config(&[0xf8, 0xe8, 0x50]).unwrap(), (39, 480));
-        assert!(aac_config(&[0x12]).is_err());
     }
 
     #[test]

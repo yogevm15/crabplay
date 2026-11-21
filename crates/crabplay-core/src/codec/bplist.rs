@@ -88,14 +88,6 @@ impl Dict {
         Dict::default()
     }
 
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
     /// The value for `key` (the last one if the key repeats).
     pub fn get(&self, key: &str) -> Option<&Plist> {
         self.0.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v)
@@ -109,10 +101,6 @@ impl Dict {
             .map(|(_, v)| v)
     }
 
-    pub fn contains_key(&self, key: &str) -> bool {
-        self.get(key).is_some()
-    }
-
     /// Sets `key`, replacing an existing entry in place or appending.
     pub fn insert(&mut self, key: impl Into<String>, value: impl Into<Plist>) {
         let key = key.into();
@@ -124,6 +112,7 @@ impl Dict {
     }
 
     /// Removes every entry for `key`, returning the last value.
+    #[cfg(test)]
     pub fn remove(&mut self, key: &str) -> Option<Plist> {
         let mut rv = None;
         self.0.retain_mut(|(k, v)| {
@@ -137,10 +126,12 @@ impl Dict {
         rv
     }
 
+    #[cfg(test)]
     pub fn iter(&self) -> impl Iterator<Item = (&str, &Plist)> {
         self.0.iter().map(|(k, v)| (k.as_str(), v))
     }
 
+    #[cfg(test)]
     pub fn keys(&self) -> impl Iterator<Item = &str> {
         self.0.iter().map(|(k, _)| k.as_str())
     }
@@ -190,6 +181,7 @@ impl Plist {
         Plist::Data(bytes.into())
     }
 
+    #[cfg(test)]
     pub fn is_null(&self) -> bool {
         matches!(self, Plist::Null)
     }
@@ -216,14 +208,12 @@ impl Plist {
         }
     }
 
-    pub fn as_i64(&self) -> Option<i64> {
-        self.as_i128().and_then(|i| i64::try_from(i).ok())
-    }
-
+    #[cfg(test)]
     pub fn as_u64(&self) -> Option<u64> {
         self.as_i128().and_then(|i| u64::try_from(i).ok())
     }
 
+    #[cfg(test)]
     pub fn as_u32(&self) -> Option<u32> {
         self.as_i128().and_then(|i| u32::try_from(i).ok())
     }
@@ -233,13 +223,6 @@ impl Plist {
         match self {
             Plist::Real(f) => Some(*f),
             Plist::Integer(i) => Some(*i as f64),
-            _ => None,
-        }
-    }
-
-    pub fn as_date(&self) -> Option<f64> {
-        match self {
-            Plist::Date(d) => Some(*d),
             _ => None,
         }
     }
@@ -272,6 +255,7 @@ impl Plist {
         }
     }
 
+    #[cfg(test)]
     pub fn as_dict_mut(&mut self) -> Option<&mut Dict> {
         match self {
             Plist::Dict(d) => Some(d),
@@ -280,51 +264,31 @@ impl Plist {
     }
 
     /// The value for `key`, or a protocol error naming it.
+    #[cfg(test)]
     pub fn require(&self, key: &str) -> Result<&Plist> {
         self.get(key)
             .ok_or_else(|| Error::protocol(format!("bplist: missing key {key:?}")))
     }
 
+    #[cfg(test)]
     pub fn require_str(&self, key: &str) -> Result<&str> {
         self.require(key)?
             .as_str()
             .ok_or_else(|| wrong_type(key, "a string"))
     }
 
+    #[cfg(test)]
     pub fn require_data(&self, key: &str) -> Result<&[u8]> {
         self.require(key)?
             .as_data()
             .ok_or_else(|| wrong_type(key, "data"))
     }
 
+    #[cfg(test)]
     pub fn require_u64(&self, key: &str) -> Result<u64> {
         self.require(key)?
             .as_u64()
             .ok_or_else(|| wrong_type(key, "an unsigned 64-bit integer"))
-    }
-
-    pub fn require_i64(&self, key: &str) -> Result<i64> {
-        self.require(key)?
-            .as_i64()
-            .ok_or_else(|| wrong_type(key, "a 64-bit integer"))
-    }
-
-    pub fn require_bool(&self, key: &str) -> Result<bool> {
-        self.require(key)?
-            .as_bool()
-            .ok_or_else(|| wrong_type(key, "a boolean"))
-    }
-
-    pub fn require_array(&self, key: &str) -> Result<&[Plist]> {
-        self.require(key)?
-            .as_array()
-            .ok_or_else(|| wrong_type(key, "an array"))
-    }
-
-    pub fn require_dict(&self, key: &str) -> Result<&Dict> {
-        self.require(key)?
-            .as_dict()
-            .ok_or_else(|| wrong_type(key, "a dict"))
     }
 
     /// Parses a `bplist00` file (shorthand for [`decode`]).
@@ -338,6 +302,7 @@ impl Plist {
     }
 }
 
+#[cfg(test)]
 fn wrong_type(key: &str, what: &str) -> Error {
     Error::protocol(format!("bplist: value for {key:?} is not {what}"))
 }
@@ -821,8 +786,8 @@ pub fn encode(v: &Plist) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::codec::fuzz::Rng;
-    use crate::codec::json::Value;
     use crate::util::{hex, vectors};
+    use serde_json::{json, Value};
 
     /// The tagged-JSON form used by the fixture manifests (see
     /// scripts/vectors/bplist_fixtures.py).
@@ -830,19 +795,15 @@ mod tests {
         match p {
             Plist::Null => Value::Null,
             Plist::Bool(b) => Value::Bool(*b),
-            Plist::Integer(i) => Value::object().with("int", i.to_string()),
-            Plist::Real(f) => Value::object().with("real", hex::encode(&f.to_bits().to_be_bytes())),
-            Plist::Date(f) => Value::object().with("date", hex::encode(&f.to_bits().to_be_bytes())),
-            Plist::Data(d) => Value::object().with("data", hex::encode(d)),
-            Plist::String(s) => Value::from(s),
-            Plist::Array(a) => Value::array(a.iter().map(tagged)),
-            Plist::Dict(d) => Value::object().with(
-                "dict",
-                Value::array(
-                    d.iter()
-                        .map(|(k, v)| Value::array([Value::from(k), tagged(v)])),
-                ),
-            ),
+            Plist::Integer(i) => json!({"int": i.to_string()}),
+            Plist::Real(f) => json!({"real": hex::encode(&f.to_bits().to_be_bytes())}),
+            Plist::Date(f) => json!({"date": hex::encode(&f.to_bits().to_be_bytes())}),
+            Plist::Data(d) => json!({"data": hex::encode(d)}),
+            Plist::String(s) => Value::from(s.as_str()),
+            Plist::Array(a) => Value::Array(a.iter().map(tagged).collect()),
+            Plist::Dict(d) => {
+                json!({"dict": d.iter().map(|(k, v)| json!([k, tagged(v)])).collect::<Vec<_>>()})
+            }
         }
     }
 
@@ -858,7 +819,7 @@ mod tests {
                     let b = hex::decode(s.as_str().unwrap()).unwrap();
                     f64::from_bits(u64::from_be_bytes(b.try_into().unwrap()))
                 };
-                match tag {
+                match tag.as_str() {
                     "int" => Plist::Integer(inner.as_str().unwrap().parse().unwrap()),
                     "real" => Plist::Real(bits(inner)),
                     "date" => Plist::Date(bits(inner)),
@@ -905,7 +866,7 @@ mod tests {
                 }
                 None => b.str("expected").to_owned(),
             };
-            let expected = untagged(&crate::codec::json::parse(&expected_text).unwrap());
+            let expected = untagged(&serde_json::from_str(&expected_text).unwrap());
             let got = decode(&input).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(tagged(&got), tagged(&expected), "{name}: decode");
             // Our encoding must decode to the same value.

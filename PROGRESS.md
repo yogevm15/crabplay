@@ -54,3 +54,41 @@ Resume instructions: read this file, `git log`, then continue the first unchecke
   (1) FIXED: sound captured while the receiver connected (63 chunks = 1.26 s on the LG) was sent first and, timed by sample count, became a permanent delay; now dropped, and the backlog is capped at 100 ms. Also automatic leads were video 100 / audio 170 ms (sound 70 ms behind); with sound both are 170 ms (Leads::for_session).
   (2) Measured on the LG with a 60 fps animation: 59.6-59.8 fps delivered, 294-298/300 frames evenly spaced. Lower numbers come from content that changes less often (still desktop, 24/30 fps video). No change made.
 - 2026-11-21: renamed the project to crabplay (crates crabplay-core/-fairplay/-ffi, app id io.github.crabplay, CRABPLAY_* env vars, config dir ~/.config/crabplay). No migration from older names: existing pairings were moved by hand.
+
+## CLI extraction and core verification
+
+- The `crabplay` binary plays video and audio from files or URLs. Native
+  screen sharing uses the core API. The GNOME desktop launcher now runs
+  `crabplay-gnome` so both programs can be built and installed together.
+- The fake receiver exercises both early and late `RECORD` disconnects.
+  Either failure gets one retry on a fresh session. Replay tests cover
+  saved and fresh HAP credentials, legacy pairing, and timing fallback.
+- UxPlay 1.73.2 on loopback accepted direct-address playback, including the
+  first connection and reuse of saved credentials. Linux played an audio
+  file and an HTTP audio URL through to EOF. Ctrl-C during Linux video
+  playback sent `TEARDOWN` and returned exit status 130. The Windows CLI
+  played the same audio file under Wine with Windows ffmpeg. X11 screen
+  sharing from Xvfb through the core API ran at 30 fps for 15 seconds with
+  no sender drops while streaming.
+- The file runs used H.264 video and 44.1 kHz stereo ALAC with a 40 ms
+  requested playout lead. Percentiles are the highest observed values
+  across completed five-second diagnostic windows. Enqueue-to-write time
+  covers the video socket writer.
+
+  | Resolution and rate | Duration | Video frames | Frame interval p95 / p99 | Max enqueue-to-write |
+  |---|---:|---:|---:|---:|
+  | 320×180 at 30 fps | 5 min | 9,000 | 35.5 / 40.5 ms | 4.7 ms |
+  | 320×180 at 60 fps | 5 min | 18,000 | 20.4 / 23.4 ms | 4.5 ms |
+  | 1920×1080 at 60 fps | 1 min | 3,601 | 22.3 / 29.9 ms | 1.3 ms |
+
+  All three runs had zero steady-state sender drops and zero late writes
+  in the logged timing windows. They discarded two to four audio packets
+  before the audio timeline began. UxPlay used GStreamer fakesinks for
+  video and audio, so the results cover the sender and receiver software
+  path. Display latency, audible playback, and A/V sync require physical
+  receiver measurements.
+- The LG OLED55C1PVA reported AirPlay source version 377.25.06. Its plain
+  `/info` response advertised ALAC, AAC-LC, and AAC-ELD feature bits and
+  omitted `supportedFormats` and `audioFormats`. The core selects ALAC
+  from the feature bits. The reply provided no evidence about audible
+  output, so the LG audio issue remains open.

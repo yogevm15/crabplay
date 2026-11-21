@@ -29,12 +29,15 @@
 //! let session_key = client.verify(&server_m2)?; // 64 bytes
 //! ```
 
-use super::bigint::Uint;
 use super::ring::{ct_eq, random_array, Sha512};
 use crate::error::{Error, Result};
+use crypto_bigint::{
+    modular::runtime_mod::{DynResidue, DynResidueParams},
+    CheckedAdd, Encoding, U3072 as Uint,
+};
 
 /// RFC 5054 Appendix A, 3072-bit group prime.
-pub const N_3072: [u8; 384] = hex384(concat!(
+const PRIME_HEX: &str = concat!(
     "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74",
     "020BBEA63B139B22514A08798E3404DDEF9519B3CD3A431B302B0A6DF25F1437",
     "4FE1356D6D51C245E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7ED",
@@ -47,7 +50,20 @@ pub const N_3072: [u8; 384] = hex384(concat!(
     "ABF5AE8CDB0933D71E8C94E04A25619DCEE3D2261AD2EE6BF12FFA06D98A0864",
     "D87602733EC86A64521F2B18177B200CBBE117577A615D6C770988C0BAD946E2",
     "08E24FA074E5AB3143DB5BFCE0FD108E4B82D120A93AD2CAFFFFFFFFFFFFFFFF",
-));
+);
+type Element = DynResidue<{ Uint::LIMBS }>;
+
+fn element(value: &Uint) -> Element {
+    static PARAMS: std::sync::LazyLock<DynResidueParams<{ Uint::LIMBS }>> =
+        std::sync::LazyLock::new(|| DynResidueParams::new(&PRIME));
+    DynResidue::new(value, *PARAMS)
+}
+#[cfg(test)]
+pub fn prime_bytes() -> [u8; N_LEN] {
+    PRIME.to_be_bytes()
+}
+
+const PRIME: Uint = Uint::from_be_hex(PRIME_HEX);
 
 /// RFC 5054 3072-bit group generator.
 pub const G: u8 = 5;
@@ -64,26 +80,6 @@ pub const HAP_USERNAME: &[u8] = b"Pair-Setup";
 /// Bytes of randomness in the client private exponent `a`.
 const PRIVATE_LEN: usize = 64;
 
-const fn hex384(s: &str) -> [u8; 384] {
-    const fn nib(c: u8) -> u8 {
-        match c {
-            b'0'..=b'9' => c - b'0',
-            b'a'..=b'f' => c - b'a' + 10,
-            b'A'..=b'F' => c - b'A' + 10,
-            _ => panic!("bad hex digit"),
-        }
-    }
-    let s = s.as_bytes();
-    assert!(s.len() == 768);
-    let mut out = [0u8; 384];
-    let mut i = 0;
-    while i < 384 {
-        out[i] = (nib(s[2 * i]) << 4) | nib(s[2 * i + 1]);
-        i += 1;
-    }
-    out
-}
-
 fn hash(parts: &[&[u8]]) -> [u8; HASH_LEN] {
     let mut h = Sha512::new();
     for p in parts {
@@ -92,14 +88,25 @@ fn hash(parts: &[&[u8]]) -> [u8; HASH_LEN] {
     h.finish()
 }
 
-fn uint(bytes: &[u8]) -> Uint {
-    // Only called with hashes and fixed-size group elements, which always
-    // fit; fall back to zero rather than panic.
-    Uint::from_be_bytes(bytes).unwrap_or_default()
+fn integer(bytes: &[u8]) -> Result<Uint> {
+    let bytes = minimal(bytes);
+    let mut padded = [0; N_LEN];
+    let offset = N_LEN
+        .checked_sub(bytes.len())
+        .ok_or_else(|| Error::crypto("srp: integer too large"))?;
+    padded[offset..].copy_from_slice(bytes);
+    Ok(Uint::from_be_slice(&padded))
 }
 
-fn pad(v: &Uint) -> Result<Vec<u8>> {
-    v.to_be_bytes_padded(N_LEN)
+fn minimal(bytes: &[u8]) -> &[u8] {
+    let start = bytes.iter().position(|&b| b != 0).unwrap_or(bytes.len());
+    &bytes[start..]
+}
+
+fn digest_integer(parts: &[&[u8]]) -> Uint {
+    let mut padded = [0; N_LEN];
+    padded[N_LEN - HASH_LEN..].copy_from_slice(&hash(parts));
+    Uint::from_be_slice(&padded)
 }
 
 /// A client exchange after receiving the server's salt and public key `B`.
@@ -119,37 +126,34 @@ impl std::fmt::Debug for SrpClient {
 
 /// Values shared by all attempts with the same inputs.
 struct Setup<'a> {
-    n: Uint,
     user: &'a [u8],
     salt: &'a [u8],
     b_min: Vec<u8>,
     b_pad: Vec<u8>,
     /// (B - k*v) mod N.
-    base: Uint,
+    base: Element,
     x: Uint,
 }
 
 impl<'a> Setup<'a> {
     fn new(user: &'a [u8], password: &[u8], salt: &'a [u8], server_public: &[u8]) -> Result<Self> {
-        let n = uint(&N_3072);
         let g = Uint::from_u64(G as u64);
-        let b_pub = Uint::from_be_bytes(server_public)
+        let b_pub = integer(server_public)
             .map_err(|_| Error::crypto("srp: server public key too large"))?;
-        if b_pub >= n {
+        if b_pub >= PRIME {
             return Err(Error::crypto("srp: server public key out of range"));
         }
-        if b_pub.is_zero() {
+        if b_pub == Uint::ZERO {
             // B % N == 0 would make S predictable (RFC 5054 §2.5.4).
             return Err(Error::crypto("srp: server public key is zero mod N"));
         }
-        let k = uint(&hash(&[&N_3072, &pad(&g)?]));
-        let x = uint(&hash(&[salt, &hash(&[user, b":", password])]));
-        let v = g.modpow(&x, &n)?;
-        let base = b_pub.mod_sub(&k.mod_mul(&v, &n)?, &n)?;
+        let k = digest_integer(&[&PRIME.to_be_bytes(), &g.to_be_bytes()]);
+        let x = digest_integer(&[salt, &hash(&[user, b":", password])]);
+        let v = element(&g).pow_bounded_exp(&x, HASH_LEN * 8);
+        let base = element(&b_pub) - element(&k) * v;
         Ok(Setup {
-            b_min: b_pub.to_be_bytes(),
-            b_pad: pad(&b_pub)?,
-            n,
+            b_min: minimal(&b_pub.to_be_bytes()).to_vec(),
+            b_pad: b_pub.to_be_bytes().to_vec(),
             user,
             salt,
             base,
@@ -159,28 +163,35 @@ impl<'a> Setup<'a> {
 
     /// Runs the exchange for private exponent `a`. Returns the client
     /// state and whether A or S had a leading zero byte.
-    fn attempt(&self, a: &Uint) -> Result<(SrpClient, bool)> {
-        let n = &self.n;
-        let a_pub = Uint::from_u64(G as u64).modpow(a, n)?;
-        if a_pub.is_zero() {
+    fn attempt(&self, a: &Uint, private_bits: usize) -> Result<(SrpClient, bool)> {
+        let a_pub = element(&Uint::from_u64(G as u64))
+            .pow_bounded_exp(a, private_bits)
+            .retrieve();
+        if a_pub == Uint::ZERO {
             return Err(Error::crypto("srp: degenerate private key"));
         }
-        let a_pad = pad(&a_pub)?;
-        let a_min = a_pub.to_be_bytes();
-        let u = uint(&hash(&[&a_pad, &self.b_pad]));
-        if u.is_zero() {
+        let a_pad = a_pub.to_be_bytes().to_vec();
+        let a_min = minimal(&a_pub.to_be_bytes()).to_vec();
+        let u = digest_integer(&[&a_pad, &self.b_pad]);
+        if u == Uint::ZERO {
             return Err(Error::crypto("srp: scrambling parameter is zero"));
         }
-        // a + u*x: at most 512 + 512 + 1 bits, far below the 4096-bit width.
-        let exp = u
-            .checked_mul(&self.x)
-            .and_then(|ux| ux.checked_add(a))
-            .ok_or_else(|| Error::crypto("srp: exponent overflow"))?;
-        let s = self.base.modpow(&exp, n)?;
-        let s_min = s.to_be_bytes();
-        let key = hash(&[&s_min]);
+        // The product of two SHA-512 digests fits in 1024 bits.
+        let exp = u.wrapping_mul(&self.x).checked_add(a);
+        let exp =
+            Option::<Uint>::from(exp).ok_or_else(|| Error::crypto("srp: exponent overflow"))?;
+        let secret = self
+            .base
+            .pow_bounded_exp(
+                &exp,
+                (private_bits.max(2 * HASH_LEN * 8) + 1).min(Uint::BITS),
+            )
+            .retrieve()
+            .to_be_bytes();
+        let s_min = minimal(&secret);
+        let key = hash(&[s_min]);
 
-        let hn = hash(&[&N_3072]);
+        let hn = hash(&[&PRIME.to_be_bytes()]);
         let hg = hash(&[&[G]]);
         let mut hx = [0u8; HASH_LEN];
         for (o, (p, q)) in hx.iter_mut().zip(hn.iter().zip(&hg)) {
@@ -218,7 +229,7 @@ impl SrpClient {
         // all failing is not going to happen with a working RNG.
         for _ in 0..64 {
             let a: [u8; PRIVATE_LEN] = random_array()?;
-            let (client, ambiguous) = setup.attempt(&uint(&a))?;
+            let (client, ambiguous) = setup.attempt(&integer(&a)?, PRIVATE_LEN * 8)?;
             if !ambiguous {
                 return Ok(client);
             }
@@ -228,6 +239,7 @@ impl SrpClient {
 
     /// Like [`new`](Self::new) with a caller-chosen private exponent `a`
     /// (big-endian). For tests and transcripts; does not re-draw.
+    #[cfg(test)]
     pub fn with_private(
         user: &[u8],
         password: &[u8],
@@ -235,10 +247,9 @@ impl SrpClient {
         server_public: &[u8],
         private: &[u8],
     ) -> Result<Self> {
-        let a = Uint::from_be_bytes(private)
-            .map_err(|_| Error::crypto("srp: private key too large"))?;
+        let a = integer(private).map_err(|_| Error::crypto("srp: private key too large"))?;
         let setup = Setup::new(user, password, salt, server_public)?;
-        Ok(setup.attempt(&a)?.0)
+        Ok(setup.attempt(&a, Uint::BITS)?.0)
     }
 
     /// The client public key `A`, padded to 384 bytes.
@@ -261,23 +272,26 @@ impl SrpClient {
     }
 }
 
-/// The server side, for local test receivers and pairing unit tests (the
-/// sender never needs it). Same conventions as [`SrpClient`].
+/// The server side, for the tests' fake receivers (the sender never needs
+/// it). Same conventions as [`SrpClient`].
+#[cfg(test)]
 pub struct SrpServer {
     user: Vec<u8>,
     salt: Vec<u8>,
-    v: Uint,
+    v: Element,
     b: Uint,
     /// B, padded to 384 bytes.
     public: Vec<u8>,
 }
 
+#[cfg(test)]
 impl std::fmt::Debug for SrpServer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SrpServer").finish_non_exhaustive()
     }
 }
 
+#[cfg(test)]
 impl SrpServer {
     /// A server with a random 16-byte salt and private exponent.
     pub fn new(user: &[u8], password: &[u8]) -> Result<SrpServer> {
@@ -293,20 +307,18 @@ impl SrpServer {
         salt: &[u8],
         private: &[u8],
     ) -> Result<SrpServer> {
-        let n = uint(&N_3072);
         let g = Uint::from_u64(G as u64);
-        let b = Uint::from_be_bytes(private)
-            .map_err(|_| Error::crypto("srp: private key too large"))?;
-        let k = uint(&hash(&[&N_3072, &pad(&g)?]));
-        let x = uint(&hash(&[salt, &hash(&[user, b":", password])]));
-        let v = g.modpow(&x, &n)?;
-        let b_pub = k.mod_mul(&v, &n)?.mod_add(&g.modpow(&b, &n)?, &n)?;
+        let b = integer(private).map_err(|_| Error::crypto("srp: private key too large"))?;
+        let k = digest_integer(&[&PRIME.to_be_bytes(), &g.to_be_bytes()]);
+        let x = digest_integer(&[salt, &hash(&[user, b":", password])]);
+        let v = element(&g).pow_bounded_exp(&x, HASH_LEN * 8);
+        let b_pub = (element(&k) * v + element(&g).pow(&b)).retrieve();
         Ok(SrpServer {
             user: user.to_vec(),
             salt: salt.to_vec(),
             v,
             b,
-            public: pad(&b_pub)?,
+            public: b_pub.to_be_bytes().to_vec(),
         })
     }
 
@@ -325,33 +337,26 @@ impl SrpServer {
         client_public: &[u8],
         client_proof: &[u8],
     ) -> Result<([u8; HASH_LEN], [u8; HASH_LEN])> {
-        let n = uint(&N_3072);
-        let a_pub = Uint::from_be_bytes(client_public)
+        let a_pub = integer(client_public)
             .map_err(|_| Error::crypto("srp: client public key too large"))?;
-        if a_pub >= n || a_pub.is_zero() {
+        if a_pub >= PRIME || a_pub == Uint::ZERO {
             return Err(Error::crypto("srp: client public key out of range"));
         }
-        let b_pub = uint(&self.public);
-        let u = uint(&hash(&[&pad(&a_pub)?, &self.public]));
-        let s = a_pub
-            .mod_mul(&self.v.modpow(&u, &n)?, &n)?
-            .modpow(&self.b, &n)?;
-        let key = hash(&[&s.to_be_bytes()]);
-        let hn = hash(&[&N_3072]);
+        let b_pub = minimal(&self.public);
+        let u = digest_integer(&[&a_pub.to_be_bytes(), &self.public]);
+        let secret = (element(&a_pub) * self.v.pow_bounded_exp(&u, HASH_LEN * 8))
+            .pow(&self.b)
+            .retrieve()
+            .to_be_bytes();
+        let key = hash(&[minimal(&secret)]);
+        let hn = hash(&[&PRIME.to_be_bytes()]);
         let hg = hash(&[&[G]]);
         let mut hx = [0u8; HASH_LEN];
         for (o, (p, q)) in hx.iter_mut().zip(hn.iter().zip(&hg)) {
             *o = p ^ q;
         }
-        let a_min = a_pub.to_be_bytes();
-        let m1 = hash(&[
-            &hx,
-            &hash(&[&self.user]),
-            &self.salt,
-            &a_min,
-            &b_pub.to_be_bytes(),
-            &key,
-        ]);
+        let a_min = minimal(&a_pub.to_be_bytes()).to_vec();
+        let m1 = hash(&[&hx, &hash(&[&self.user]), &self.salt, &a_min, b_pub, &key]);
         if !ct_eq(client_proof, &m1) {
             return Err(Error::auth("srp: client proof mismatch"));
         }
@@ -366,13 +371,12 @@ mod tests {
 
     #[test]
     fn group_constants() {
-        assert_eq!(N_3072[0], 0xff);
-        assert_eq!(N_3072[383], 0xff);
-        assert_eq!(N_3072[8], 0xc9);
+        assert_eq!(PRIME.to_be_bytes()[0], 0xff);
+        assert_eq!(PRIME.to_be_bytes()[383], 0xff);
+        assert_eq!(PRIME.to_be_bytes()[8], 0xc9);
         // N is the 3072-bit safe prime: 2^(N-1) == 1 mod N.
-        let n = uint(&N_3072);
-        let nm1 = n.checked_sub(&Uint::ONE).unwrap();
-        assert_eq!(Uint::from_u64(2).modpow(&nm1, &n).unwrap(), Uint::ONE);
+        let nm1 = PRIME.wrapping_sub(&Uint::ONE);
+        assert_eq!(element(&Uint::from_u64(2)).pow(&nm1).retrieve(), Uint::ONE);
     }
 
     #[test]
@@ -441,7 +445,7 @@ mod tests {
         assert_eq!(bad_proof.kind(), crate::error::ErrorKind::Auth);
         for bad in [
             vec![0u8; 384],
-            N_3072.to_vec(),
+            PRIME.to_be_bytes().to_vec(),
             vec![0xffu8; 384],
             vec![1u8; 600],
         ] {

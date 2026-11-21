@@ -11,5 +11,5 @@ name = "crabplay_jni"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-crabplay-core = { path = "../crabplay-core", default-features = false, features = ["airplay", "h264", "aac", "fairplay"] }
+crabplay-core = { path = "../crabplay-core", default-features = false, features = ["h264", "fairplay"] }
 jni = "0.21"

@@ -17,7 +17,7 @@ use super::session::{ReceiverInfo, Session, SessionState, Stopper};
 use crate::error::{Error, Result};
 use crate::events::{EndInfo, Event, Started, Stats};
 use crate::media::slrw::{self, Kind};
-use crate::opts::{Command, InputSpec};
+use crate::opts::InputSpec;
 use crate::session::GameIo;
 
 /// Raw frames (or access units) waiting for the session; more are
@@ -306,7 +306,7 @@ impl Write for KeyframeFlag {
 ///
 /// # fn main() -> crabplay_core::Result<()> {
 /// let mut s = crabplay_core::stream(
-///     Options::new().to("browser").video(640, 360, 30, PixelFormat::Rgba),
+///     Options::new().to("Living Room").video(640, 360, 30, PixelFormat::Rgba),
 /// )?;
 /// let frame = vec![0u8; 640 * 360 * 4];
 /// for i in 0..300u64 {
@@ -403,12 +403,10 @@ impl Stream {
         let io = GameIo {
             stdin: Box::new(PipeReader(pipe.clone())),
             stdout: Box::new(KeyframeFlag(keyframe.clone())),
-            approve: Box::new(|_, _| false),
         };
         let session = Session::spawn(
-            Command::Play(opts),
+            move |ctx| crate::session::play(opts, io, ctx),
             options.ctx(),
-            io,
             super::callback(&options),
         )?;
         let t0 = Instant::now();
@@ -706,20 +704,9 @@ impl Stream {
         self.session().started()
     }
 
-    /// The `browser` receiver's page.
-    pub fn player_url(&self) -> Option<String> {
-        self.session().player_url()
-    }
-
     /// A handle that stops the stream from another thread.
     pub fn stopper(&self) -> Stopper {
         self.session().stopper()
-    }
-
-    /// The last record queued (tests).
-    #[cfg(test)]
-    pub(crate) fn last_record(&self) -> Option<Vec<u8>> {
-        self.pipe.lock().chunks.back().map(|c| c.1.clone())
     }
 
     pub(crate) fn wait_connected(&self) -> Result<()> {

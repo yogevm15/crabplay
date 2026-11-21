@@ -583,9 +583,7 @@ impl<S: ControlStream> Session<S> {
     ) -> std::result::Result<(), SetupError> {
         let features = self.info.features;
         // Audio codec first: an unusable audio format is fatal early.
-        self.audio.codec = if opts.audio && policy::audio_experiment("aac") {
-            AudioCodecId::AacLc
-        } else if opts.audio {
+        self.audio.codec = if opts.audio {
             policy::select_audio(policy::audio_mask(&self.info), false)?
         } else {
             AudioCodecId::Alac
@@ -599,7 +597,7 @@ impl<S: ControlStream> Session<S> {
             policy::has(features, crate::airplay::policy::bit::STREAM_CONNECTIONS),
             self.hap
         );
-        if self.hap && !policy::audio_experiment("clear") {
+        if self.hap {
             self.audio.key = Some(random_array()?);
         }
         // §8.10: MediaDataControl (receiver audio reports) only with HAP,
@@ -732,8 +730,13 @@ impl<S: ControlStream> Session<S> {
         }
         self.canvas = policy::canvas(&self.info.raw, self.info.features);
         debug!(
-            "airplay: canvas {}x{} (max fps {:?}, from displays: {})",
-            self.canvas.width, self.canvas.height, self.canvas.max_fps, self.canvas.from_display
+            "airplay: canvas {}x{} (decoder max {}x{}, max fps {:?}, from displays: {})",
+            self.canvas.width,
+            self.canvas.height,
+            self.canvas.max_width,
+            self.canvas.max_height,
+            self.canvas.max_fps,
+            self.canvas.from_display
         );
 
         if !media_first {
@@ -793,17 +796,25 @@ impl<S: ControlStream> Session<S> {
     }
 
     fn record(&self) -> Result<Response> {
-        let resp = self.request(
-            "RECORD",
-            &self.audio_uri(),
-            &[
-                ("Session", &self.session_uuid),
-                ("Range", "npt=0-"),
-                ("RTP-Info", "seq=0;rtptime=0"),
-            ],
-            None,
-            DEFAULT_TIMEOUT,
-        )?;
+        let resp = self
+            .request(
+                "RECORD",
+                &self.audio_uri(),
+                &[
+                    ("Session", &self.session_uuid),
+                    ("Range", "npt=0-"),
+                    ("RTP-Info", "seq=0;rtptime=0"),
+                ],
+                None,
+                DEFAULT_TIMEOUT,
+            )
+            .map_err(|e| {
+                if e.kind() == ErrorKind::Closed {
+                    e.with_code("record-closed")
+                } else {
+                    e
+                }
+            })?;
         if let Some(l) = resp.headers.get("audio-latency") {
             debug!("airplay: Audio-Latency {l}");
         }
@@ -1040,8 +1051,10 @@ impl<S: ControlStream> Session<S> {
 pub const FAIRPLAY_BUILT: bool = cfg!(feature = "fairplay");
 
 /// The `X-Apple-ET` header both `/fp-setup` requests carry (§2.2).
+#[cfg(feature = "fairplay")]
 const FP_ENCRYPTION_TYPE: &str = "32";
 /// Their `Content-Type` (§2.2).
+#[cfg(feature = "fairplay")]
 const FP_CONTENT_TYPE: &str = "application/octet-stream";
 
 /// The error for a receiver that needs FairPlay in a build without it.

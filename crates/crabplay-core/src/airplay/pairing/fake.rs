@@ -61,6 +61,8 @@ pub(crate) struct State {
     pub pairings: Vec<(Vec<u8>, [u8; 32])>,
     /// How often `/pair-pin-start` was called.
     pub pin_starts: usize,
+    /// PIN pair-setup M1s still to answer with "back off 1 s".
+    pub pin_backoffs: usize,
     /// Every request line, prefixed `plain`/`secure`.
     pub log: Vec<String>,
 }
@@ -275,6 +277,14 @@ fn pair_setup(
             };
             if hkp != want {
                 return Ok((tlv_reply(req, tlv_error(2, errors::UNKNOWN)), None));
+            }
+            if !transient {
+                let mut st = state.lock().unwrap();
+                if st.pin_backoffs > 0 {
+                    st.pin_backoffs -= 1;
+                    let out = tlv_error(2, errors::BACKOFF).with(tag::RETRY_DELAY, vec![1]);
+                    return Ok((tlv_reply(req, out), None));
+                }
             }
             if transient && !cfg.allow_transient {
                 return Ok((tlv_reply(req, tlv_error(2, errors::UNAVAILABLE)), None));

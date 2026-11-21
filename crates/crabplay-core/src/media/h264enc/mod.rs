@@ -120,7 +120,8 @@ pub struct Encoded {
     /// AVCC: 4-byte big-endian length-prefixed NAL units.
     pub data: Vec<u8>,
     pub keyframe: bool,
-    /// QP the picture was coded with.
+    /// QP the picture was coded with (the tests check it).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub qp: u8,
 }
 
@@ -230,21 +231,18 @@ impl Encoder {
     }
 
     /// SPS and PPS NAL units (no start codes / lengths).
+    #[cfg(test)]
     pub fn parameter_sets(&self) -> (&[u8], &[u8]) {
         (&self.sps, &self.pps)
     }
 
     /// Makes the next encoded frame an IDR picture.
+    #[cfg(test)]
     pub fn request_keyframe(&mut self) {
         self.want_idr = true;
     }
 
-    /// Changes the target bitrate (takes effect with the next frame).
-    pub fn set_bitrate(&mut self, kbps: u32) {
-        self.cfg.bitrate_kbps = kbps;
-        self.rc.set_bitrate(kbps);
-    }
-
+    #[cfg(test)]
     pub(crate) fn set_tools(&mut self, tools: Tools) {
         self.tools = tools;
     }
@@ -383,6 +381,7 @@ impl Encoder {
     }
 
     /// The last reconstructed picture, cropped (for tests and PSNR).
+    #[cfg(test)]
     pub fn recon(&self) -> Option<Yuv420Frame> {
         let r = self.refp.as_ref()?;
         let (w, h) = (self.cfg.width as usize, self.cfg.height as usize);
@@ -399,6 +398,7 @@ impl Encoder {
     }
 
     /// Macroblock statistics of the last frame: (intra, inter, skip).
+    #[cfg(test)]
     pub fn last_stats(&self) -> (u32, u32, u32) {
         self.slices.iter().fold((0, 0, 0), |a, s| {
             (a.0 + s.stats.intra, a.1 + s.stats.inter, a.2 + s.stats.skip)

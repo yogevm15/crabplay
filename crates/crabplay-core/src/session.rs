@@ -1,40 +1,33 @@
-//! Orchestration: connect → choose the input → fanout → teardown (PLAN §3).
+//! A session: connect the receivers, choose the input, push every frame
+//! through the fanout, tear down.
 //!
-//! Owner: lead.
-//!
-//! `play` / `debug pattern`:
-//!
-//! 1. Probe the input: an MP4/MOV/Matroska file with our own demuxer
-//!    (`media::passthrough::probe`), anything else with `ffprobe`: size,
-//!    frame rate, audio or not, finite (paced) or live.
-//! 2. Resolve every `--to` (discovery for names; `ADDR[:PORT]` skips it)
-//!    and connect all sinks before any input starts. Cast sinks negotiate
-//!    OFFER/ANSWER here, so their capabilities are final; the offer keeps
-//!    a passable file's bitrate and AAC, and offers AAC for an encoding
-//!    game.
-//! 3. Choose the input (`media::input`): a file that fits every receiver
-//!    is sent unchanged (`PassthroughInput`), `--raw-video ...:h264` reads
-//!    the game's H.264 (`SlrwEncodedInput`), raw SLRW and the test pattern
-//!    use the built-in encoder (`media::builtin`) with `--encoder builtin`
-//!    or when ffmpeg is missing, everything else is encoded by ffmpeg
-//!    (`FfmpegInput`) after planning the encode from the user's options
-//!    and the sinks' capabilities. ffmpeg is only located when needed.
-//! 4. Push every frame through the fanout; while a sink wants a keyframe,
-//!    ask the input for one (only an encoding game can). A receiver that
-//!    drops out is reconnected meanwhile (`rejoin`, `--reconnect`).
-//! 5. Tear down on EOF (after one playout delay, so the tail plays), on
-//!    Ctrl-C / SIGTERM / `q` (see `util::interrupt`, without draining), or
-//!    when every receiver has ended the session. Every sink's `stop()` runs
-//!    (Cast: STOP + CLOSE) and the input finishes (ffmpeg is reaped).
+//! 1. Probe the input (`ffprobe`): size, frame rate, audio or not, finite
+//!    (paced) or live. A missing local file fails before any TV is
+//!    touched.
+//! 2. Resolve every receiver (discovery for names; addresses skip it) and
+//!    connect all of them before the input starts, so their capabilities
+//!    are known.
+//! 3. Choose the route: H.264 the program encoded itself is sent as it is
+//!    (`SlrwEncodedInput`); raw frames and the test pattern go through the
+//!    built-in encoder (`media::builtin`) when asked or when ffmpeg is
+//!    missing; everything else is encoded by ffmpeg (`FfmpegInput`) after
+//!    planning the encode from the options and the receivers'
+//!    capabilities. ffmpeg is only located when needed.
+//! 4. Push every frame through the fanout; while a receiver wants a
+//!    keyframe, ask the input for one. A receiver that drops out is
+//!    reconnected meanwhile (`rejoin`).
+//! 5. Tear down on EOF (after one playout delay, so the tail plays), on a
+//!    stop request, or when every receiver has ended the session. Every
+//!    sink's `stop()` runs and the input finishes (ffmpeg is reaped).
 
 use std::ffi::OsString;
-use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
+#[cfg(feature = "ffmpeg")]
 use std::process::{Command as StdCommand, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::browser::player_options::PlayerOptions;
-use crate::cast::CastOptions;
+use crate::airplay::pair::Target;
+use crate::airplay::MirrorOptions;
 use crate::ctx::Ctx;
 use crate::error::{Error, Result};
 use crate::events::{
@@ -43,66 +36,33 @@ use crate::events::{
 };
 #[cfg(feature = "h264")]
 use crate::media::builtin::{BuiltinInput, BuiltinOptions, VideoOut};
-use crate::media::fanout::{Fanout, FanoutConfig, SinkEnd};
+use crate::media::fanout::{Fanout, FanoutConfig, SinkEnd, SinkStats};
 #[cfg(feature = "ffmpeg")]
 use crate::media::ffmpeg::{self, Source};
 #[cfg(feature = "ffmpeg")]
 use crate::media::input::FfmpegInput;
-#[cfg(feature = "files")]
-use crate::media::input::PassthroughInput;
 use crate::media::input::{self, EncodedOptions, Input, SlrwEncodedInput};
-#[cfg(feature = "files")]
-use crate::media::passthrough;
 #[cfg(feature = "ffmpeg")]
 use crate::media::rawin;
-use crate::opts::{
-    BrowserOptions, Command, InputSpec, PlayOptions, RawAudioSpec, Size, BROWSER_TARGET,
-};
-use crate::types::{
-    AudioCodec, AudioFamily, AudioFormat, AudioPlan, Capabilities, EncodePlan, Encoder, Sink,
-    TrackKind, VideoCodec, VideoPlan,
-};
+use crate::opts::{InputSpec, PlayOptions, RawAudioSpec, Size};
+use crate::types::{AudioCodec, Capabilities, Encoder, Sink, StreamInfo, TrackKind, VideoCodec};
+#[cfg(any(feature = "ffmpeg", feature = "h264"))]
+use crate::types::{AudioPlan, EncodePlan, VideoPlan};
 use crate::util::ratio::Ratio;
 
-pub fn run(cmd: Command, ctx: &Ctx, io: GameIo) -> Result<()> {
-    let cmd_name = cmd.name();
-    match cmd {
-        Command::Discover { .. }
-        | Command::Pair { .. }
-        | Command::Unpair { .. }
-        | Command::Tunnel { .. }
-        | Command::Qr { .. } => Err(Error::usage(format!("{} is not a session", cmd_name))),
-        Command::Play(opts) | Command::TestPattern(opts) => play_io(opts, io, ctx),
-        Command::Share(opts) if opts.page.is_some() => Err(Error::feature("headless", "share URL")),
-        Command::Share(_) => Err(Error::feature("share", "share")),
-        Command::Screen(opts) => screen::screen(opts, ctx),
-        #[cfg(feature = "ffmpeg")]
-        Command::DebugPipeline(o) => crate::media::debug::run(&o),
-        #[cfg(not(feature = "ffmpeg"))]
-        Command::DebugPipeline(_) => Err(Error::feature("ffmpeg", "debug pipeline")),
-    }
-}
+mod rejoin;
+mod screen;
 
-/// How long `--to NAME` browses before giving up.
-const DISCOVER_TIMEOUT: Duration = Duration::from_secs(4);
-/// Cast control port.
-const CAST_PORT: u16 = 8009;
-/// AirPlay control port (for `ADDR:7000` and `airplay:ADDR`).
-const AIRPLAY_PORT: u16 = 7000;
-/// Target playout delay without `--latency`. Cast needs room for a
-/// retransmission or two on Wi-Fi. openscreen's sender default is 200 ms,
-/// but a Google TV on Wi-Fi has feedback gaps of ~220 ms, which overflow
-/// the in-flight window a few times per 5 minutes at 200 ms (each costing
-/// up to a GOP); docs/measurements.md. `--latency` goes lower on good networks.
-pub const DEFAULT_LATENCY_MS: u32 = 300;
-/// The least playout delay of a share over the tunnel (docs/tunnels.md).
-pub const REMOTE_SHARE_LATENCY_MS: u32 = 300;
+pub use screen::screen;
+
+use rejoin::Rejoin;
+
 /// Largest default output (an input larger than this is scaled down).
 const DEFAULT_MAX_SIZE: Size = Size {
     width: 1920,
     height: 1080,
 };
-/// Output size when neither `--size` nor the input says.
+/// Output size when neither the options nor the input say.
 const FALLBACK_SIZE: Size = Size {
     width: 1280,
     height: 720,
@@ -114,143 +74,13 @@ const DEFAULT_BITS_PER_PIXEL: f64 = 0.1;
 const MIN_DEFAULT_KBPS: u32 = 1_000;
 const MAX_DEFAULT_KBPS: u32 = 20_000;
 /// How long `ffprobe` may take before we go on without it.
+#[cfg(feature = "ffmpeg")]
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
-/// Opus frames: 10 ms (lowest latency libopus offers without overhead
-/// blowing up).
-const OPUS_FRAME_SAMPLES: u32 = 480;
-const AAC_FRAME_SAMPLES: u32 = 1024;
-const AUDIO_KBPS: u32 = 128;
 /// How long the session waits for every sink's `start()` before it pulls
 /// the input anyway.
 const SINK_START_WAIT: Duration = Duration::from_secs(5);
-
-// ---------------------------------------------------------------------------
-// Targets
-
-/// A resolved `--to`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Target {
-    Cast {
-        addr: SocketAddr,
-        name: String,
-    },
-    AirPlay {
-        name: String,
-        addr: SocketAddr,
-        /// The discovered device (for the credentials lookup).
-        device: Option<Box<crate::net::device::Device>>,
-    },
-    /// `--to browser`: a player page on 127.0.0.1 (W14). The options
-    /// are filled in once the budget is known ([`configure_browsers`]).
-    Browser(Box<PlayerOptions>),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Protocol {
-    Cast,
-    AirPlay,
-}
-
-/// `cast:` / `airplay:` prefixes force a protocol; `ADDR[:PORT]` skips
-/// discovery (bare addresses are Cast on 8009, port 7000 is AirPlay).
-fn parse_target(query: &str) -> (Option<Protocol>, &str) {
-    for (prefix, proto) in [("cast:", Protocol::Cast), ("airplay:", Protocol::AirPlay)] {
-        if query.len() > prefix.len() && query[..prefix.len()].eq_ignore_ascii_case(prefix) {
-            return (Some(proto), &query[prefix.len()..]);
-        }
-    }
-    (None, query)
-}
-
-fn address_target(forced: Option<Protocol>, rest: &str) -> Option<Target> {
-    let addr = match rest.parse::<SocketAddr>() {
-        Ok(a) => a,
-        Err(_) => {
-            let ip = rest
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .parse::<IpAddr>()
-                .ok()?;
-            let port = match forced {
-                Some(Protocol::AirPlay) => AIRPLAY_PORT,
-                _ => CAST_PORT,
-            };
-            SocketAddr::new(ip, port)
-        }
-    };
-    let proto = forced.unwrap_or(if addr.port() == AIRPLAY_PORT {
-        Protocol::AirPlay
-    } else {
-        Protocol::Cast
-    });
-    let name = addr.to_string();
-    Some(match proto {
-        Protocol::Cast => Target::Cast { addr, name },
-        Protocol::AirPlay => Target::AirPlay {
-            name,
-            addr,
-            device: None,
-        },
-    })
-}
-
-fn device_target(dev: &crate::net::device::Device, forced: Option<Protocol>) -> Result<Target> {
-    let name = dev.name.clone();
-    let cast = dev
-        .cast
-        .as_ref()
-        .filter(|_| forced != Some(Protocol::AirPlay));
-    match cast {
-        // AirPlay mirroring is not implemented yet, so a device with both
-        // (Samsung, LG) goes over Cast.
-        Some(c) if dev.cast_video() => Ok(Target::Cast {
-            addr: SocketAddr::new(c.endpoint.addr(), c.endpoint.port),
-            name,
-        }),
-        Some(_) if dev.airplay.is_none() => Err(Error::unsupported(format!(
-            "{name} is a Cast audio device (no video output)"
-        ))),
-        _ if dev.airplay.is_some() && forced != Some(Protocol::Cast) => {
-            let ep = dev
-                .airplay
-                .as_ref()
-                .or(dev.raop.as_ref())
-                .map(|a| &a.endpoint)
-                .ok_or_else(|| Error::not_found(format!("{name} has no AirPlay endpoint")))?;
-            Ok(Target::AirPlay {
-                name,
-                addr: SocketAddr::new(ep.addr(), ep.port),
-                device: Some(Box::new(dev.clone())),
-            })
-        }
-        _ => Err(Error::not_found(format!(
-            "{name} has no {} endpoint",
-            if forced == Some(Protocol::AirPlay) {
-                "AirPlay"
-            } else {
-                "Cast"
-            }
-        ))),
-    }
-}
-
-fn resolve_target(query: &str) -> Result<Target> {
-    if query.eq_ignore_ascii_case(BROWSER_TARGET) {
-        return Ok(Target::Browser(Box::default()));
-    }
-    let (forced, rest) = parse_target(query);
-    if let Some(t) = address_target(forced, rest) {
-        return Ok(t);
-    }
-    let dev = crate::net::discover::resolve(rest, DISCOVER_TIMEOUT, &[])?.ok_or_else(|| {
-        Error::not_found(format!("no receiver named {rest:?}"))
-            .with_code("no-receiver")
-            .with_device(rest)
-    })?;
-    let t = device_target(&dev, forced)?;
-    debug!("resolved {query:?} to {t:?}");
-    Ok(t)
-}
+/// How often `Stats` events go out.
+const STATS_INTERVAL: Duration = Duration::from_secs(1);
 
 // ---------------------------------------------------------------------------
 // Input probing
@@ -265,12 +95,13 @@ struct InputInfo {
     /// `None`: unknown (ffmpeg maps `0:a:0?`, so a missing track is fine).
     has_audio: Option<bool>,
     has_video: Option<bool>,
-    /// Finite media (a file): paced with `-re` by default.
+    /// Finite media (a file): paced in real time by default.
     duration: Option<f64>,
 }
 
 /// Parses `ffprobe -of compact` output (`stream|codec_type=video|width=...`
 /// and `format|duration=...` lines).
+#[cfg(feature = "ffmpeg")]
 fn parse_ffprobe(text: &str) -> InputInfo {
     let mut info = InputInfo {
         has_audio: Some(false),
@@ -286,15 +117,14 @@ fn parse_ffprobe(text: &str) -> InputInfo {
             "stream" => match get("codec_type") {
                 Some("video") if info.has_video != Some(true) => {
                     // Cover art and the like are "video" with no frame rate.
-                    let fps = get("avg_frame_rate")
-                        .and_then(|r| r.parse::<Ratio>().ok())
-                        .filter(|r| r.den > 0 && r.num > 0 && r.as_f64() <= 240.0);
                     info.has_video = Some(true);
                     info.width = get("width").and_then(|w| w.parse().ok()).filter(|&w| w > 0);
                     info.height = get("height")
                         .and_then(|h| h.parse().ok())
                         .filter(|&h| h > 0);
-                    info.fps = fps;
+                    info.fps = get("avg_frame_rate")
+                        .and_then(|r| r.parse::<Ratio>().ok())
+                        .filter(|r| r.den > 0 && r.num > 0 && r.as_f64() <= 240.0);
                 }
                 Some("audio") => info.has_audio = Some(true),
                 _ => {}
@@ -316,7 +146,10 @@ fn probe_with_ffmpeg(tools: &mut Tools<'_>, url: &OsString) -> InputInfo {
         #[cfg(feature = "ffmpeg")]
         Ok((bin, _)) => probe_input(bin, url),
         #[cfg(not(feature = "ffmpeg"))]
-        Ok((_, never)) => match *never {},
+        Ok((_, never)) => {
+            let _ = url;
+            match *never {}
+        }
         Err(e) => {
             debug!("not probing the input: {e}");
             InputInfo::default()
@@ -324,8 +157,8 @@ fn probe_with_ffmpeg(tools: &mut Tools<'_>, url: &OsString) -> InputInfo {
     }
 }
 
-#[cfg(feature = "ffmpeg")]
 /// Runs ffprobe on a file or URL. Any failure means "unknown".
+#[cfg(feature = "ffmpeg")]
 fn probe_input(ffmpeg: &Path, url: &OsString) -> InputInfo {
     let Some(ffprobe) = ffmpeg::locate_sibling(ffmpeg, "ffprobe") else {
         debug!("ffprobe not found; not probing the input");
@@ -438,7 +271,7 @@ fn ratio_min(a: Ratio, b: Ratio) -> Ratio {
     }
 }
 
-fn desired(opts: &PlayOptions, input: &InputInfo) -> Desired {
+fn desired(opts: &PlayOptions, input: &InputInfo, latency_ms: u32) -> Desired {
     let raw = opts.raw_video.as_ref();
     let size = opts.size.unwrap_or_else(|| {
         let (w, h) = match (raw, input.width, input.height) {
@@ -458,87 +291,46 @@ fn desired(opts: &PlayOptions, input: &InputInfo) -> Desired {
         bitrate_kbps: opts
             .bitrate_kbps
             .unwrap_or_else(|| default_bitrate(size, fps)),
-        latency_ms: opts.latency_ms.unwrap_or(DEFAULT_LATENCY_MS),
+        latency_ms,
     }
 }
 
-fn cast_options(d: &Desired, audio: bool) -> CastOptions {
-    CastOptions {
-        latency_ms: d.latency_ms,
-        max_width: d.size.width,
-        max_height: d.size.height,
-        max_fps: d.fps,
-        max_bitrate_kbps: d.bitrate_kbps,
-        audio,
-        ..CastOptions::default()
-    }
-}
-
-/// The first audio format of the family that every sink of it accepts.
-fn common_audio(caps: &[&Capabilities]) -> Option<AudioFormat> {
+/// The audio every receiver takes: AirPlay receivers take ALAC, which the
+/// sink makes from 352-sample PCM frames (ffmpeg's ALAC encoder only
+/// makes 4096-sample frames).
+#[cfg(any(feature = "ffmpeg", feature = "h264"))]
+fn audio_plan(caps: &[&Capabilities]) -> Option<AudioPlan> {
     let first = caps.first()?;
-    first
+    let f = first
         .audio_formats
         .iter()
-        .find(|f| caps.iter().all(|c| c.accepts_audio(f)))
-        .copied()
-}
-
-fn audio_plan(family: AudioFamily, f: AudioFormat) -> Option<AudioPlan> {
-    if family == AudioFamily::AirPlay && f.codec == AudioCodec::Alac {
-        // ffmpeg's ALAC encoder only makes 4096-sample frames; the AirPlay
-        // sink wraps 352-sample PCM frames as verbatim ALAC instead.
-        return Some(AudioPlan {
-            family,
-            codec: AudioCodec::PcmS16le,
-            sample_rate: f.sample_rate,
-            channels: f.channels,
-            frame_samples: crate::airplay::ALAC_FRAME_SAMPLES,
-            bitrate_kbps: None,
-        });
-    }
-    let (frame_samples, bitrate) = match f.codec {
-        AudioCodec::Opus => (OPUS_FRAME_SAMPLES, Some(AUDIO_KBPS)),
-        AudioCodec::AacLc => (AAC_FRAME_SAMPLES, Some(AUDIO_KBPS)),
-        _ => return None,
-    };
-    Some(AudioPlan {
-        family,
-        codec: f.codec,
+        .find(|f| caps.iter().all(|c| c.accepts_audio(f)))?;
+    (f.codec == AudioCodec::Alac).then_some(AudioPlan {
+        codec: AudioCodec::PcmS16le,
         sample_rate: f.sample_rate,
         channels: f.channels,
-        frame_samples,
-        bitrate_kbps: bitrate,
+        frame_samples: crate::airplay::audio::ALAC_FRAME_SAMPLES,
+        bitrate_kbps: None,
     })
 }
 
-/// "PCM 48000 Hz 2 ch": an audio track by its codec, not its family (the
-/// AirPlay family's PCM also feeds browsers).
+/// "PCM 44100 Hz 2 ch".
 fn audio_label(codec: AudioCodec, sample_rate: u32, channels: u8) -> String {
     let name = match codec {
         AudioCodec::PcmS16le => "PCM",
-        AudioCodec::AacLc => "AAC-LC",
         AudioCodec::AacEld => "AAC-ELD",
-        AudioCodec::Opus => "Opus",
         AudioCodec::Alac => "ALAC",
     };
     format!("{name} {sample_rate} Hz {channels} ch")
 }
 
 /// The encode plan: `d` clamped by every sink's capabilities.
+#[cfg(any(feature = "ffmpeg", feature = "h264"))]
 fn plan(d: &Desired, encoder: Encoder, caps: &[&Capabilities], audio: bool) -> Result<EncodePlan> {
     if caps.is_empty() {
         return Err(Error::usage("no receivers"));
     }
-    if let Some(c) = caps
-        .iter()
-        .find(|c| !c.video_codecs.contains(&VideoCodec::H264))
-    {
-        return Err(Error::unsupported(format!(
-            "a receiver does not take H.264 (it offers {:?})",
-            c.video_codecs
-        )));
-    }
+    check_h264(caps)?;
     let max_w = caps.iter().map(|c| c.max_width).min().unwrap_or(0);
     let max_h = caps.iter().map(|c| c.max_height).min().unwrap_or(0);
     if max_w < 2 || max_h < 2 {
@@ -550,45 +342,20 @@ fn plan(d: &Desired, encoder: Encoder, caps: &[&Capabilities], audio: bool) -> R
         .map(|c| c.max_fps)
         .filter(|f| f.num > 0 && f.den > 0)
         .fold(d.fps, ratio_min);
-    // A Cast receiver's maxPixelsPerSecond: a smaller picture, the same
-    // frame rate.
-    let rate = caps.iter().filter_map(|c| c.max_pixels_per_second).min();
-    let fitted = fit_pixel_rate(size, fps, rate);
-    if fitted != size {
-        info!(
-            "plan: {}x{}@{fps} is more than a receiver decodes ({} pixels/s): {}x{}",
-            size.width,
-            size.height,
-            rate.unwrap_or(0),
-            fitted.width,
-            fitted.height
-        );
-    }
-    let size = fitted;
-    let mut bitrate = d.bitrate_kbps;
-    for c in caps {
-        if let Some(b) = c.max_bitrate_kbps.filter(|&b| b > 0) {
-            bitrate = bitrate.min(b);
-        }
-    }
-    let latency_ms = latency(d, caps);
-    let mut audio_plans = Vec::new();
-    if audio {
-        for family in [AudioFamily::Cast, AudioFamily::AirPlay] {
-            let of: Vec<&Capabilities> = caps
-                .iter()
-                .copied()
-                .filter(|c| c.audio_family == family)
-                .collect();
-            if of.is_empty() {
-                continue;
+    let bitrate = caps
+        .iter()
+        .filter_map(|c| c.max_bitrate_kbps.filter(|&b| b > 0))
+        .fold(d.bitrate_kbps, u32::min);
+    let audio = match audio {
+        true => {
+            let plan = audio_plan(caps);
+            if plan.is_none() {
+                warn!("no audio format every receiver takes; video only");
             }
-            match common_audio(&of).and_then(|f| audio_plan(family, f)) {
-                Some(p) => audio_plans.push(p),
-                None => warn!("no audio format all {family:?} receivers take; video only"),
-            }
+            plan
         }
-    }
+        false => None,
+    };
     Ok(EncodePlan {
         video: VideoPlan {
             codec: VideoCodec::H264,
@@ -598,102 +365,51 @@ fn plan(d: &Desired, encoder: Encoder, caps: &[&Capabilities], audio: bool) -> R
             fps,
             bitrate_kbps: bitrate.max(100),
             // AirPlay receivers want an IDR at least every ~0.5 s.
-            gop: if caps.iter().any(|c| c.audio_family == AudioFamily::AirPlay) {
-                fps.ceil().div_ceil(2).max(1)
-            } else {
-                fps.ceil().max(1)
-            },
+            gop: fps.ceil().div_ceil(2).max(1),
         },
-        audio: audio_plans,
-        latency_ms,
+        audio,
+        latency_ms: latency(d, caps),
     })
 }
 
+fn check_h264(caps: &[&Capabilities]) -> Result<()> {
+    match caps
+        .iter()
+        .find(|c| !c.video_codecs.contains(&VideoCodec::H264))
+    {
+        Some(c) => Err(Error::unsupported(format!(
+            "a receiver does not take H.264 (it offers {:?})",
+            c.video_codecs
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// The playout delay shared by all sinks: the desired one, raised to every
+/// receiver's minimum.
+fn latency(d: &Desired, caps: &[&Capabilities]) -> u32 {
+    caps.iter()
+        .filter_map(|c| c.min_latency_ms)
+        .fold(d.latency_ms, u32::max)
+}
+
 // ---------------------------------------------------------------------------
-// The session
+// Receivers
 
-/// Connects one target (the tests substitute fakes).
-type Connector<'a> = &'a (dyn Fn(&Target, &CastOptions, &crate::airplay::MirrorOptions) -> Result<Box<dyn Sink>>
-         + Sync);
+/// Connects one receiver (the tests substitute fakes).
+type Connector<'a> = &'a (dyn Fn(&Target, &MirrorOptions) -> Result<Box<dyn Sink>> + Sync);
 
-fn connect_one(
-    t: &Target,
-    _opts: &CastOptions,
-    mirror: &crate::airplay::MirrorOptions,
-    ctx: &Ctx,
-) -> Result<Box<dyn Sink>> {
-    match t {
-        Target::Cast { name, .. } => Err(Error::feature("cast", name)),
-        #[cfg(not(feature = "airplay"))]
-        Target::AirPlay { name, .. } => Err(Error::feature("airplay", name)),
-        #[cfg(feature = "airplay")]
-        Target::AirPlay { addr, device, .. } => {
-            let target = crate::airplay::pair::Target {
-                addr: *addr,
-                device: device.as_deref().cloned(),
-            };
-            Ok(Box::new(crate::airplay::sink::connect_mirror(
-                &target,
-                mirror,
-                &ctx.storage,
-            )?))
-        }
-        Target::Browser(o) => Err(Error::feature("player", &o.name)),
-    }
-}
-
-fn target_name(t: &Target) -> &str {
-    match t {
-        Target::Cast { name, .. } | Target::AirPlay { name, .. } => name,
-        Target::Browser(o) => &o.name,
-    }
-}
-
-/// Sets up the `--to browser` targets: the page's options, the session's
-/// playout budget and whether audio goes there.
-fn configure_browsers(
-    targets: &mut [Target],
-    opts: &BrowserOptions,
-    latency_ms: u32,
-    audio: bool,
-    storage: &crate::storage::Storage,
-) {
-    if !targets.iter().any(|t| matches!(t, Target::Browser(_))) {
-        return;
-    }
-    // One URL across runs on a fixed port (docs/player-protocol.md); a
-    // storage we cannot write only costs that. Any free port (0) makes a
-    // new URL anyway, so nothing is kept.
-    let token = match opts.port {
-        Some(0) => None,
-        _ => match crate::browser::player_options::persistent_token(storage, opts.new_token) {
-            Ok(t) => Some(t),
-            Err(e) => {
-                warn!("browser: cannot keep the page's token ({e}); the URL is new this time");
-                None
-            }
-        },
-    };
-    for t in targets {
-        if let Target::Browser(o) = t {
-            **o = PlayerOptions {
-                name: BROWSER_TARGET.into(),
-                port: opts.port,
-                token: token.clone(),
-                open: opts.open,
-                wait_for_viewer: opts.wait_for_viewer,
-                latency_ms,
-                audio,
-                tunnel: opts.tunnel,
-                tunnel_ttl: opts.tunnel_ttl,
-            };
-        }
-    }
+fn connect_one(t: &Target, mirror: &MirrorOptions, ctx: &Ctx) -> Result<Box<dyn Sink>> {
+    Ok(Box::new(crate::airplay::sink::connect_mirror(
+        t,
+        mirror,
+        &ctx.storage,
+    )?))
 }
 
 /// Keeps what worked: with several receivers, one that cannot be resolved
 /// or connected is logged and left out, and the session goes on with the
-/// others; it fails only when none is left (ARCHITECTURE.md).
+/// others; it fails only when none is left.
 fn keep_working<T>(what: &str, results: Vec<(String, Result<T>)>) -> Result<Vec<T>> {
     let total = results.len();
     let mut ok = Vec::new();
@@ -720,30 +436,19 @@ fn keep_working<T>(what: &str, results: Vec<(String, Result<T>)>) -> Result<Vec<
     }
 }
 
-/// Resolves every `--to` in parallel (discovery browses for names), with
-/// the reconnect hooks' resolver when there are some.
-fn resolve_all(
-    queries: &[String],
-    rejoin: Option<&Rejoin>,
-    events: &Events,
-) -> Result<Vec<Target>> {
-    let resolve: &(dyn Fn(&str) -> Result<Target> + Sync) = match rejoin {
-        Some(r) => &*r.resolve,
-        None => &resolve_target,
-    };
-    // Names are looked up on the network (seconds); `browser` and
-    // addresses are not.
-    let finds = |q: &str| {
-        !q.eq_ignore_ascii_case(BROWSER_TARGET) && {
-            let (forced, rest) = parse_target(q);
-            address_target(forced, rest).is_none()
-        }
-    };
+/// Whether finding `query` browses the network (a name, not an address).
+fn by_name(query: &str) -> bool {
+    crate::airplay::pair::parse_addr(query).is_none()
+}
+
+/// Resolves every receiver in parallel (discovery browses for names).
+fn resolve_all(queries: &[String], rejoin: &Rejoin, events: &Events) -> Result<Vec<Target>> {
+    let resolve = &*rejoin.resolve;
     let results = std::thread::scope(|s| {
         let handles: Vec<_> = queries
             .iter()
             .map(|q| {
-                if finds(q) {
+                if by_name(q) {
                     events.progress(Progress::Begin(Step::Find(q.clone())));
                 }
                 s.spawn(move || resolve(q))
@@ -757,8 +462,8 @@ fn resolve_all(
                     .join()
                     .unwrap_or_else(|_| Err(Error::process("resolve thread panicked")));
                 match &r {
-                    Err(e) => events.receiver(q, None, ReceiverState::Failed, Some(e)),
-                    Ok(_) if finds(q) => {
+                    Err(e) => events.receiver(q, ReceiverState::Failed, Some(e)),
+                    Ok(_) if by_name(q) => {
                         events.progress(Progress::Done(Step::Find(q.clone()), None))
                     }
                     Ok(_) => {}
@@ -770,32 +475,21 @@ fn resolve_all(
     keep_working("resolved", results)
 }
 
-/// Connects every target in parallel; with `rejoin`, the sinks reconnect
-/// when their receiver drops out (`session::rejoin`).
+/// Connects every target in parallel; the sinks reconnect when their
+/// receiver drops out (`session::rejoin`).
 fn connect_all(
     targets: &[Target],
     connect: Connector<'_>,
-    opts: &CastOptions,
-    mirror: &crate::airplay::MirrorOptions,
-    rejoin: Option<&Rejoin>,
+    mirror: &MirrorOptions,
+    rejoin: &Rejoin,
     events: &Events,
 ) -> Result<Vec<Box<dyn Sink>>> {
     let results: Vec<(String, Result<Box<dyn Sink>>)> = std::thread::scope(|s| {
         let handles: Vec<_> = targets
             .iter()
             .map(|t| {
-                // The browser's page binds at once (its `player` event
-                // says where).
-                if !matches!(t, Target::Browser(_)) {
-                    events.progress(Progress::Begin(Step::Connect(target_name(t).to_owned())));
-                }
-                s.spawn(move || {
-                    let sink = connect(t, opts, mirror)?;
-                    Ok(match rejoin {
-                        Some(r) => rejoin::wrap(t, sink, r, opts, mirror),
-                        None => sink,
-                    })
-                })
+                events.progress(Progress::Begin(Step::Connect(t.label())));
+                s.spawn(move || rejoin::wrap(t, connect(t, mirror), rejoin, mirror))
             })
             .collect();
         targets
@@ -805,20 +499,10 @@ fn connect_all(
                 let r = h
                     .join()
                     .unwrap_or_else(|_| Err(Error::process("connect thread panicked")));
-                let name = target_name(t).to_owned();
+                let name = t.label();
                 match &r {
-                    Ok(_) => events.receiver(
-                        &name,
-                        Some(target_protocol(t)),
-                        ReceiverState::Connected,
-                        None,
-                    ),
-                    Err(e) => events.receiver(
-                        &name,
-                        Some(target_protocol(t)),
-                        ReceiverState::Failed,
-                        Some(e),
-                    ),
+                    Ok(_) => events.receiver(&name, ReceiverState::Connected, None),
+                    Err(e) => events.receiver(&name, ReceiverState::Failed, Some(e)),
                 }
                 (name, r)
             })
@@ -831,15 +515,6 @@ fn connect_all(
     Ok(sinks)
 }
 
-/// The receiver's protocol in events.
-fn target_protocol(t: &Target) -> events::Protocol {
-    match t {
-        Target::Cast { .. } => events::Protocol::Cast,
-        Target::AirPlay { .. } => events::Protocol::AirPlay,
-        Target::Browser(_) => events::Protocol::Browser,
-    }
-}
-
 fn stop_all(sinks: Vec<Box<dyn Sink>>) {
     for mut s in sinks {
         if let Err(e) = s.stop() {
@@ -847,6 +522,9 @@ fn stop_all(sinks: Vec<Box<dyn Sink>>) {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// The session
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EndReason {
@@ -861,10 +539,12 @@ type FfProbe = ffmpeg::Probe;
 #[cfg(not(feature = "ffmpeg"))]
 enum FfProbe {}
 
-/// ffmpeg, located and probed on first use: passthrough, encoded SLRW and
-/// the built-in test pattern never need it.
+/// ffmpeg, located and probed on first use: the program's own H.264 and
+/// the built-in encoder never need it.
 struct Tools<'a> {
+    #[cfg_attr(not(feature = "ffmpeg"), allow(dead_code))]
     explicit: Option<&'a Path>,
+    #[cfg(feature = "ffmpeg")]
     found: Option<(std::path::PathBuf, FfProbe)>,
 }
 
@@ -872,6 +552,7 @@ impl<'a> Tools<'a> {
     fn new(explicit: Option<&'a Path>) -> Tools<'a> {
         Tools {
             explicit,
+            #[cfg(feature = "ffmpeg")]
             found: None,
         }
     }
@@ -885,6 +566,7 @@ impl<'a> Tools<'a> {
             let probe = ffmpeg::Probe::run(&bin)?;
             self.found = Some((bin, probe));
         }
+        #[cfg(feature = "ffmpeg")]
         match &self.found {
             Some((bin, probe)) => Ok((bin, probe)),
             None => Err(Error::not_found("ffmpeg")),
@@ -892,34 +574,20 @@ impl<'a> Tools<'a> {
     }
 }
 
-#[cfg(feature = "files")]
-/// What a probed file says, in the form `desired` takes.
-fn file_input_info(fi: &passthrough::FileInfo) -> InputInfo {
-    InputInfo {
-        width: Some(fi.video.width).filter(|&w| w > 0),
-        height: Some(fi.video.height).filter(|&h| h > 0),
-        fps: Some(fi.video.fps).filter(|f| f.num > 0 && f.den > 0),
-        has_audio: Some(fi.audio.is_some() || fi.unsupported_audio.is_some()),
-        has_video: Some(true),
-        duration: fi.duration,
-    }
-}
-
 /// Where the frames come from, decided once the receivers are known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Route {
-    #[cfg(feature = "files")]
-    Passthrough(std::path::PathBuf, passthrough::PassPlan),
+    /// The program's own H.264, sent as it is.
     Encoded,
-    /// Raw SLRW or the test pattern through `media::h264enc`.
+    /// Raw frames or the test pattern through `media::h264enc`.
     Builtin,
     Ffmpeg,
 }
 
-/// Whether raw SLRW input or the test pattern goes through the built-in
-/// encoder instead of ffmpeg. The test pattern always does unless an
-/// ffmpeg encoder is named (`--encoder x264` etc. selects ffmpeg's
-/// `testsrc2`); raw input does when asked (`--encoder builtin`), or with
-/// `--encoder auto` when ffmpeg is missing.
+/// Whether raw frames or the test pattern go through the built-in encoder
+/// instead of ffmpeg: when asked ([`Encoder::Builtin`]), for the test
+/// pattern unless an ffmpeg encoder is named, and for raw frames when
+/// ffmpeg is missing.
 fn use_builtin(opts: &PlayOptions, encoded: bool, tools: &mut Tools<'_>) -> Result<bool> {
     let raw = opts.input == InputSpec::Stdin && !encoded;
     let pattern = opts.input == InputSpec::TestPattern;
@@ -928,14 +596,14 @@ fn use_builtin(opts: &PlayOptions, encoded: bool, tools: &mut Tools<'_>) -> Resu
         Encoder::Builtin if raw || pattern => true,
         Encoder::Builtin => {
             return Err(Error::usage(
-                "--encoder builtin encodes raw SLRW input (-) and the test pattern; \
-                 files, URLs and capture devices need ffmpeg",
+                "the built-in encoder encodes raw frames and the test pattern; \
+                 files, URLs and capture need ffmpeg",
             ))
         }
         Encoder::Auto if raw => match tools.get() {
             Ok(_) => false,
             Err(e) => {
-                debug!("{e}; encoding the raw input with the built-in H.264 encoder");
+                debug!("{e}; encoding the raw frames with the built-in H.264 encoder");
                 true
             }
         },
@@ -945,18 +613,19 @@ fn use_builtin(opts: &PlayOptions, encoded: bool, tools: &mut Tools<'_>) -> Resu
     if builtin && !cfg!(feature = "h264") {
         return Err(Error::feature("h264", "the built-in H.264 encoder"));
     }
+    #[cfg(feature = "h264")]
     if builtin && raw {
         let v = opts
             .raw_video
             .as_ref()
-            .ok_or_else(|| Error::usage("raw input (-) needs --raw-video WxH@FPS:PIXFMT"))?;
+            .ok_or_else(|| Error::usage("raw frames need a video format"))?;
         if crate::media::convert::PixelFormat::from_name(&v.pix_fmt).is_none() {
             return Err(Error::unsupported(format!(
                 "the built-in encoder cannot read {:?} frames (rgba, bgra, rgb0, bgr0, rgb24, \
                  bgr24, nv12, yuv420p) and ffmpeg is {}",
                 v.pix_fmt,
                 if opts.encoder == Encoder::Builtin {
-                    "not used with --encoder builtin"
+                    "not used with the built-in encoder"
                 } else {
                     "not available"
                 }
@@ -966,54 +635,40 @@ fn use_builtin(opts: &PlayOptions, encoded: bool, tools: &mut Tools<'_>) -> Resu
     Ok(builtin)
 }
 
-/// The game's ends of our stdio (SLRW in, keyframe requests out): the
-/// CLI's stdin and stdout, or the machine interface's router.
+/// The program's ends of the session's frame pipe: SLRW in (raw or
+/// encoded frames, see `media::slrw`), keyframe requests out.
 pub struct GameIo {
     pub stdin: Box<dyn std::io::Read + Send>,
     pub stdout: Box<dyn std::io::Write + Send>,
-    /// Whether a share from over the tunnel may reach the receivers
-    /// (without `--yes`).
-    pub approve: Box<RemoteApprover>,
 }
 
 impl GameIo {
-    /// No game: an empty input, requests go nowhere.
+    /// No program frames: an empty input, requests go nowhere.
     pub fn none() -> GameIo {
         GameIo {
             stdin: Box::new(std::io::empty()),
             stdout: Box::new(std::io::sink()),
-            approve: Box::new(|_, _| false),
         }
     }
 }
 
-fn play(opts: PlayOptions, ctx: &Ctx) -> Result<()> {
-    play_io(opts, GameIo::none(), ctx)
-}
-
-fn play_io(opts: PlayOptions, io: GameIo, ctx: &Ctx) -> Result<()> {
+/// Runs a session to its end, reconnecting receivers that drop out within
+/// `opts.reconnect`.
+pub fn play(opts: PlayOptions, io: GameIo, ctx: &Ctx) -> Result<()> {
     let rejoin = Rejoin::system(opts.reconnect, ctx);
-    let connect =
-        |t: &Target, o: &CastOptions, m: &crate::airplay::MirrorOptions| connect_one(t, o, m, ctx);
-    play_rejoin(opts, io, &connect, ctx, Some(&rejoin))
+    let connect = |t: &Target, m: &MirrorOptions| connect_one(t, m, ctx);
+    play_with(opts, io, &connect, ctx, &rejoin)
 }
 
-/// `play` with the connector and the stop request (Ctrl-C, SIGTERM, `q`)
-/// given: the tests use fakes and their own stop flag.
-fn play_with(opts: PlayOptions, io: GameIo, connect: Connector<'_>, ctx: &Ctx) -> Result<()> {
-    play_rejoin(opts, io, connect, ctx, None)
-}
-
-/// `play_with` with the reconnect hooks (`None`: no reconnecting; names
-/// are resolved by discovery).
-fn play_rejoin(
+/// [`play`] with the connector and the reconnect hooks given: the tests
+/// use fakes.
+fn play_with(
     opts: PlayOptions,
     io: GameIo,
     connect: Connector<'_>,
     ctx: &Ctx,
-    rejoin: Option<&Rejoin>,
+    rejoin: &Rejoin,
 ) -> Result<()> {
-    // Also here for the tests, which do not go through `main`.
     crate::util::timer::raise_resolution();
     let stop = &ctx.stop;
     let mut tools = Tools::new(opts.ffmpeg.as_deref());
@@ -1034,27 +689,13 @@ fn play_rejoin(
         .is_some_and(|v| v.pix_fmt == crate::media::slrw::ENCODED_PIX_FMT);
     if encoded && opts.input != InputSpec::Stdin {
         return Err(Error::usage(
-            "--raw-video ...:h264 reads SLRW from stdin (-)",
+            "encoded H.264 comes from the program's frames",
         ));
     }
     let builtin = use_builtin(&opts, encoded, &mut tools)?;
-    #[cfg(feature = "files")]
-    let candidate = input::passthrough_candidate(&opts);
-    #[cfg(feature = "files")]
-    let probed = candidate.as_deref().map(passthrough::probe);
-    #[cfg(feature = "files")]
-    let file_info = match &probed {
-        Some(Ok(fi)) => Some(file_input_info(fi)),
-        _ => None,
-    };
-    #[cfg(not(feature = "files"))]
-    let file_info: Option<InputInfo> = None;
     let input = match &opts.input {
-        InputSpec::Path(p) => match file_info {
-            Some(i) => i,
-            None => probe_with_ffmpeg(&mut tools, p),
-        },
-        InputSpec::TestPattern => InputInfo {
+        InputSpec::Path(p) => probe_with_ffmpeg(&mut tools, p),
+        InputSpec::Audio(_) | InputSpec::TestPattern => InputInfo {
             has_audio: Some(true),
             has_video: Some(true),
             ..InputInfo::default()
@@ -1073,162 +714,116 @@ fn play_rejoin(
     if !opts.no_audio && !audio {
         info!("the input has no audio; streaming video only");
     }
-    let mut d = desired(&opts, &input);
+    let leads = crate::airplay::policy::Leads::for_session(opts.latency_ms, audio);
+    let d = desired(&opts, &input, leads.video_ms);
 
-    // 2. Receivers, before ffmpeg. Offers follow what we can send: a file
-    // that may pass keeps its bitrate and its AAC; an encoding game's PCM
-    // becomes AAC for Cast.
-    let mut cast_opts = cast_options(&d, audio);
-    #[cfg(feature = "files")]
-    let check = passthrough::CheckOptions {
+    // 2. Receivers, before ffmpeg.
+    let targets = resolve_all(&opts.to, rejoin, &ctx.events)?;
+    let mirror = MirrorOptions {
+        latency_ms: opts.latency_ms,
         audio,
+        // An explicit size may go past the canvas, up to the decoder.
+        decoder_max: opts.size.is_some(),
         ..Default::default()
     };
-    #[cfg(feature = "files")]
-    if let Some(Ok(fi)) = &probed {
-        if input::encode_forced_by(&opts).is_none() && passthrough::file_ok(fi, check) {
-            if let Some(k) = fi.peak_video_kbps.or(fi.video_kbps) {
-                cast_opts.max_bitrate_kbps =
-                    cast_opts.max_bitrate_kbps.max(k.min(MAX_DEFAULT_KBPS));
-            }
-            if let Some(a) = fi
-                .audio
-                .as_ref()
-                .filter(|a| audio && a.codec == AudioCodec::AacLc)
-            {
-                cast_opts.audio_codecs = vec![AudioCodec::AacLc];
-                cast_opts.audio_sample_rate = a.sample_rate;
-                cast_opts.audio_channels = a.channels;
-            }
-        }
+    if targets.len() > 1 {
+        info!("{} receivers on one timeline", targets.len());
     }
-    let mut targets = resolve_all(&opts.to, rejoin, &ctx.events)?;
-    // The built-in test pattern's beep: 44.1 kHz when AirPlay listens.
-    let pattern_audio =
-        RawAudioSpec::session_pcm(targets.iter().any(|t| matches!(t, Target::AirPlay { .. })));
-    let pattern_rate = pattern_audio.sample_rate;
-    let game_audio = match &opts.input {
-        InputSpec::TestPattern if builtin => Some(&pattern_audio),
-        InputSpec::Stdin if encoded || builtin => opts.raw_audio.as_ref(),
-        _ => None,
-    };
-    if audio {
-        // In-process audio for Cast is AAC (media::aacenc).
-        if let Some(f) = game_audio.and_then(|a| input::encoded_cast_audio(Some(a))) {
-            cast_opts.audio_codecs = vec![AudioCodec::AacLc];
-            cast_opts.audio_sample_rate = f.sample_rate;
-            cast_opts.audio_channels = f.channels;
-        }
-    }
-    let budget = shared_budget(opts.latency_ms, &targets);
-    cast_opts.latency_ms = budget.cast_ms;
-    configure_browsers(
-        &mut targets,
-        &opts.browser,
-        budget.browser_ms,
-        audio,
-        &ctx.storage,
-    );
-    d.latency_ms = budget.session_ms;
-    let mirror = crate::airplay::MirrorOptions {
-        latency_ms: budget.airplay_ms,
-        audio,
-        ..Default::default()
-    };
-    let sinks = connect_all(&targets, connect, &cast_opts, &mirror, rejoin, &ctx.events)?;
+    let sinks = connect_all(&targets, connect, &mirror, rejoin, &ctx.events)?;
     if stop.requested() {
         stop_all(sinks);
         return Ok(());
     }
 
     // 3. The route, then the input.
-    let caps: Vec<&Capabilities> = sinks.iter().map(|s| s.capabilities()).collect();
-    let named: Vec<(&str, &Capabilities)> =
-        sinks.iter().map(|s| (s.name(), s.capabilities())).collect();
-    #[cfg(not(feature = "files"))]
-    let route = match () {
-        _ if encoded => Route::Encoded,
-        _ if builtin => Route::Builtin,
-        _ => Route::Ffmpeg,
+    let route = if encoded {
+        Route::Encoded
+    } else if builtin {
+        Route::Builtin
+    } else {
+        Route::Ffmpeg
     };
-    #[cfg(feature = "files")]
-    let route = match (&candidate, &probed) {
-        _ if encoded => Route::Encoded,
-        _ if builtin => Route::Builtin,
-        (Some(path), Some(probed)) => match input::decide_file(probed, &opts, &named) {
-            input::FileDecision::Passthrough { info: fi, plan } => {
-                info!(
-                    "passthrough: sending {} unchanged ({:?} {}x{}@{}{})",
-                    path.display(),
-                    fi.video.codec,
-                    fi.video.width,
-                    fi.video.height,
-                    fi.video.fps,
-                    match (&fi.audio, plan.audio_families.is_empty()) {
-                        (Some(a), false) => format!(", {:?} audio", a.codec),
-                        _ => String::new(),
-                    }
-                );
-                Route::Passthrough(path.clone(), plan)
+    let opened = open_input(route, &opts, &d, &input, audio, &sinks, io, &mut tools, ctx);
+    let (input, latency_ms) = match opened {
+        Ok(v) => v,
+        Err(e) => {
+            stop_all(sinks);
+            if stop.requested() {
+                info!("stopped");
+                return Ok(());
             }
-            input::FileDecision::Ffmpeg { why } => {
-                info!("{why}");
-                Route::Ffmpeg
-            }
-        },
-        _ => Route::Ffmpeg,
+            return Err(e);
+        }
     };
-    let route_name = match &route {
-        #[cfg(feature = "files")]
-        Route::Passthrough(..) => events::Route::Passthrough,
+    let route = match route {
         Route::Encoded => events::Route::Encoded,
         Route::Builtin => events::Route::Builtin,
         Route::Ffmpeg => events::Route::Ffmpeg,
     };
-    let opened: Result<(Box<dyn Input>, u32)> = (|| match route {
-        #[cfg(feature = "files")]
-        Route::Passthrough(path, plan) => {
-            let realtime = opts.realtime.unwrap_or(true);
-            let i = PassthroughInput::open(&path, &plan, realtime, opts.looped, stop.clone())?;
-            Ok((Box::new(i) as Box<dyn Input>, latency(&d, &caps)))
+    if stream(input, route, latency_ms, sinks, ctx)? == EndReason::Interrupted {
+        info!("stopped");
+    }
+    Ok(())
+}
+
+/// The program's PCM, when every receiver takes it as it is (else a
+/// warning, and video only).
+fn program_audio(
+    raw: Option<&RawAudioSpec>,
+    audio: bool,
+    sinks: &[(&str, &Capabilities)],
+) -> Option<RawAudioSpec> {
+    let a = raw.filter(|_| audio)?;
+    match input::pcm_accepted(a, sinks) {
+        Ok(()) => Some(a.clone()),
+        Err(why) => {
+            warn!("{why}");
+            None
         }
+    }
+}
+
+/// Opens the input of `route`; returns it with the session's playout
+/// delay.
+#[allow(clippy::too_many_arguments)]
+fn open_input(
+    route: Route,
+    opts: &PlayOptions,
+    d: &Desired,
+    input: &InputInfo,
+    audio: bool,
+    sinks: &[Box<dyn Sink>],
+    io: GameIo,
+    tools: &mut Tools<'_>,
+    ctx: &Ctx,
+) -> Result<(Box<dyn Input>, u32)> {
+    let stop = &ctx.stop;
+    let caps: Vec<&Capabilities> = sinks.iter().map(|s| s.capabilities()).collect();
+    let named: Vec<(&str, &Capabilities)> =
+        sinks.iter().map(|s| (s.name(), s.capabilities())).collect();
+    match route {
         Route::Encoded => {
-            if let Some(c) = caps
-                .iter()
-                .find(|c| !c.video_codecs.contains(&VideoCodec::H264))
-            {
-                return Err(Error::unsupported(format!(
-                    "a receiver does not take H.264 (it offers {:?})",
-                    c.video_codecs
-                )));
-            }
-            let raw_audio = opts.raw_audio.as_ref().filter(|_| audio);
-            let (families, warnings) = input::encoded_audio_families(raw_audio, &named);
-            for w in warnings {
-                warn!("{w}");
-            }
+            check_h264(&caps)?;
             let video = opts
                 .raw_video
                 .clone()
-                .ok_or_else(|| Error::usage("--raw-video missing"))?;
+                .ok_or_else(|| Error::usage("encoded frames need a video format"))?;
             let i = SlrwEncodedInput::open(
                 io.stdin,
                 EncodedOptions {
                     video,
-                    audio: raw_audio.cloned(),
-                    audio_families: families,
+                    audio: program_audio(opts.raw_audio.as_ref(), audio, &named),
                     back_channel: Some(io.stdout),
                 },
                 stop.clone(),
             )?;
-            Ok((Box::new(i) as Box<dyn Input>, latency(&d, &caps)))
+            Ok((Box::new(i), latency(d, &caps)))
         }
         #[cfg(not(feature = "h264"))]
         Route::Builtin => Err(Error::feature("h264", "the built-in H.264 encoder")),
         #[cfg(feature = "h264")]
         Route::Builtin => {
-            // Audio is planned like the encoded-SLRW path's, below.
-            let plan = plan(&d, Encoder::Builtin, &caps, false)?;
+            let plan = plan(d, Encoder::Builtin, &caps, false)?;
             info!(
                 "plan: {}x{}@{} {} kbit/s, gop {}, latency {} ms (built-in encoder)",
                 plan.video.width,
@@ -1247,37 +842,37 @@ fn play_rejoin(
                 bitrate_kbps: plan.video.bitrate_kbps,
                 gop: plan.video.gop,
             };
-            let (families, warnings) =
-                input::encoded_audio_families(game_audio.filter(|_| audio), &named);
-            for w in warnings {
-                warn!("{w}");
-            }
             let i = if opts.input == InputSpec::TestPattern {
-                BuiltinInput::test_pattern(out, pattern_rate, families, stop.clone())?
+                // The pattern's beep, in the PCM AirPlay takes.
+                let beep = RawAudioSpec::s16le(44_100, 2);
+                let audio = program_audio(Some(&beep), audio, &named).is_some();
+                BuiltinInput::test_pattern(out, beep.sample_rate, audio, stop.clone())?
             } else {
                 let video_in = opts
                     .raw_video
                     .clone()
-                    .ok_or_else(|| Error::usage("--raw-video missing"))?;
+                    .ok_or_else(|| Error::usage("raw frames need a video format"))?;
                 BuiltinInput::open_slrw(
                     io.stdin,
                     BuiltinOptions {
                         video_in,
                         video_out: out,
-                        audio: opts.raw_audio.clone().filter(|_| audio),
-                        audio_families: families,
+                        audio: program_audio(opts.raw_audio.as_ref(), audio, &named),
                         threads: opts.threads.min(u32::MAX as usize) as u32,
                     },
                     stop.clone(),
                 )?
             };
-            Ok((Box::new(i) as Box<dyn Input>, plan.latency_ms))
+            Ok((Box::new(i), plan.latency_ms))
         }
         #[cfg(not(feature = "ffmpeg"))]
-        Route::Ffmpeg => Err(Error::feature("ffmpeg", "this input")),
+        Route::Ffmpeg => {
+            let _ = (input, tools);
+            Err(Error::feature("ffmpeg", "this input"))
+        }
         #[cfg(feature = "ffmpeg")]
         Route::Ffmpeg => {
-            let plan = plan(&d, opts.encoder, &caps, audio)?;
+            let plan = plan(d, opts.encoder, &caps, audio)?;
             info!(
                 "plan: {}x{}@{} {} kbit/s, gop {}, audio {}, latency {} ms",
                 plan.video.width,
@@ -1286,174 +881,25 @@ fn play_rejoin(
                 plan.video.bitrate_kbps,
                 plan.video.gop,
                 plan.audio
-                    .iter()
+                    .as_ref()
                     .map(|a| audio_label(a.codec, a.sample_rate, a.channels))
-                    .reduce(|a, b| format!("{a}, {b}"))
                     .unwrap_or_else(|| "none".into()),
                 plan.latency_ms
             );
             let (bin, probe) = tools.get()?;
-            let (source, raw) = ffmpeg_source(&opts, &input, io.stdin)?;
+            let (source, raw) = ffmpeg_source(opts, input, io.stdin)?;
             let i = FfmpegInput::start(bin, probe, &source, &plan, raw, stop.clone())?;
-            Ok((Box::new(i) as Box<dyn Input>, plan.latency_ms))
+            Ok((Box::new(i), plan.latency_ms))
         }
-    })();
-    drop(caps);
-    drop(named);
-    let (input, latency_ms) = match opened {
-        Ok(v) => v,
-        Err(e) => {
-            stop_all(sinks);
-            if stop.requested() {
-                info!("stopped");
-                return Ok(());
-            }
-            return Err(e);
-        }
-    };
-    match stream(input, route_name, latency_ms, sinks, ctx) {
-        Ok(EndReason::Interrupted) => {
-            info!("stopped");
-            Ok(())
-        }
-        Ok(_) => Ok(()),
-        Err(e) => Err(e),
     }
 }
 
-// ---------------------------------------------------------------------------
-// Share a browser tab
-
-/// The program's answer to a share from over the tunnel, given its
-/// description ("203.0.113.9 (Chrome on macOS) wants to share a window");
-/// the second argument says the question is moot. The CLI asks on the
-/// terminal.
-pub type RemoteApprover = dyn Fn(&str, &dyn Fn() -> bool) -> bool + Send + Sync;
-
-/// `size` at `fps` made small enough (same shape, even sides) that its
-/// pixel rate is at most `max` (a Cast receiver's `maxPixelsPerSecond`).
-/// The frame rate stays: the encoder lowers the size instead.
-fn fit_pixel_rate(size: Size, fps: Ratio, max: Option<u64>) -> Size {
-    let Some(max) = max.filter(|&m| m > 0) else {
-        return size;
-    };
-    let rate = size.width as f64 * size.height as f64 * fps.as_f64().max(1.0);
-    if rate <= max as f64 {
-        return size;
-    }
-    let k = (max as f64 / rate).sqrt();
-    let w = ((size.width as f64 * k).floor() as u32).max(2);
-    let h = ((size.height as f64 * k).floor() as u32).max(2);
-    // The same shape, even sides.
-    fit(size.width, size.height, w, h)
-}
-
-/// `--latency` bounds (AirPlay accepts 5–2000 ms, Cast 1–5000 ms; the
-/// intersection keeps one budget valid for both).
-const MIN_LATENCY_MS: u32 = 5;
-const MAX_LATENCY_MS: u32 = 2000;
-
-/// The playout budget each family is set up with (ARCHITECTURE.md).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Budget {
-    /// Cast target delay (audio and video).
-    cast_ms: u32,
-    /// AirPlay leads: `Some(L)` = video and audio lead L; `None` = the
-    /// automatic profile ("wireless": video 100 ms, audio 170 ms).
-    airplay_ms: Option<u32>,
-    /// Browser tabs' playout delay (`--to browser`).
-    browser_ms: u32,
-    /// The session's own delay, the same rule for `play`, `debug pattern`,
-    /// `preview` and `share` (with or without URL): what the plan says
-    /// and how long the tail plays out at the end. `--latency`, else the
-    /// browsers' when only browsers watch, else [`DEFAULT_LATENCY_MS`].
-    session_ms: u32,
-}
-
-/// The playout delay of a browser alone (`preview`): nothing between
-/// crabplay and the tab but loopback, so it only has to absorb the input's
-/// burstiness and decoding.
-pub const BROWSER_LATENCY_MS: u32 = 100;
-
-/// One budget for every receiver (PLAN §5.3): `--latency L` is the
-/// delay from the shared capture instant to presentation on all of them.
-/// Without it, Cast uses [`DEFAULT_LATENCY_MS`] and AirPlay-only sessions
-/// keep the automatic profile; a session with both families gives
-/// AirPlay [`DEFAULT_LATENCY_MS`] as well, so the screens show a frame at
-/// the same time instead of 100 ms apart.
-fn shared_budget(user: Option<u32>, targets: &[Target]) -> Budget {
-    let cast = targets.iter().any(|t| matches!(t, Target::Cast { .. }));
-    let airplay = targets.iter().any(|t| matches!(t, Target::AirPlay { .. }));
-    let b = match user {
-        Some(l) => {
-            let c = l.clamp(MIN_LATENCY_MS, MAX_LATENCY_MS);
-            if c != l {
-                warn!("--latency {l} ms is out of range; using {c} ms");
-            }
-            Budget {
-                cast_ms: c,
-                airplay_ms: Some(c),
-                browser_ms: c,
-                session_ms: c,
-            }
-        }
-        None if cast && airplay => Budget {
-            cast_ms: DEFAULT_LATENCY_MS,
-            airplay_ms: Some(DEFAULT_LATENCY_MS),
-            browser_ms: DEFAULT_LATENCY_MS,
-            session_ms: DEFAULT_LATENCY_MS,
-        },
-        // Browsers show frames when the TVs do: Cast's delay, or the
-        // AirPlay automatic profile's video lead (which is the browser's
-        // own default as well).
-        None => Budget {
-            cast_ms: DEFAULT_LATENCY_MS,
-            airplay_ms: None,
-            browser_ms: if cast {
-                DEFAULT_LATENCY_MS
-            } else {
-                BROWSER_LATENCY_MS
-            },
-            session_ms: if !targets.is_empty() && !cast && !airplay {
-                BROWSER_LATENCY_MS
-            } else {
-                DEFAULT_LATENCY_MS
-            },
-        },
-    };
-    if targets.len() > 1 {
-        let ms = |v: u32| format!("{v} ms");
-        let browser = targets.iter().any(|t| matches!(t, Target::Browser(_)));
-        let auto = "AirPlay automatic (video 100 ms, audio 170 ms)";
-        info!(
-            "{} receivers on one timeline; playout budget {}",
-            targets.len(),
-            match (cast, airplay, b.airplay_ms) {
-                (_, true, None) if browser => format!("{auto}, browser {}", ms(b.browser_ms)),
-                (_, true, None) => auto.to_owned(),
-                (_, true, Some(a)) => ms(a),
-                (true, _, _) => ms(b.cast_ms),
-                _ => ms(b.browser_ms),
-            }
-        );
-    }
-    b
-}
-
-/// The playout delay shared by all sinks: `--latency` or the default,
-/// raised to every receiver's minimum.
-fn latency(d: &Desired, caps: &[&Capabilities]) -> u32 {
-    caps.iter()
-        .filter_map(|c| c.min_latency_ms)
-        .fold(d.latency_ms, u32::max)
-}
-
+/// Raw SLRW for ffmpeg: the bound listeners and the program's stream.
 #[cfg(feature = "ffmpeg")]
-/// Raw SLRW for ffmpeg: the bound listeners and the game's stream.
 type RawFeed = (rawin::RawInput, Box<dyn std::io::Read + Send>);
 
-#[cfg(feature = "ffmpeg")]
 /// The ffmpeg input for `opts`.
+#[cfg(feature = "ffmpeg")]
 fn ffmpeg_source(
     opts: &PlayOptions,
     input: &InputInfo,
@@ -1470,6 +916,7 @@ fn ffmpeg_source(
             },
             None,
         ),
+        InputSpec::Audio(p) => (Source::Audio(p.clone()), None),
         InputSpec::FfmpegArgs(a) => (Source::Args(a.clone()), None),
         InputSpec::TestPattern => (Source::TestPattern { clock: true }, None),
         InputSpec::Stdin => {
@@ -1501,7 +948,7 @@ fn stream(
         v.fps,
         info.audio
             .iter()
-            .map(|(_, a)| format!(
+            .map(|a| format!(
                 ", audio {}",
                 audio_label(a.codec, a.sample_rate, a.channels)
             ))
@@ -1510,9 +957,13 @@ fn stream(
     // On failure the sinks are dropped, which stops them.
     let config = FanoutConfig {
         events: ctx.events.clone(),
+        // At the minimum playout lead, tolerate one frame of scheduling jitter.
+        // Losing a delta frame would blank the receiver until the next IDR.
+        max_age: Duration::from_millis(u64::from(latency_ms))
+            .max(Duration::from_secs_f64(1.0 / v.fps.as_f64().max(1.0))),
         ..FanoutConfig::default()
     };
-    let fanout = match Fanout::new(sinks, &info, config) {
+    let mut fanout = match Fanout::new(sinks, &info, config) {
         Ok(f) => f,
         Err(e) => {
             let _ = input.finish(false);
@@ -1521,8 +972,8 @@ fn stream(
     };
 
     // Pull the first frame only once every sink is set up: live inputs
-    // (the built-in encoder, games) start their clock with it, so nothing
-    // piles up in the queues of sinks still in start().
+    // (the built-in encoder, programs) start their clock with it, so
+    // nothing piles up in the queues of sinks still in start().
     let ready = Instant::now();
     if !fanout.wait_started(SINK_START_WAIT, stop) && !stop.requested() {
         warn!("a receiver is slow to start; streaming anyway");
@@ -1550,9 +1001,11 @@ fn stream(
         }
         match input.next_frame() {
             Ok(Some(f)) => {
-                frames[(f.track != TrackKind::Video) as usize] += 1;
                 if f.track == TrackKind::Video {
+                    frames[0] += 1;
                     video_bytes += f.data.len() as u64;
+                } else {
+                    frames[1] += 1;
                 }
                 fanout.push(&f);
                 if fanout.keyframe_wanted() {
@@ -1578,11 +1031,11 @@ fn stream(
     let elapsed = t0.elapsed();
     let clean_eof = end == EndReason::Eof && input_error.is_none();
     if clean_eof {
-        // Let the last frames play out before STOP.
+        // Let the last frames play out before TEARDOWN.
         std::thread::sleep(Duration::from_millis(latency_ms as u64 + 100));
     }
+    let ends = fanout.close(clean_eof);
     let stats = fanout.stats();
-    let ends = fanout.close(end == EndReason::Eof);
     // ffmpeg: on a clean EOF it has exited (its status counts); otherwise
     // it is killed.
     let input_result = input.finish(clean_eof);
@@ -1605,8 +1058,13 @@ fn stream(
         };
         info!(
             "{name}: {how}; {} frames pushed, {} dropped by the sink, {} on a full queue, \
-             {} waiting for a keyframe",
-            st.pushed, st.sink_dropped, st.dropped_full, st.dropped_waiting
+             {} waiting for a keyframe, {} stale, {} pre-roll audio",
+            st.pushed,
+            st.sink_dropped,
+            st.dropped_full,
+            st.dropped_waiting,
+            st.dropped_stale,
+            st.audio_preroll
         );
     }
     ctx.events.emit(Event::End(end_event(
@@ -1631,15 +1089,8 @@ fn stream(
     Ok(end)
 }
 
-/// How often `stats` events go out (`--machine`).
-const STATS_INTERVAL: Duration = Duration::from_secs(1);
-
-/// The `started` event.
-fn started_event(
-    route: events::Route,
-    info: &crate::types::StreamInfo,
-    latency_ms: u32,
-) -> Started {
+/// The `Started` event.
+fn started_event(route: events::Route, info: &StreamInfo, latency_ms: u32) -> Started {
     let v = &info.video;
     Started {
         route,
@@ -1653,42 +1104,38 @@ fn started_event(
             height: v.height,
             fps: v.fps.as_f64(),
         },
-        audio: info
-            .audio
-            .iter()
-            .map(|(_, a)| AudioStarted {
-                codec: match a.codec {
-                    AudioCodec::Alac => "alac",
-                    AudioCodec::AacLc => "aac-lc",
-                    AudioCodec::AacEld => "aac-eld",
-                    AudioCodec::Opus => "opus",
-                    AudioCodec::PcmS16le => "pcm-s16le",
-                }
-                .to_owned(),
-                sample_rate: a.sample_rate,
-                channels: a.channels,
-            })
-            .collect(),
+        audio: info.audio.as_ref().map(|a| AudioStarted {
+            codec: match a.codec {
+                AudioCodec::Alac => "alac",
+                AudioCodec::AacEld => "aac-eld",
+                AudioCodec::PcmS16le => "pcm-s16le",
+            }
+            .to_owned(),
+            sample_rate: a.sample_rate,
+            channels: a.channels,
+        }),
         latency_ms,
     }
 }
 
-fn receiver_stats(name: &str, st: &crate::media::fanout::SinkStats) -> ReceiverStats {
+fn receiver_stats(name: &str, st: &SinkStats) -> ReceiverStats {
     ReceiverStats {
         name: name.to_owned(),
         pushed: st.pushed,
         dropped: st.sink_dropped,
         dropped_full: st.dropped_full,
         dropped_waiting: st.dropped_waiting,
+        dropped_stale: st.dropped_stale,
+        audio_preroll: st.audio_preroll,
     }
 }
 
-/// The `stats` event.
+/// The `Stats` event.
 fn stats_event(
     elapsed: Duration,
     frames: [u64; 2],
     video_bytes: u64,
-    stats: &[(String, crate::media::fanout::SinkStats)],
+    stats: &[(String, SinkStats)],
 ) -> Stats {
     Stats {
         elapsed_ms: elapsed.as_millis() as u64,
@@ -1699,12 +1146,12 @@ fn stats_event(
     }
 }
 
-/// The `end` event of a session.
+/// The `End` event of a session.
 fn end_event(
     end: EndReason,
     input_error: Option<&Error>,
     ends: &[(String, SinkEnd)],
-    stats: &[(String, crate::media::fanout::SinkStats)],
+    stats: &[(String, SinkStats)],
 ) -> EndInfo {
     let reason = match end {
         _ if input_error.is_some() => events::EndReason::Error,
@@ -1728,13 +1175,5 @@ fn end_event(
             }
         })
         .collect();
-    EndInfo {
-        reason,
-        receivers: Some(receivers),
-    }
+    EndInfo { reason, receivers }
 }
-
-mod rejoin;
-mod screen;
-
-use rejoin::Rejoin;

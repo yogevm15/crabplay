@@ -29,11 +29,10 @@ pub mod id {
     pub const EBML_MAX_SIZE_LENGTH: u32 = 0x42F3;
     pub const DOC_TYPE: u32 = 0x4282;
     pub const DOC_TYPE_READ_VERSION: u32 = 0x4285;
+    #[cfg(test)]
     pub const VOID: u32 = 0xEC;
-    pub const CRC32: u32 = 0xBF;
 
     pub const SEGMENT: u32 = 0x1853_8067;
-    pub const SEEK_HEAD: u32 = 0x114D_9B74;
     pub const INFO: u32 = 0x1549_A966;
     pub const TIMESTAMP_SCALE: u32 = 0x2A_D7B1;
     pub const TRACKS: u32 = 0x1654_AE6B;
@@ -556,6 +555,7 @@ impl<R: Read> Demuxer<R> {
     }
 
     /// Bytes consumed so far.
+    #[cfg(test)]
     pub fn position(&self) -> u64 {
         self.input.pos
     }
@@ -701,6 +701,7 @@ impl<R: Read> Demuxer<R> {
     /// The timestamp `ffprobe -show_packets` reports as `pts` for this
     /// frame (Matroska ticks with CodecDelay subtracted, rounded to the
     /// nearest tick, halves away from zero).
+    #[cfg(test)]
     pub fn ffprobe_pts(&self, f: &Frame) -> i64 {
         let delay = self.track(f.track).map_or(0, |t| t.codec_delay_ns);
         let scale = self.timestamp_scale;

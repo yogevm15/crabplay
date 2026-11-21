@@ -134,7 +134,9 @@ pub fn frame_payload(au: &[u8], length_size: usize) -> Result<FramePayload> {
     Ok(out)
 }
 
-/// The video payload cipher (§6.3).
+/// The video payload cipher (§6.3). One per session, so the size of the
+/// ChaCha variant does not matter.
+#[allow(clippy::large_enum_variant)]
 pub enum VideoCipher {
     /// HAP profile: ChaCha20-Poly1305, AAD = header, counter nonce.
     ChaCha {
@@ -163,7 +165,7 @@ impl VideoCipher {
     }
 
     pub fn aes_ctr(key: &[u8; 16], iv: &[u8; 16]) -> Result<VideoCipher> {
-        Ok(VideoCipher::AesCtr(Ctr::with_key(key, iv)?))
+        Ok(VideoCipher::AesCtr(Ctr::new(key, iv)))
     }
 
     /// Bytes the cipher adds to a payload.

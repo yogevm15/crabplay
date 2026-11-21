@@ -17,10 +17,10 @@ Needs GTK ≥ 4.12, libadwaita ≥ 1.5, libpipewire-0.3 and ffmpeg/ffprobe at
 runtime.
 
 ```sh
-sudo apt install libgtk-4-dev libadwaita-1-dev libpipewire-0.3-dev ffmpeg clang
+sudo apt install pkg-config clang libgtk-4-dev libadwaita-1-dev libpipewire-0.3-dev ffmpeg
 cargo run --release -p crabplay-gnome
 # install for the current user:
-install -Dm755 target/release/crabplay ~/.local/bin/crabplay
+install -Dm755 target/release/crabplay-gnome ~/.local/bin/crabplay-gnome
 install -Dm644 clients/gnome/data/io.github.crabplay.Gnome.desktop \
   ~/.local/share/applications/io.github.crabplay.Gnome.desktop
 ```

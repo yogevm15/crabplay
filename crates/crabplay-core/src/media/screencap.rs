@@ -1,14 +1,14 @@
-//! `crabplay screen --engine ffmpeg`: ffmpeg's input arguments that capture
-//! a screen or a window on each OS (strings for ffmpeg, no OS API).
+//! Screen capture through ffmpeg: its input arguments that capture a
+//! screen or a window on each OS (strings for ffmpeg, no OS API).
 //!
-//! | OS | `--display N` | `--window TITLE` | Sound |
+//! | OS | Screen N | Window by title | Sound |
 //! |---|---|---|---|
 //! | macOS | `avfoundation` "Capture screen N-1" | — | — (needs a virtual device) |
 //! | Windows | `ddagrab` (Desktop Duplication) output N-1 | `gdigrab` `title=` (the whole title) | — (no WASAPI loopback in ffmpeg) |
 //! | Linux (X11) | `x11grab`, the monitor's area from `xrandr --listmonitors` | `x11grab -window_id` from `xwininfo -root -tree` | PulseAudio/PipeWire `@DEFAULT_MONITOR@` |
 //!
 //! Wayland sessions are refused (`x11grab` sees only X11 clients; the
-//! browser engine asks the desktop portal instead). The OS is a string
+//! portal capture, `media::portal`, is for them). The OS is a string
 //! (`std::env::consts::OS`) and the helper programs' output is passed in,
 //! so every OS's arguments are tested everywhere.
 //!
@@ -54,7 +54,7 @@ pub fn ffmpeg_input(
         "windows" => windows(target, &fps, audio),
         "linux" | "freebsd" | "openbsd" | "netbsd" | "dragonfly" => x11(env, target, &fps, audio),
         os => Err(Error::unsupported(format!(
-            "--engine ffmpeg: no screen capture arguments for {os}"
+            "no ffmpeg screen capture for {os}"
         ))),
     }
 }
@@ -66,14 +66,16 @@ fn strings(a: &[&str]) -> Vec<String> {
 fn macos(target: &ScreenTarget, fps: &str, audio: bool) -> Result<ScreenInput> {
     let device = match target {
         ScreenTarget::Display(n) => format!("Capture screen {}", n - 1),
-        // `ffmpeg -f avfoundation -list_devices true -i ""` names them.
-        ScreenTarget::DisplayNamed(name) => name.clone(),
         ScreenTarget::Window(_) => {
             return Err(Error::unsupported(
-                "ffmpeg cannot capture a single window on macOS; use --engine browser",
+                "ffmpeg cannot capture a single window on macOS",
             ))
         }
-        ScreenTarget::Pick => return Err(Error::usage("--pick needs --engine browser")),
+        ScreenTarget::Pick => {
+            return Err(Error::unsupported(
+                "picking what to share needs the desktop's portal (Linux on Wayland)",
+            ))
+        }
     };
     let mut args = strings(&[
         "-f",
@@ -89,8 +91,7 @@ fn macos(target: &ScreenTarget, fps: &str, audio: bool) -> Result<ScreenInput> {
     if audio {
         notes.push(
             "ffmpeg cannot record the computer's sound on macOS (it needs a virtual audio \
-             device such as BlackHole); streaming the screen without sound. --engine browser \
-             has it"
+             device such as BlackHole); streaming the screen without sound"
                 .to_owned(),
         );
     }
@@ -114,24 +115,23 @@ fn windows(target: &ScreenTarget, fps: &str, audio: bool) -> Result<ScreenInput>
                 n - 1
             ),
         ],
-        ScreenTarget::DisplayNamed(_) => {
-            return Err(Error::usage(
-                "--engine ffmpeg on Windows takes --display N (1, 2, ...), not a name",
-            ))
-        }
         // gdigrab wants the window's whole title.
         ScreenTarget::Window(title) => {
             let mut a = strings(&["-f", "gdigrab", "-framerate", fps, "-draw_mouse", "1", "-i"]);
             a.push(format!("title={title}"));
             a
         }
-        ScreenTarget::Pick => return Err(Error::usage("--pick needs --engine browser")),
+        ScreenTarget::Pick => {
+            return Err(Error::unsupported(
+                "picking what to share needs the desktop's portal (Linux on Wayland)",
+            ))
+        }
     };
     let mut notes = Vec::new();
     if audio {
         notes.push(
             "ffmpeg cannot record the computer's sound on Windows (no WASAPI loopback); \
-             streaming without sound. --engine browser has it"
+             streaming without sound"
                 .to_owned(),
         );
     }
@@ -230,27 +230,24 @@ fn x11(env: &Env, target: &ScreenTarget, fps: &str, audio: bool) -> Result<Scree
         || (env.var)("XDG_SESSION_TYPE").as_deref() == Some("wayland");
     if wayland {
         return Err(Error::unsupported(
-            "a Wayland session: ffmpeg's x11grab sees only X11 windows. Use --engine browser \
-             (it asks through the desktop's screen-sharing portal)",
+            "a Wayland session: ffmpeg's x11grab sees only X11 windows (a build with the \
+             portal feature asks through the desktop's screen-sharing portal)",
         ));
     }
     let Some(display) = display else {
-        return Err(Error::unsupported(
-            "no X11 display ($DISPLAY is not set); use --engine browser",
-        ));
+        return Err(Error::unsupported("no X11 display ($DISPLAY is not set)"));
     };
     let mut args = strings(&["-f", "x11grab", "-framerate", fps, "-draw_mouse", "1"]);
     match target {
         ScreenTarget::Window(title) => {
-            let tree = (env.run)("xwininfo", &["-root", "-tree"]).ok_or_else(|| {
-                Error::not_found("--window with --engine ffmpeg needs xwininfo (x11-utils)")
-            })?;
+            let tree = (env.run)("xwininfo", &["-root", "-tree"])
+                .ok_or_else(|| Error::not_found("capturing a window needs xwininfo (x11-utils)"))?;
             let id = find_window(&tree, title).ok_or_else(|| {
                 Error::not_found(format!("no window whose title contains \"{title}\""))
             })?;
             args.extend(["-window_id".into(), id, "-i".into(), display]);
         }
-        ScreenTarget::Display(_) | ScreenTarget::DisplayNamed(_) => {
+        ScreenTarget::Display(_) => {
             let monitors = (env.run)("xrandr", &["--listmonitors"])
                 .map(|o| parse_monitors(&o))
                 .unwrap_or_default();
@@ -260,7 +257,6 @@ fn x11(env: &Env, target: &ScreenTarget, fps: &str, audio: bool) -> Result<Scree
                     .find(|m| m.primary)
                     .or_else(|| monitors.first()),
                 ScreenTarget::Display(n) => monitors.get(*n as usize - 1),
-                ScreenTarget::DisplayNamed(name) => monitors.iter().find(|m| m.name == *name),
                 _ => None,
             };
             match (chosen, target) {
@@ -281,7 +277,8 @@ fn x11(env: &Env, target: &ScreenTarget, fps: &str, audio: bool) -> Result<Scree
                 (None, _) => {
                     let names: Vec<&str> = monitors.iter().map(|m| m.name.as_str()).collect();
                     return Err(Error::not_found(if monitors.is_empty() {
-                        "--display needs xrandr to find the monitors (or use 1: the whole X screen)"
+                        "choosing a screen needs xrandr to find the monitors (screen 1 is the \
+                         whole X screen)"
                             .to_owned()
                     } else {
                         format!("no such monitor; xrandr lists {}", names.join(", "))
@@ -289,7 +286,11 @@ fn x11(env: &Env, target: &ScreenTarget, fps: &str, audio: bool) -> Result<Scree
                 }
             }
         }
-        ScreenTarget::Pick => return Err(Error::usage("--pick needs --engine browser")),
+        ScreenTarget::Pick => {
+            return Err(Error::unsupported(
+                "picking what to share needs the desktop's portal (Linux on Wayland)",
+            ))
+        }
     }
     if audio {
         // The monitor of the default output (PulseAudio, and PipeWire's
@@ -402,7 +403,6 @@ mod tests {
                 "title=Untitled - Notepad"
             ]
         );
-        assert!(ffmpeg_input(&e, &ScreenTarget::DisplayNamed("x".into()), 30, true).is_err());
     }
 
     #[test]
@@ -421,8 +421,6 @@ mod tests {
             joined(&i),
             "-f x11grab -framerate 30 -draw_mouse 1 -video_size 2560x1440 -i :1+1920,0"
         );
-        let i = ffmpeg_input(&e, &ScreenTarget::DisplayNamed("HDMI-1".into()), 30, false).unwrap();
-        assert!(joined(&i).ends_with("-i :1+1920,0"));
         assert!(ffmpeg_input(&e, &ScreenTarget::Display(3), 30, false)
             .unwrap_err()
             .to_string()

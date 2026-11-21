@@ -221,6 +221,7 @@ impl Forwarder {
     }
 
     /// Blocks until the input ends.
+    #[cfg(test)]
     pub fn wait(self) -> Result<ForwardStats> {
         self.done
             .recv()
@@ -510,9 +511,9 @@ mod tests {
     /// The real thing: SLRW → ffmpeg → Matroska → MediaReader.
     #[test]
     fn ffmpeg_end_to_end() {
-        use crate::media::ffmpeg::{self, Output, Process};
+        use crate::media::ffmpeg::{self, Process};
         use crate::media::source::MediaReader;
-        use crate::types::{AudioFamily, TrackKind};
+        use crate::types::TrackKind;
         let Some((bin, probe)) = ffmpeg::tests::real_ffmpeg() else {
             return;
         };
@@ -522,7 +523,7 @@ mod tests {
         plan.video.width = 64;
         plan.video.height = 48;
         plan.video.bitrate_kbps = 200;
-        let inv = ffmpeg::build(&raw.source(), Output::Encode(&plan), &probe, "error").unwrap();
+        let inv = ffmpeg::build(&raw.source(), &plan, &probe, "error").unwrap();
         let mut proc = Process::spawn(&bin, &inv.args).unwrap();
         let stdout = proc.take_stdout().unwrap();
         // A paced writer: 30 frames at 30 fps plus matching audio.
@@ -546,10 +547,9 @@ mod tests {
         let mut video = 0;
         let mut audio = 0;
         while let Some(f) = reader.next_frame().unwrap() {
-            match f.frame.track {
+            match f.track {
                 TrackKind::Video => video += 1,
-                TrackKind::Audio(AudioFamily::Cast) => audio += 1,
-                _ => {}
+                TrackKind::Audio => audio += 1,
             }
         }
         proc.wait().unwrap();
@@ -567,8 +567,8 @@ mod tests {
             (15..=35).contains(&video),
             "video frames: {video}, {stats:?}"
         );
-        // 1 s of audio in 10 ms Opus packets.
-        assert!((95..=101).contains(&audio), "opus packets: {audio}");
+        // 1 s of audio in 352-sample frames at 44.1 kHz (about 125).
+        assert!((118..=127).contains(&audio), "audio frames: {audio}");
     }
 
     /// An in-memory pipe (writer → reader) for paced tests.

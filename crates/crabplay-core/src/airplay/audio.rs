@@ -10,10 +10,11 @@
 
 use std::collections::VecDeque;
 
-use crate::crypto::aes::{Aes, BLOCK_LEN};
 use crate::crypto::modes::cbc_encrypt;
+use crate::crypto::modes::{Aes, BLOCK_LEN};
 use crate::crypto::ring::{nonce_counter, ChaCha20Poly1305, CHACHA_KEY_LEN};
 use crate::error::{Error, Result};
+use aes::cipher::KeyInit;
 
 pub use super::options::ALAC_FRAME_SAMPLES;
 pub const SAMPLE_RATE: u32 = 44_100;
@@ -113,7 +114,9 @@ pub fn rtp_header(pt: u8, seq: u16, ts: u32) -> [u8; RTP_HEADER_LEN] {
     h
 }
 
-/// The audio payload cipher (§8.3).
+/// The audio payload cipher (§8.3). One per session, so the size of the
+/// ChaCha variant does not matter.
+#[allow(clippy::large_enum_variant)]
 pub enum AudioCipher {
     /// HAP profile: ChaCha20-Poly1305 with the random audio key.
     ChaCha {
@@ -146,7 +149,7 @@ impl AudioCipher {
 
     pub fn aes_cbc(key: &[u8; 16], iv: &[u8; 16]) -> Result<AudioCipher> {
         Ok(AudioCipher::AesCbc {
-            aes: Aes::new(key)?,
+            aes: Aes::new(key.into()),
             iv: *iv,
         })
     }
@@ -203,7 +206,8 @@ struct Sent {
 /// How frames go out (§8.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Redundancy {
-    /// Every frame once as PT 96.
+    /// Every frame once as PT 96 (the tests, for simple packets).
+    #[cfg(test)]
     None,
     /// Feature 61: PT 97 packets with up to two RFC 2198 blocks.
     Rfc2198,
@@ -252,7 +256,8 @@ impl Packetizer {
                 out.push(red);
                 self.remember(seq, primary);
             }
-            Redundancy::None | Redundancy::Resend => {
+            // Resend, and the tests' None.
+            _ => {
                 let p = self
                     .cipher
                     .packet(&rtp_header(PT_AUDIO, seq, ts), &[], payload)?;

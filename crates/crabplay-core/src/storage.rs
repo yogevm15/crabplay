@@ -1,14 +1,4 @@
-//! Where pairings and the player page's token live ([`Storage`]).
-//!
-//! Two items, both text and both secret: `credentials` (the AirPlay
-//! controller identity, one block per paired receiver and one per
-//! receiver PTP failed with, the format of `airplay::credentials`) and `player-token` (the browser player page's
-//! token, so its URL stays the same across runs).
-//!
-//! A program keeps them in its own directory by default
-//! ([`Storage::app`]); [`Storage::cli`] is the program's default,
-//! [`Storage::memory`] keeps nothing on disk and [`Storage::custom`] puts
-//! them wherever the program wants (a keychain, a save game).
+//! Storage for AirPlay controller identity, receiver pairings and timing preferences.
 //!
 //! Directory stores write a temporary file and rename it (mode 0600 on
 //! unix). `cfg(target_os)` here only picks the platform's config
@@ -23,14 +13,12 @@ use crate::error::{Error, Result};
 
 /// The item holding the AirPlay pairings.
 pub const CREDENTIALS: &str = "credentials";
-/// The item holding the browser player page's token.
-pub const PLAYER_TOKEN: &str = "player-token";
 
 /// Overrides the CLI's config directory ([`Storage::cli`]).
 pub const CONFIG_DIR_ENV: &str = "CRABPLAY_CONFIG_DIR";
 
 /// A program's own storage for [`Storage::custom`]: text items by name
-/// (`"credentials"`, `"player-token"`).
+/// (currently `"credentials"`).
 pub trait StorageBackend: Send + Sync + 'static {
     /// The item's text, or `None` if it was never saved.
     fn load(&self, item: &str) -> io::Result<Option<String>>;
@@ -79,7 +67,7 @@ enum Kind {
 
 type OnChange = dyn Fn(&Storage) + Send + Sync;
 
-/// Where pairings and the player token are kept. Cloning shares it.
+/// Where pairings are kept. Cloning shares it.
 #[derive(Clone)]
 pub struct Storage {
     kind: Arc<Kind>,
@@ -147,8 +135,7 @@ impl Storage {
         Storage::new(Kind::Custom(Box::new(backend)))
     }
 
-    /// Calls `f` after every change (pairing, unpairing, a new identity
-    /// or token), e.g. to persist [`export`](Storage::export) of a
+    /// Calls `f` after every change (pairing, unpairing, a new identity), e.g. to persist [`export`](Storage::export) of a
     /// memory storage.
     pub fn on_change(mut self, f: impl Fn(&Storage) + Send + Sync + 'static) -> Storage {
         self.on_change = Some(Arc::new(f));
@@ -160,13 +147,11 @@ impl Storage {
     /// read are left out.
     pub fn export(&self) -> String {
         let mut out = String::from("# crabplay storage: private, do not share\n");
-        for item in [CREDENTIALS, PLAYER_TOKEN] {
-            if let Ok(Some(text)) = self.load(item) {
-                out.push_str(&format!("[{item}]\n"));
-                out.push_str(&text);
-                if !text.ends_with('\n') {
-                    out.push('\n');
-                }
+        if let Ok(Some(text)) = self.load(CREDENTIALS) {
+            out.push_str(&format!("[{CREDENTIALS}]\n"));
+            out.push_str(&text);
+            if !text.ends_with('\n') {
+                out.push('\n');
             }
         }
         out
@@ -453,15 +438,13 @@ pub(crate) mod tests {
         assert_eq!(s.load(CREDENTIALS).unwrap(), None);
         s.save(CREDENTIALS, "# c\ncontroller = X\nseed = 00\n")
             .unwrap();
-        s.save(PLAYER_TOKEN, "abc\n").unwrap();
-        assert_eq!(*changes.lock().unwrap(), 2);
+        assert_eq!(*changes.lock().unwrap(), 1);
         let text = s.export();
         let t = Storage::memory_from(&text).unwrap();
         assert_eq!(
             t.load(CREDENTIALS).unwrap().as_deref(),
             Some("# c\ncontroller = X\nseed = 00\n")
         );
-        assert_eq!(t.load(PLAYER_TOKEN).unwrap().as_deref(), Some("abc\n"));
         assert!(Storage::memory_from("controller = X\n").is_err());
         assert!(Storage::memory_from("").is_ok());
     }
@@ -475,7 +458,7 @@ pub(crate) mod tests {
             std::fs::read_to_string(dir.join("credentials.txt")).unwrap(),
             "x"
         );
-        assert_eq!(s.file(PLAYER_TOKEN), Some(dir.join("player-token")));
+        assert_eq!(s.file("other-item"), Some(dir.join("other-item")));
         let seen = Arc::new(Mutex::new(Vec::new()));
         let w = seen.clone();
         let c = Storage::custom(storage_fn(
@@ -486,9 +469,9 @@ pub(crate) mod tests {
             },
         ));
         assert_eq!(c.load(CREDENTIALS).unwrap().as_deref(), Some("c"));
-        assert_eq!(c.load(PLAYER_TOKEN).unwrap(), None);
-        c.save(PLAYER_TOKEN, "t").unwrap();
-        assert_eq!(seen.lock().unwrap()[0], ("player-token".into(), "t".into()));
+        assert_eq!(c.load("other-item").unwrap(), None);
+        c.save("other-item", "t").unwrap();
+        assert_eq!(seen.lock().unwrap()[0], ("other-item".into(), "t".into()));
     }
 
     #[test]

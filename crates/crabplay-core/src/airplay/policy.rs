@@ -22,6 +22,7 @@ pub mod bit {
     pub const SCREEN_1080P: u32 = 28;
     pub const VOLUME_CONTROL: u32 = 32;
     pub const PTP: u32 = 41;
+    #[cfg(test)]
     pub const MULTI_CODEC: u32 = 42;
     pub const THIRD_PARTY_TV: u32 = 49;
     pub const THIRD_PARTY_B: u32 = 51;
@@ -85,9 +86,8 @@ pub fn use_ptp(hap: bool, features: u64, version: Option<&str>) -> bool {
 
 /// The screen audio format mask (§2.4).
 pub fn audio_mask(info: &Info) -> u64 {
-    let sf = info.raw.get("supportedFormats");
-    if sf.and_then(Plist::as_dict).is_some() {
-        return info.supported_formats.screen_stream.unwrap_or(0);
+    if let Some(mask) = info.screen_formats {
+        return mask;
     }
     let f = info.features;
     [
@@ -200,6 +200,7 @@ pub struct Leads {
 }
 
 impl Leads {
+    #[cfg(test)]
     pub const NORMAL: Leads = Leads {
         video_ms: 75,
         audio_ms: 85,
@@ -369,15 +370,6 @@ pub fn volume_body(v: f64) -> Vec<u8> {
     format!("volume: {v:.6}\r\n").into_bytes()
 }
 
-/// Debugging audio with a receiver: `CRABPLAY_AP_AUDIO` lists experiments
-/// (comma-separated): `single` (no repeated packets), `clear` (no audio
-/// key), `red0` (`redundantAudio` 0).
-pub fn audio_experiment(name: &str) -> bool {
-    std::env::var("CRABPLAY_AP_AUDIO")
-        .map(|v| v.split(',').any(|x| x.trim() == name))
-        .unwrap_or(false)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -537,6 +529,16 @@ mod tests {
             d = d.with(*k, v.clone());
         }
         Info::from_plist(d).unwrap()
+    }
+
+    #[test]
+    fn missing_screen_format_uses_advertised_codec_bits() {
+        let info = info_with(
+            "TV",
+            1 << bit::AUDIO_AAC_ELD,
+            &[("supportedFormats", Plist::dict())],
+        );
+        assert_eq!(audio_mask(&info), format::AAC_ELD);
     }
 
     #[test]

@@ -55,12 +55,6 @@ impl RefPic {
         }
     }
 
-    /// Rows (in padded coordinates, i.e. 0..h+2·pad) for which the half
-    /// planes are computed.
-    pub fn half_rows(&self) -> std::ops::Range<usize> {
-        3..self.y.h + 2 * LUMA_PAD - 3
-    }
-
     /// Computes the half-sample planes for padded rows `rows` into the
     /// matching row chunks of `hb`, `hh`, `hj` (each `rows.len() · stride`
     /// long). Needs `y` with extended edges.

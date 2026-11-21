@@ -11,13 +11,10 @@ use crate::util::ratio::Ratio;
 
 /// NAL unit types we care about (H.264 Table 7-1).
 pub mod nal_type {
-    pub const NON_IDR: u8 = 1;
     pub const IDR: u8 = 5;
-    pub const SEI: u8 = 6;
     pub const SPS: u8 = 7;
     pub const PPS: u8 = 8;
     pub const AUD: u8 = 9;
-    pub const SPS_EXT: u8 = 13;
 }
 
 /// The `nal_unit_type` of a NAL unit (its first byte's low 5 bits).
@@ -266,6 +263,7 @@ impl Sps {
     /// (Baseline / Constrained Baseline), or the inference of H.264
     /// E.2.1 for intra-only profiles (constraint_set3_flag). `None` when
     /// the SPS does not tell.
+    #[cfg(test)]
     pub fn no_reordering(&self) -> Option<bool> {
         if let Some(n) = self.max_num_reorder_frames {
             return Some(n == 0);
@@ -768,6 +766,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(feature = "h264")]
     fn sps_vui_changes_keep_decoding() {
         // Chrome 157 (VideoToolbox) 1280x720 Constrained Baseline: the
         // first keyframe's SPS says sRGB transfer, later ones BT.709.

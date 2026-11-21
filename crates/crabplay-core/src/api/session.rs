@@ -1,6 +1,6 @@
-//! [`Session`]: a running command (`play`, `test_pattern`, `preview`,
-//! `share`, and the session inside a [`Stream`](crate::Stream)) on a
-//! thread of its own, with its events, its state and its end.
+//! [`Session`]: a running session ([`play`](crate::play),
+//! [`screen`](crate::screen), the one inside a [`Stream`](crate::Stream), …)
+//! on a thread of its own, with its events, its state and its end.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::mpsc;
@@ -10,9 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::ctx::Ctx;
 use crate::error::{Error, Result};
-use crate::events::{EndInfo, EndReason, Event, Events, Protocol, ReceiverState, Started, Stats};
-use crate::opts::Command;
-use crate::session::GameIo;
+use crate::events::{EndInfo, EndReason, Event, Events, ReceiverState, Started, Stats};
 use crate::util::stop::Stop;
 
 /// Events kept for [`Session::poll_events`]; older ones are dropped.
@@ -36,8 +34,6 @@ pub enum SessionState {
 pub struct ReceiverInfo {
     /// The receiver, as given or as discovered.
     pub name: String,
-    /// Known once it connected (or failed while connecting).
-    pub protocol: Option<Protocol>,
     /// Its latest state.
     pub state: ReceiverState,
     /// What went wrong, with `failed`, `lost`, `gave-up`.
@@ -69,9 +65,6 @@ struct State {
     order: Vec<String>,
     started: Option<Started>,
     stats: Option<Stats>,
-    player_url: Option<String>,
-    share_url: Option<String>,
-    tunnel_urls: Vec<String>,
     connected: bool,
     end: Option<EndInfo>,
     /// The session thread returned (with this result, taken by `wait`).
@@ -96,14 +89,10 @@ impl Shared {
                 if !st.receivers.contains_key(&r.name) {
                     st.order.push(r.name.clone());
                 }
-                let protocol = r
-                    .protocol
-                    .or_else(|| st.receivers.get(&r.name).and_then(|i| i.protocol));
                 st.receivers.insert(
                     r.name.clone(),
                     ReceiverInfo {
                         name: r.name.clone(),
-                        protocol,
                         state: r.state,
                         error: r.error.clone(),
                         code: r.code.clone(),
@@ -113,11 +102,6 @@ impl Shared {
             Event::Connected(_) => st.connected = true,
             Event::Started(s) => st.started = Some(s.clone()),
             Event::Stats(s) => st.stats = Some(s.clone()),
-            Event::Player(p) => {
-                st.player_url.get_or_insert_with(|| p.url.clone());
-            }
-            Event::SharePage(p) => st.share_url = Some(p.url.clone()),
-            Event::Tunnel(t) => st.tunnel_urls.push(t.url.clone()),
             Event::End(e) => st.end = Some(e.clone()),
             _ => {}
         }
@@ -160,7 +144,7 @@ pub struct Stopper(Stop);
 
 impl Stopper {
     /// Stops the session now (no playout of what is queued); the
-    /// receivers get their TEARDOWN/STOP.
+    /// receivers get their TEARDOWN.
     pub fn stop(&self) {
         self.0.request();
     }
@@ -172,13 +156,12 @@ impl Stopper {
 }
 
 impl Session {
-    /// Runs `cmd` on a thread of its own. `ctx` brings the stop token and
+    /// Runs `job` on a thread of its own. `ctx` brings the stop token and
     /// the storage; its events go to the session (and then to `ctx.events`
-    /// if that listens, synchronously, as the CLI's `--machine` wants).
+    /// if that listens).
     pub(crate) fn spawn(
-        cmd: Command,
+        job: impl FnOnce(&Ctx) -> Result<()> + Send + 'static,
         mut ctx: Ctx,
-        io: GameIo,
         mut callback: Option<Callback>,
     ) -> Result<Session> {
         crate::util::timer::raise_resolution();
@@ -216,7 +199,7 @@ impl Session {
         let thread = std::thread::Builder::new()
             .name("crabplay-session".into())
             .spawn(move || {
-                let rv = crate::session::run(cmd, &ctx, io);
+                let rv = job(&ctx);
                 // The events handle (and with it the dispatcher's sender)
                 // goes before the result is published.
                 drop(ctx);
@@ -319,28 +302,13 @@ impl Session {
         self.shared.lock().started.clone()
     }
 
-    /// The page of the `browser` receiver, once it listens.
-    pub fn player_url(&self) -> Option<String> {
-        self.shared.lock().player_url.clone()
-    }
-
-    /// `share` without a URL: the page to open and share from.
-    pub fn share_url(&self) -> Option<String> {
-        self.shared.lock().share_url.clone()
-    }
-
-    /// The public links (`tunnel`), once they work.
-    pub fn tunnel_urls(&self) -> Vec<String> {
-        self.shared.lock().tunnel_urls.clone()
-    }
-
     /// A handle that stops the session from another thread.
     pub fn stopper(&self) -> Stopper {
         Stopper(self.stop.clone())
     }
 
     /// Stops now (no playout of what is queued): every receiver gets its
-    /// TEARDOWN/STOP. Returns how the session ended.
+    /// TEARDOWN. Returns how the session ended.
     pub fn stop(mut self) -> Result<EndInfo> {
         self.stop.request();
         self.join()
@@ -387,7 +355,7 @@ impl Session {
                 EndInfo::new(if self.stop.requested() {
                     EndReason::Stopped
                 } else {
-                    EndReason::Done
+                    EndReason::Eof
                 })
             })),
         }

@@ -7,10 +7,10 @@
 //!   ephemeral X25519 keys, which is all pair-verify needs.
 //! - ChaCha20-Poly1305 ([`ChaCha20Poly1305`]) with [`nonce_counter`] and
 //!   [`nonce_label`] for HAP's 8-byte nonces left-padded to 12 bytes.
-//! - HKDF ([`hkdf_sha512`], [`hkdf_sha256`]), SHA-1/256/512, HMAC, CSPRNG,
-//!   and a constant-time comparison ([`ct_eq`]).
+//! - HKDF-SHA512 ([`hkdf_sha512`]), SHA-512 ([`Sha512`]), CSPRNG, and a
+//!   constant-time comparison ([`ct_eq`]).
 
-use ::ring::{aead, agreement, digest, hkdf, hmac, rand, signature};
+use ::ring::{aead, agreement, digest, hkdf, rand, signature};
 
 use crate::error::{Error, Result};
 
@@ -114,51 +114,6 @@ pub fn ed25519_verify(public_key: &[u8], msg: &[u8], sig: &[u8]) -> Result<()> {
     signature::UnparsedPublicKey::new(&signature::ED25519, public_key)
         .verify(msg, sig)
         .map_err(|_| Error::crypto("ed25519: bad signature"))
-}
-
-// ---------------------------------------------------------------------------
-// ECDSA P-256 (the OpenTunnel prototype's certificate key, net::opentunnel)
-
-/// An ECDSA P-256 key pair for signing with SHA-256 (ASN.1 DER signatures).
-pub struct EcdsaP256 {
-    inner: signature::EcdsaKeyPair,
-}
-
-impl EcdsaP256 {
-    /// A fresh key as PKCS#8 (DER).
-    pub fn generate_pkcs8() -> Result<Vec<u8>> {
-        let doc = signature::EcdsaKeyPair::generate_pkcs8(
-            &signature::ECDSA_P256_SHA256_ASN1_SIGNING,
-            &rand::SystemRandom::new(),
-        )
-        .map_err(|_| Error::crypto("ecdsa: key generation failed"))?;
-        Ok(doc.as_ref().to_vec())
-    }
-
-    pub fn from_pkcs8(der: &[u8]) -> Result<EcdsaP256> {
-        let inner = signature::EcdsaKeyPair::from_pkcs8(
-            &signature::ECDSA_P256_SHA256_ASN1_SIGNING,
-            der,
-            &rand::SystemRandom::new(),
-        )
-        .map_err(|_| Error::crypto("ecdsa: not a P-256 PKCS#8 key"))?;
-        Ok(EcdsaP256 { inner })
-    }
-
-    /// The public key, uncompressed (`04 || x || y`, 65 bytes).
-    pub fn public_key(&self) -> Vec<u8> {
-        use ::ring::signature::KeyPair;
-        self.inner.public_key().as_ref().to_vec()
-    }
-
-    /// An ASN.1 DER ECDSA-SHA256 signature of `msg`.
-    pub fn sign(&self, msg: &[u8]) -> Result<Vec<u8>> {
-        let sig = self
-            .inner
-            .sign(&rand::SystemRandom::new(), msg)
-            .map_err(|_| Error::crypto("ecdsa: signing failed"))?;
-        Ok(sig.as_ref().to_vec())
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -363,98 +318,34 @@ pub fn hkdf_sha512_array<const N: usize>(salt: &[u8], ikm: &[u8], info: &[u8]) -
     Ok(out)
 }
 
-/// HKDF-SHA256 (RFC 5869): fills `out` (at most 255 * 32 bytes).
-pub fn hkdf_sha256(salt: &[u8], ikm: &[u8], info: &[u8], out: &mut [u8]) -> Result<()> {
-    hkdf_fill(hkdf::HKDF_SHA256, salt, ikm, info, out)
-}
-
 // ---------------------------------------------------------------------------
-// SHA and HMAC
+// SHA-512
 
-fn to_array<const N: usize>(d: &[u8]) -> [u8; N] {
-    let mut out = [0u8; N];
-    out.copy_from_slice(d);
-    out
+/// Incremental SHA-512.
+#[derive(Clone)]
+pub struct Sha512(digest::Context);
+
+impl Sha512 {
+    pub fn new() -> Sha512 {
+        Sha512(digest::Context::new(&digest::SHA512))
+    }
+
+    pub fn update(&mut self, data: &[u8]) -> &mut Self {
+        self.0.update(data);
+        self
+    }
+
+    pub fn finish(self) -> [u8; 64] {
+        let mut out = [0u8; 64];
+        out.copy_from_slice(self.0.finish().as_ref());
+        out
+    }
 }
 
-macro_rules! hash {
-    ($(#[$m:meta])* $ty:ident, $func:ident, $alg:expr, $len:expr) => {
-        $(#[$m])*
-        #[derive(Clone)]
-        pub struct $ty(digest::Context);
-
-        impl $ty {
-            pub const LEN: usize = $len;
-
-            pub fn new() -> $ty {
-                $ty(digest::Context::new(&$alg))
-            }
-
-            pub fn update(&mut self, data: &[u8]) -> &mut Self {
-                self.0.update(data);
-                self
-            }
-
-            pub fn finish(self) -> [u8; $len] {
-                to_array(self.0.finish().as_ref())
-            }
-        }
-
-        impl Default for $ty {
-            fn default() -> $ty {
-                $ty::new()
-            }
-        }
-
-        impl std::fmt::Debug for $ty {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str(concat!(stringify!($ty), " { .. }"))
-            }
-        }
-
-        /// One-shot digest.
-        pub fn $func(data: &[u8]) -> [u8; $len] {
-            to_array(digest::digest(&$alg, data).as_ref())
-        }
-    };
-}
-
-hash!(
-    /// Incremental SHA-1 (legacy protocols only).
-    Sha1,
-    sha1,
-    digest::SHA1_FOR_LEGACY_USE_ONLY,
-    20
-);
-hash!(
-    /// Incremental SHA-256.
-    Sha256,
-    sha256,
-    digest::SHA256,
-    32
-);
-hash!(
-    /// Incremental SHA-512.
-    Sha512,
-    sha512,
-    digest::SHA512,
-    64
-);
-
-fn hmac_sign<const N: usize>(alg: hmac::Algorithm, key: &[u8], msg: &[u8]) -> [u8; N] {
-    to_array(hmac::sign(&hmac::Key::new(alg, key), msg).as_ref())
-}
-
-pub fn hmac_sha1(key: &[u8], msg: &[u8]) -> [u8; 20] {
-    hmac_sign(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, key, msg)
-}
-
-pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
-    hmac_sign(hmac::HMAC_SHA256, key, msg)
-}
-
-pub fn hmac_sha512(key: &[u8], msg: &[u8]) -> [u8; 64] {
-    hmac_sign(hmac::HMAC_SHA512, key, msg)
+impl std::fmt::Debug for Sha512 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Sha512 { .. }")
+    }
 }
 
 #[cfg(test)]
@@ -463,55 +354,19 @@ mod tests {
     use crate::util::vectors;
 
     #[test]
-    fn sha_vectors() {
+    fn sha512_vectors() {
         let blocks = vectors::load("crypto/sha.txt");
-        assert!(blocks.len() >= 12);
-        for b in blocks {
+        let mut n = 0;
+        for b in blocks.iter().filter(|b| b.str("alg") == "sha512") {
             let msg = b.hex("msg");
-            let md = b.hex("md");
-            let (oneshot, incremental): (Vec<u8>, Vec<u8>) = match b.str("alg") {
-                "sha1" => {
-                    let mut h = Sha1::new();
-                    msg.chunks(7).for_each(|c| {
-                        h.update(c);
-                    });
-                    (sha1(&msg).to_vec(), h.finish().to_vec())
-                }
-                "sha256" => {
-                    let mut h = Sha256::new();
-                    msg.chunks(7).for_each(|c| {
-                        h.update(c);
-                    });
-                    (sha256(&msg).to_vec(), h.finish().to_vec())
-                }
-                "sha512" => {
-                    let mut h = Sha512::new();
-                    msg.chunks(7).for_each(|c| {
-                        h.update(c);
-                    });
-                    (sha512(&msg).to_vec(), h.finish().to_vec())
-                }
-                a => panic!("unknown alg {a}"),
-            };
-            assert_eq!(oneshot, md, "{}", b.name());
-            assert_eq!(incremental, md, "{} incremental", b.name());
+            let mut h = Sha512::new();
+            msg.chunks(7).for_each(|c| {
+                h.update(c);
+            });
+            assert_eq!(h.finish().to_vec(), b.hex("md"), "{}", b.name());
+            n += 1;
         }
-    }
-
-    #[test]
-    fn hmac_vectors() {
-        let blocks = vectors::load("crypto/hmac.txt");
-        assert!(blocks.len() >= 12);
-        for b in blocks {
-            let (key, msg) = (b.hex("key"), b.hex("msg"));
-            let got = match b.str("alg") {
-                "sha1" => hmac_sha1(&key, &msg).to_vec(),
-                "sha256" => hmac_sha256(&key, &msg).to_vec(),
-                "sha512" => hmac_sha512(&key, &msg).to_vec(),
-                a => panic!("unknown alg {a}"),
-            };
-            assert_eq!(got, b.hex("mac"), "{}", b.name());
-        }
+        assert!(n >= 3);
     }
 
     #[test]
@@ -521,11 +376,10 @@ mod tests {
         for b in blocks {
             let mut out = vec![0u8; b.parse("len")];
             let (salt, ikm, info) = (b.hex("salt"), b.hex("ikm"), b.hex("info"));
-            match b.str("alg") {
-                "sha256" => hkdf_sha256(&salt, &ikm, &info, &mut out).unwrap(),
-                "sha512" => hkdf_sha512(&salt, &ikm, &info, &mut out).unwrap(),
-                a => panic!("unknown alg {a}"),
+            if b.str("alg") != "sha512" {
+                continue;
             }
+            hkdf_sha512(&salt, &ikm, &info, &mut out).unwrap();
             assert_eq!(out, b.hex("okm"), "{}", b.name());
         }
         let a: [u8; 32] = hkdf_sha512_array(b"s", b"k", b"i").unwrap();

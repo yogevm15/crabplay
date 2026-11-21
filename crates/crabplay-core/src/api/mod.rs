@@ -1,5 +1,5 @@
-//! The public API (docs/rust-sdk-design.md §5): discovery, pairing, and
-//! sessions that stream to receivers.
+//! The public API: discovery, pairing, and sessions that stream to
+//! receivers.
 
 mod options;
 mod session;
@@ -11,14 +11,14 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-pub use options::{Input, Options, PixelFormat, PlayerOptions};
+pub use options::{Input, Options, PixelFormat};
 pub use session::{ReceiverInfo, Session, SessionState, Stopper};
 pub use stream::{AudioWriter, ConfigFormat, Frame, FrameBuffer, Stream, Written, H264};
 
 use crate::error::{Error, Result};
 use crate::events::{Event, Paired, PinRequest, Unpaired};
 use crate::net::discover::DeviceInfo;
-use crate::opts::{Command, InputSpec};
+use crate::opts::{InputSpec, PlayOptions, ScreenTarget};
 use crate::session::GameIo;
 
 /// The session callback of `options`, if any.
@@ -33,8 +33,8 @@ fn callback(options: &Options) -> Option<session::Callback> {
 // Discovery
 
 /// The receivers on the local network, after browsing for `timeout`
-/// (AirPlay and Cast records of one TV are one [`Device`](DeviceInfo)).
-/// `paired` comes from the default storage.
+/// (the AirPlay and RAOP records of one TV are one
+/// [`Device`](DeviceInfo)). `paired` comes from the default storage.
 pub fn discover(timeout: Duration) -> Result<Vec<DeviceInfo>> {
     discover_with(&Options::new(), timeout)
 }
@@ -137,13 +137,11 @@ impl Drop for Discovery {
 /// Pairs with an AirPlay receiver (`airplay`): the TV shows a PIN, which
 /// `on_pin` returns (`None`: give up). Blocks until done. The pairing is
 /// kept in the default storage; see [`pair_with`].
-#[cfg(feature = "airplay")]
 pub fn pair(target: &str, on_pin: impl FnMut(&PinRequest) -> Option<String>) -> Result<Paired> {
     pair_with(target, &Options::new(), on_pin)
 }
 
 /// [`pair`] with the storage (and events) of `options`.
-#[cfg(feature = "airplay")]
 pub fn pair_with(
     target: &str,
     options: &Options,
@@ -155,9 +153,48 @@ pub fn pair_with(
     })
 }
 
+/// The largest picture and frame rate an AirPlay receiver takes when
+/// mirrored ([`display_limits`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DisplayLimits {
+    /// The largest picture it decodes, in pixels: what an explicit
+    /// [`Options::size`] may use.
+    pub width: u32,
+    /// See [`width`](Self::width).
+    pub height: u32,
+    /// The highest frame rate.
+    pub fps: u32,
+}
+
+/// Asks an AirPlay receiver for its [`DisplayLimits`] (a plain
+/// `GET /info`, no pairing needed); `Ok(None)` when it does not say
+/// (Apple TVs report their display only within a session). Blocks for up
+/// to a few seconds.
+pub fn display_limits(device: &DeviceInfo) -> Result<Option<DisplayLimits>> {
+    use crate::airplay::{info, pair, policy};
+    let ep = device
+        .airplay
+        .as_ref()
+        .or(device.raop.as_ref())
+        .map(|a| &a.endpoint)
+        .ok_or_else(|| Error::unsupported(format!("{} does not speak AirPlay", device.name)))?;
+    let ip: std::net::IpAddr = ep
+        .address
+        .parse()
+        .map_err(|_| Error::malformed(format!("{}: bad address {:?}", device.name, ep.address)))?;
+    let info = info::get_info(&mut pair::open((ip, ep.port).into())?)?;
+    let canvas = policy::canvas(&info.raw, info.features);
+    Ok(canvas.from_display.then(|| DisplayLimits {
+        width: canvas.max_width,
+        height: canvas.max_height,
+        // As the mirroring session takes it.
+        fps: canvas.max_fps.unwrap_or(60),
+    }))
+}
+
 /// Forgets the pairing with `target` (a name or an address) in the
 /// storage of `options`.
-#[cfg(feature = "airplay")]
 pub fn unpair(target: &str, options: &Options) -> Result<Vec<Unpaired>> {
     crate::airplay::pair::unpair(target, &options.ctx())
 }
@@ -178,14 +215,12 @@ pub enum PairingState {
 
 /// Pairing over several frames of a program's UI: [`state`](Pairing::state)
 /// says what it needs.
-#[cfg(feature = "airplay")]
 pub struct Pairing {
     state: Arc<Mutex<PairingState>>,
     pin: mpsc::Sender<Option<String>>,
     thread: Option<JoinHandle<()>>,
 }
 
-#[cfg(feature = "airplay")]
 impl std::fmt::Debug for Pairing {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Pairing")
@@ -194,7 +229,6 @@ impl std::fmt::Debug for Pairing {
     }
 }
 
-#[cfg(feature = "airplay")]
 impl Pairing {
     /// Starts pairing with `target` on a thread of its own.
     pub fn start(target: &str, options: &Options) -> Result<Pairing> {
@@ -267,7 +301,6 @@ impl Pairing {
     }
 }
 
-#[cfg(feature = "airplay")]
 impl Drop for Pairing {
     fn drop(&mut self) {
         self.cancel();
@@ -299,7 +332,6 @@ fn start_session(
 /// When `e` says a receiver needs pairing and `options` can ask for the
 /// PIN, pairs it (`Ok`: try again); otherwise `e`.
 fn pair_on_demand(options: &Options, e: Error) -> Result<()> {
-    #[cfg(feature = "airplay")]
     if let (Some("pairing-required"), Some(device), Some(f)) =
         (e.code(), e.device(), options.on_pin.clone())
     {
@@ -330,20 +362,20 @@ pub fn stream(options: Options) -> Result<Stream> {
     }
 }
 
-fn spawn(options: &Options, cmd: Command) -> Result<Session> {
-    let approve = options.approve_remote.clone();
-    let io = GameIo {
-        approve: Box::new(move |what, cancel| approve.as_ref().is_some_and(|f| f(what, cancel))),
-        ..GameIo::none()
-    };
-    Session::spawn(cmd, options.ctx(), io, callback(options))
+/// Starts a session that plays `opts` (its frames from `io`).
+fn spawn(options: &Options, opts: PlayOptions, io: GameIo) -> Result<Session> {
+    Session::spawn(
+        move |ctx| crate::session::play(opts, io, ctx),
+        options.ctx(),
+        callback(options),
+    )
 }
 
 /// Plays a file, a URL or an ffmpeg input to the receivers; blocks until
 /// they are connected.
 pub fn play(input: Input, options: Options) -> Result<Session> {
     start_session(&options, |o| {
-        spawn(o, Command::Play(o.play_options(input.spec())))
+        spawn(o, o.play_options(input.spec()), GameIo::none())
     })
 }
 
@@ -352,87 +384,29 @@ pub fn play(input: Input, options: Options) -> Result<Session> {
 /// connected.
 pub fn test_pattern(options: Options) -> Result<Session> {
     start_session(&options, |o| {
-        spawn(
-            o,
-            Command::TestPattern(o.play_options(InputSpec::TestPattern)),
-        )
+        spawn(o, o.play_options(InputSpec::TestPattern), GameIo::none())
     })
 }
 
-/// Plays an audio file (anything ffmpeg reads) with a generated picture:
-/// AirPlay mirroring always carries video, so ffmpeg draws a dark card
-/// with the file's name for as long as the audio lasts. Blocks until the
-/// receivers are connected.
+/// Plays an audio file or URL with a generated title card until the audio ends.
 pub fn play_audio(path: impl AsRef<std::path::Path>, options: Options) -> Result<Session> {
     let path = path.as_ref();
-    if !path.is_file() {
+    if options.no_audio {
+        return Err(Error::usage("audio playback requires audio"));
+    }
+    if !path.is_file() && !path.to_string_lossy().contains("://") {
         return Err(Error::not_found(format!(
             "{}: no such file",
             path.display()
         )));
     }
-    let ffprobe = options
-        .ffmpeg
-        .as_ref()
-        .and_then(|f| f.parent().map(|d| d.join("ffprobe")))
-        .unwrap_or_else(|| std::path::PathBuf::from("ffprobe"));
-    let duration = audio_duration(&ffprobe, path);
-    let title = path
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let args: Vec<String> = vec![
-        "-re".into(),
-        "-f".into(),
-        "lavfi".into(),
-        "-i".into(),
-        audio_card(&title, duration),
-        "-re".into(),
-        "-i".into(),
-        path.to_string_lossy().into_owned(),
-    ];
-    play(Input::ffmpeg(args), options)
-}
-
-/// Seconds of audio per ffprobe (`None`: unknown; the card then runs
-/// until the session is stopped).
-fn audio_duration(ffprobe: &std::path::Path, path: &std::path::Path) -> Option<f64> {
-    let out = std::process::Command::new(ffprobe)
-        .args([
-            "-v",
-            "error",
-            "-show_entries",
-            "format=duration",
-            "-of",
-            "csv=p=0",
-        ])
-        .arg(path)
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    let d: f64 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
-    (d.is_finite() && d > 0.0).then_some(d)
-}
-
-/// The lavfi source of [`play_audio`]'s picture: a dark 1280x720 card
-/// with the title (characters drawtext would read as syntax dropped).
-fn audio_card(title: &str, duration: Option<f64>) -> String {
-    let safe: String = title
-        .chars()
-        .filter(|c| {
-            !matches!(
-                c,
-                '\\' | '\'' | ':' | '%' | ',' | ';' | '[' | ']' | '=' | '"'
-            )
-        })
-        .take(60)
-        .collect();
-    let d = duration.map_or(String::new(), |d| format!(":d={:.3}", d + 0.5));
-    format!(
-        "color=c=0x14181f:s=1280x720:r=30{d},drawtext=text='{safe}':fontsize=56:\
-         fontcolor=white:x=(w-tw)/2:y=(h-th)/2"
-    )
+    start_session(&options, |o| {
+        spawn(
+            o,
+            o.play_options(InputSpec::Audio(path.as_os_str().to_owned())),
+            GameIo::none(),
+        )
+    })
 }
 
 /// What [`screen`] captures.
@@ -458,7 +432,6 @@ pub enum ScreenSource {
 /// receivers are connected, which on Wayland includes the user answering
 /// the desktop's share dialog.
 pub fn screen(source: ScreenSource, options: Options) -> Result<Session> {
-    use crate::opts::{ScreenOptions, ScreenTarget};
     let target = match source {
         ScreenSource::Main => ScreenTarget::Display(1),
         ScreenSource::Display(n) => ScreenTarget::Display(n.max(1)),
@@ -466,27 +439,49 @@ pub fn screen(source: ScreenSource, options: Options) -> Result<Session> {
         ScreenSource::Pick => ScreenTarget::Pick,
     };
     start_session(&options, |o| {
-        spawn(
-            o,
-            Command::Screen(ScreenOptions {
-                share: o.share_options(None),
-                target: target.clone(),
-                engine: None,
-                browser: None,
-                ffmpeg: o.ffmpeg.clone(),
-            }),
+        // `session::screen` sets the input.
+        let (opts, target) = (
+            o.play_options(InputSpec::FfmpegArgs(Vec::new())),
+            target.clone(),
+        );
+        Session::spawn(
+            move |ctx| crate::session::screen(target, opts, ctx),
+            o.ctx(),
+            callback(o),
         )
     })
 }
 
-/// What the `crabplay` command-line tool runs: an internal command on the
-/// session machinery of [`play`] (not part of the public API).
-#[doc(hidden)]
-pub fn __spawn_command(
-    cmd: Command,
-    ctx: crate::ctx::Ctx,
-    io: GameIo,
-    on_event: Option<session::Callback>,
-) -> Result<Session> {
-    Session::spawn(cmd, ctx, io, on_event)
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::airplay::fake_mirror::{Behaviour, FakeMirror};
+
+    fn device_at(fake: &FakeMirror) -> DeviceInfo {
+        let mut dev = crate::net::device::tests::lan_devices()
+            .into_iter()
+            .find(|d| d.airplay.is_some())
+            .unwrap();
+        let ep = &mut dev.airplay.as_mut().unwrap().endpoint;
+        ep.port = fake.addr.port();
+        ep.addrs = vec![fake.addr.ip()];
+        DeviceInfo::new(&dev, None)
+    }
+
+    #[test]
+    fn display_limits_from_info() {
+        // The fake's display: 1280x720, decoder up to 3840x2160, 60 fps.
+        let fake = FakeMirror::start(Behaviour {
+            display_before_session: true,
+            ..Behaviour::default()
+        });
+        let limits = display_limits(&device_at(&fake)).unwrap().unwrap();
+        assert_eq!((limits.width, limits.height, limits.fps), (3840, 2160, 60));
+    }
+
+    #[test]
+    fn display_limits_unknown_before_a_session() {
+        let fake = FakeMirror::start(Behaviour::default());
+        assert_eq!(display_limits(&device_at(&fake)).unwrap(), None);
+    }
 }

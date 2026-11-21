@@ -133,6 +133,7 @@ impl Headers {
         self
     }
 
+    #[cfg(test)]
     pub fn remove(&mut self, name: &str) {
         self.entries.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
     }
@@ -143,10 +144,6 @@ impl Headers {
 
     pub fn len(&self) -> usize {
         self.entries.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
     }
 
     /// `Content-Length`, validated (RFC 9112 §6.3: repeated values must
@@ -210,6 +207,7 @@ impl Request {
         }
     }
 
+    #[cfg(test)]
     pub fn header(mut self, name: &str, value: impl Into<String>) -> Request {
         self.headers.set(name, value);
         self
@@ -360,14 +358,11 @@ impl<S: Read + Write> Conn<S> {
         }
     }
 
-    pub fn limits_mut(&mut self) -> &mut Limits {
-        &mut self.limits
-    }
-
     pub fn get_ref(&self) -> &S {
         &self.stream
     }
 
+    #[cfg(test)]
     pub fn get_mut(&mut self) -> &mut S {
         &mut self.stream
     }
@@ -379,6 +374,7 @@ impl<S: Read + Write> Conn<S> {
 
     /// The stream and any buffered, unconsumed bytes (to switch to an
     /// encrypted wrapper after pair-verify: the leftover should be empty).
+    #[cfg(test)]
     pub fn into_parts(self) -> (S, Vec<u8>) {
         let rest = self.buf[self.start..self.end].to_vec();
         (self.stream, rest)
@@ -518,48 +514,6 @@ impl<S: Read + Write> Conn<S> {
             Ok(())
         })?;
         Ok(body)
-    }
-
-    /// Reads a response's status line and header fields, skipping 1xx
-    /// responses; the body (empty here) is still to be read with
-    /// [`Conn::read_body_into`]. For bodies too large to keep in memory.
-    pub fn read_response_head(&mut self) -> Result<Response> {
-        loop {
-            let (start, headers) = self.read_head()?;
-            let mut parts = start.splitn(3, ' ');
-            let version = Version::parse(parts.next().unwrap_or(""))?;
-            let code = parts.next().unwrap_or("");
-            if code.len() != 3 || !code.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(Error::malformed(format!("http: bad status line {start:?}")));
-            }
-            let status: u16 = code
-                .parse()
-                .map_err(|_| Error::malformed(format!("http: bad status line {start:?}")))?;
-            if status < 200 {
-                continue;
-            }
-            return Ok(Response {
-                version,
-                status,
-                reason: parts.next().unwrap_or("").to_owned(),
-                headers,
-                body: Vec::new(),
-            });
-        }
-    }
-
-    /// Streams the body of `resp` (from [`Conn::read_response_head`]) to
-    /// `sink` in pieces; `max_body` applies. `head_request`: there is none.
-    pub fn read_body_into(
-        &mut self,
-        resp: &Response,
-        head_request: bool,
-        sink: &mut dyn FnMut(&[u8]) -> Result<()>,
-    ) -> Result<()> {
-        if head_request || resp.status == 204 || resp.status == 304 {
-            return Ok(());
-        }
-        self.read_body_with(&resp.headers, resp.version, true, sink)
     }
 
     fn read_body_with(

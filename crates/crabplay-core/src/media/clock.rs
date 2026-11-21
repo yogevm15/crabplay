@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 use crate::util::time::ticks_to_duration;
 
 /// Anchor moves smaller than this are ignored (scheduling jitter).
+#[cfg(test)]
 const REANCHOR_THRESHOLD: Duration = Duration::from_millis(1);
 
 /// When [`MediaClock::schedule`] moves the anchor.
@@ -67,12 +68,8 @@ impl MediaClock {
         self.anchor.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Records that the frame with `pts` (at `rate` Hz) arrived now.
-    pub fn observe(&self, pts: u64, rate: u32) {
-        self.observe_at(pts, rate, Instant::now());
-    }
-
     /// Like [`MediaClock::observe`] with an explicit arrival time.
+    #[cfg(test)]
     pub fn observe_at(&self, pts: u64, rate: u32, now: Instant) {
         let media = ticks_to_duration(pts, rate);
         let mut a = self.lock();
@@ -127,10 +124,6 @@ impl MediaClock {
         }
     }
 
-    pub fn is_anchored(&self) -> bool {
-        self.lock().is_some()
-    }
-
     /// The instant at which media time `pts / rate` happens (before any
     /// playout delay). `None` until the first frame is observed.
     pub fn instant_for(&self, pts: u64, rate: u32) -> Option<Instant> {
@@ -140,6 +133,7 @@ impl MediaClock {
 
     /// The media time at `now`: where the stream "is" right now. `None`
     /// until anchored; zero before the anchor's media time.
+    #[cfg(test)]
     pub fn media_time_at(&self, now: Instant) -> Option<Duration> {
         self.lock().map(|a| {
             if now >= a.at {
@@ -192,6 +186,7 @@ impl SessionClock {
         }
     }
 
+    #[cfg(test)]
     pub fn clock(&self) -> &Arc<MediaClock> {
         &self.clock
     }
@@ -241,6 +236,7 @@ impl SinkClock {
     }
 
     /// `shared` when the fanout handed one over, else `private`.
+    #[cfg(test)]
     pub fn new(session: Option<SessionClock>, tol: Tolerance) -> SinkClock {
         match session {
             Some(c) => SinkClock::shared(c),
@@ -248,6 +244,7 @@ impl SinkClock {
         }
     }
 
+    #[cfg(test)]
     pub fn is_shared(&self) -> bool {
         self.session.is_some()
     }

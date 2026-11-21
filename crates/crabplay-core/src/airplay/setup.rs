@@ -93,8 +93,6 @@ impl SessionRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioCodecId {
     Alac,
-    /// AAC-LC, 1024-sample frames (the built-in encoder).
-    AacLc,
     AacEld,
 }
 
@@ -103,7 +101,6 @@ impl AudioCodecId {
     pub fn params(self) -> (i64, i64, i64) {
         match self {
             AudioCodecId::Alac => (2, 352, 0x40000),
-            AudioCodecId::AacLc => (4, 1024, 0x40_0000),
             AudioCodecId::AacEld => (8, 480, 0x100_0000),
         }
     }
@@ -156,14 +153,7 @@ impl AudioRequest {
             .with("usingScreen", true)
             .with("latencyMin", 0i64)
             .with("latencyMax", self.latency_max as i64)
-            .with(
-                "redundantAudio",
-                if crate::airplay::policy::audio_experiment("red0") {
-                    0i64
-                } else {
-                    2i64
-                },
-            );
+            .with("redundantAudio", 2i64);
         match self.layout {
             AudioLayout::S => {
                 d = d

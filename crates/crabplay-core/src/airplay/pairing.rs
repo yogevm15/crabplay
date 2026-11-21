@@ -27,6 +27,7 @@
 //! application/octet-stream`, transient PIN and flag).
 
 use std::io::{Read, Write};
+use std::time::Duration;
 
 use crate::airplay::credentials::Identity;
 use crate::airplay::secure::Keys;
@@ -141,6 +142,7 @@ impl std::fmt::Debug for Shared {
 }
 
 impl Shared {
+    #[cfg(test)]
     pub fn new(secret: Vec<u8>) -> Shared {
         Shared(secret)
     }
@@ -371,6 +373,29 @@ pub fn pin_start<T: Transport>(t: &mut T) -> Result<()> {
     t.post("/pair-pin-start", Hkp::Normal, &[]).map(|_| ())
 }
 
+/// The longest back-off a receiver asks for (TLV error 3 with a retry
+/// delay) that PIN pair-setup waits out and retries once.
+const MAX_BACKOFF: Duration = Duration::from_secs(60);
+
+/// The retry delay of a back-off answer, if `body` is one.
+fn backoff(body: &[u8]) -> Option<Duration> {
+    let tlv = Tlv8::decode(body).ok()?;
+    if tlv.get_u8(tag::ERROR) != Some(errors::BACKOFF) {
+        return None;
+    }
+    tlv.retry_delay().map(Duration::from_secs)
+}
+
+/// `/pair-pin-start` (if `show_pin`) and M1; the raw M2 body.
+fn pin_setup_m1<T: Transport>(t: &mut T, show_pin: bool) -> Result<Vec<u8>> {
+    if show_pin {
+        debug!("pair-setup: /pair-pin-start");
+        pin_start(t)?;
+    }
+    debug!("pair-setup: M1");
+    t.post("/pair-setup", Hkp::Normal, &setup_m1(false))
+}
+
 /// Pair-setup with a PIN. Sends `/pair-pin-start` (if `show_pin`) and
 /// M1, then calls `get_pin` (the TV shows it by now), then finishes
 /// M3–M6.
@@ -380,12 +405,17 @@ pub fn pair_setup_pin<T: Transport>(
     show_pin: bool,
     get_pin: impl FnOnce() -> Result<String>,
 ) -> Result<ReceiverIdentity> {
-    if show_pin {
-        debug!("pair-setup: /pair-pin-start");
-        pin_start(t)?;
+    let mut m1 = pin_setup_m1(t, show_pin)?;
+    if let Some(wait) = backoff(&m1).filter(|w| *w <= MAX_BACKOFF) {
+        // The LG answers M1 this way right after the transient tries fail.
+        debug!(
+            "pair-setup: receiver asks to back off {} s; waiting",
+            wait.as_secs()
+        );
+        std::thread::sleep(wait + Duration::from_millis(500));
+        m1 = pin_setup_m1(t, show_pin)?;
     }
-    debug!("pair-setup: M1");
-    let m2 = parse_setup_m2(&t.post("/pair-setup", Hkp::Normal, &setup_m1(false))?)?;
+    let m2 = parse_setup_m2(&m1)?;
     debug!(
         "pair-setup: M2 (salt {} bytes, B {} bytes)",
         m2.salt.len(),
@@ -407,12 +437,6 @@ pub fn pair_setup_pin<T: Transport>(
         String::from_utf8_lossy(&receiver.id)
     );
     Ok(receiver)
-}
-
-/// Transient pair-setup (M1–M4 with PIN 3939). The caller enables the
-/// encrypted channel with the result right after.
-pub fn pair_setup_transient<T: Transport>(t: &mut T) -> Result<Shared> {
-    pair_setup_transient_for(t, false)
 }
 
 /// The empty SRP password some senders use for transient pairing (W7,
@@ -715,7 +739,7 @@ mod fuzz {
         // M3 setup with hostile B values (zero, N, too long) errors.
         for b in [
             vec![0u8; 384],
-            crate::crypto::srp::N_3072.to_vec(),
+            crate::crypto::srp::prime_bytes().to_vec(),
             vec![0xff; 400],
         ] {
             let m2 = SetupM2 {

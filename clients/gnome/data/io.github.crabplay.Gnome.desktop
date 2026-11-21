@@ -1,7 +1,7 @@
 [Desktop Entry]
 Name=CrabPlay
 Comment=Mirror your screen and play video or audio files to AirPlay receivers
-Exec=crabplay
+Exec=crabplay-gnome
 Icon=video-display-symbolic
 Terminal=false
 Type=Application

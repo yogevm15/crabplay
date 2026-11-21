@@ -68,6 +68,7 @@ impl Keys {
     }
 
     /// The same keys from the other end's point of view.
+    #[cfg(test)]
     pub fn swapped(&self) -> Keys {
         Keys {
             write: self.read,
@@ -143,12 +144,7 @@ impl<S> SecureStream<S> {
         &self.inner
     }
 
-    /// The underlying stream (e.g. to set timeouts). Reading or writing it
-    /// directly breaks the framing.
-    pub fn get_mut(&mut self) -> &mut S {
-        &mut self.inner
-    }
-
+    #[cfg(test)]
     pub fn into_inner(self) -> S {
         self.inner
     }

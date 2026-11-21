@@ -1,61 +1,59 @@
-//! Media inputs: where the session's frames come from (ARCHITECTURE.md,
-//! "Inputs").
+//! Media inputs: where the session's frames come from.
 //!
 //! An [`Input`] yields the stream info the sinks start with and then
-//! [`EncodedFrame`]s in our conventions (PLAN §3). Implementations:
+//! [`EncodedFrame`]s. Implementations:
 //!
-//! - [`FfmpegInput`]: ffmpeg encodes (files, URLs, capture, test pattern,
-//!   raw SLRW through [`rawin`]); what `session.rs` did inline before.
-//! - [`PassthroughInput`]: a compatible MP4/MOV or Matroska file is sent
-//!   unchanged ([`passthrough`]), paced in real time on a [`MediaClock`],
-//!   optionally looped. No ffmpeg at all.
-//! - [`SlrwEncodedInput`]: a game sends encoded H.264 (and PCM) in SLRW
-//!   (`--raw-video WxH@FPS:h264`, docs/slrw.md), with keyframes on
-//!   demand through the stdout back channel. No ffmpeg for video.
+//! - [`FfmpegInput`]: ffmpeg encodes (files, URLs, capture, the test
+//!   pattern, a program's raw frames through `rawin`).
+//! - [`SlrwEncodedInput`]: a program sends H.264 it encoded itself (and
+//!   PCM) as SLRW (`media::slrw`), with keyframes on demand through the
+//!   back channel. No ffmpeg.
+//! - `media::builtin::BuiltinInput`: the built-in encoder.
 //!
-//! The session loop is the same for all three: `info()`, then
-//! `next_frame()` until `None`, pushing into the fanout and calling
-//! `request_keyframe()` while `Fanout::keyframe_wanted()`; then `finish()`.
-//! Every implementation returns `None` soon after a stop request
-//! (Ctrl-C), also while waiting for input.
-//!
-//! Sources: PLAN §3, §5; docs/slrw.md; docs/measurements.md.
+//! The session loop is the same for all: `info()`, then `next_frame()`
+//! until `None`, pushing into the fanout and calling `request_keyframe()`
+//! while `Fanout::keyframe_wanted()`; then `finish()`. Every
+//! implementation returns `None` soon after a stop request, also while
+//! waiting for input.
 
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+#[cfg(feature = "ffmpeg")]
+use std::path::Path;
+#[cfg(feature = "ffmpeg")]
 use std::process::ChildStdout;
+#[cfg(feature = "ffmpeg")]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex};
+#[cfg(feature = "ffmpeg")]
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
-use crate::log::Level;
-use crate::media::clock::MediaClock;
 #[cfg(feature = "ffmpeg")]
-use crate::media::ffmpeg::{self, Output, Process, Source};
+use crate::log::Level;
+#[cfg(feature = "ffmpeg")]
+use crate::media::ffmpeg::{self, Process, Source};
 use crate::media::h264::{self, AvcConfig};
-#[cfg(feature = "files")]
-use crate::media::passthrough::{self, CheckOptions, FileInfo, FileSource, PassPlan};
 #[cfg(feature = "ffmpeg")]
 use crate::media::rawin::{Forwarder, RawInput};
 use crate::media::slrw::{self, Kind, Packet, SlrwReader};
 #[cfg(feature = "ffmpeg")]
 use crate::media::source::MediaReader;
-use crate::opts::{PlayOptions, RawAudioSpec, RawVideoSpec};
-use crate::types::StreamInfo;
+use crate::opts::{RawAudioSpec, RawVideoSpec};
+#[cfg(feature = "ffmpeg")]
+use crate::types::EncodePlan;
 use crate::types::{
-    AudioCodec, AudioFamily, AudioFormat, AudioInfo, Capabilities, EncodePlan, EncodedFrame,
-    Encoder, TrackKind, VideoCodec, VideoInfo, VIDEO_CLOCK_RATE,
+    AudioCodec, AudioFormat, AudioInfo, Capabilities, EncodedFrame, StreamInfo, TrackKind,
+    VideoCodec, VideoInfo, VIDEO_CLOCK_RATE,
 };
-use crate::util::time::ticks_to_duration;
 
 /// How often blocking waits look at the stop flag.
 pub(crate) const STOP_POLL: Duration = Duration::from_millis(50);
 /// After a stop request, ffmpeg gets this long to exit by itself before
 /// it is killed (it got SIGINT too).
+#[cfg(feature = "ffmpeg")]
 const KILL_GRACE: Duration = Duration::from_millis(300);
 /// Keyframe requests to the game are at most this frequent.
 pub(crate) const KEYFRAME_REQUEST_INTERVAL: Duration = Duration::from_millis(200);
@@ -92,83 +90,6 @@ pub trait Input: Send {
     /// failure is reported; otherwise it is killed.
     fn finish(self: Box<Self>, clean_eof: bool) -> Result<()>;
 }
-
-// ---------------------------------------------------------------------------
-// Choosing between passthrough and ffmpeg
-
-/// The option that makes the user's intent "re-encode", if any.
-pub fn encode_forced_by(opts: &PlayOptions) -> Option<&'static str> {
-    if opts.size.is_some() {
-        Some("--size")
-    } else if opts.fps.is_some() {
-        Some("--fps")
-    } else if opts.bitrate_kbps.is_some() {
-        Some("--bitrate")
-    } else if opts.encoder != Encoder::Auto {
-        Some("--encoder")
-    } else {
-        None
-    }
-}
-
-#[cfg(feature = "files")]
-/// What to do with a file input.
-#[derive(Debug, Clone, PartialEq)]
-pub enum FileDecision {
-    Passthrough {
-        info: Box<FileInfo>,
-        plan: PassPlan,
-    },
-    /// Use ffmpeg; `why` is a sentence for the log.
-    Ffmpeg {
-        why: String,
-    },
-}
-
-#[cfg(feature = "files")]
-/// Decides how to send a file once every sink is connected. `probed` is
-/// [`passthrough::probe`]'s result (run before connecting, so its size and
-/// bitrate can shape the receivers' negotiation).
-pub fn decide_file(
-    probed: &Result<FileInfo>,
-    opts: &PlayOptions,
-    sinks: &[(&str, &Capabilities)],
-) -> FileDecision {
-    let info = match probed {
-        Ok(i) => i,
-        Err(e) => {
-            return FileDecision::Ffmpeg {
-                why: format!("cannot pass the file through: {e}"),
-            }
-        }
-    };
-    if let Some(flag) = encode_forced_by(opts) {
-        return FileDecision::Ffmpeg {
-            why: format!("re-encoding because of {flag}"),
-        };
-    }
-    let reorder = reorder_experiment();
-    if let Some(r) = reorder {
-        warn!("experiment: B-frames pass through in decode order, stamped with their {r:?}");
-    }
-    let check = CheckOptions {
-        audio: !opts.no_audio,
-        allow_reordering: reorder.is_some(),
-        ..CheckOptions::default()
-    };
-    match passthrough::check(info, sinks, check) {
-        Ok(plan) => FileDecision::Passthrough {
-            info: Box::new(info.clone()),
-            plan,
-        },
-        Err(why) => FileDecision::Ffmpeg {
-            why: format!("encoding with ffmpeg: {why}"),
-        },
-    }
-}
-
-// ---------------------------------------------------------------------------
-// ffmpeg
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -228,7 +149,7 @@ pub struct FfmpegInput {
     forwarder: Option<Forwarder>,
     reader: MediaReader<ChildStdout>,
     info: StreamInfo,
-    encoder: Option<Encoder>,
+    encoder: crate::types::Encoder,
     stop: Stop,
 }
 
@@ -250,7 +171,7 @@ impl FfmpegInput {
         } else {
             ("warning", Level::Warn)
         };
-        let inv = ffmpeg::build(source, Output::Encode(plan), probe, loglevel)?;
+        let inv = ffmpeg::build(source, plan, probe, loglevel)?;
         let mut proc = Process::spawn_logging(bin, &inv.args, level)?;
         let stdout = proc
             .take_stdout()
@@ -283,7 +204,7 @@ impl Input for FfmpegInput {
 
     fn next_frame(&mut self) -> Result<Option<EncodedFrame>> {
         match self.reader.next_frame() {
-            Ok(f) => Ok(f.map(|f| f.frame)),
+            Ok(f) => Ok(f),
             Err(e) if self.stop.requested() => {
                 debug!("demuxer after stop request: {e}");
                 Ok(None)
@@ -293,10 +214,7 @@ impl Input for FfmpegInput {
     }
 
     fn describe(&self) -> String {
-        match self.encoder {
-            Some(e) => format!("ffmpeg ({e:?})"),
-            None => "ffmpeg".into(),
-        }
+        format!("ffmpeg ({:?})", self.encoder)
     }
 
     fn finish(mut self: Box<Self>, clean_eof: bool) -> Result<()> {
@@ -324,423 +242,37 @@ impl Input for FfmpegInput {
 // ---------------------------------------------------------------------------
 // Passthrough
 
-#[cfg(feature = "files")]
-/// Sleeps until `due`, in slices, returning `false` on a stop request.
-fn sleep_until(due: Instant, stop: &Stop) -> bool {
-    loop {
-        if stop.requested() {
-            return false;
-        }
-        let now = Instant::now();
-        if now >= due {
-            return true;
-        }
-        std::thread::sleep((due - now).min(STOP_POLL));
-    }
-}
-
-#[cfg(feature = "files")]
-/// A compatible file sent unchanged (see [`passthrough::check`]).
-pub struct PassthroughInput {
-    src: FileSource,
-    info: StreamInfo,
-    families: Vec<AudioFamily>,
-    realtime: bool,
-    looped: bool,
-    clock: MediaClock,
-    /// Added to every pts (ns) for loop passes after the first.
-    loop_offset_ns: u128,
-    /// End of the current pass's media (ns, pass-relative).
-    pass_end_ns: u128,
-    last_video_pts: Option<u64>,
-    pending: VecDeque<EncodedFrame>,
-    /// PCM audio is re-cut into AirPlay-sized frames.
-    pcm: Option<PcmFramer>,
-    /// B-frame experiment (see [`reorder_experiment`]).
-    reorder: Option<ReorderStamp>,
-    stop: Stop,
-}
-
-#[cfg(feature = "files")]
-/// The timestamp B-frames carry in the reordering experiment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReorderStamp {
-    /// Each frame's presentation time (goes back and forth).
-    Pts,
-    /// Each frame's decode time (increases; pictures come out of the
-    /// decoder in presentation order).
-    Dts,
-}
-
-#[cfg(feature = "files")]
-/// Environment variable for the B-frame experiment: `dts` or `pts`.
-pub const REORDER_EXPERIMENT_ENV: &str = "CRABPLAY_EXPERIMENT_BFRAMES";
-
-#[cfg(feature = "files")]
-/// `$CRABPLAY_EXPERIMENT_BFRAMES`: pass files with B-frames through
-/// anyway (decode order, stamped as said), to try receivers
-/// (docs/measurements.md). Unset: B-frames go through ffmpeg.
-pub fn reorder_experiment() -> Option<ReorderStamp> {
-    match std::env::var(REORDER_EXPERIMENT_ENV).ok()?.as_str() {
-        "dts" => Some(ReorderStamp::Dts),
-        "pts" => Some(ReorderStamp::Pts),
-        other => {
-            warn!("{REORDER_EXPERIMENT_ENV}={other:?}: expected dts or pts; ignored");
-            None
-        }
-    }
-}
-
-#[cfg(feature = "files")]
-/// Cuts PCM packets into fixed frames, keeping their sample timeline.
-struct PcmFramer {
-    bytes_per_sample: usize,
-    frame: usize,
-    buf: Vec<u8>,
-    pts: u64,
-}
-
-#[cfg(feature = "files")]
-impl PcmFramer {
-    /// Adds a packet at `pts`; returns the complete frames. A gap (a
-    /// loop, a cut) flushes the partial frame first.
-    fn push(&mut self, pts: u64, data: &[u8]) -> Vec<(u64, Vec<u8>)> {
-        let mut out = Vec::new();
-        let buffered = (self.buf.len() / self.bytes_per_sample) as u64;
-        if self.buf.is_empty() || self.pts + buffered != pts {
-            out.extend(self.flush());
-            self.pts = pts;
-        }
-        self.buf.extend_from_slice(data);
-        let n = self.frame * self.bytes_per_sample;
-        while self.buf.len() >= n {
-            out.push((self.pts, self.buf.drain(..n).collect()));
-            self.pts += self.frame as u64;
-        }
-        out
-    }
-
-    fn flush(&mut self) -> Option<(u64, Vec<u8>)> {
-        if self.buf.is_empty() {
-            return None;
-        }
-        let pts = self.pts;
-        self.pts += (self.buf.len() / self.bytes_per_sample) as u64;
-        Some((pts, std::mem::take(&mut self.buf)))
-    }
-}
-
-#[cfg(feature = "files")]
-impl PassthroughInput {
-    /// Opens `path` for sending as checked: `plan` from
-    /// [`passthrough::check`]. `realtime` paces frames at their pts (like
-    /// ffmpeg's `-re`); `looped` starts over at the end.
-    pub fn open(
-        path: &Path,
-        plan: &PassPlan,
-        realtime: bool,
-        looped: bool,
-        stop: Stop,
-    ) -> Result<Self> {
-        let src = FileSource::open(path)?;
-        let fi = src.info();
-        let mut families = plan.audio_families.clone();
-        let mut pcm = None;
-        let audio = match &fi.audio {
-            Some(a) => {
-                let mut a = a.clone();
-                if a.codec == AudioCodec::PcmS16le && a.channels > 0 {
-                    // The only PCM taker is the AirPlay sink (352 frames).
-                    a.frame_samples = AIRPLAY_PCM_FRAME_SAMPLES;
-                    pcm = Some(PcmFramer {
-                        bytes_per_sample: a.channels as usize * 2,
-                        frame: AIRPLAY_PCM_FRAME_SAMPLES as usize,
-                        buf: Vec::new(),
-                        pts: 0,
-                    });
-                }
-                families.iter().map(|&f| (f, a.clone())).collect()
-            }
-            None => {
-                families.clear();
-                Vec::new()
-            }
-        };
-        let info = StreamInfo {
-            video: fi.video.clone(),
-            audio,
-        };
-        Ok(PassthroughInput {
-            src,
-            info,
-            families,
-            realtime,
-            looped,
-            clock: MediaClock::new(),
-            loop_offset_ns: 0,
-            pass_end_ns: 0,
-            last_video_pts: None,
-            pending: VecDeque::new(),
-            pcm,
-            reorder: reorder_experiment(),
-            stop,
-        })
-    }
-
-    /// Overrides [`reorder_experiment`] (tests, experiments).
-    pub fn set_reorder(&mut self, r: Option<ReorderStamp>) {
-        self.reorder = r;
-    }
-
-    fn queue_audio(&mut self, frame: &EncodedFrame) {
-        for &family in &self.families {
-            self.pending.push_back(EncodedFrame {
-                track: TrackKind::Audio(family),
-                ..frame.clone()
-            });
-        }
-    }
-
-    fn rate(&self, kind: TrackKind) -> u32 {
-        match kind {
-            TrackKind::Video => VIDEO_CLOCK_RATE,
-            TrackKind::Audio(_) => self.info.audio.first().map_or(48_000, |a| a.1.sample_rate),
-        }
-    }
-
-    /// A frame's nominal duration in ns when the container gave none.
-    fn fallback_duration_ns(&self, kind: TrackKind) -> u128 {
-        match kind {
-            TrackKind::Video => {
-                let fps = self.info.video.fps;
-                if fps.num == 0 {
-                    33_333_333
-                } else {
-                    1_000_000_000u128 * fps.den as u128 / fps.num as u128
-                }
-            }
-            TrackKind::Audio(_) => match self.info.audio.first() {
-                Some((_, a)) if a.sample_rate > 0 && a.frame_samples > 0 => {
-                    a.frame_samples as u128 * 1_000_000_000 / a.sample_rate as u128
-                }
-                _ => 20_000_000,
-            },
-        }
-    }
-
-    fn next_file_frame(&mut self) -> Result<Option<passthrough::FileFrame>> {
-        if let Some(f) = self.src.next_frame()? {
-            return Ok(Some(f));
-        }
-        if !self.looped || self.pass_end_ns == 0 {
-            return Ok(None);
-        }
-        debug!("passthrough: looping");
-        self.src.rewind()?;
-        self.loop_offset_ns += self.pass_end_ns;
-        self.pass_end_ns = 0;
-        self.src.next_frame()
-    }
-}
-
-#[cfg(feature = "files")]
-fn shift(pts: u64, rate: u32, offset_ns: u128) -> u64 {
-    let add = offset_ns * rate as u128 / 1_000_000_000;
-    pts.saturating_add(add.min(u64::MAX as u128) as u64)
-}
-
-#[cfg(feature = "files")]
-impl Input for PassthroughInput {
-    fn info(&self) -> &StreamInfo {
-        &self.info
-    }
-
-    fn next_frame(&mut self) -> Result<Option<EncodedFrame>> {
-        loop {
-            if let Some(f) = self.pending.pop_front() {
-                return Ok(Some(f));
-            }
-            if self.stop.requested() {
-                return Ok(None);
-            }
-            let Some(ff) = self.next_file_frame()? else {
-                if let Some((pts, data)) = self.pcm.as_mut().and_then(PcmFramer::flush) {
-                    let f = EncodedFrame {
-                        track: TrackKind::Audio(AudioFamily::AirPlay),
-                        pts,
-                        keyframe: true,
-                        data: Arc::from(data),
-                    };
-                    self.queue_audio(&f);
-                    continue;
-                }
-                return Ok(None);
-            };
-            let kind = ff.frame.track;
-            if kind != TrackKind::Video && self.families.is_empty() {
-                continue;
-            }
-            let rate = self.rate(kind);
-            let dur_ns = if ff.duration > 0 {
-                ff.duration as u128 * 1_000_000_000 / rate as u128
-            } else {
-                self.fallback_duration_ns(kind)
-            };
-            let start_ns = ticks_to_duration(ff.frame.pts, rate).as_nanos();
-            self.pass_end_ns = self.pass_end_ns.max(start_ns + dur_ns);
-            let mut pts = shift(ff.frame.pts, rate, self.loop_offset_ns);
-            // Frames leave in decode order at their decode time.
-            let dts = shift(ff.dts, rate, self.loop_offset_ns);
-            if kind == TrackKind::Video {
-                match self.reorder {
-                    None if self.last_video_pts.is_some_and(|l| pts <= l) => {
-                        return Err(Error::unsupported(
-                            "passthrough: the video has B-frames after the probed part; \
-                             run again with --encoder auto|x264|... to re-encode",
-                        ));
-                    }
-                    Some(ReorderStamp::Dts) => pts = dts,
-                    _ => {}
-                }
-                self.last_video_pts = Some(pts);
-            }
-            if self.realtime {
-                if !self.clock.is_anchored() {
-                    self.clock.observe(dts, rate);
-                }
-                let due = self
-                    .clock
-                    .instant_for(dts, rate)
-                    .unwrap_or_else(Instant::now);
-                if !sleep_until(due, &self.stop) {
-                    return Ok(None);
-                }
-            }
-            let frame = EncodedFrame { pts, ..ff.frame };
-            if kind == TrackKind::Video {
-                return Ok(Some(frame));
-            }
-            match self.pcm.as_mut() {
-                Some(p) => {
-                    for (pts, data) in p.push(pts, &frame.data) {
-                        let f = EncodedFrame {
-                            pts,
-                            data: Arc::from(data),
-                            ..frame.clone()
-                        };
-                        self.queue_audio(&f);
-                    }
-                }
-                None => self.queue_audio(&frame),
-            }
-        }
-    }
-
-    fn describe(&self) -> String {
-        format!("passthrough {}", self.src.info().container)
-    }
-
-    fn finish(self: Box<Self>, _clean_eof: bool) -> Result<()> {
-        if self.src.dropped_negative() > 0 {
-            debug!(
-                "passthrough: dropped {} frames before the stream start",
-                self.src.dropped_negative()
-            );
-        }
-        Ok(())
-    }
-}
-
 // ---------------------------------------------------------------------------
 // SLRW with encoded H.264
 
-/// How one audio family gets an encoded-SLRW game's PCM.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AudioOut {
-    /// s16le PCM cut into frames of this many samples (AirPlay: the sink
-    /// wraps them as verbatim ALAC).
-    Pcm { frame_samples: u32 },
-    /// Encoded in-process with `media::aacenc` (Cast).
-    AacLc { bitrate_bps: u32 },
-}
-
-/// Bitrate for in-process AAC (what the ffmpeg path uses for AAC too).
-pub const AAC_BITRATE_BPS: u32 = 128_000;
-
-/// The Cast audio offer for an encoded-SLRW game: AAC-LC at the game's
-/// rate and channels, when `aacenc` can encode that (`None`: offer the
-/// default; the check below then finds no match and warns).
-pub fn encoded_cast_audio(audio: Option<&RawAudioSpec>) -> Option<AudioFormat> {
-    let a = audio?;
-    let ok = a.sample_fmt == "s16le"
-        && crate::media::aacenc::Encoder::new(a.sample_rate, a.channels, AAC_BITRATE_BPS).is_ok();
-    ok.then_some(AudioFormat {
-        codec: AudioCodec::AacLc,
+/// Whether every receiver takes the program's PCM as it is (AirPlay
+/// receivers: 44.1 kHz stereo s16le, which `crate::Stream` resamples
+/// to); `Err` says who does not.
+pub fn pcm_accepted(
+    a: &RawAudioSpec,
+    sinks: &[(&str, &Capabilities)],
+) -> std::result::Result<(), String> {
+    let fmt = AudioFormat {
+        codec: AudioCodec::Alac,
         sample_rate: a.sample_rate,
         channels: a.channels,
-    })
-}
-
-/// Which audio families an encoded-SLRW game's PCM can reach without
-/// ffmpeg: AirPlay as PCM when its sinks take the game's rate and
-/// channels, Cast as AAC-LC (`aacenc`) when its sinks negotiated AAC at
-/// them (see [`encoded_cast_audio`]); plus a warning per family that gets
-/// video only.
-pub fn encoded_audio_families(
-    audio: Option<&RawAudioSpec>,
-    sinks: &[(&str, &Capabilities)],
-) -> (Vec<(AudioFamily, AudioOut)>, Vec<String>) {
-    let mut out = Vec::new();
-    let mut warnings = Vec::new();
-    let Some(a) = audio else {
-        return (out, warnings);
     };
-    for family in [AudioFamily::AirPlay, AudioFamily::Cast] {
-        let of: Vec<_> = sinks
-            .iter()
-            .filter(|(_, c)| c.audio_family == family)
-            .collect();
-        if of.is_empty() {
-            continue;
-        }
-        let (fmt, how) = match family {
-            AudioFamily::AirPlay => (
-                Some(AudioFormat {
-                    codec: AudioCodec::PcmS16le,
-                    sample_rate: a.sample_rate,
-                    channels: a.channels,
-                }),
-                AudioOut::Pcm {
-                    frame_samples: AIRPLAY_PCM_FRAME_SAMPLES,
-                },
-            ),
-            AudioFamily::Cast => (
-                encoded_cast_audio(Some(a)),
-                AudioOut::AacLc {
-                    bitrate_bps: AAC_BITRATE_BPS,
-                },
-            ),
-        };
-        let ok = a.sample_fmt == "s16le"
-            && fmt.is_some_and(|f| {
-                of.iter()
-                    .all(|(_, c)| crate::media::formats::sink_takes(c, &f))
-            });
-        if ok {
-            out.push((family, how));
-        } else {
-            // By name: the browser shares the AirPlay family's PCM.
-            let names: Vec<&str> = of.iter().map(|(n, _)| *n).collect();
-            warnings.push(format!(
-                "{} cannot take the game's {} {} Hz {} ch audio; sending video only",
-                names.join(", "),
-                a.sample_fmt,
-                a.sample_rate,
-                a.channels
-            ));
-        }
+    let refusing: Vec<&str> = sinks
+        .iter()
+        .filter(|(_, c)| a.sample_fmt != "s16le" || !c.accepts_audio(&fmt))
+        .map(|(n, _)| *n)
+        .collect();
+    if refusing.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} cannot take the program's {} {} Hz {} ch audio; sending video only",
+            refusing.join(", "),
+            a.sample_fmt,
+            a.sample_rate,
+            a.channels
+        ))
     }
-    (out, warnings)
 }
 
 /// Writes keyframe requests to the game (docs/slrw.md).
@@ -806,9 +338,8 @@ impl Drop for BackChannel {
 /// Options for [`SlrwEncodedInput`].
 pub struct EncodedOptions {
     pub video: RawVideoSpec,
+    /// The program's PCM, if the receivers take it ([`pcm_accepted`]).
     pub audio: Option<RawAudioSpec>,
-    /// From [`encoded_audio_families`].
-    pub audio_families: Vec<(AudioFamily, AudioOut)>,
     /// Where keyframe requests go once the game enables them (stdout).
     pub back_channel: Option<Box<dyn Write + Send>>,
 }
@@ -821,70 +352,25 @@ pub struct SlrwEncodedInput {
     stop: Stop,
 }
 
-/// One family's audio path for an encoded-SLRW game.
-struct FamilyAudio {
-    family: AudioFamily,
+/// The program's PCM cut into the sink's frames, on a timeline of its own
+/// that follows the record timestamps.
+struct PcmFramer {
     /// Samples per channel per frame.
     frame: usize,
     /// PCM not yet cut into frames, and the pts (sample ticks) of its
     /// first sample.
     pcm: Vec<u8>,
     pcm_pts: Option<u64>,
-    aac: Option<AacState>,
 }
 
-struct AacState {
-    enc: crate::media::aacenc::Encoder,
-    /// pts of input frame 0 (moved on a resync).
-    base: i64,
-    /// Frames fed / access units produced so far.
-    fed: u64,
-    produced: u64,
-}
-
-impl FamilyAudio {
-    fn new(family: AudioFamily, how: AudioOut, a: &RawAudioSpec) -> Result<FamilyAudio> {
-        let (frame, aac) = match how {
-            AudioOut::Pcm { frame_samples } => (frame_samples.max(1) as usize, None),
-            AudioOut::AacLc { bitrate_bps } => (
-                crate::media::aacenc::FRAME_LEN,
-                Some(AacState {
-                    enc: crate::media::aacenc::Encoder::new(
-                        a.sample_rate,
-                        a.channels,
-                        bitrate_bps,
-                    )?,
-                    base: 0,
-                    fed: 0,
-                    produced: 0,
-                }),
-            ),
-        };
-        Ok(FamilyAudio {
-            family,
-            frame,
-            pcm: Vec::new(),
-            pcm_pts: None,
-            aac,
-        })
-    }
-
+impl PcmFramer {
     fn info(&self, a: &RawAudioSpec) -> AudioInfo {
-        match &self.aac {
-            Some(s) => AudioInfo {
-                codec: AudioCodec::AacLc,
-                sample_rate: a.sample_rate,
-                channels: a.channels,
-                frame_samples: crate::media::aacenc::FRAME_LEN as u32,
-                config: s.enc.audio_specific_config(),
-            },
-            None => AudioInfo {
-                codec: AudioCodec::PcmS16le,
-                sample_rate: a.sample_rate,
-                channels: a.channels,
-                frame_samples: self.frame as u32,
-                config: Vec::new(),
-            },
+        AudioInfo {
+            codec: AudioCodec::PcmS16le,
+            sample_rate: a.sample_rate,
+            channels: a.channels,
+            frame_samples: self.frame as u32,
+            config: Vec::new(),
         }
     }
 
@@ -896,14 +382,13 @@ impl FamilyAudio {
         bpf: usize,
         tolerance: u64,
         out: &mut VecDeque<EncodedFrame>,
-    ) -> Result<()> {
+    ) {
         let buffered = (self.pcm.len() / bpf) as u64;
         let resync = match self.pcm_pts {
             Some(start) if (start + buffered).abs_diff(expected) <= tolerance => false,
             Some(start) => {
                 debug!(
-                    "slrw: {:?} audio resync: expected {} got {} samples",
-                    self.family,
+                    "slrw: audio resync: expected {} got {} samples",
                     start + buffered,
                     expected
                 );
@@ -914,9 +399,6 @@ impl FamilyAudio {
         if resync {
             self.pcm.clear();
             self.pcm_pts = Some(expected);
-            if let Some(s) = &mut self.aac {
-                s.base = expected as i64 - (s.fed * self.frame as u64) as i64;
-            }
         }
         self.pcm.extend_from_slice(payload);
         let frame_bytes = self.frame * bpf;
@@ -924,49 +406,12 @@ impl FamilyAudio {
             let chunk: Vec<u8> = self.pcm.drain(..frame_bytes).collect();
             let pts = self.pcm_pts.unwrap_or(0);
             self.pcm_pts = Some(pts + self.frame as u64);
-            match &mut self.aac {
-                None => out.push_back(self.frame_out(pts, chunk)),
-                Some(s) => {
-                    let samples: Vec<i16> = chunk
-                        .chunks_exact(2)
-                        .map(|b| i16::from_le_bytes([b[0], b[1]]))
-                        .collect();
-                    let au = s.enc.encode(&samples)?;
-                    s.fed += 1;
-                    self.emit_aac(au, out);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// The access units still inside the AAC encoder (end of stream).
-    fn flush(&mut self, out: &mut VecDeque<EncodedFrame>) {
-        let units = match &mut self.aac {
-            Some(s) => s.enc.flush(),
-            None => return,
-        };
-        for au in units {
-            self.emit_aac(au, out);
-        }
-    }
-
-    fn emit_aac(&mut self, au: Vec<u8>, out: &mut VecDeque<EncodedFrame>) {
-        let Some(s) = &mut self.aac else { return };
-        // Access unit k holds input frame k - delay / frame.
-        let pts = s.base + (s.produced * self.frame as u64) as i64 - s.enc.delay_samples() as i64;
-        s.produced += 1;
-        if pts >= 0 {
-            out.push_back(self.frame_out(pts as u64, au));
-        }
-    }
-
-    fn frame_out(&self, pts: u64, data: Vec<u8>) -> EncodedFrame {
-        EncodedFrame {
-            track: TrackKind::Audio(self.family),
-            pts,
-            keyframe: true,
-            data: Arc::from(data),
+            out.push_back(EncodedFrame {
+                track: TrackKind::Audio,
+                pts,
+                keyframe: true,
+                data: Arc::from(chunk),
+            });
         }
     }
 }
@@ -976,7 +421,7 @@ impl FamilyAudio {
 pub(crate) struct EncodedState {
     video: RawVideoSpec,
     audio: Option<RawAudioSpec>,
-    families: Vec<FamilyAudio>,
+    framer: Option<PcmFramer>,
     avcc: Option<Vec<u8>>,
     first_sps: Option<Vec<u8>>,
     /// A later SPS differed in its VUI only (logged once).
@@ -1031,14 +476,9 @@ impl SlrwEncodedInput {
                     fps: opts.video.fps,
                     avcc: Vec::new(),
                 },
-                audio: Vec::new(),
+                audio: None,
             },
-            st: EncodedState::new(
-                opts.video,
-                opts.audio,
-                &opts.audio_families,
-                opts.back_channel,
-            )?,
+            st: EncodedState::new(opts.video, opts.audio, opts.back_channel),
             stop,
         };
         while !me.st.started {
@@ -1084,21 +524,20 @@ impl EncodedState {
     pub(crate) fn new(
         video: RawVideoSpec,
         audio: Option<RawAudioSpec>,
-        audio_families: &[(AudioFamily, AudioOut)],
         back_out: Option<Box<dyn Write + Send>>,
-    ) -> Result<EncodedState> {
-        let mut families = Vec::new();
-        if let Some(a) = &audio {
-            if a.sample_fmt == "s16le" && a.channels > 0 {
-                for &(family, how) in audio_families {
-                    families.push(FamilyAudio::new(family, how, a)?);
-                }
-            }
-        }
-        Ok(EncodedState {
+    ) -> EncodedState {
+        let framer = audio
+            .as_ref()
+            .filter(|a| a.sample_fmt == "s16le" && a.channels > 0)
+            .map(|_| PcmFramer {
+                frame: AIRPLAY_PCM_FRAME_SAMPLES as usize,
+                pcm: Vec::new(),
+                pcm_pts: None,
+            });
+        EncodedState {
             video,
             audio,
-            families,
+            framer,
             avcc: None,
             first_sps: None,
             vui_changed: false,
@@ -1112,35 +551,29 @@ impl EncodedState {
             back_out,
             back: None,
             ended: false,
-        })
+        }
     }
 
     /// Fixes media time 0 (for records already relative to it).
+    #[cfg(feature = "h264")]
     pub(crate) fn set_origin(&mut self, us: u64) {
         self.origin_us = Some(us);
     }
 
-    pub(crate) fn started(&self) -> bool {
-        self.started
-    }
-
+    #[cfg(feature = "h264")]
     pub(crate) fn ended(&self) -> bool {
         self.ended
     }
 
     /// The next frame ready for the fanout.
+    #[cfg(feature = "h264")]
     pub(crate) fn pop(&mut self) -> Option<EncodedFrame> {
         self.out.pop_front()
     }
 
-    /// The game's stream ended: emit what the encoders still hold.
+    /// The program's stream ended.
     pub(crate) fn end(&mut self) {
-        if !self.ended {
-            self.ended = true;
-            for f in &mut self.families {
-                f.flush(&mut self.out);
-            }
-        }
+        self.ended = true;
     }
 
     pub(crate) fn stream_info(&self) -> Result<StreamInfo> {
@@ -1161,13 +594,9 @@ impl EncodedState {
                 sps.width, sps.height, want.width, want.height
             );
         }
-        let audio = match &self.audio {
-            Some(a) => self
-                .families
-                .iter()
-                .map(|f| (f.family, f.info(a)))
-                .collect(),
-            None => Vec::new(),
+        let audio = match (&self.audio, &self.framer) {
+            (Some(a), Some(f)) => Some(f.info(a)),
+            _ => None,
         };
         Ok(StreamInfo {
             video: VideoInfo {
@@ -1350,7 +779,7 @@ impl EncodedState {
     }
 
     fn audio(&mut self, p: Packet) -> Result<()> {
-        let (Some(a), false) = (&self.audio, self.families.is_empty()) else {
+        let (Some(a), Some(framer)) = (&self.audio, &mut self.framer) else {
             return Ok(());
         };
         let bpf = a.channels as usize * 2;
@@ -1367,9 +796,7 @@ impl EncodedState {
         let origin = *self.origin_us.get_or_insert(p.pts_us);
         let expected = (p.pts_us.saturating_sub(origin) as u128 * rate / 1_000_000) as u64;
         let tolerance = (AUDIO_RESYNC.as_micros() * rate / 1_000_000) as u64;
-        for f in &mut self.families {
-            f.push(&p.payload, expected, bpf, tolerance, &mut self.out)?;
-        }
+        framer.push(&p.payload, expected, bpf, tolerance, &mut self.out);
         Ok(())
     }
 }
@@ -1423,17 +850,5 @@ impl Input for SlrwEncodedInput {
         // The reader thread may be blocked on the game's stdin; it ends
         // with the process (like the raw forwarder).
         Ok(())
-    }
-}
-
-#[cfg(feature = "files")]
-/// The paths a file input could be passed through from (`play FILE`).
-pub fn passthrough_candidate(opts: &PlayOptions) -> Option<PathBuf> {
-    match &opts.input {
-        crate::opts::InputSpec::Path(p) => {
-            let p = Path::new(p);
-            passthrough::container_of(p).map(|_| p.to_owned())
-        }
-        _ => None,
     }
 }

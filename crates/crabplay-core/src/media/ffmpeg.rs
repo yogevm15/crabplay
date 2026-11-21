@@ -17,9 +17,7 @@ use std::thread::JoinHandle;
 
 use crate::error::{Error, Result};
 use crate::log::Level;
-use crate::types::{
-    AudioCodec, AudioFamily, AudioPlan, EncodePlan, Encoder, TrackKind, VideoCodec,
-};
+use crate::types::{AudioCodec, AudioPlan, EncodePlan, Encoder, TrackKind, VideoCodec};
 use crate::util::ratio::Ratio;
 
 /// Environment variable naming the ffmpeg binary.
@@ -224,6 +222,8 @@ pub enum Source {
         realtime: bool,
         looped: bool,
     },
+    /// A paced audio source accompanied by a generated picture.
+    Audio(OsString),
     /// User-given input arguments (they include `-i`). The first input's
     /// first video stream is used, and the first audio stream of the
     /// first input, or of the last one when there are several (a screen
@@ -239,27 +239,16 @@ pub enum Source {
     },
 }
 
-/// What ffmpeg writes.
-#[derive(Debug, Clone, Copy)]
-pub enum Output<'a> {
-    /// Encode per the plan.
-    Encode(&'a EncodePlan),
-    /// Stream copy of every video and audio stream (debugging: the packets
-    /// are the input's own).
-    Copy,
-}
-
 pub use crate::media::source::TrackSpec;
 
 /// A built command line and how its Matroska tracks map to our tracks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Invocation {
     pub args: Vec<OsString>,
-    /// `tracks[i]` describes Matroska track number `i + 1`. Empty for
-    /// [`Output::Copy`], where the input decides.
+    /// `tracks[i]` describes Matroska track number `i + 1`.
     pub tracks: Vec<TrackSpec>,
     /// The encoder chosen for `Auto`.
-    pub encoder: Option<Encoder>,
+    pub encoder: Encoder,
 }
 
 struct ArgList(Vec<OsString>);
@@ -324,7 +313,7 @@ fn push_realtime(a: &mut ArgList, probe: &Probe) {
 fn push_inputs(
     a: &mut ArgList,
     source: &Source,
-    plan: Option<&EncodePlan>,
+    plan: &EncodePlan,
     probe: &Probe,
 ) -> Result<InputMaps> {
     match source {
@@ -340,9 +329,7 @@ fn push_inputs(
             // chunks) the reader stalls on one stream while it is ahead
             // on the other; ffmpeg then lags and never catches up (about
             // 0.88x real time). Separate inputs pace independently.
-            let split = *realtime
-                && plan.is_some_and(|p| !p.audio.is_empty())
-                && std::path::Path::new(url).is_file();
+            let split = *realtime && plan.audio.is_some() && std::path::Path::new(url).is_file();
             for _ in 0..if split { 2 } else { 1 } {
                 if *realtime {
                     push_realtime(a, probe);
@@ -358,6 +345,39 @@ fn push_inputs(
                 video_fps: None,
             })
         }
+        Source::Audio(input) => {
+            if plan.audio.is_none() {
+                return Err(Error::unsupported("the receiver does not accept audio"));
+            }
+            let mut card = String::from("color=c=0x14181f:s=1280x720:r=30");
+            if probe.has_filter("drawtext") {
+                let title = if input.to_string_lossy().contains("://") {
+                    "Audio".into()
+                } else {
+                    std::path::Path::new(input)
+                        .file_stem()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                };
+                let safe: String = title
+                    .chars()
+                    .filter(|c| c.is_alphanumeric() || " ._-".contains(*c))
+                    .take(60)
+                    .collect();
+                card.push_str(&format!(
+                    ",drawtext=text='{safe}':fontsize=56:fontcolor=white:x=(w-tw)/2:y=(h-th)/2"
+                ));
+            }
+            push_realtime(a, probe);
+            a.extend(["-f", "lavfi", "-i"]).push(card);
+            push_realtime(a, probe);
+            a.push("-i").push(input);
+            Ok(InputMaps {
+                video: "0:v:0".into(),
+                audio: Some("1:a:0".into()),
+                video_fps: Some(Ratio::integer(30)),
+            })
+        }
         Source::Args(args) => {
             if !args.iter().any(|x| x == "-i") {
                 return Err(Error::usage("ffmpeg input arguments must contain -i"));
@@ -371,9 +391,8 @@ fn push_inputs(
             })
         }
         Source::TestPattern { clock } => {
-            let (w, h, fps) = plan.map_or((1280, 720, Ratio::integer(30)), |p| {
-                (p.video.width, p.video.height, p.video.fps)
-            });
+            let v = &plan.video;
+            let (w, h, fps) = (v.width, v.height, v.fps);
             let mut video = format!("testsrc2=size={w}x{h}:rate={fps}");
             if *clock {
                 if probe.has_filter("drawtext") {
@@ -554,120 +573,42 @@ fn push_video(
     Ok(())
 }
 
-/// Opus frame durations libopus accepts, in ms, by samples at 48 kHz.
-fn opus_frame_duration(samples: u32) -> Option<&'static str> {
-    Some(match samples {
-        120 => "2.5",
-        240 => "5",
-        480 => "10",
-        960 => "20",
-        1920 => "40",
-        2880 => "60",
-        _ => return None,
-    })
-}
-
-/// ffmpeg's ALAC encoder always produces frames of this many samples.
-pub const FFMPEG_ALAC_FRAME_SAMPLES: u32 = 4096;
-
-fn push_audio(a: &mut ArgList, i: usize, p: &AudioPlan, map: &str, probe: &Probe) -> Result<()> {
-    let s = |opt: &str| format!("{opt}:a:{i}");
-    if p.sample_rate == 0 || p.channels == 0 {
-        return Err(Error::usage("audio plan needs sample rate and channels"));
+/// The audio output: s16le PCM cut into the plan's frames (the AirPlay
+/// sink wraps each as an ALAC frame; ffmpeg's own ALAC encoder only makes
+/// 4096-sample frames).
+fn push_audio(a: &mut ArgList, p: &AudioPlan, map: &str) -> Result<()> {
+    if p.codec != AudioCodec::PcmS16le {
+        return Err(Error::unsupported(format!(
+            "ffmpeg audio output is PCM, not {:?}",
+            p.codec
+        )));
     }
+    if p.sample_rate == 0 || p.channels == 0 || p.frame_samples == 0 {
+        return Err(Error::usage(
+            "audio plan needs sample rate, channels and frame size",
+        ));
+    }
+    // PCM has no frame size of its own; cut fixed-size packets. Resample
+    // first: `-ar`/`-ac` conversions run after this filter.
     a.extend(["-map", map])
-        .push(s("-ar"))
-        .push(p.sample_rate.to_string())
-        .push(s("-ac"))
-        .push(p.channels.to_string());
-    let need = |name: &str| -> Result<()> {
-        if probe.has_encoder(name) {
-            Ok(())
-        } else {
-            Err(Error::unsupported(format!(
-                "ffmpeg lacks the {name} audio encoder"
-            )))
-        }
-    };
-    let bitrate = |a: &mut ArgList, default: u32| {
-        a.push(s("-b"))
-            .push(format!("{}k", p.bitrate_kbps.unwrap_or(default)));
-    };
-    match p.codec {
-        AudioCodec::Alac => {
-            need("alac")?;
-            if p.frame_samples != FFMPEG_ALAC_FRAME_SAMPLES {
-                return Err(Error::unsupported(format!(
-                    "ffmpeg's ALAC encoder only makes {FFMPEG_ALAC_FRAME_SAMPLES}-sample frames, \
-                     not {}; plan PcmS16le and frame it as ALAC instead",
-                    p.frame_samples
-                )));
-            }
-            a.push(s("-c"))
-                .push("alac")
-                .push(s("-sample_fmt"))
-                .push("s16p");
-        }
-        AudioCodec::Opus => {
-            need("libopus")?;
-            if p.sample_rate != 48_000 {
-                return Err(Error::unsupported("Opus output must be 48 kHz"));
-            }
-            let fd = opus_frame_duration(p.frame_samples).ok_or_else(|| {
-                Error::unsupported(format!("Opus frame of {} samples", p.frame_samples))
-            })?;
-            a.push(s("-c")).push("libopus");
-            bitrate(a, 128);
-            a.push(s("-frame_duration"))
-                .push(fd)
-                .push(s("-application"))
-                .push("lowdelay")
-                .push(s("-vbr"))
-                .push("off");
-        }
-        AudioCodec::AacLc => {
-            need("aac")?;
-            if p.frame_samples != 1024 {
-                return Err(Error::unsupported("AAC-LC frames are 1024 samples"));
-            }
-            a.push(s("-c")).push("aac");
-            bitrate(a, 128);
-        }
-        AudioCodec::AacEld => {
-            need("libfdk_aac")?;
-            let len = match p.frame_samples {
-                480 | 512 => p.frame_samples.to_string(),
-                n => return Err(Error::unsupported(format!("AAC-ELD frame of {n} samples"))),
-            };
-            a.push(s("-c"))
-                .push("libfdk_aac")
-                .push(s("-profile"))
-                .push("aac_eld");
-            a.push(s("-frame_length")).push(len);
-            bitrate(a, 128);
-        }
-        AudioCodec::PcmS16le => {
-            if p.frame_samples == 0 {
-                return Err(Error::usage("PCM plan needs frame_samples"));
-            }
-            // PCM has no frame size of its own; cut fixed-size packets.
-            // Resample first: `-ar`/`-ac` conversions run after this filter.
-            a.push(s("-c")).push("pcm_s16le").push(s("-filter")).push(format!(
-                "aresample={rate},aformat=sample_fmts=s16:sample_rates={rate}:channel_layouts={layout},\
-                 asetnsamples=n={n}:p=0",
-                rate = p.sample_rate,
-                layout = layout_name(p.channels),
-                n = p.frame_samples
-            ));
-        }
-    }
+        .extend(["-ar:a:0", &p.sample_rate.to_string()])
+        .extend(["-ac:a:0", &p.channels.to_string()])
+        .extend(["-c:a:0", "pcm_s16le", "-filter:a:0"])
+        .push(format!(
+            "aresample={rate},aformat=sample_fmts=s16:sample_rates={rate}:channel_layouts={layout},\
+             asetnsamples=n={n}:p=0",
+            rate = p.sample_rate,
+            layout = layout_name(p.channels),
+            n = p.frame_samples
+        ));
     Ok(())
 }
 
-/// Builds the full ffmpeg command line (without the program name).
+/// Builds the full ffmpeg command line (without the program name) that
+/// encodes `source` per `plan`.
 pub fn build(
     source: &Source,
-    output: Output<'_>,
+    plan: &EncodePlan,
     probe: &Probe,
     loglevel: &str,
 ) -> Result<Invocation> {
@@ -679,51 +620,29 @@ pub fn build(
         "-loglevel",
         loglevel,
     ]);
-    let plan = match output {
-        Output::Encode(p) => Some(p),
-        Output::Copy => None,
-    };
-    let mut encoder = None;
-    if let Some(p) = plan {
-        let e = resolve_encoder(p.video.encoder, p.video.codec, probe)?;
-        if e == Encoder::Vaapi {
-            a.extend(["-vaapi_device", "/dev/dri/renderD128"]);
-        }
-        encoder = Some(e);
+    let encoder = resolve_encoder(plan.video.encoder, plan.video.codec, probe)?;
+    if encoder == Encoder::Vaapi {
+        a.extend(["-vaapi_device", "/dev/dri/renderD128"]);
     }
     let maps = push_inputs(&mut a, source, plan, probe)?;
-    let mut tracks = Vec::new();
-    match plan {
-        Some(p) => {
-            push_video(&mut a, p, encoder.unwrap_or_default(), &maps)?;
+    push_video(&mut a, plan, encoder, &maps)?;
+    let mut tracks = vec![TrackSpec {
+        kind: TrackKind::Video,
+        frame_samples: 0,
+    }];
+    match (&plan.audio, &maps.audio) {
+        (Some(ap), Some(map)) => {
+            push_audio(&mut a, ap, map)?;
             tracks.push(TrackSpec {
-                kind: TrackKind::Video,
-                frame_samples: 0,
+                kind: TrackKind::Audio,
+                frame_samples: ap.frame_samples,
             });
-            let mut seen: Vec<AudioFamily> = Vec::new();
-            match &maps.audio {
-                Some(map) => {
-                    for (i, ap) in p.audio.iter().enumerate() {
-                        if seen.contains(&ap.family) {
-                            return Err(Error::usage("two audio plans for one family"));
-                        }
-                        seen.push(ap.family);
-                        push_audio(&mut a, i, ap, map, probe)?;
-                        tracks.push(TrackSpec {
-                            kind: TrackKind::Audio(ap.family),
-                            frame_samples: ap.frame_samples,
-                        });
-                    }
-                }
-                None if !p.audio.is_empty() => {
-                    warn!("input has no audio; encoding video only");
-                }
-                None => {}
-            }
         }
-        None => {
-            a.extend(["-map", "0:v?", "-map", "0:a?", "-c", "copy"]);
-        }
+        (Some(_), None) => warn!("input has no audio; encoding video only"),
+        (None, _) => {}
+    }
+    if matches!(source, Source::Audio(_)) {
+        a.push("-shortest");
     }
     // Live Matroska on stdout: no cues, no interleaving delay, flush every
     // packet (ffmpeg-formats(1), matroska muxer; ffmpeg(1) -max_interleave_delta).
@@ -759,6 +678,7 @@ pub struct Process {
 impl Process {
     /// Starts `ffmpeg args...` with stdout piped and stderr pumped into the
     /// logger (each line at warn level; ffmpeg runs at `-loglevel warning`).
+    #[cfg(test)]
     pub fn spawn(ffmpeg: &Path, args: &[OsString]) -> Result<Process> {
         Process::spawn_logging(ffmpeg, args, Level::Warn)
     }
@@ -813,10 +733,6 @@ impl Process {
     /// The Matroska stream. Can be taken once.
     pub fn take_stdout(&mut self) -> Option<ChildStdout> {
         self.stdout.take()
-    }
-
-    pub fn id(&self) -> u32 {
-        self.child.id()
     }
 
     /// The last lines ffmpeg wrote to stderr.
@@ -939,38 +855,26 @@ pub(crate) mod tests {
                 bitrate_kbps: 3000,
                 gop: 30,
             },
-            audio: vec![
-                AudioPlan {
-                    family: AudioFamily::AirPlay,
-                    codec: AudioCodec::PcmS16le,
-                    sample_rate: 44_100,
-                    channels: 2,
-                    frame_samples: 352,
-                    bitrate_kbps: None,
-                },
-                AudioPlan {
-                    family: AudioFamily::Cast,
-                    codec: AudioCodec::Opus,
-                    sample_rate: 48_000,
-                    channels: 2,
-                    frame_samples: 480,
-                    bitrate_kbps: Some(96),
-                },
-            ],
+            audio: Some(AudioPlan {
+                codec: AudioCodec::PcmS16le,
+                sample_rate: 44_100,
+                channels: 2,
+                frame_samples: 352,
+                bitrate_kbps: None,
+            }),
             latency_ms: 200,
         }
     }
 
-    /// The real ffmpeg if it is installed, recent and has libx264 and
-    /// libopus; tests that need it skip otherwise.
+    /// The real ffmpeg if it is installed, recent and has libx264; tests
+    /// that need it skip otherwise.
     pub(crate) fn real_ffmpeg() -> Option<(PathBuf, Probe)> {
         let bin = locate(None).ok()?;
         let probe = Probe::run(&bin).ok()?;
         let ok = probe.version.is_some_and(|(m, _)| m >= MIN_MAJOR_VERSION)
-            && probe.has_encoder("libx264")
-            && probe.has_encoder("libopus");
+            && probe.has_encoder("libx264");
         if !ok {
-            eprintln!("ffmpeg missing, too old or without libx264/libopus; skipping");
+            eprintln!("ffmpeg missing, too old or without libx264; skipping");
             return None;
         }
         Some((bin, probe))
@@ -1048,16 +952,12 @@ pub(crate) mod tests {
             realtime: true,
             looped: false,
         };
-        let inv = build(&src, Output::Encode(&plan()), &probe(), "warning").unwrap();
+        let inv = build(&src, &plan(), &probe(), "warning").unwrap();
         assert_eq!(
             inv.tracks.iter().map(|t| t.kind).collect::<Vec<_>>(),
-            [
-                TrackKind::Video,
-                TrackKind::Audio(AudioFamily::AirPlay),
-                TrackKind::Audio(AudioFamily::Cast)
-            ]
+            [TrackKind::Video, TrackKind::Audio]
         );
-        assert_eq!(inv.encoder, Some(Encoder::X264));
+        assert_eq!(inv.encoder, Encoder::X264);
         assert_eq!(
             joined(&inv),
             "-hide_banner -nostdin -nostats -loglevel warning \
@@ -1068,8 +968,6 @@ pub(crate) mod tests {
              -preset veryfast -tune zerolatency -profile:v high -keyint_min 30 -sc_threshold 0 \
              -map 0:a:0? -ar:a:0 44100 -ac:a:0 2 -c:a:0 pcm_s16le -filter:a:0 aresample=44100,\
              aformat=sample_fmts=s16:sample_rates=44100:channel_layouts=stereo,asetnsamples=n=352:p=0 \
-             -map 0:a:0? -ar:a:1 48000 -ac:a:1 2 -c:a:1 libopus -b:a:1 96k -frame_duration:a:1 10 \
-             -application:a:1 lowdelay -vbr:a:1 off \
              -max_interleave_delta 0 -muxdelay 0 -muxpreload 0 -f matroska -live 1 \
              -cluster_time_limit 0 -flush_packets 1 pipe:1"
         );
@@ -1088,7 +986,7 @@ pub(crate) mod tests {
             realtime,
             looped: true,
         };
-        let inv = build(&src(true), Output::Encode(&plan()), &probe(), "warning").unwrap();
+        let inv = build(&src(true), &plan(), &probe(), "warning").unwrap();
         let j = joined(&inv);
         assert_eq!(j.matches(" -i ").count(), 2, "{j}");
         assert_eq!(
@@ -1097,13 +995,13 @@ pub(crate) mod tests {
             2
         );
         assert!(j.contains("-map 0:v:0 "), "{j}");
-        assert_eq!(j.matches("-map 1:a:0? ").count(), 2, "{j}");
+        assert_eq!(j.matches("-map 1:a:0? ").count(), 1, "{j}");
         // Not paced, or video only: one input as before.
-        let inv = build(&src(false), Output::Encode(&plan()), &probe(), "warning").unwrap();
+        let inv = build(&src(false), &plan(), &probe(), "warning").unwrap();
         assert_eq!(joined(&inv).matches(" -i ").count(), 1);
         let mut video_only = plan();
-        video_only.audio.clear();
-        let inv = build(&src(true), Output::Encode(&video_only), &probe(), "warning").unwrap();
+        video_only.audio = None;
+        let inv = build(&src(true), &video_only, &probe(), "warning").unwrap();
         assert_eq!(joined(&inv).matches(" -i ").count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1127,7 +1025,7 @@ pub(crate) mod tests {
         };
         let mut p = plan();
         p.video.encoder = Encoder::VideoToolbox;
-        let s = joined(&build(&src, Output::Encode(&p), &probe(), "warning").unwrap());
+        let s = joined(&build(&src, &p, &probe(), "warning").unwrap());
         assert!(s.contains(
             "-f rawvideo -pixel_format rgba -video_size 640x360 -framerate 30 -i tcp://127.0.0.1:5000"
         ));
@@ -1138,12 +1036,8 @@ pub(crate) mod tests {
         // Raw input already runs at the plan's rate: no fps filter delay.
         assert!(s.contains("setsar=1,format=nv12 "), "{s}");
 
-        let copy = build(&src, Output::Copy, &probe(), "warning").unwrap();
-        assert!(copy.tracks.is_empty());
-        assert!(joined(&copy).contains("-map 0:v? -map 0:a? -c copy"));
-
         let args = Source::Args(vec!["-f".into(), "lavfi".into()]);
-        assert!(build(&args, Output::Copy, &probe(), "warning").is_err());
+        assert!(build(&args, &plan(), &probe(), "warning").is_err());
 
         // Input args: sound from the first input, or from the last of
         // several (a screen and a sound device).
@@ -1151,7 +1045,7 @@ pub(crate) mod tests {
         let one = joined(
             &build(
                 &args(&["-f", "avfoundation", "-i", "1:0"]),
-                Output::Encode(&plan()),
+                &plan(),
                 &probe(),
                 "warning",
             )
@@ -1171,7 +1065,7 @@ pub(crate) mod tests {
             "-i",
             "@DEFAULT_MONITOR@",
         ]);
-        let two = joined(&build(&two, Output::Encode(&plan()), &probe(), "warning").unwrap());
+        let two = joined(&build(&two, &plan(), &probe(), "warning").unwrap());
         assert!(
             two.contains("-map 0:v:0 ") && two.contains("-map 1:a:0? "),
             "{two}"
@@ -1180,23 +1074,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn audio_card_ends_with_its_audio_stream() {
+        let invocation = build(
+            &Source::Audio("tone.wav".into()),
+            &plan(),
+            &probe(),
+            "warning",
+        )
+        .unwrap();
+        let args = joined(&invocation);
+        assert!(args.contains("-map 1:a:0 "));
+        assert!(args.contains("-shortest "));
+        assert!(args.contains("-i tone.wav "));
+    }
+
+    #[test]
     fn audio_plan_errors() {
         let src = Source::TestPattern { clock: false };
         let mut p = plan();
-        p.audio[0].codec = AudioCodec::Alac;
-        let err = build(&src, Output::Encode(&p), &probe(), "warning").unwrap_err();
-        assert!(err.to_string().contains("4096"));
-        p.audio[0].frame_samples = 4096;
-        assert!(build(&src, Output::Encode(&p), &probe(), "warning").is_ok());
-        p.audio[0].codec = AudioCodec::AacEld;
-        p.audio[0].frame_samples = 480;
-        assert!(build(&src, Output::Encode(&p), &probe(), "warning").is_err());
+        p.audio.as_mut().unwrap().codec = AudioCodec::Alac;
+        let err = build(&src, &p, &probe(), "warning").unwrap_err();
+        assert!(err.to_string().contains("PCM"), "{err}");
         let mut p = plan();
-        p.audio[1].frame_samples = 500;
-        assert!(build(&src, Output::Encode(&p), &probe(), "warning").is_err());
-        let mut p = plan();
-        p.audio[1].family = AudioFamily::AirPlay;
-        assert!(build(&src, Output::Encode(&p), &probe(), "warning").is_err());
+        p.audio.as_mut().unwrap().frame_samples = 0;
+        assert!(build(&src, &p, &probe(), "warning").is_err());
     }
 
     #[test]

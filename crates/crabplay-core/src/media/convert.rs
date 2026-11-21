@@ -56,6 +56,7 @@ impl Yuv420Frame {
     }
 
     /// Parses a packed I420 buffer (Y, then U, then V).
+    #[cfg(test)]
     pub fn from_i420(width: u32, height: u32, data: &[u8]) -> Result<Yuv420Frame> {
         let ys = width as usize * height as usize;
         let (cw, ch) = chroma_size(width, height);
@@ -141,6 +142,7 @@ impl PixelFormat {
 pub enum Matrix {
     #[default]
     Bt709,
+    #[cfg(test)]
     Bt601,
 }
 
@@ -170,6 +172,7 @@ impl Coeffs {
     fn new(spec: ColorSpec) -> Coeffs {
         let (kr, kb) = match spec.matrix {
             Matrix::Bt709 => (0.2126, 0.0722),
+            #[cfg(test)]
             Matrix::Bt601 => (0.299, 0.114),
         };
         let kg = 1.0 - kr - kb;
@@ -534,6 +537,7 @@ mod oracle {
     /// Compares with ffmpeg's swscale (luma within ±1, chroma within ±2 on
     /// smooth content). Skipped without ffmpeg.
     #[test]
+    #[cfg(feature = "h264")]
     fn matches_swscale() {
         let Some(ff) = crate::media::h264enc::test_ffmpeg() else {
             eprintln!("ffmpeg not found; skipping");
