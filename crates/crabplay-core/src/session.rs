@@ -318,7 +318,6 @@ fn audio_plan(caps: &[&Capabilities]) -> Option<AudioPlan> {
 fn audio_label(codec: AudioCodec, sample_rate: u32, channels: u8) -> String {
     let name = match codec {
         AudioCodec::PcmS16le => "PCM",
-        AudioCodec::AacEld => "AAC-ELD",
         AudioCodec::Alac => "ALAC",
     };
     format!("{name} {sample_rate} Hz {channels} ch")
@@ -1107,7 +1106,6 @@ fn started_event(route: events::Route, info: &StreamInfo, latency_ms: u32) -> St
         audio: info.audio.as_ref().map(|a| AudioStarted {
             codec: match a.codec {
                 AudioCodec::Alac => "alac",
-                AudioCodec::AacEld => "aac-eld",
                 AudioCodec::PcmS16le => "pcm-s16le",
             }
             .to_owned(),

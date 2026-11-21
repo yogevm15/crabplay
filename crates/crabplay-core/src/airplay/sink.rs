@@ -49,7 +49,6 @@ use crate::airplay::session::{
     lock_control, ControlStream, MirrorOptions, NoMemory, PtpMemory, ReceiverKey, Session,
     SetupError, DEFAULT_TIMEOUT, STOP_TEARDOWN_TIMEOUT,
 };
-use crate::airplay::setup::AudioCodecId;
 use crate::airplay::timing::{
     anchor_from_headers, fp_from_duration, fp_to_ns, ntp_clock, Timeline, NTP_EPOCH_OFFSET_FP,
 };
@@ -647,7 +646,6 @@ impl AudioState {
 
     fn send_sync(&mut self, timeline: &Timeline, rtp_now: u32, t: Instant) {
         let first = self.first_sync;
-        self.first_sync = false;
         let play = rtp_now.wrapping_sub(self.lead_samples);
         let pkt = match timeline {
             Timeline::Ptp(c) => sync_ptp(first, play, fp_to_ns(c.at(t)), c.timeline()).to_vec(),
@@ -664,7 +662,9 @@ impl AudioState {
         }
         if let Err(e) = self.control.send_to(&pkt, self.rtcp) {
             debug!("airplay: sync packet: {e}");
+            return;
         }
+        self.first_sync = false;
         self.last_sync = Some(Instant::now());
     }
 
@@ -734,11 +734,18 @@ impl AudioState {
         }
         let payload = alac_verbatim(&frame.data, self.channels)?;
         let packets = lock_pk(&self.packetizer).frame(rtp, &payload)?;
-        for p in packets {
+        let mut sent = true;
+        for (index, packet) in packets.into_iter().enumerate() {
             self.pace();
-            if let Err(e) = self.data.send(&p) {
+            if let Err(e) = self.data.send(&packet) {
                 debug!("airplay: audio send: {e}");
+                if index == 0 {
+                    sent = false;
+                }
             }
+        }
+        if !sent {
+            return Ok(SinkStatus::Dropped);
         }
         self.frames += 1;
         if self.frames == 1 {
@@ -895,18 +902,11 @@ impl<S: ControlStream> MirrorSink<S> {
         // The receiver's maxFPS (a 120 Hz TV may say 120); 60 if unknown.
         let fps = c.max_fps.unwrap_or(60).clamp(1, MAX_FPS);
         let audio_formats = if opts.audio && session.audio.ports.is_some() {
-            match session.audio.codec {
-                AudioCodecId::Alac => vec![AudioFormat {
-                    codec: AudioCodec::Alac,
-                    sample_rate: SAMPLE_RATE,
-                    channels: 2,
-                }],
-                AudioCodecId::AacEld => vec![AudioFormat {
-                    codec: AudioCodec::AacEld,
-                    sample_rate: SAMPLE_RATE,
-                    channels: 2,
-                }],
-            }
+            vec![AudioFormat {
+                codec: AudioCodec::Alac,
+                sample_rate: SAMPLE_RATE,
+                channels: 2,
+            }]
         } else {
             Vec::new()
         };
@@ -975,11 +975,6 @@ impl<S: ControlStream> MirrorSink<S> {
                 "airplay: audio must be 44.1 kHz mono or stereo s16le PCM (got {:?} at {} Hz, {} channels)",
                 info.codec, info.sample_rate, info.channels
             )));
-        }
-        if self.session.audio.codec == AudioCodecId::AacEld {
-            return Err(Error::unsupported(
-                "airplay: AAC-ELD audio is not implemented",
-            ));
         }
         let ip = self.session.peer.ip();
         let cipher = match (&self.session.audio.key, &self.session.fairplay) {

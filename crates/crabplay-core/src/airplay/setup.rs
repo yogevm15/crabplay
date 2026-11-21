@@ -9,6 +9,8 @@
 //! Sources: docs/airplay-mirroring.md §4.1, §4.6, §4.7, §4.12;
 //! vectors tests/vectors/airplay-mirror/setup.txt, appletv-session.txt.
 
+use super::audio::{ALAC_FRAME_SAMPLES, SAMPLE_RATE};
+use super::policy::format;
 use crate::codec::bplist::{Dict, Plist};
 
 pub const SOURCE_VERSION: &str = "980.71.1";
@@ -89,23 +91,6 @@ impl SessionRequest {
     }
 }
 
-/// The audio codec of the screen stream (§8.1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AudioCodecId {
-    Alac,
-    AacEld,
-}
-
-impl AudioCodecId {
-    /// `(ct, spf, audioFormat)`.
-    pub fn params(self) -> (i64, i64, i64) {
-        match self {
-            AudioCodecId::Alac => (2, 352, 0x40000),
-            AudioCodecId::AacEld => (8, 480, 0x100_0000),
-        }
-    }
-}
-
 /// Which audio descriptor layout (§4.6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioLayout {
@@ -127,7 +112,6 @@ impl AudioLayout {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioRequest {
     pub stream_id: u64,
-    pub codec: AudioCodecId,
     /// Audio lead in samples.
     pub latency_max: u32,
     pub layout: AudioLayout,
@@ -141,14 +125,13 @@ pub struct AudioRequest {
 
 impl AudioRequest {
     pub fn descriptor(&self) -> Plist {
-        let (ct, spf, fmt) = self.codec.params();
         let mut d = Plist::dict()
             .with("type", STREAM_TYPE_AUDIO)
             .with("streamConnectionID", self.stream_id as i64)
-            .with("ct", ct)
-            .with("spf", spf)
-            .with("sr", 44_100i64)
-            .with("audioFormat", fmt)
+            .with("ct", 2i64)
+            .with("spf", ALAC_FRAME_SAMPLES as i64)
+            .with("sr", SAMPLE_RATE as i64)
+            .with("audioFormat", format::ALAC as i64)
             .with("audioMode", "default")
             .with("usingScreen", true)
             .with("latencyMin", 0i64)
@@ -381,7 +364,6 @@ pub(crate) mod tests {
     fn setup2_vectors() {
         let mut a = AudioRequest {
             stream_id: 1794957874532018000,
-            codec: AudioCodecId::Alac,
             latency_max: 3748,
             layout: AudioLayout::S,
             shk: Some(ramp(0x80, 32).try_into().unwrap()),
@@ -456,7 +438,6 @@ pub(crate) mod tests {
         let sent_audio = &reqs[1].get("streams").unwrap()[0];
         let mut ours = AudioRequest {
             stream_id: 1,
-            codec: AudioCodecId::Alac,
             latency_max: 3748,
             layout: AudioLayout::S,
             shk: Some([0; 32]),

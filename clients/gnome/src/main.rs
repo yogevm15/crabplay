@@ -52,6 +52,7 @@ enum Msg {
     /// The session runs; stop it with this.
     Started(Stopper, String),
     Stats(String),
+    ScreenAudioUnavailable,
     /// The session ended (with an error message, if it failed).
     Ended(Option<String>),
     /// What a receiver takes (`None`: it does not say).
@@ -419,10 +420,16 @@ fn start(w: &Widgets, state: &Rc<RefCell<State>>, tx: &async_channel::Sender<Msg
     if !w.sound_row.is_active() {
         options = options.no_audio();
     }
+    let screen_audio_requested = matches!(job, Job::Screen(_)) && w.sound_row.is_active();
     let events = tx.clone();
     let pins = tx.clone();
     options = options
         .on_event(move |e| {
+            if let Event::Started(s) = e {
+                if screen_audio_requested && s.audio.is_none() {
+                    let _ = events.send_blocking(Msg::ScreenAudioUnavailable);
+                }
+            }
             if let Event::Stats(s) = e {
                 let secs = s.elapsed_ms as f64 / 1000.0;
                 let fps = if secs > 0.0 {
@@ -484,6 +491,7 @@ fn handle(w: &Rc<Widgets>, state: &Rc<RefCell<State>>, msg: Msg) {
             w.stop_button.set_sensitive(true);
         }
         Msg::Stats(s) => w.status_row.set_subtitle(&s),
+        Msg::ScreenAudioUnavailable => toast(w, "Screen sharing started without audio"),
         Msg::Ended(err) => {
             {
                 let mut st = state.borrow_mut();

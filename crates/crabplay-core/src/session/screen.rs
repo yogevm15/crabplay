@@ -41,7 +41,7 @@ fn capture_fps(fps: Ratio) -> u32 {
 /// PipeWire (and the output's sound) as raw SLRW input to [`play`].
 #[cfg(all(target_os = "linux", feature = "portal"))]
 fn screen_portal(target: ScreenTarget, opts: PlayOptions, ctx: &Ctx) -> Result<()> {
-    use crate::media::portal::{self, MonitorAudio, PortalCapture, PortalReader};
+    use crate::media::portal::{self, PortalCapture, PortalReader};
     use crate::opts::RawVideoSpec;
     /// The compositor sends frames at the display's rate: 60 by default.
     const PORTAL_FPS: Ratio = Ratio::integer(60);
@@ -52,7 +52,7 @@ fn screen_portal(target: ScreenTarget, opts: PlayOptions, ctx: &Ctx) -> Result<(
     let audio = if opts.no_audio {
         None
     } else {
-        match MonitorAudio::start(opts.ffmpeg.as_deref()) {
+        match cap.start_audio(opts.ffmpeg.as_deref()) {
             Ok(a) => Some(a),
             Err(e) => {
                 warn!("screen: no sound: {e}");

@@ -232,15 +232,13 @@ impl Input for FfmpegInput {
         if let Some(f) = self.forwarder.take() {
             match f.finish() {
                 Ok(s) => debug!("raw input: {s:?}"),
+                Err(e) if clean_eof && result.is_ok() => return Err(e),
                 Err(e) => debug!("raw input: {e}"),
             }
         }
         result
     }
 }
-
-// ---------------------------------------------------------------------------
-// Passthrough
 
 // ---------------------------------------------------------------------------
 // SLRW with encoded H.264

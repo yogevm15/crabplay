@@ -26,8 +26,8 @@ use crate::airplay::mdc::MediaDataControl;
 use crate::airplay::policy::{self, bit, Canvas, Leads};
 use crate::airplay::secure::SecureStream;
 use crate::airplay::setup::{
-    parse_audio_response, parse_video_response, streams_body, AudioCodecId, AudioLayout,
-    AudioPorts, AudioRequest, SessionRequest, SessionResponse, TimingRequest, VideoRequest,
+    parse_audio_response, parse_video_response, streams_body, AudioLayout, AudioPorts,
+    AudioRequest, SessionRequest, SessionResponse, TimingRequest, VideoRequest,
 };
 use crate::airplay::timing::{anchor_from_headers, NtpResponder, PtpClock, Timeline};
 use crate::codec::bplist::Plist;
@@ -316,7 +316,6 @@ fn device_id() -> Result<String> {
 /// The audio stream as negotiated.
 #[derive(Debug)]
 pub struct AudioStream {
-    pub codec: AudioCodecId,
     /// `None`: the receiver gave no ports; video only.
     pub ports: Option<AudioPorts>,
     /// HAP profile: the ChaCha audio key.
@@ -532,7 +531,6 @@ impl<S: ControlStream> Session<S> {
                 from_display: false,
             },
             audio: AudioStream {
-                codec: AudioCodecId::Alac,
                 ports: None,
                 key: None,
                 sockets,
@@ -582,19 +580,14 @@ impl<S: ControlStream> Session<S> {
         local_ip: IpAddr,
     ) -> std::result::Result<(), SetupError> {
         let features = self.info.features;
-        // Audio codec first: an unusable audio format is fatal early.
-        self.audio.codec = if opts.audio {
-            policy::select_audio(policy::audio_mask(&self.info), false)?
-        } else {
-            AudioCodecId::Alac
-        };
+        let audio_mask = policy::audio_mask(&self.info);
+        if opts.audio {
+            policy::require_alac(audio_mask)?;
+        }
         debug!(
-            "airplay: audio formats {:#x} (supportedFormats {:?}), codec {:?}, stream \
-             connections {}, hap {}",
-            policy::audio_mask(&self.info),
-            self.info.raw.get("supportedFormats"),
-            self.audio.codec,
-            policy::has(features, crate::airplay::policy::bit::STREAM_CONNECTIONS),
+            "airplay: audio format mask {audio_mask:#x}, ALAC requested {}, stream connections {}, hap {}",
+            opts.audio,
+            policy::has(features, bit::STREAM_CONNECTIONS),
             self.hap
         );
         if self.hap {
@@ -778,7 +771,6 @@ impl<S: ControlStream> Session<S> {
     fn audio_setup(&self, layout: AudioLayout, session: Option<Plist>) -> Result<Response> {
         let req = AudioRequest {
             stream_id: self.audio_id,
-            codec: self.audio.codec,
             latency_max: self.leads.audio_samples(),
             layout,
             shk: self.audio.key,

@@ -26,8 +26,6 @@ pub enum VideoCodec {
 pub enum AudioCodec {
     /// Apple Lossless.
     Alac,
-    /// AAC-ELD (some receivers ask for it; we cannot encode it).
-    AacEld,
     /// Signed 16-bit little-endian interleaved PCM.
     PcmS16le,
 }

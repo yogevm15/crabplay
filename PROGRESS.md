@@ -92,3 +92,18 @@ Resume instructions: read this file, `git log`, then continue the first unchecke
   omitted `supportedFormats` and `audioFormats`. The core selects ALAC
   from the feature bits. The reply provided no evidence about audible
   output, so the LG audio issue remains open.
+
+## GNOME screen audio
+
+- The portal reader previously held monitor audio until the next video
+  frame. Audio now wakes the reader independently in 10 ms chunks. The
+  queue keeps the newest 100 ms if the reader falls behind and discards
+  audio captured before the first video frame. GNOME shows when a screen
+  share starts without audio.
+- A GNOME Wayland portal test routed a synthetic tone from an isolated
+  PipeWire output through the core to UxPlay. The receiver decoded 11.87 s
+  of PCM without a silent 100 ms interval. The sender reported zero
+  steady-state drops. The LG accepted audio setup in the separate
+  nine-second file test, and the sender wrote 1,124 audio frames.
+  Audible output from the patched GNOME path on the LG still needs a
+  listening check.

@@ -6,7 +6,6 @@
 //! tests/vectors/airplay-mirror/appletv-session.txt (`/info` bodies).
 
 use crate::airplay::info::Info;
-use crate::airplay::setup::AudioCodecId;
 use crate::codec::bplist::{Dict, Plist};
 use crate::error::{Error, Result};
 
@@ -101,20 +100,13 @@ pub fn audio_mask(info: &Info) -> u64 {
     .fold(0, |m, (_, v)| m | v)
 }
 
-/// The audio codec for a mask: ALAC when offered (or the mask is zero =
-/// unknown), else AAC-ELD if we can encode it, else an error.
-pub fn select_audio(mask: u64, have_aac_eld: bool) -> Result<AudioCodecId> {
+/// Checks that the receiver advertises ALAC, or leaves its codecs unspecified.
+pub fn require_alac(mask: u64) -> Result<()> {
     if mask == 0 || mask & format::ALAC != 0 {
-        Ok(AudioCodecId::Alac)
-    } else if mask & format::AAC_ELD != 0 && have_aac_eld {
-        Ok(AudioCodecId::AacEld)
-    } else if mask & format::AAC_ELD != 0 {
-        Err(Error::unsupported(
-            "airplay: receiver only offers AAC-ELD audio (use --no-audio)",
-        ))
+        Ok(())
     } else {
         Err(Error::unsupported(format!(
-            "airplay: no supported screen audio format (mask {mask:#x}; use --no-audio)"
+            "airplay: receiver does not advertise ALAC screen audio (formats {mask:#x}; use video only)"
         )))
     }
 }
@@ -407,10 +399,7 @@ mod tests {
         assert!(use_ptp(true, before.features, v.as_deref()));
         assert!(!use_ptp(false, before.features, v.as_deref()));
         assert_eq!(audio_mask(before), 0x144_0800);
-        assert_eq!(
-            select_audio(audio_mask(before), false).unwrap(),
-            AudioCodecId::Alac
-        );
+        assert!(require_alac(audio_mask(before)).is_ok());
         for b in [
             bit::FAIRPLAY_SAP,
             bit::STREAM_CONNECTIONS,
@@ -490,18 +479,10 @@ mod tests {
 
     #[test]
     fn audio_selection() {
-        assert_eq!(select_audio(0, false).unwrap(), AudioCodecId::Alac);
-        assert_eq!(
-            select_audio(format::ALAC, false).unwrap(),
-            AudioCodecId::Alac
-        );
-        assert_eq!(
-            select_audio(format::AAC_ELD, true).unwrap(),
-            AudioCodecId::AacEld
-        );
-        let e = select_audio(format::AAC_ELD, false).unwrap_err();
-        assert!(e.to_string().contains("AAC-ELD"), "{e}");
-        assert!(select_audio(format::PCM, true).is_err());
+        assert!(require_alac(0).is_ok());
+        assert!(require_alac(format::ALAC | format::AAC_ELD).is_ok());
+        assert!(require_alac(format::AAC_ELD).is_err());
+        assert!(require_alac(format::PCM).is_err());
     }
 
     #[test]
