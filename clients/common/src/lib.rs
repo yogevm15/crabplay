@@ -5,13 +5,14 @@ mod failure;
 mod stats;
 
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
-use crabplay_core::events::{EndReason, ReceiverState};
+use crabplay_core::events::ReceiverState;
 use crabplay_core::{Event, Options, ScreenSource, Session, Stopper};
 
-pub use failure::Failure;
+pub use failure::{Failure, Reason};
 pub use stats::{RateMeter, Rates};
 
 /// Logs to stderr: warnings, or what `$CRABPLAY_LOG` says (`error` to
@@ -34,6 +35,7 @@ pub fn log_to_stderr() {
 const PIN_WAIT: Duration = Duration::from_secs(300);
 
 /// What to send.
+#[derive(Debug, Clone)]
 pub enum Job {
     Video(PathBuf),
     Audio(PathBuf),
@@ -57,7 +59,7 @@ impl Job {
 #[derive(Debug)]
 pub enum Msg {
     /// The receiver of this name shows a PIN. Answer on the sender; dropping
-    /// it gives up.
+    /// it gives up. Comes again, with a new PIN, when the answer was wrong.
     Pin(String, mpsc::Sender<String>),
     /// The receiver plays it now (again, after [`Msg::Reconnecting`]).
     Playing,
@@ -67,8 +69,8 @@ pub enum Msg {
     Rates(Rates),
     /// The screen is shared, but there is no sound to go with it.
     NoSound,
-    /// The job is over, with what went wrong or who else ended it. Always the
-    /// last message.
+    /// The job is over, with what went wrong or that the receiver ended it.
+    /// Always the last message.
     Ended(Option<Failure>),
 }
 
@@ -89,12 +91,16 @@ pub fn start(
     let stopper = Stopper::new();
     let mut meter = RateMeter::default();
     let (events, pins) = (send.clone(), send.clone());
+    let answered = Arc::new(AtomicBool::new(false));
+    let tried = answered.clone();
     let options = options
         .stopper(stopper.clone())
         .on_pin(move |req| {
             let (answer, pin) = mpsc::channel();
             pins(Msg::Pin(req.name.clone(), answer));
-            pin.recv_timeout(PIN_WAIT).ok()
+            let pin = pin.recv_timeout(PIN_WAIT).ok();
+            answered.store(pin.is_some(), Ordering::Relaxed);
+            pin
         })
         .on_event(move |e| match e {
             Event::Started(s) => {
@@ -116,22 +122,29 @@ pub fn start(
     std::thread::spawn(move || {
         #[cfg(windows)]
         let _awake = awake::Awake::new(screen);
-        let session = match job {
-            Job::Video(p) => crabplay_core::play(crabplay_core::Input::path(p), options),
-            Job::Audio(p) => crabplay_core::play_audio(p, options),
-            Job::Screen(s) => crabplay_core::screen(s, options),
+        let begin = || {
+            let options = options.clone();
+            match job.clone() {
+                Job::Video(p) => crabplay_core::play(crabplay_core::Input::path(p), options),
+                Job::Audio(p) => crabplay_core::play_audio(p, options),
+                Job::Screen(s) => crabplay_core::screen(s, options),
+            }
+        };
+        let session = loop {
+            match begin() {
+                // A PIN is easily mistyped: ask for the next one.
+                Err(e)
+                    if e.code() == Some("pairing-rejected")
+                        && tried.swap(false, Ordering::Relaxed) => {}
+                session => break session,
+            }
         };
         let failure = match session.and_then(Session::wait) {
-            // What fails because the user stopped it is not news.
-            _ if asked.stopped() => None,
-            Err(e) => Failure::new(&e),
-            Ok(end) if end.reason == EndReason::ReceiversGone => {
-                let device = end.receivers.first().map(|r| r.stats.name.as_str());
-                Some(Failure::ended_by(device))
-            }
-            Ok(_) => None,
+            Ok(end) => Failure::of_end(&end),
+            Err(e) => Failure::of_error(&e),
         };
-        send(Msg::Ended(failure));
+        // What fails because the user stopped it is not news.
+        send(Msg::Ended(failure.filter(|_| !asked.stopped())));
     });
     stopper
 }

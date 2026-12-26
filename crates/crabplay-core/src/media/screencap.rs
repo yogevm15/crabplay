@@ -1,10 +1,10 @@
 //! Screen capture through ffmpeg: its input arguments that capture a
 //! screen or a window on each OS (strings for ffmpeg, no OS API).
 //!
-//! | OS | Screen N | Window by title | Sound |
+//! | OS | Screen N | Window | Sound |
 //! |---|---|---|---|
 //! | macOS | `avfoundation` "Capture screen N-1" | — | — (needs a virtual device) |
-//! | Windows | `ddagrab` (Desktop Duplication) output N-1 | `gfxcapture` (Windows.Graphics.Capture, ffmpeg 8.1) `hwnd=`, else `gdigrab` `title=`, of a window from `EnumWindows` | — (no WASAPI loopback in ffmpeg) |
+//! | Windows | `ddagrab` (Desktop Duplication) output N-1 of the first graphics adapter, `gfxcapture` (Windows.Graphics.Capture, ffmpeg 8.1) `hmonitor=` for those of others | `gfxcapture` `hwnd=`, else `gdigrab` `title=`, of a window from `EnumWindows` | — (no WASAPI loopback in ffmpeg) |
 //! | Linux (X11) | `x11grab`, the monitor's area from `xrandr --listmonitors` | `x11grab -window_id` from `xwininfo -root -tree` | PulseAudio/PipeWire `@DEFAULT_MONITOR@` |
 //!
 //! Wayland sessions are refused (`x11grab` sees only X11 clients; the
@@ -29,6 +29,20 @@ pub struct ScreenInput {
     pub notes: Vec<String>,
 }
 
+/// A screen on Windows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Screen {
+    /// Its `HMONITOR`.
+    pub handle: usize,
+    /// It is connected to the first graphics adapter, the only one ddagrab
+    /// sees.
+    pub first_adapter: bool,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
 /// An open window on Windows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Window {
@@ -46,6 +60,9 @@ pub struct Env<'a> {
     /// Runs a helper program (`xrandr`, `xwininfo`): its stdout, `None`
     /// if it cannot run.
     pub run: &'a dyn Fn(&str, &[&str]) -> Option<String>,
+    /// The screens, those of the first adapter first (asked for on Windows
+    /// only).
+    pub screens: &'a dyn Fn() -> Vec<Screen>,
     /// The open windows (asked for on Windows only).
     pub windows: &'a dyn Fn() -> Vec<Window>,
     /// Whether ffmpeg has this filter.
@@ -78,7 +95,7 @@ fn strings(a: &[&str]) -> Vec<String> {
 fn macos(target: &ScreenTarget, fps: &str, audio: bool) -> Result<ScreenInput> {
     let device = match target {
         ScreenTarget::Display(n) => format!("Capture screen {}", n - 1),
-        ScreenTarget::Window(_) => {
+        ScreenTarget::Window(_) | ScreenTarget::WindowId(_) => {
             return Err(Error::unsupported(
                 "ffmpeg cannot capture a single window on macOS",
             ))
@@ -115,37 +132,46 @@ fn macos(target: &ScreenTarget, fps: &str, audio: bool) -> Result<ScreenInput> {
 }
 
 fn windows(env: &Env, target: &ScreenTarget, fps: &str, audio: bool) -> Result<ScreenInput> {
+    let modern = || (env.filter)("gfxcapture");
     let args = match target {
-        // Desktop Duplication (Windows 8+, D3D11), copied to system memory
-        // for the encoders.
-        ScreenTarget::Display(n) => vec![
-            "-f".into(),
-            "lavfi".into(),
-            "-i".into(),
-            format!(
-                "ddagrab=output_idx={}:framerate={fps}:draw_mouse=1,hwdownload,format=bgra",
-                n - 1
-            ),
-        ],
-        ScreenTarget::Window(text) => {
-            let windows = (env.windows)();
-            let window = windows
-                .iter()
-                .find(|w| w.title == *text)
-                .or_else(|| windows.iter().find(|w| title_matches(&w.title, text)))
-                .ok_or_else(|| no_window(text))?;
-            if (env.filter)("gfxcapture") {
-                vec![
+        ScreenTarget::Display(n) => {
+            let n = *n as usize - 1;
+            match (env.screens)().get(n) {
+                Some(s) if !s.first_adapter && !modern() => {
+                    return Err(Error::unsupported(
+                        "this screen is connected to another graphics adapter than the first; \
+                         capturing it needs ffmpeg 8.1 or newer",
+                    ))
+                }
+                Some(s) if !s.first_adapter => gfxcapture("hmonitor", s.handle, fps),
+                // Desktop Duplication (Windows 8+, D3D11), copied to system
+                // memory for the encoders.
+                _ => vec![
                     "-f".into(),
                     "lavfi".into(),
                     "-i".into(),
                     format!(
-                        "gfxcapture=hwnd={}:max_framerate={fps}:resize_mode=scale_aspect,\
-                         hwdownload,format=bgra",
-                        window.handle
+                        "ddagrab=output_idx={n}:framerate={fps}:draw_mouse=1,hwdownload,\
+                         format=bgra"
                     ),
-                ]
+                ],
+            }
+        }
+        ScreenTarget::Window(_) | ScreenTarget::WindowId(_) => {
+            let windows = (env.windows)();
+            let window = find_open_window(&windows, target)?;
+            if modern() {
+                gfxcapture("hwnd", window.handle, fps)
             } else {
+                // gdigrab takes the topmost window with a title.
+                let same = |w: &&Window| w.title == window.title;
+                if windows.iter().find(same) != Some(window) {
+                    return Err(Error::unsupported(format!(
+                        "another window is called \"{}\", too; telling them apart needs \
+                         ffmpeg 8.1 or newer",
+                        window.title
+                    )));
+                }
                 // Black for windows the graphics card draws, as most
                 // browsers' are.
                 let mut a = strings(&["-f", "gdigrab", "-framerate", fps, "-draw_mouse", "1"]);
@@ -174,7 +200,17 @@ fn windows(env: &Env, target: &ScreenTarget, fps: &str, audio: bool) -> Result<S
     })
 }
 
-/// A monitor, where it is on the desktop.
+/// Windows.Graphics.Capture of the `what` (`hwnd`, `hmonitor`) with this
+/// handle.
+fn gfxcapture(what: &str, handle: usize, fps: &str) -> Vec<String> {
+    let filter = format!(
+        "gfxcapture={what}={handle}:max_framerate={fps}:resize_mode=scale_aspect,\
+         hwdownload,format=bgra"
+    );
+    vec!["-f".into(), "lavfi".into(), "-i".into(), filter]
+}
+
+/// A monitor from `xrandr --listmonitors`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Monitor {
     pub name: String,
@@ -242,6 +278,19 @@ fn title_matches(title: &str, text: &str) -> bool {
     title.to_lowercase().contains(&text.to_lowercase())
 }
 
+/// The one of `windows` that `target` means.
+fn find_open_window<'a>(windows: &'a [Window], target: &ScreenTarget) -> Result<&'a Window> {
+    let find = |matches: &dyn Fn(&Window) -> bool| windows.iter().find(|w| matches(w));
+    match target {
+        ScreenTarget::Window(text) => find(&|w| w.title == *text)
+            .or_else(|| find(&|w| title_matches(&w.title, text)))
+            .ok_or_else(|| no_window(text)),
+        ScreenTarget::WindowId(id) => find(&|w| w.handle as u64 == *id)
+            .ok_or_else(|| Error::not_found("the window is closed or minimized")),
+        _ => unreachable!("not a window"),
+    }
+}
+
 fn no_window(text: &str) -> Error {
     Error::not_found(format!("no window whose title contains \"{text}\""))
 }
@@ -285,6 +334,9 @@ fn x11(env: &Env, target: &ScreenTarget, fps: &str, audio: bool) -> Result<Scree
                 .ok_or_else(|| Error::not_found("capturing a window needs xwininfo (x11-utils)"))?;
             let id = find_window(&tree, text).ok_or_else(|| no_window(text))?;
             args.extend(["-window_id".into(), id, "-i".into(), display]);
+        }
+        ScreenTarget::WindowId(id) => {
+            args.extend(["-window_id".into(), id.to_string(), "-i".into(), display]);
         }
         ScreenTarget::Display(_) => {
             let monitors = (env.run)("xrandr", &["--listmonitors"])
@@ -370,8 +422,19 @@ mod tests {
             os,
             var,
             run,
+            screens: &|| {
+                let screen = |handle, first_adapter| Screen {
+                    handle,
+                    first_adapter,
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                };
+                vec![screen(7, true), screen(8, true), screen(9, false)]
+            },
             windows: &|| {
-                let titles = ["Gmail", "Mail", "Untitled - Notepad"];
+                let titles = ["Gmail", "Mail", "Untitled - Notepad", "Mail"];
                 let window = |(i, title): (usize, &str)| Window {
                     handle: 100 + i,
                     title: title.into(),
@@ -454,6 +517,12 @@ mod tests {
             ]
         );
         assert!(ffmpeg_input(&e, &ScreenTarget::Window("Paint".into()), 30, false).is_err());
+        // By their handles, whatever they are called.
+        let i = ffmpeg_input(&e, &ScreenTarget::WindowId(101), 30, false).unwrap();
+        assert!(joined(&i).ends_with("-i title=Mail"));
+        assert!(ffmpeg_input(&e, &ScreenTarget::WindowId(103), 30, false).is_err());
+        assert!(ffmpeg_input(&e, &ScreenTarget::WindowId(99), 30, false).is_err());
+        assert!(ffmpeg_input(&e, &ScreenTarget::Display(3), 30, false).is_err());
         // An ffmpeg that can captures what the graphics card draws, too.
         let e = Env {
             filter: &|name| name == "gfxcapture",
@@ -465,6 +534,13 @@ mod tests {
             "-f lavfi -i gfxcapture=hwnd=102:max_framerate=60:resize_mode=scale_aspect,\
              hwdownload,format=bgra"
         );
+        let i = ffmpeg_input(&e, &ScreenTarget::WindowId(103), 60, false).unwrap();
+        assert!(joined(&i).contains("gfxcapture=hwnd=103:"));
+        // ddagrab does not see the screens of other adapters.
+        let i = ffmpeg_input(&e, &ScreenTarget::Display(2), 60, false).unwrap();
+        assert!(joined(&i).contains("ddagrab=output_idx=1:"));
+        let i = ffmpeg_input(&e, &ScreenTarget::Display(3), 60, false).unwrap();
+        assert!(joined(&i).contains("gfxcapture=hmonitor=9:"));
     }
 
     #[test]

@@ -51,5 +51,5 @@ cargo clippy -p crabplay-windows --target x86_64-pc-windows-gnu
 To look at the UI in any state without a receiver:
 
 ```sh
-cargo run -p crabplay-windows --features states --bin crabplay-windows-states several
+cargo run -p crabplay-windows --features dev --bin crabplay-windows-states several
 ```

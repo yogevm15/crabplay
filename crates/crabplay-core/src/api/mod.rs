@@ -100,6 +100,17 @@ pub fn display_limits(device: &DeviceInfo) -> Result<Option<DisplayLimits>> {
     }))
 }
 
+/// The name of the receiver at `address` (`ip` or `ip:port`), for one that
+/// discovery does not find; `Ok(None)` when it does not say. Blocks for up to
+/// a few seconds.
+pub fn receiver_name(address: &str) -> Result<Option<String>> {
+    use crate::airplay::{info, pair};
+    let addr = pair::parse_addr(address)
+        .ok_or_else(|| Error::usage(format!("{address:?} is not an IP address")))?;
+    let name = info::get_info(&mut pair::open(addr)?)?.name;
+    Ok(name.filter(|name| !name.trim().is_empty()))
+}
+
 /// Forgets the pairing with `target` (a name or an address) in the
 /// storage of `options`.
 pub fn unpair(target: &str, options: &Options) -> Result<Vec<Unpaired>> {
@@ -331,7 +342,8 @@ pub fn play_audio(path: impl AsRef<std::path::Path>, options: Options) -> Result
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum ScreenSource {
-    /// The main screen.
+    /// The main screen. On Wayland, the screen or window the user chose in
+    /// the desktop's dialog, which is asked only once.
     #[default]
     Main,
     /// Screen N (1 is the main one).
@@ -339,6 +351,9 @@ pub enum ScreenSource {
     /// The first window whose title contains this text, in any case (X11
     /// and Windows; on Wayland the desktop's dialog chooses).
     Window(String),
+    /// The window with this ID: an X11 window ID or an `HWND`. Unlike its
+    /// title, it stays the same ([`screen_sources`] has it).
+    WindowId(u64),
     /// Ask the user (the desktop's picker; Wayland asks again even when a
     /// choice was remembered).
     Pick,
@@ -386,17 +401,17 @@ pub fn screen_sources() -> Vec<Shareable> {
     #[cfg(all(windows, feature = "ffmpeg"))]
     {
         use crate::media::windows;
-        let screens = windows::monitors().into_iter().zip(1..);
-        let screens = screens.map(|(m, n)| Shareable::Screen {
+        let screens = windows::screens().into_iter().zip(1..);
+        let screens = screens.map(|(s, n)| Shareable::Screen {
             source: ScreenSource::Display(n),
-            x: m.x,
-            y: m.y,
-            width: m.width,
-            height: m.height,
+            x: s.x,
+            y: s.y,
+            width: s.width,
+            height: s.height,
         });
         let windows = windows::open_windows().into_iter();
         let windows = windows.map(|w| Shareable::Window {
-            source: ScreenSource::Window(w.title.clone()),
+            source: ScreenSource::WindowId(w.handle as u64),
             title: w.title,
         });
         screens.chain(windows).collect()
@@ -422,6 +437,7 @@ pub fn screen(source: ScreenSource, options: Options) -> Result<Session> {
         ScreenSource::Main => ScreenTarget::Display(1),
         ScreenSource::Display(n) => ScreenTarget::Display(n.max(1)),
         ScreenSource::Window(t) => ScreenTarget::Window(t),
+        ScreenSource::WindowId(id) => ScreenTarget::WindowId(id),
         ScreenSource::Pick => ScreenTarget::Pick,
     };
     start_session(&options, |o| {
@@ -436,6 +452,17 @@ pub fn screen(source: ScreenSource, options: Options) -> Result<Session> {
             callback(o),
         )
     })
+}
+
+impl ScreenSource {
+    /// Whether [`ScreenSource::Pick`] works: the desktop has a dialog to
+    /// choose what to share.
+    pub fn can_pick() -> bool {
+        #[cfg(all(target_os = "linux", feature = "portal"))]
+        return crate::media::portal::wayland_session();
+        #[cfg(not(all(target_os = "linux", feature = "portal")))]
+        false
+    }
 }
 
 #[cfg(test)]
@@ -467,6 +494,14 @@ mod tests {
         });
         let limits = display_limits(&device_at(&fake)).unwrap().unwrap();
         assert_eq!((limits.width, limits.height, limits.fps), (3840, 2160, 60));
+    }
+
+    #[test]
+    fn the_name_of_the_receiver_at_an_address() {
+        let fake = FakeMirror::start(Behaviour::default());
+        let name = receiver_name(&fake.addr.to_string()).unwrap();
+        assert_eq!(name.as_deref(), Some("Fake TV"));
+        assert!(receiver_name("Living Room").is_err());
     }
 
     #[test]

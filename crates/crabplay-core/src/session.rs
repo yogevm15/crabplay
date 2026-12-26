@@ -427,7 +427,10 @@ fn keep_working<T>(what: &str, results: Vec<(String, Result<T>)>) -> Result<Vec<
             Ok(v) => ok.push(v),
             Err(e) => {
                 error!("{name}: {e}");
-                first_err.get_or_insert(e);
+                first_err.get_or_insert(match e.device() {
+                    Some(_) => e,
+                    None => e.with_device(name),
+                });
             }
         }
     }
@@ -733,7 +736,8 @@ fn play_with(
         InputSpec::FfmpegArgs(_) => InputInfo::default(),
     };
     if input.has_video == Some(false) {
-        return Err(Error::unsupported("the input has no video stream"));
+        let e = Error::unsupported("the input has no video stream");
+        return Err(e.with_code("input-no-video"));
     }
     let audio = !opts.no_audio && input.has_audio != Some(false);
     if !opts.no_audio && !audio {
@@ -1052,6 +1056,7 @@ fn stream(
                 t0.elapsed(),
                 frames,
                 video_bytes,
+                input.quality_lowered(),
                 &fanout.stats(),
             )));
         }
@@ -1193,6 +1198,7 @@ fn stats_event(
     elapsed: Duration,
     frames: [u64; 2],
     video_bytes: u64,
+    quality_lowered: bool,
     stats: &[(String, SinkStats)],
 ) -> Stats {
     Stats {
@@ -1201,6 +1207,7 @@ fn stats_event(
         audio_frames: frames[1],
         receivers: stats.iter().map(|(n, st)| receiver_stats(n, st)).collect(),
         video_bytes,
+        quality_lowered,
     }
 }
 

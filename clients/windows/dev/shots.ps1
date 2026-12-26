@@ -46,9 +46,10 @@ function Shot([string]$Name, [string[]]$Arguments) {
 $themes = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
 $access = "HKCU:\Software\Microsoft\Accessibility"
 New-Item -Force $themes, $access | Out-Null
-$states = @("searching", "nothing-found", "one", "several", "many", "no-ffmpeg", "address", "added", "share",
-    "connecting", "connecting-long", "pin", "playing", "music", "sharing-details", "slow",
-    "reconnecting", "error", "error-details", "ended-by-receiver", "settings")
+$states = @("searching", "nothing-found", "one", "several", "undecided", "away", "many", "no-ffmpeg",
+    "installing", "not-installed", "address", "added", "added-only", "share", "share-closed",
+    "connecting", "connecting-long", "pin", "pin-again", "playing", "music", "sharing-details",
+    "slow", "lowered", "reconnecting", "error", "error-details", "ended-by-receiver", "settings")
 
 foreach ($light in 1, 0) {
     Set-ItemProperty $themes AppsUseLightTheme $light -Type DWord
@@ -62,12 +63,16 @@ foreach ($s in "several", "share", "sharing-details", "settings", "error-details
     Shot "$s-wide" @($s, "980", "700")
 }
 Set-ItemProperty $access TextScaleFactor 200 -Type DWord
-foreach ($s in "several", "nothing-found", "share", "pin", "sharing-details", "settings", "error-details") {
+foreach ($s in "several", "many", "nothing-found", "no-ffmpeg", "share", "pin", "slow", "sharing-details",
+    "settings", "error-details") {
     Shot "$s-large-text" @($s)
 }
 Set-ItemProperty $access TextScaleFactor 100 -Type DWord
+foreach ($s in "many", "share", "pin", "slow", "sharing-details", "settings", "error-details") {
+    Shot "$s-rtl" @($s, "rtl")
+}
 [Win.Api]::Contrast($true)
 Start-Sleep 2
-foreach ($s in "several", "share", "sharing-details", "settings", "error-details") { Shot "$s-contrast" @($s) }
+foreach ($s in "several", "no-ffmpeg", "share", "pin", "sharing-details", "slow", "settings", "error-details") { Shot "$s-contrast" @($s) }
 [Win.Api]::Contrast($false)
 if ($failed) { throw "These did not run: $failed" }

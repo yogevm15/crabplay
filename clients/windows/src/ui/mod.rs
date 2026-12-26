@@ -7,18 +7,21 @@ mod parts;
 mod session;
 mod share;
 
+use std::cell::Cell;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use windows_reactor::*;
 
 use crate::app::Message;
-use crate::model::{Page, Prompt, State, TITLE};
+use crate::model::{Announcement, Page, Prompt, State, TITLE};
 use crate::settings::Place;
+use crate::text::{t, with};
 use parts::*;
 
 /// The size of the first run, and the smallest one: half of a small screen,
 /// for snapping.
-const SIZE: (f64, f64) = (480.0, 600.0);
+const SIZE: (f64, f64) = (480.0, 640.0);
 const SMALLEST: (f64, f64) = (340.0, 420.0);
 
 const ICON: &[u8] = include_bytes!("../../../icons/crabplay.svg");
@@ -26,9 +29,73 @@ const ICON: &[u8] = include_bytes!("../../../icons/crabplay.svg");
 /// Callbacks to the component that shows the views.
 pub type Send = LocalSender<Message>;
 
-/// The whole window. `start` is the control the keyboard starts at on a page
-/// that has an obvious one; it stays the same between calls.
-pub fn window<C>(state: &State, start: &ElementRef, cx: &mut ViewContext<C>) -> View
+/// The controls that the app does something to by itself. They stay the same
+/// between views, whatever they point at.
+pub struct Links {
+    /// Where the keyboard starts. Announcements come from there, too: every
+    /// page that has any has one.
+    start: ElementRef,
+    list: Scroll,
+    _watching: ElementObservation,
+}
+
+/// The scrolling part of the page.
+#[derive(Clone, Default)]
+struct Scroll {
+    view: ElementRef<ScrollView>,
+    /// What it shows; nothing until that is known.
+    shown: Rc<Cell<Option<ScrollViewMetrics>>>,
+    /// What it was last scrolled to.
+    revealed: Rc<Cell<Option<f64>>>,
+}
+
+impl Scroll {
+    /// Scrolls down as far as needed to show what ends at `bottom`, once: the
+    /// user may scroll away again.
+    fn reveal(&self, bottom: Option<f64>) {
+        let (Some(end), Some(now)) = (bottom, self.shown.get()) else {
+            return;
+        };
+        let offset = end - now.viewport_height;
+        if self.revealed.replace(bottom) != bottom && offset > now.vertical_offset {
+            let _ = self.view.request_scroll_to(0.0, offset, false, |_| ());
+        }
+    }
+}
+
+impl Links {
+    pub fn new(send: &Send) -> Links {
+        let list = Scroll::default();
+        let (send, shown, last) = (send.clone(), list.shown.clone(), Cell::new(false));
+        let watching = list.view.observe_view(move |m: ScrollViewMetrics| {
+            shown.set(Some(m));
+            // Not for a pixel.
+            let below = m.extent_height - m.viewport_height - m.vertical_offset > 1.0;
+            if last.replace(below) != below {
+                let _ = send.send(Message::MoreBelow(below));
+            }
+        });
+        Links {
+            start: ElementRef::new(),
+            list,
+            _watching: watching,
+        }
+    }
+}
+
+/// Lets a screen reader say it.
+fn announce(voice: &ElementRef, what: &Announcement) {
+    use AutomationNotificationProcessing::{CurrentThenMostRecent, ImportantAll};
+    let how = if what.important {
+        ImportantAll
+    } else {
+        CurrentThenMostRecent
+    };
+    let _ = voice.request_notification(AutomationNotification::new(&what.text).processing(how));
+}
+
+/// The whole window.
+pub fn window<C>(state: &State, links: &Links, cx: &mut ViewContext<C>) -> View
 where
     C: Component<Message = Message>,
 {
@@ -47,19 +114,45 @@ where
         visuals = visuals.initial_placement(placement(p));
     }
     cx.window_visuals(visuals);
-    cx.window_title(TITLE);
+    cx.window_title(state.title());
+    cx.on_window_size(send.callback(Message::Resized));
+    cx.on_color_scheme(send.callback(Message::Scheme));
 
     // Keyed, so that another page is another element and slides in.
     let (key, page) = match (&state.session, state.page) {
-        (Some(s), _) => ("session", session::view(s, start, send)),
-        (None, Page::Home) => ("home", home::view(state, start, send)),
-        (None, Page::Share) => ("share", share::view(state, start, send)),
-        (None, Page::Settings) => ("settings", options::view(state, send)),
+        (Some(s), _) => ("session", session::view(s, state, links, send)),
+        (None, Page::Home) => ("home", home::view(state, links, send)),
+        (None, Page::Share) => ("share", share::view(state, links, send)),
+        (None, Page::Settings) => ("settings", options::view(state, links, send)),
     };
-    let first = start.clone();
-    // Nothing can be shared before the list is there.
-    cx.use_effect("focus", (key, state.tiles.is_some()), move || {
-        let _ = first.request_focus();
+    let start = links.start.clone();
+    let stage = (
+        key,
+        state.tiles.is_some(),
+        state.notice.is_some(),
+        state.invites,
+    );
+    cx.use_effect("focus", stage, move || {
+        let _ = start.request_focus();
+        None
+    });
+    let bottom = home::chosen_ends(state);
+    let list = links.list.clone();
+    cx.use_effect("reveal", (key, bottom, state.more_below), move || {
+        if key == "home" {
+            list.reveal(bottom);
+        } else {
+            list.shown.take();
+            list.revealed.take();
+        }
+        None
+    });
+    let announcement = state.announcement();
+    let voice = links.start.clone();
+    cx.use_effect("announce", announcement.clone(), move || {
+        if let Some(a) = &announcement {
+            announce(&voice, a);
+        }
         None
     });
     let back = state.session.is_none() && state.page != Page::Home;
@@ -81,15 +174,16 @@ where
     let mut root = Border::new()
         .background(Color::transparent())
         .content(content);
-    if back {
-        let escape = send.clone();
+    if back || !state.touched {
+        let send = send.clone();
         root = root.on_preview_key_down(RoutedCallback::new(move |key: KeyEventInfo| {
-            key.key == VirtualKey::ESCAPE && escape.send(Message::Go(Page::Home))
+            let _ = send.send(Message::Touched);
+            back && key.key == VirtualKey::ESCAPE && send.send(Message::Go(Page::Home))
         }));
     }
     if let Some(to) = state.ready() {
         let play =
-            DragDropAction::new(DragDropOperation::Copy).caption(format!("Play on {}", to.name));
+            DragDropAction::new(DragDropOperation::Copy).caption(with(t().playing, &to.name));
         root = root
             .drop_policy(DragDropPolicy::new().storage_items(play))
             // Only with this one does the window accept what is dragged.
@@ -131,10 +225,10 @@ fn title_bar(state: &State, back: bool, send: &Send) -> View {
     bar.right_header(
         Button::new()
             .style(ButtonStyle::Subtle)
-            .automation_name("Settings")
+            .automation_name(t().settings)
             .on_click(send.callback(|()| Message::Go(Page::Settings)))
             .content(glyph(SETTINGS, 16.0))
-            .tooltip("Settings"),
+            .tooltip(t().settings),
     )
     .into()
 }
@@ -143,7 +237,7 @@ fn title_bar(state: &State, back: bool, send: &Send) -> View {
 fn dialog(prompt: Option<&Prompt>, send: &Send) -> ContentDialog {
     let dialog = ContentDialog::new()
         .is_open(prompt.is_some())
-        .close_button_text("Cancel")
+        .close_button_text(t().cancel)
         .default_button(ContentDialogButton::Primary)
         .on_closed(send.callback(|how| Message::Answered(how == ContentDialogResult::Primary)));
     let Some(prompt) = prompt else { return dialog };
@@ -152,39 +246,35 @@ fn dialog(prompt: Option<&Prompt>, send: &Send) -> ContentDialog {
         .on_text_changed(send.callback(|text: std::rc::Rc<str>| Message::Typed(text.to_string())));
     let dialog = dialog.is_primary_button_enabled(prompt.complete());
     match prompt {
-        Prompt::Pin { receiver, text, .. } => dialog
-            .title("Enter the PIN")
-            .primary_button_text("Pair")
-            .content(column(
-                16.0,
-                (
-                    body(format!(
-                        "{receiver} shows a PIN now. You enter it only once."
-                    )),
-                    // Scaled up: a text box has no font size here.
-                    Viewbox::new().height(56.0).content(
-                        field
-                            .width(150.0)
-                            .text(text)
-                            .text_alignment(TextAlignment::Center)
-                            .automation_name(format!("PIN shown on {receiver}")),
-                    ),
-                ),
-            )),
+        Prompt::Pin {
+            receiver,
+            text,
+            again,
+            ..
+        } => {
+            let ask = if *again { t().pin_wrong } else { t().pin_shown };
+            let ask = body(with(ask, receiver));
+            // Its look is in `xaml`.
+            let field = field
+                .text(text)
+                .text_alignment(TextAlignment::Center)
+                .automation_name(with(t().pin_field, receiver));
+            dialog
+                .title(t().pin_title)
+                .primary_button_text(t().pair)
+                .content(column(16.0, (ask, field)))
+        }
         Prompt::Address { text } => dialog
-            .title("Connect by address")
-            .primary_button_text("Add")
+            .title(t().connect_by_address)
+            .primary_button_text(t().add)
             .content(column(
                 16.0,
                 (
-                    body(
-                        "The receiver shows its IP address in its network settings. It has to be \
-                     reachable from this computer.",
-                    ),
+                    body(t().address_where),
                     field
                         .text(text)
                         .placeholder_text("192.168.1.20")
-                        .header("IP address"),
+                        .header(t().address_field),
                 ),
             )),
     }

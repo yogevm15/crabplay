@@ -317,6 +317,7 @@ dependencies = [
  "crabplay-client",
  "crabplay-core",
  "windows",
+ "windows-core",
  "windows-reactor",
  "windows-reactor-setup",
  "winresource",

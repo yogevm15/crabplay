@@ -3,31 +3,30 @@
 
 use std::path::PathBuf;
 
+use crate::text::Texts;
+
 /// The choices of a drop-down: what it says and what that means.
-pub type Choices<T> = &'static [(&'static str, T)];
+pub type Choices<T> = &'static [(fn(&Texts) -> &'static str, T)];
 
 /// A box the picture is scaled to fit. `None`: what the input and the
 /// receiver make of it, at most 1080p.
 pub const RESOLUTIONS: Choices<Option<(u32, u32)>> = &[
-    ("Automatic", None),
-    ("4K", Some((3840, 2160))),
-    ("1440p", Some((2560, 1440))),
-    ("1080p", Some((1920, 1080))),
-    ("720p", Some((1280, 720))),
+    (|t| t.automatic, None),
+    (|_| "4K", Some((3840, 2160))),
+    (|_| "1440p", Some((2560, 1440))),
+    (|_| "1080p", Some((1920, 1080))),
+    (|_| "720p", Some((1280, 720))),
 ];
 
-pub const FRAME_RATES: Choices<u32> = &[
-    ("30 per second", 30),
-    ("60 per second", 60),
-    ("120 per second", 120),
-];
+pub const FRAME_RATES: Choices<u32> =
+    &[(|_| "30 fps", 30), (|_| "60 fps", 60), (|_| "120 fps", 120)];
 
 /// Milliseconds. `None`: what works for the receiver.
 pub const DELAYS: Choices<Option<u32>> = &[
-    ("Automatic", None),
-    ("Shortest", Some(80)),
-    ("Long", Some(400)),
-    ("Longest", Some(1000)),
+    (|t| t.automatic, None),
+    (|t| t.delay_short, Some(80)),
+    (|t| t.delay_long, Some(400)),
+    (|t| t.delay_very_long, Some(1000)),
 ];
 
 /// The index of `value` in `choices` (a choice an older version saved may be
@@ -46,12 +45,20 @@ pub struct Place {
     pub maximized: bool,
 }
 
+/// A receiver the user gave the address of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Added {
+    /// An IP address, with a port or without.
+    pub address: String,
+    /// Once it is known.
+    pub name: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
-    /// The receiver used last.
+    /// The [id](crate::model::Receiver::id) of the receiver used last.
     pub receiver: Option<String>,
-    /// The receiver the user gave the address of.
-    pub address: Option<String>,
+    pub added: Vec<Added>,
     pub resolution: Option<(u32, u32)>,
     pub frame_rate: u32,
     pub delay: Option<u32>,
@@ -64,7 +71,7 @@ impl Default for Settings {
     fn default() -> Settings {
         Settings {
             receiver: None,
-            address: None,
+            added: Vec::new(),
             resolution: None,
             frame_rate: 60,
             delay: None,
@@ -107,7 +114,16 @@ impl Settings {
         for (key, value) in text.lines().filter_map(|l| l.split_once('=')) {
             match key {
                 "receiver" => s.receiver = Some(value.to_owned()),
-                "address" => s.address = Some(value.to_owned()),
+                "address" => s.added.push(match value.split_once(' ') {
+                    Some((address, name)) => Added {
+                        address: address.to_owned(),
+                        name: Some(name.to_owned()),
+                    },
+                    None => Added {
+                        address: value.to_owned(),
+                        name: None,
+                    },
+                }),
                 "resolution" => s.resolution = parse_size(value),
                 "frame-rate" => s.frame_rate = value.parse().unwrap_or(s.frame_rate),
                 "delay-ms" => s.delay = value.parse().ok(),
@@ -132,7 +148,11 @@ impl Settings {
             }
         };
         line("receiver", self.receiver.clone());
-        line("address", self.address.clone());
+        for a in &self.added {
+            let name = a.name.iter().map(String::as_str);
+            let parts: Vec<&str> = [a.address.as_str()].into_iter().chain(name).collect();
+            line("address", Some(parts.join(" ")));
+        }
         line(
             "resolution",
             self.resolution.map(|(w, h)| format!("{w}x{h}")),
@@ -187,7 +207,16 @@ mod tests {
     fn survive_the_file() {
         let s = Settings {
             receiver: Some("Tom's TV = näh".into()),
-            address: Some("192.168.1.20:7000".into()),
+            added: vec![
+                Added {
+                    address: "192.168.1.20:7000".into(),
+                    name: Some("The big TV".into()),
+                },
+                Added {
+                    address: "fe80::1".into(),
+                    name: None,
+                },
+            ],
             resolution: Some((1280, 720)),
             frame_rate: 30,
             delay: Some(400),

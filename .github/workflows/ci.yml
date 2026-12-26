@@ -48,27 +48,13 @@ jobs:
       RUSTFLAGS: -C target-feature=+crt-static
     steps:
       - uses: actions/checkout@v4
-      - run: |
-          winget --version
-          winget install -e --id Gyan.FFmpeg.Essentials --source winget --disable-interactivity
-          echo "exit $LASTEXITCODE"
-          (Get-ItemProperty HKCU:\Environment).Path
-          (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment").Path
-          Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet" -Recurse -Filter ff*.exe | % { "$($_.FullName) $($_.Length)" }
-          $f = (Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet" -Recurse -Filter ffmpeg.exe | select -First 1).FullName
-          & $f -hide_banner -filters | Select-String "gfxcapture|ddagrab"
-          & $f -hide_banner -encoders | Select-String "264|aac|alac"
-          & $f -hide_banner -h filter=gfxcapture
-          & $f -hide_banner -h demuxer=gdigrab
-          winget show -e --id Gyan.FFmpeg --source winget
-          exit 0
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy -p crabplay-windows -p crabplay-cli --all-targets --all-features -- -D warnings
       - run: cargo test -p crabplay-windows -p crabplay-client
       - run: cargo build --release -p crabplay-windows --all-features
       # What users get has to run without anything installed.
       - run: clients/windows/package.ps1 package
-      - run: clients/windows/dev/try.ps1 package
+      - run: clients/windows/dev/try.ps1 package target/release/crabplay-windows-listen.exe
       - name: Pictures of every state
         run: clients/windows/dev/shots.ps1 target/release/crabplay-windows-states.exe shots
       - if: always()

@@ -3,62 +3,125 @@
 use windows_reactor::*;
 
 use super::parts::*;
-use super::Send;
+use super::{Links, Send};
 use crate::app::Message;
-use crate::model::{Notice, Page, Receiver, State};
+use crate::model::{Ffmpeg, Look, Note, Notice, Page, Receiver, State};
+use crate::text::{t, with};
 
-const FFMPEG: &str = "https://www.gyan.dev/ffmpeg/builds/";
+const FFMPEG: &str = "https://ffmpeg.org/download.html#build-windows";
 
-pub fn view(state: &State, start: &ElementRef, send: &Send) -> View {
+/// The height of a receiver in the list.
+const ROW: f64 = 48.0;
+
+pub fn view(state: &State, links: &Links, send: &Send) -> View {
     // Keyed: the list stays the same one when something appears above it.
     let mut parts = Vec::new();
     if let Some(notice) = &state.notice {
-        parts.push(keyed("failed", failed(notice, send)));
+        parts.push(keyed("failed", failed(notice, state.look, links, send)));
     }
-    if !state.ffmpeg {
-        parts.push(keyed("ffmpeg", no_ffmpeg()));
+    if let Some(message) = no_ffmpeg(state, links, send) {
+        parts.push(keyed("ffmpeg", message));
     }
     let space = if parts.is_empty() { 0.0 } else { 12.0 };
     parts.push(keyed(
         "heading",
-        heading("Play on", 20.0).margin(above(space)),
+        top(state, links, send).margin(above(space)),
     ));
-    if let Some(error) = &state.search_error {
-        parts.push(keyed("no search", cannot_search(error, send)));
-    } else if state.receivers.is_empty() {
-        parts.push(keyed("searching", nothing_yet(state.needs_help(), send)));
-    }
     if !state.receivers.is_empty() {
         parts.push(keyed("receivers", receivers(state, send)));
-        parts.push(keyed("address", by_address(send)));
+    }
+    if let Some(error) = &state.search_error {
+        parts.push(keyed("no search", cannot_search(error, state.look)));
+    } else if state.needs_help() {
+        parts.push(keyed("help", help()));
+    } else if state.is_searching() {
+        parts.push(keyed("searching", searching(state.receivers.is_empty())));
     }
     let parts = StackPanel::new().spacing(12.0).keyed_children(parts);
+    page_with_buttons(parts, actions(state, links, send), state, links)
+}
 
+/// Where on the page the chosen receiver ends, unless something more important
+/// is above the list.
+pub fn chosen_ends(state: &State) -> Option<f64> {
+    /// The heading and the margin around the page; the borders and the gap of
+    /// a row.
+    const ABOVE: f64 = 56.0;
+    const BETWEEN: f64 = 6.0;
+    let free = state.notice.is_none() && state.ffmpeg == Ffmpeg::Ready;
+    let index = state.chosen_index().filter(|_| free)?;
+    Some(ABOVE + (index + 1) as f64 * (ROW + BETWEEN))
+}
+
+/// What on the page the keyboard starts at.
+#[derive(PartialEq)]
+enum Start {
+    Notice,
+    Ffmpeg,
+    Share,
+    Address,
+}
+
+fn start(state: &State) -> Start {
+    if state.notice.is_some() {
+        Start::Notice
+    } else if matches!(state.ffmpeg, Ffmpeg::Missing | Ffmpeg::Failed { .. }) {
+        Start::Ffmpeg
+    } else if state.ready().is_some() {
+        Start::Share
+    } else {
+        Start::Address
+    }
+}
+
+/// The heading, and the way to a receiver that is not in the list.
+fn top(state: &State, links: &Links, send: &Send) -> Grid {
+    let undecided = state.chosen.is_none() && !state.receivers.is_empty();
+    let mut address = HyperlinkButton::new()
+        .grid_column(1)
+        .horizontal_alignment(HorizontalAlignment::Right)
+        // Its text ends where the list does.
+        .margin(Thickness::new(0.0, 0.0, -11.0, 0.0))
+        .on_click(send.callback(|()| Message::AskAddress))
+        .content(body(t().connect_by_address).text_alignment(TextAlignment::Right));
+    if start(state) == Start::Address {
+        address = address.element_ref(&links.start);
+    }
+    let title = if undecided {
+        t().choose_where
+    } else {
+        t().play_on
+    };
     Grid::new()
-        .rows([GridLength::STAR, GridLength::Auto])
-        .children((page(parts), actions(state, start, send).grid_row(1)))
-        .into()
+        .columns([GridLength::Auto, GridLength::STAR])
+        .column_spacing(8.0)
+        .children((
+            heading(title, 20.0).vertical_alignment(VerticalAlignment::Center),
+            address,
+        ))
 }
 
 /// A grid of one column: a list view gives its items no names for screen
 /// readers here.
 fn receivers(state: &State, send: &Send) -> View {
     let width = item_width(state, f64::INFINITY);
-    let items = state.receivers.iter().enumerate().map(|(i, r)| {
-        let spoken = [Some(r.name.as_str()), r.note].into_iter().flatten();
+    let items = state.receivers.iter().map(|r| {
+        let note = r.note.as_ref().map(Note::text);
+        let spoken = [Some(r.name.as_str()), note].into_iter().flatten();
         keyed(
-            i,
+            r.id.as_str(),
             GridViewItem::new()
                 .automation_name(spoken.collect::<Vec<_>>().join(", "))
-                .content(receiver(r, width, send)),
+                .is_enabled(r.usable())
+                .content(receiver(r, state.look, width, send)),
         )
     });
     let select = send.clone();
     GridView::new()
-        .automation_name("Receivers")
+        .automation_name(t().receivers)
         .margin(OVERHANG)
         .keyed_items(items)
-        .selected_index(state.selected_index())
+        .selected_index(state.chosen_index())
         .on_selection_changed(move |index: Option<usize>| {
             if let Some(index) = index {
                 let _ = select.send(Message::Select(index));
@@ -68,68 +131,58 @@ fn receivers(state: &State, send: &Send) -> View {
 }
 
 /// All in one line: the rows of a grid view are as high as the first one.
-fn receiver(r: &Receiver, width: f64, send: &Send) -> View {
-    let line = |t: TextBlock| {
-        t.text_wrapping(TextWrapping::NoWrap)
-            .text_trimming(TextTrimming::CharacterEllipsis)
-            .vertical_alignment(VerticalAlignment::Center)
-    };
+fn receiver(r: &Receiver, look: Look, width: f64, send: &Send) -> View {
     let mut parts: Vec<View> = vec![
         glyph(SCREEN, 20.0).into(),
-        line(body(&r.name)).grid_column(1).into(),
+        line(body(&r.name)).grid_column(1).tooltip(&*r.name),
     ];
-    if let Some(note) = r.note {
-        parts.push(line(quiet(note, 12.0)).grid_column(2).into());
+    if let Some(note) = &r.note {
+        parts.push(line(quiet(note.text(), 12.0, look)).grid_column(2).into());
     }
-    if r.added {
+    if r.note == Some(Note::Added) {
+        let id = r.id.clone();
         parts.push(
             Button::new()
-                .grid_column(2)
+                .grid_column(3)
                 .style(ButtonStyle::Subtle)
-                .automation_name(format!("Remove {}", r.name))
-                .on_click(send.callback(|()| Message::ForgetAddress))
+                .automation_name(with(t().remove_named, &r.name))
+                .on_click(send.callback(move |()| Message::Forget(id.clone())))
                 .content(glyph(CLOSE, 12.0))
-                .tooltip("Remove"),
+                .tooltip(t().remove),
         );
     }
     card(
         Grid::new()
-            .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
-            .column_spacing(16.0)
-            .margin(Thickness::new(16.0, 0.0, 12.0, 0.0))
-            .min_height(48.0)
+            .columns([
+                GridLength::Auto,
+                GridLength::STAR,
+                GridLength::Auto,
+                GridLength::Auto,
+            ])
+            .column_spacing(12.0)
+            .margin(Thickness::new(16.0, 0.0, 8.0, 0.0))
+            .min_height(ROW)
             .children(parts),
     )
+    .opacity(if r.usable() { 1.0 } else { 0.6 })
     .width(width)
     .into()
 }
 
-fn by_address(send: &Send) -> View {
-    HyperlinkButton::new()
-        // Its text lines up with the rest.
-        .margin(Thickness::new(-11.0, 0.0, 0.0, 0.0))
-        .on_click(send.callback(|()| Message::AskAddress))
-        .content("Connect by address")
-        .into()
+fn searching(alone: bool) -> View {
+    let ring = |size| ProgressRing::new().width(size).height(size);
+    if alone {
+        let text = body(t().searching).text_alignment(TextAlignment::Center);
+        card(column(16.0, (ring(32.0), text)).margin(40.0)).into()
+    } else {
+        row(12.0, (ring(16.0), body(t().searching)))
+            .margin(Thickness::new(16.0, 8.0, 0.0, 0.0))
+            .into()
+    }
 }
 
-/// Searching, and what may keep a receiver from being found.
-fn nothing_yet(help: bool, send: &Send) -> View {
-    if !help {
-        return card(
-            column(
-                16.0,
-                (
-                    ProgressRing::new().width(32.0).height(32.0),
-                    body("Looking for receivers")
-                        .text_alignment(TextAlignment::Center)
-                        .automation_live_setting(AutomationLiveSetting::Polite),
-                ),
-            )
-            .margin(40.0),
-        )
-        .into();
-    }
+/// What may keep a receiver from being found, while the search goes on.
+fn help() -> View {
     let tip = |what: &str| {
         Grid::new()
             .columns([GridLength::Auto, GridLength::STAR])
@@ -138,138 +191,169 @@ fn nothing_yet(help: bool, send: &Send) -> View {
             .into()
     };
     let tips: [View; 3] = [
-        tip("The receiver is switched on, and AirPlay is allowed in its settings."),
-        tip("It is in the same network as this computer. Guest networks keep devices apart."),
-        tip("No VPN is active on this computer."),
+        tip(t().tip_receiver),
+        tip(t().tip_network),
+        tip(t().tip_vpn),
     ];
     card(
-        column(
-            12.0,
-            (
-                row(
-                    12.0,
+        Grid::new()
+            .columns([GridLength::Auto, GridLength::STAR])
+            .column_spacing(12.0)
+            .margin(16.0)
+            .children((
+                ProgressRing::new()
+                    .width(16.0)
+                    .height(16.0)
+                    .margin(above(2.0))
+                    .vertical_alignment(VerticalAlignment::Top),
+                column(
+                    8.0,
                     (
-                        ProgressRing::new().width(16.0).height(16.0),
-                        strong("No receiver found yet")
-                            .automation_live_setting(AutomationLiveSetting::Polite),
+                        strong(t().nothing_found),
+                        body(t().still_looking),
+                        column(4.0, tips),
                     ),
-                ),
-                body("The search goes on. Check that:"),
-                column(8.0, tips),
-                Button::new()
-                    .on_click(send.callback(|()| Message::AskAddress))
-                    .content("Connect by address"),
-            ),
-        )
-        .margin(16.0),
+                )
+                .grid_column(1),
+            )),
     )
     .into()
 }
 
-fn cannot_search(error: &str, send: &Send) -> View {
-    let connect = Button::new()
-        .on_click(send.callback(|()| Message::AskAddress))
-        .content("Connect by address");
-    message(
-        (WARNING, false),
-        "Receivers cannot be searched for",
-        error,
-        vec![connect.into()],
-        None,
-    )
+fn cannot_search(error: &str, look: Look) -> View {
+    message(Tone::Caution, look, t().cannot_search, error, None, None)
 }
 
 /// What to send. Always in the same place, whatever is above.
-fn actions(state: &State, start: &ElementRef, send: &Send) -> Border {
+fn actions(state: &State, links: &Links, send: &Send) -> Grid {
     let button = |icon, label, height| {
         action(icon, label)
             .is_enabled(state.ready().is_some())
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .min_height(height)
     };
-    centered(
-        Grid::new()
-            .columns([GridLength::STAR, GridLength::STAR])
-            .rows([GridLength::Auto, GridLength::Auto])
-            .column_spacing(8.0)
-            .row_spacing(8.0)
-            .children((
-                button(SCREEN, "Share screen", 48.0)
-                    .grid_column_span(2)
-                    .style(ButtonStyle::Accent)
-                    .element_ref(start)
-                    .on_click(send.callback(|()| Message::Go(Page::Share))),
-                button(VIDEO, "Play a video", 40.0)
-                    .grid_row(1)
-                    .on_click(send.callback(|()| Message::PlayVideo)),
-                button(MUSIC, "Play music", 40.0)
-                    .grid_row(1)
-                    .grid_column(1)
-                    .on_click(send.callback(|()| Message::PlayMusic)),
-            )),
-    )
+    let mut share = button(SCREEN, t().share_screen, 48.0)
+        .grid_column_span(2)
+        .style(ButtonStyle::Accent)
+        .on_click(send.callback(|()| Message::Go(Page::Share)));
+    if start(state) == Start::Share {
+        share = share.element_ref(&links.start);
+    }
+    Grid::new()
+        .columns([GridLength::STAR, GridLength::STAR])
+        .rows([GridLength::Auto, GridLength::Auto])
+        .column_spacing(8.0)
+        .row_spacing(8.0)
+        .children((
+            share,
+            button(VIDEO, t().play_video, 40.0)
+                .grid_row(1)
+                .on_click(send.callback(|()| Message::PlayVideo)),
+            button(MUSIC, t().play_music, 40.0)
+                .grid_row(1)
+                .grid_column(1)
+                .on_click(send.callback(|()| Message::PlayMusic)),
+        ))
 }
 
-fn no_ffmpeg() -> View {
-    let get = HyperlinkButton::new()
-        .margin(Thickness::new(-11.0, 0.0, 0.0, 0.0))
-        .navigate_uri(FFMPEG)
-        .expect("a valid address")
-        .content("Get ffmpeg");
-    message(
-        (WARNING, false),
-        "ffmpeg is missing",
-        "CrabPlay needs it to play and share. Put ffmpeg.exe and ffprobe.exe next to CrabPlay, or \
-         install it and start CrabPlay again.",
-        vec![get.into()],
-        None,
-    )
+fn no_ffmpeg(state: &State, links: &Links, send: &Send) -> Option<View> {
+    let install = |label: &str| {
+        let button = Button::new()
+            .style(ButtonStyle::Accent)
+            .on_click(send.callback(|()| Message::InstallFfmpeg))
+            .content(label);
+        if start(state) == Start::Ffmpeg {
+            button.element_ref(&links.start)
+        } else {
+            button
+        }
+    };
+    let (title, sentence, buttons) = match &state.ffmpeg {
+        Ffmpeg::Ready => return None,
+        Ffmpeg::Missing => {
+            let buttons = row(8.0, (install(t().ffmpeg_install),));
+            (t().ffmpeg_needed, t().ffmpeg_why, buttons)
+        }
+        Ffmpeg::Installing => {
+            let bar = ProgressBar::new().is_indeterminate(true);
+            (t().ffmpeg_installing, t().ffmpeg_wait, column(0.0, (bar,)))
+        }
+        Ffmpeg::Failed { details, .. } => {
+            let by_hand = HyperlinkButton::new()
+                .navigate_uri(FFMPEG)
+                .expect("a valid address")
+                .content(t().ffmpeg_download);
+            let buttons = row(
+                8.0,
+                (install(t().try_again), by_hand, toggle(*details, send)),
+            );
+            (t().ffmpeg_failed, t().ffmpeg_by_hand, buttons)
+        }
+    };
+    let tone = match state.ffmpeg {
+        Ffmpeg::Installing => Tone::Plain,
+        _ => Tone::Caution,
+    };
+    let message = message(tone, state.look, title, sentence, Some(buttons), None);
+    Some(match &state.ffmpeg {
+        Ffmpeg::Failed { why, details: true } => column(4.0, (message, details(why, send))).into(),
+        _ => message,
+    })
 }
 
 /// Why the last session is over.
-fn failed(notice: &Notice, send: &Send) -> View {
-    let failure = &notice.failure;
-    let broke = !failure.detail.is_empty();
-    let mut buttons: Vec<View> = vec![Button::new()
+fn failed(notice: &Notice, look: Look, links: &Links, send: &Send) -> View {
+    let again = if notice.error {
+        t().try_again
+    } else {
+        t().start_again
+    };
+    let again = Button::new()
+        .element_ref(&links.start)
         .on_click(send.callback(|()| Message::Retry))
-        .content(if broke { "Try again" } else { "Start again" })
-        .into()];
-    if broke {
-        let show = !notice.details;
-        buttons.push(
-            HyperlinkButton::new()
-                .on_click({
-                    let send = send.clone();
-                    move || _ = send.send(Message::ShowFailure(show))
-                })
-                .content(if show { "Details" } else { "Hide details" })
-                .into(),
-        );
+        .content(again);
+    let mut buttons: Vec<View> = vec![again.into()];
+    if !notice.detail.is_empty() {
+        buttons.push(toggle(notice.details, send).into());
     }
+    let tone = if notice.error {
+        Tone::Critical
+    } else {
+        Tone::Plain
+    };
     let mut lines = vec![message(
-        (if broke { ERROR } else { INFO }, broke),
-        &failure.title,
-        &failure.hint,
-        buttons,
+        tone,
+        look,
+        &notice.title,
+        notice.hint,
+        Some(row(8.0, buttons)),
         Some(send),
     )];
     if notice.details {
-        lines.push(details(&failure.detail, send));
+        lines.push(details(&notice.detail, send));
     }
     column(4.0, lines).into()
 }
 
+fn toggle(shown: bool, send: &Send) -> HyperlinkButton {
+    let label = if shown { t().hide_details } else { t().details };
+    HyperlinkButton::new()
+        .on_click(send.callback(move |()| Message::ShowFailure(!shown)))
+        .content(label)
+}
+
 fn details(detail: &str, send: &Send) -> View {
+    let text = text(detail, 12.0)
+        .font_family("Cascadia Mono, Consolas")
+        .is_text_selection_enabled(true);
     card(
         column(
             8.0,
             (
-                text(detail, 12.0)
-                    .font_family("Cascadia Mono, Consolas")
-                    .is_text_selection_enabled(true),
+                ScrollViewer::new().max_height(96.0).content(text),
                 Button::new()
                     .on_click(send.callback(|()| Message::CopyFailure))
-                    .content("Copy"),
+                    .content(t().copy),
             ),
         )
         .margin(16.0),
@@ -280,32 +364,29 @@ fn details(detail: &str, send: &Send) -> View {
 /// Like an InfoBar, which has no buttons here: an icon, a title, a sentence
 /// and what to do. `closing`: it can be dismissed.
 fn message(
-    (icon, critical): (&str, bool),
+    tone: Tone,
+    look: Look,
     title: &str,
     sentence: &str,
-    buttons: Vec<View>,
+    buttons: Option<StackPanel>,
     closing: Option<&Send>,
 ) -> View {
-    let mut icon = glyph(icon, 16.0);
-    let mut background = ThemeBrush::CardBackground;
-    if critical {
-        icon = icon.foreground(ThemeBrush::SystemCritical);
-        background = ThemeBrush::SystemCriticalBackground;
+    let icon = match tone {
+        Tone::Plain => INFO,
+        Tone::Caution => WARNING,
+        Tone::Critical => ERROR,
+    };
+    let mut lines: Vec<View> = vec![strong(title).into(), body(sentence).into()];
+    if let Some(buttons) = buttons {
+        lines.push(buttons.margin(above(8.0)).into());
     }
     let mut parts: Vec<View> = vec![
-        icon.margin(above(2.0))
+        glyph(icon, 16.0)
+            .foreground(tone_color(tone, look))
+            .margin(above(2.0))
             .vertical_alignment(VerticalAlignment::Top)
             .into(),
-        column(
-            4.0,
-            (
-                strong(title).automation_live_setting(AutomationLiveSetting::Assertive),
-                body(sentence),
-                row(8.0, buttons).margin(above(8.0)),
-            ),
-        )
-        .grid_column(1)
-        .into(),
+        column(4.0, lines).grid_column(1).into(),
     ];
     if let Some(send) = closing {
         parts.push(
@@ -313,10 +394,12 @@ fn message(
                 .grid_column(2)
                 .style(ButtonStyle::Subtle)
                 .vertical_alignment(VerticalAlignment::Top)
-                .automation_name("Dismiss")
+                // In the corner, with its icon in line with the title.
+                .margin(Thickness::new(0.0, -6.0, -8.0, 0.0))
+                .automation_name(t().dismiss)
                 .on_click(send.callback(|()| Message::Dismiss))
                 .content(glyph(CLOSE, 12.0))
-                .into(),
+                .tooltip(t().dismiss),
         );
     }
     card(
@@ -326,6 +409,6 @@ fn message(
             .margin(16.0)
             .children(parts),
     )
-    .background(background)
+    .background(tone_background(tone, look))
     .into()
 }

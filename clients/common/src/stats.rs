@@ -12,6 +12,8 @@ pub struct Rates {
     pub mbit_per_s: f64,
     /// Pictures that did not make it.
     pub dropped: u64,
+    /// The quality is lowered for now, because the network is slow.
+    pub lowered: bool,
 }
 
 /// `1:05 · 60 fps · 8.1 Mbit/s`
@@ -76,6 +78,7 @@ impl RateMeter {
             fps: frames as f64 / secs,
             mbit_per_s: bytes as f64 * 8.0 / secs / 1e6,
             dropped,
+            lowered: now.quality_lowered,
         }
     }
 }

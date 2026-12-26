@@ -3,73 +3,55 @@
 use windows_reactor::*;
 
 use super::parts::*;
-use super::Send;
+use super::{Links, Send};
 use crate::app::Message;
-use crate::model::State;
+use crate::model::{Look, State, TITLE};
 use crate::settings::{index_of, Choices, Settings, DELAYS, FRAME_RATES, RESOLUTIONS};
+use crate::text::t;
 
 const SOURCE: &str = "https://github.com/yogevm15/crabplay";
 
-pub fn view(state: &State, send: &Send) -> View {
+pub fn view(state: &State, links: &Links, send: &Send) -> View {
     let s = &state.settings;
-    page(column(
+    let look = state.look;
+    let resolution = choose(t().resolution, RESOLUTIONS, &s.resolution, send, |s, i| {
+        s.resolution = RESOLUTIONS[i].1;
+    });
+    let frame_rate = choose(t().frame_rate, FRAME_RATES, &s.frame_rate, send, |s, i| {
+        s.frame_rate = FRAME_RATES[i].1;
+    });
+    let delay = choose(t().delay, DELAYS, &s.delay, send, |s, i| {
+        s.delay = DELAYS[i].1;
+    });
+    let graphics_card = switch(t().graphics_card, s.hardware_encoding, send, |s, on| {
+        s.hardware_encoding = on != 0;
+    });
+    let sound = switch(t().send_sound, s.sound, send, |s, on| s.sound = on != 0);
+    let website = HyperlinkButton::new()
+        .navigate_uri(SOURCE)
+        .expect("a valid address")
+        .content(t().website);
+    let parts = column(
         4.0,
         (
-            heading("Settings", 28.0).margin(Thickness::new(0.0, 0.0, 0.0, 8.0)),
-            group("Picture"),
+            heading(t().settings, 28.0),
+            group(t().picture),
+            setting(t().resolution, t().resolution_about, look, resolution),
+            setting(t().frame_rate, t().frame_rate_about, look, frame_rate),
+            setting(t().delay, t().delay_about, look, delay),
             setting(
-                "Resolution",
-                "Automatic is up to 1080p. A receiver never gets more than it can show.",
-                choose("Resolution", RESOLUTIONS, &s.resolution, send, |s, i| {
-                    s.resolution = RESOLUTIONS[i].1;
-                }),
+                t().graphics_card,
+                t().graphics_card_about,
+                look,
+                graphics_card,
             ),
-            setting(
-                "Frame rate",
-                "For sharing the screen. More looks smoother and needs a faster network.",
-                choose("Frame rate", FRAME_RATES, &s.frame_rate, send, |s, i| {
-                    s.frame_rate = FRAME_RATES[i].1;
-                }),
-            ),
-            setting(
-                "Delay",
-                "A longer one bridges a slow network, a shorter one reacts faster.",
-                choose("Delay", DELAYS, &s.delay, send, |s, i| {
-                    s.delay = DELAYS[i].1
-                }),
-            ),
-            setting(
-                "Use the graphics card",
-                "Turn this off if the picture has faults.",
-                switch(
-                    "Use the graphics card",
-                    s.hardware_encoding,
-                    send,
-                    |s, on| {
-                        s.hardware_encoding = on != 0;
-                    },
-                ),
-            ),
-            group("Sound"),
-            setting(
-                "Send the sound of videos",
-                "A shared screen is always silent: its sound stays on this computer.",
-                switch("Send the sound of videos", s.sound, send, |s, on| {
-                    s.sound = on != 0;
-                }),
-            ),
-            group("About"),
-            setting(
-                "CrabPlay",
-                env!("CARGO_PKG_VERSION"),
-                HyperlinkButton::new()
-                    .navigate_uri(SOURCE)
-                    .expect("a valid address")
-                    .content("Website"),
-            ),
+            group(t().sound),
+            setting(t().send_sound, t().send_sound_about, look, sound),
+            group(t().about),
+            setting(TITLE, env!("CARGO_PKG_VERSION"), look, website),
         ),
-    ))
-    .into()
+    );
+    page(parts, links).into()
 }
 
 fn group(name: &str) -> TextBlock {
@@ -78,7 +60,7 @@ fn group(name: &str) -> TextBlock {
         .automation_heading_level(AutomationHeadingLevel::Level2)
 }
 
-fn setting(name: &str, about: &str, control: impl Into<View>) -> Border {
+fn setting(name: &str, about: &str, look: Look, control: impl Into<View>) -> Border {
     let control = Border::new()
         .grid_column(1)
         .vertical_alignment(VerticalAlignment::Center)
@@ -89,7 +71,7 @@ fn setting(name: &str, about: &str, control: impl Into<View>) -> Border {
             .column_spacing(16.0)
             .margin(Thickness::new(16.0, 12.0, 16.0, 12.0))
             .children((
-                column(2.0, (body(name), quiet(about, 12.0)))
+                column(2.0, (body(name), quiet(about, 12.0, look)))
                     .vertical_alignment(VerticalAlignment::Center),
                 control,
             )),
@@ -109,7 +91,7 @@ fn choose<T: PartialEq>(
     ComboBox::new()
         .automation_name(name)
         .min_width(140.0)
-        .items_source(choices.iter().map(|(label, _)| *label))
+        .items_source(choices.iter().map(|(label, _)| label(t())))
         .selected_index(index_of(choices, value))
         .on_selection_changed(move |index: Option<usize>| {
             if let Some(index) = index {

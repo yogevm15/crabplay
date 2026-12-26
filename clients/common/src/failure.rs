@@ -1,68 +1,133 @@
+use crabplay_core::events::{EndInfo, EndReason};
 use crabplay_core::{Error, ErrorKind};
 
 /// Why a session ended, for people.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failure {
+    /// For clients that say it in their own words (and languages).
+    pub reason: Reason,
     /// One short sentence.
     pub title: String,
     /// What the user can do about it.
     pub hint: String,
-    /// The technical message, for a details view. Empty when there is no more
-    /// to tell: nothing broke.
+    /// The technical message, for a details view. Empty when nothing went
+    /// wrong ([`Reason::ReceiverLeft`]).
     pub detail: String,
 }
 
+/// The cases a user can tell apart, or do something about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reason {
+    /// The receiver ended the session: no error.
+    ReceiverLeft,
+    /// The receiver cannot be reached.
+    NoAnswer,
+    ConnectionLost,
+    /// The receiver takes no PIN (now), e.g. after several wrong ones.
+    PairingFailed,
+    /// The receiver has forgotten the pairing.
+    PairingLost,
+    /// The receiver lacks something.
+    ReceiverUnsupported,
+    /// This computer lacks something.
+    ComputerUnsupported,
+    /// The screen cannot be captured here.
+    NoCapture,
+    /// The capture of the screen broke.
+    CaptureLost,
+    FfmpegMissing,
+    FileMissing,
+    /// The file is no video.
+    NoVideo,
+    Other,
+}
+
+impl Reason {
+    /// `None` when there is nothing to tell: the user ended it.
+    fn of(e: &Error) -> Option<Reason> {
+        Some(match (e.code(), e.kind()) {
+            (Some("stopped" | "cancelled" | "pin-missing"), _) => return None,
+            (Some("ffmpeg-missing"), _) => Reason::FfmpegMissing,
+            (Some("input-not-found"), _) => Reason::FileMissing,
+            (Some("input-no-video"), _) => Reason::NoVideo,
+            (Some("capture-unavailable"), _) => Reason::NoCapture,
+            (Some("capture-failed"), _) => Reason::CaptureLost,
+            (Some("no-receiver" | "unreachable"), _) => Reason::NoAnswer,
+            (Some("pairing-required"), _) => Reason::PairingLost,
+            (Some("fairplay-required"), _) => Reason::ReceiverUnsupported,
+            (_, ErrorKind::Auth) => Reason::PairingFailed,
+            // Errors of the receiver's name it.
+            (_, ErrorKind::Unsupported) if e.device().is_some() => Reason::ReceiverUnsupported,
+            (_, ErrorKind::Unsupported) => Reason::ComputerUnsupported,
+            (_, ErrorKind::Io | ErrorKind::Closed | ErrorKind::Timeout) => Reason::ConnectionLost,
+            _ => Reason::Other,
+        })
+    }
+
+    fn title(self, device: &str) -> String {
+        match self {
+            Reason::ReceiverLeft => return format!("{device} ended the session"),
+            Reason::NoAnswer => return format!("{device} does not answer"),
+            Reason::ConnectionLost => "The connection was lost",
+            Reason::PairingFailed => "Pairing failed",
+            Reason::PairingLost => return format!("{device} wants to be paired again"),
+            Reason::ReceiverUnsupported => "This does not work with this receiver",
+            Reason::ComputerUnsupported => "This computer cannot do this",
+            Reason::NoCapture => "The screen cannot be shared",
+            Reason::CaptureLost => "Screen sharing broke off",
+            Reason::FfmpegMissing => "ffmpeg is missing",
+            Reason::FileMissing => "The file is gone",
+            Reason::NoVideo => "There is no video in this file",
+            Reason::Other => "Something went wrong",
+        }
+        .to_owned()
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            Reason::ReceiverLeft => "Someone stopped it there, or something else plays now.",
+            Reason::NoAnswer => "Check that it is on and on the same network as this computer.",
+            Reason::ConnectionLost => {
+                "Check the network and that the receiver is on, then try again."
+            }
+            Reason::PairingFailed => {
+                "After several wrong PINs, wait a few minutes, then try again."
+            }
+            Reason::PairingLost => "Try again, and enter the PIN it shows.",
+            Reason::ReceiverUnsupported => {
+                "It lacks something that is needed. The details say what."
+            }
+            Reason::ComputerUnsupported => "Something it needs is missing. The details say what.",
+            Reason::NoCapture => "This desktop does not let CrabPlay see it. The details say why.",
+            Reason::CaptureLost => "Try again to share it anew.",
+            Reason::FfmpegMissing => "Install ffmpeg, then try again.",
+            Reason::FileMissing => "It was moved or deleted. Choose it again.",
+            Reason::NoVideo => "If it is music, play it as music.",
+            Reason::Other => "Try again.",
+        }
+    }
+}
+
 impl Failure {
-    /// The session ended well, but not because of the user or what was sent:
-    /// `device` ended it.
-    pub(crate) fn ended_by(device: Option<&str>) -> Failure {
+    fn new(reason: Reason, device: Option<&str>, detail: String) -> Failure {
         Failure {
-            title: format!("{} ended the session", device.unwrap_or("The receiver")),
-            hint: "It was stopped there, or something else is playing on it now.".to_owned(),
-            detail: String::new(),
+            reason,
+            title: reason.title(device.unwrap_or("The receiver")),
+            hint: reason.hint().to_owned(),
+            detail,
         }
     }
 
     /// `None` when there is nothing to tell: the user ended it.
-    pub(crate) fn new(e: &Error) -> Option<Failure> {
-        let device = e.device().unwrap_or("The receiver").to_owned();
-        let (title, hint) = match (e.code(), e.kind()) {
-            (Some("stopped" | "cancelled" | "pin-missing"), _) => return None,
-            (Some("ffmpeg-missing"), _) => (
-                "ffmpeg is missing".to_owned(),
-                "Install ffmpeg, then try again.",
-            ),
-            (Some("input-not-found"), _) => (
-                "The file is gone".to_owned(),
-                "It was moved or deleted. Choose it again.",
-            ),
-            (Some("no-receiver" | "unreachable"), _) => (
-                format!("{device} does not answer"),
-                "Check that it is on and in the same network as this computer.",
-            ),
-            (Some("pairing-rejected"), _) => (
-                "Pairing failed".to_owned(),
-                "Check the PIN and try again. After several wrong tries, wait a minute.",
-            ),
-            (Some("pairing-required"), _) => (
-                format!("{device} wants to be paired again"),
-                "Try again, and enter the PIN it shows.",
-            ),
-            (Some("fairplay-required"), _) | (_, ErrorKind::Unsupported) => (
-                "This does not work with this receiver".to_owned(),
-                "It lacks something that is needed. The details say what.",
-            ),
-            (_, ErrorKind::Io | ErrorKind::Closed | ErrorKind::Timeout) => (
-                "The connection was lost".to_owned(),
-                "Check the network and that the receiver is on, then try again.",
-            ),
-            _ => ("Something went wrong".to_owned(), "Try again."),
-        };
-        Some(Failure {
-            title,
-            hint: hint.to_owned(),
-            detail: e.to_string(),
-        })
+    pub(crate) fn of_error(e: &Error) -> Option<Failure> {
+        Some(Failure::new(Reason::of(e)?, e.device(), e.to_string()))
+    }
+
+    /// `None` when the file is over or the user ended the session.
+    pub(crate) fn of_end(end: &EndInfo) -> Option<Failure> {
+        let device = end.receivers.first().map(|r| r.stats.name.as_str());
+        (end.reason == EndReason::ReceiversGone)
+            .then(|| Failure::new(Reason::ReceiverLeft, device, String::new()))
     }
 }
 
@@ -74,7 +139,7 @@ mod tests {
     fn what_the_user_did_is_no_failure() {
         for code in ["stopped", "cancelled", "pin-missing"] {
             let e = Error::new(ErrorKind::Closed, "x").with_code(code);
-            assert_eq!(Failure::new(&e), None);
+            assert_eq!(Failure::of_error(&e), None);
         }
     }
 
@@ -83,8 +148,20 @@ mod tests {
         let e = Error::new(ErrorKind::Io, "connect to 10.0.0.7: refused")
             .with_code("unreachable")
             .with_device("Living Room");
-        let f = Failure::new(&e).unwrap();
+        let f = Failure::of_error(&e).unwrap();
+        assert_eq!(f.reason, Reason::NoAnswer);
         assert_eq!(f.title, "Living Room does not answer");
         assert!(f.detail.contains("refused"));
+    }
+
+    #[test]
+    fn the_receiver_is_blamed_only_for_what_it_lacks() {
+        let reason = |e: Error| Failure::of_error(&e).unwrap().reason;
+        let lacks = || Error::unsupported("no H.264");
+        assert_eq!(reason(lacks()), Reason::ComputerUnsupported);
+        let its = lacks().with_device("Living Room");
+        assert_eq!(reason(its), Reason::ReceiverUnsupported);
+        let capture = lacks().with_code("capture-unavailable");
+        assert_eq!(reason(capture), Reason::NoCapture);
     }
 }

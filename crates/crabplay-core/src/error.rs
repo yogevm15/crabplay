@@ -200,6 +200,7 @@ impl Error {
 
     #[doc(hidden)]
     /// Wraps an I/O error with context, e.g. `Error::io("connect to TV", e)`.
+    /// An [`Error`] inside `err` keeps its code.
     pub fn io(context: impl Into<Cow<'static, str>>, err: std::io::Error) -> Error {
         let kind = match err.kind() {
             std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => ErrorKind::Timeout,
@@ -210,7 +211,11 @@ impl Error {
             std::io::ErrorKind::NotFound => ErrorKind::NotFound,
             _ => ErrorKind::Io,
         };
-        Error::new(kind, context).with_source(err)
+        let inner = err.get_ref().and_then(|e| e.downcast_ref::<Error>());
+        Error {
+            code: inner.and_then(Error::code),
+            ..Error::new(kind, context).with_source(err)
+        }
     }
 }
 
@@ -265,5 +270,13 @@ mod tests {
         );
         assert_eq!(err.kind(), ErrorKind::Closed);
         assert_eq!(err.to_string(), "connect: reset");
+    }
+
+    #[test]
+    fn an_error_within_an_io_error_keeps_its_code() {
+        let inner = Error::closed("gone").with_code("capture-failed");
+        let err = Error::io("capture", std::io::Error::other(inner));
+        assert_eq!(err.code(), Some("capture-failed"));
+        assert_eq!(err.to_string(), "capture: gone");
     }
 }
