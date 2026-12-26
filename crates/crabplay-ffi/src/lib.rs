@@ -5,9 +5,9 @@
 //! units and PCM to a [`Stream`]; this library does discovery, pairing
 //! and the AirPlay session.
 //!
-//! Java holds pairings and streams as ids into a [`Table`], so a call that
-//! comes after the object is gone (a thread that ends late) does nothing.
-//! Failures throw `RuntimeException`.
+//! Java holds streams as ids into a [`Table`], so a call that comes after the
+//! stream is gone (a thread that ends late) does nothing. Failures throw
+//! `CodedException` with a stable code, which the app has words for.
 
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -18,11 +18,14 @@ use std::time::Duration;
 
 use crabplay_core::events::{EndReason, ReceiverState};
 use crabplay_core::{
-    ConfigFormat, Options, Pairing, PairingState, SessionState, Stopper, Storage, Stream, H264,
+    ConfigFormat, Device, Discovery, ErrorKind, Options, SessionState, Stopper, Storage, Stream,
+    H264,
 };
-use jni::objects::{JByteBuffer, JClass, JObject, JShortArray, JString};
-use jni::sys::{jboolean, jint, jlong, jlongArray, jobjectArray, jstring};
-use jni::JNIEnv;
+use jni::objects::{
+    GlobalRef, JByteBuffer, JClass, JObject, JShortArray, JString, JThrowable, JValue,
+};
+use jni::sys::{jboolean, jint, jlong, jlongArray, jobjectArray};
+use jni::{JNIEnv, JavaVM};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -42,9 +45,32 @@ fn throwing<T>(env: &mut JNIEnv, failed: T, body: impl FnOnce(&mut JNIEnv) -> Re
     body(env).unwrap_or_else(|e| {
         // A failed JNI call may have thrown already.
         if !env.exception_check().unwrap_or(false) {
-            let _ = env.throw_new("java/lang/RuntimeException", e.to_string());
+            let _ = throw(env, &*e);
         }
         failed
+    })
+}
+
+fn throw(env: &mut JNIEnv, e: &(dyn Error + 'static)) -> jni::errors::Result<()> {
+    let code = env.new_string(code(e))?;
+    let message = env.new_string(e.to_string())?;
+    let exception = env.new_object(
+        "io/github/crabplay/CodedException",
+        "(Ljava/lang/String;Ljava/lang/String;)V",
+        &[JValue::Object(&code), JValue::Object(&message)],
+    )?;
+    env.throw(JThrowable::from(exception))
+}
+
+/// What the app tells errors apart by: the core's own code, or a coarse one.
+fn code(e: &(dyn Error + 'static)) -> &'static str {
+    let Some(e) = e.downcast_ref::<crabplay_core::Error>() else {
+        return "other";
+    };
+    e.code().unwrap_or(match e.kind() {
+        ErrorKind::Io | ErrorKind::Closed | ErrorKind::Timeout => "connection-lost",
+        ErrorKind::Unsupported => "unsupported",
+        _ => "other",
     })
 }
 
@@ -52,7 +78,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The objects Java holds, by id. Ids are never reused and never 0.
+/// The objects Java holds, by id. Ids are never reused.
 struct Table<T> {
     next: AtomicI64,
     items: Mutex<BTreeMap<jlong, Arc<T>>>,
@@ -81,7 +107,6 @@ impl<T> Table<T> {
     }
 }
 
-static PAIRINGS: Table<Pairing> = Table::new();
 static STREAMS: Table<Live> = Table::new();
 
 // ---------------------------------------------------------------------------
@@ -140,98 +165,103 @@ mod logcat {
 // ---------------------------------------------------------------------------
 // Discovery
 
+/// Browses while the app looks for receivers; paused in between.
+static DISCOVERY: Mutex<Option<Discovery>> = Mutex::new(None);
+
 #[no_mangle]
 pub extern "system" fn Java_io_github_crabplay_Native_discover(
     mut env: JNIEnv,
     _: JClass,
-    timeout_ms: jint,
-) -> jobjectArray {
-    throwing(&mut env, std::ptr::null_mut(), |env| {
-        let timeout = Duration::from_millis(timeout_ms.max(100) as u64);
-        let mut names: Vec<String> = crabplay_core::discover_with(&options(), timeout)?
-            .into_iter()
-            .filter(|d| d.airplay.is_some())
-            .map(|d| d.name)
-            .collect();
-        names.sort();
-        names.dedup();
-        let array =
-            env.new_object_array(names.len() as i32, "java/lang/String", JObject::null())?;
-        for (i, name) in names.iter().enumerate() {
-            let name = env.new_string(name)?;
-            env.set_object_array_element(&array, i as i32, name)?;
-        }
-        Ok(array.into_raw())
-    })
-}
-
-// ---------------------------------------------------------------------------
-// Pairing
-
-#[no_mangle]
-pub extern "system" fn Java_io_github_crabplay_Native_pairStart(
-    mut env: JNIEnv,
-    _: JClass,
-    receiver: JString,
-) -> jlong {
-    throwing(&mut env, 0, |env| {
-        let target: String = env.get_string(&receiver)?.into();
-        Ok(PAIRINGS.add(Pairing::start(&target, &options())?))
-    })
-}
-
-#[no_mangle]
-pub extern "system" fn Java_io_github_crabplay_Native_pairState(
-    mut env: JNIEnv,
-    _: JClass,
-    id: jlong,
-) -> jstring {
-    throwing(&mut env, std::ptr::null_mut(), |env| {
-        let state = match PAIRINGS.get(id).map(|p| p.state()) {
-            None => "failed:the pairing ended".to_owned(),
-            Some(PairingState::NeedPin(_)) => "pin".to_owned(),
-            Some(PairingState::Done(_)) => "done".to_owned(),
-            Some(PairingState::Failed(e)) => format!("failed:{e}"),
-            Some(_) => "connecting".to_owned(),
-        };
-        Ok(env.new_string(state)?.into_raw())
-    })
-}
-
-#[no_mangle]
-pub extern "system" fn Java_io_github_crabplay_Native_pairSubmit(
-    mut env: JNIEnv,
-    _: JClass,
-    id: jlong,
-    pin: JString,
+    on: jboolean,
 ) {
-    throwing(&mut env, (), |env| {
-        let pin: String = env.get_string(&pin)?.into();
-        if let Some(p) = PAIRINGS.get(id) {
-            p.submit_pin(&pin)?;
+    throwing(&mut env, (), |_| {
+        let mut discovery = lock(&DISCOVERY);
+        match &*discovery {
+            Some(d) if on != 0 => d.resume(),
+            Some(d) => d.pause(),
+            None if on != 0 => *discovery = Some(Discovery::start(&options())?),
+            None => {}
         }
         Ok(())
     });
 }
 
+/// The receivers found so far that take pictures.
+fn screens() -> Vec<Device> {
+    let mut found = lock(&DISCOVERY)
+        .as_ref()
+        .map(Discovery::devices)
+        .unwrap_or_default();
+    found.retain(Device::plays_video);
+    found
+}
+
+/// The name of its service, which no two receivers on a network share; a
+/// device id can be that of the computer two programs run on.
+fn id(d: &Device) -> &str {
+    d.airplay.as_ref().map_or("", |a| &a.endpoint.instance)
+}
+
+/// Whether the TV will show a PIN, and whether it wants a password.
+fn asks_for(d: &Device) -> (bool, bool) {
+    let paired = d.paired() == Some(true);
+    d.airplay
+        .as_ref()
+        .map_or((false, false), |a| (a.pin && !paired, a.password))
+}
+
 #[no_mangle]
-pub extern "system" fn Java_io_github_crabplay_Native_pairFree(_: JNIEnv, _: JClass, id: jlong) {
-    // Dropping a pairing cancels it.
-    PAIRINGS.remove(id);
+pub extern "system" fn Java_io_github_crabplay_Native_receivers(
+    mut env: JNIEnv,
+    _: JClass,
+) -> jobjectArray {
+    throwing(&mut env, std::ptr::null_mut(), |env| {
+        let found = screens();
+        let class = env.find_class("io/github/crabplay/Receiver")?;
+        let array = env.new_object_array(found.len() as i32, &class, JObject::null())?;
+        for (i, d) in found.iter().enumerate() {
+            let (pin, password) = asks_for(d);
+            let (id, name) = (env.new_string(id(d))?, env.new_string(&d.name)?);
+            let receiver = env.new_object(
+                &class,
+                "(Ljava/lang/String;Ljava/lang/String;ZZ)V",
+                &[
+                    JValue::Object(&id),
+                    JValue::Object(&name),
+                    pin.into(),
+                    password.into(),
+                ],
+            )?;
+            env.set_object_array_element(&array, i as i32, &receiver)?;
+            for local in [receiver, id.into(), name.into()] {
+                env.delete_local_ref(local)?;
+            }
+        }
+        Ok(array.into_raw())
+    })
+}
+
+/// The options to reach the receiver with this [`id`], or at this address.
+fn options_to(receiver: String) -> Options {
+    match screens().iter().find(|d| id(d) == receiver) {
+        Some(d) => options().to_device(d),
+        None => options().to(receiver),
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Streaming
 
 /// A stream Java holds.
+#[derive(Default)]
 struct Live {
-    /// `None` once it is ending.
+    /// `None` until it is connected and once it is ending.
     stream: Mutex<Option<Stream>>,
-    /// Stops it, also while `streamEnd` plays out what is queued.
+    /// Stops it at any time, also while it connects or plays out its end.
     stopper: Stopper,
 }
 
-/// Runs `f` on the stream unless it is over.
+/// Runs `f` on the stream while it is connected.
 fn with_stream<R>(id: jlong, f: impl FnOnce(&mut Stream) -> R) -> Option<R> {
     let live = STREAMS.get(id)?;
     let mut stream = lock(&live.stream);
@@ -239,10 +269,16 @@ fn with_stream<R>(id: jlong, f: impl FnOnce(&mut Stream) -> R) -> Option<R> {
 }
 
 #[no_mangle]
+pub extern "system" fn Java_io_github_crabplay_Native_streamNew(_: JNIEnv, _: JClass) -> jlong {
+    STREAMS.add(Live::default())
+}
+
+#[no_mangle]
 #[allow(clippy::too_many_arguments)]
-pub extern "system" fn Java_io_github_crabplay_Native_streamStart(
+pub extern "system" fn Java_io_github_crabplay_Native_streamConnect(
     mut env: JNIEnv,
     _: JClass,
+    id: jlong,
     receiver: JString,
     width: jint,
     height: jint,
@@ -250,14 +286,22 @@ pub extern "system" fn Java_io_github_crabplay_Native_streamStart(
     latency_ms: jint,
     audio_rate: jint,
     audio_channels: jint,
-) -> jlong {
-    throwing(&mut env, 0, |env| {
-        let target: String = env.get_string(&receiver)?.into();
-        let mut o = options().to(target).h264(
-            u32::try_from(width)?,
-            u32::try_from(height)?,
-            u32::try_from(fps)?,
-        );
+    pin: JObject,
+) {
+    throwing(&mut env, (), |env| {
+        let Some(live) = STREAMS.get(id) else {
+            return Ok(());
+        };
+        let (vm, pin) = (env.get_java_vm()?, env.new_global_ref(pin)?);
+        let mut o = options_to(env.get_string(&receiver)?.into())
+            .h264(
+                u32::try_from(width)?,
+                u32::try_from(height)?,
+                u32::try_from(fps)?,
+            )
+            .stopper(live.stopper.clone())
+            // What Kotlin throws there reaches the caller of this method.
+            .on_pin(move |_| ask_pin(&vm, &pin).unwrap_or_default());
         if latency_ms > 0 {
             o = o.latency(Duration::from_millis(latency_ms as u64));
         }
@@ -266,15 +310,21 @@ pub extern "system" fn Java_io_github_crabplay_Native_streamStart(
         } else {
             o.no_audio()
         };
-        let stream = crabplay_core::stream(o).map_err(|e| match e.code() {
-            Some(code @ "pairing-required") => format!("{code}: {e}").into(),
-            _ => Box::<dyn Error>::from(e),
-        })?;
-        Ok(STREAMS.add(Live {
-            stopper: stream.stopper(),
-            stream: Mutex::new(Some(stream)),
-        }))
-    })
+        *lock(&live.stream) = Some(crabplay_core::stream(o)?);
+        Ok(())
+    });
+}
+
+/// Calls Kotlin's `PinSource.ask()`, which waits for the user; `None`: gave up.
+fn ask_pin(vm: &JavaVM, source: &GlobalRef) -> Result<Option<String>> {
+    let mut env = vm.attach_current_thread()?;
+    let pin = env
+        .call_method(source, "ask", "()Ljava/lang/String;", &[])?
+        .l()?;
+    if pin.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(env.get_string(&JString::from(pin))?.into()))
 }
 
 /// The bytes of a direct buffer that `offset` and `size` select.
@@ -380,21 +430,19 @@ pub extern "system" fn Java_io_github_crabplay_Native_streamStats(
     })
 }
 
-/// Milliseconds, pictures and video bytes sent, and 1 while reconnecting;
-/// `None` when the session is over.
-fn stats(s: &Stream) -> Option<[jlong; 4]> {
+/// Milliseconds, pictures sent, their bytes, pictures dropped, and 1 while
+/// reconnecting; `None` when the session is over.
+fn stats(s: &Stream) -> Option<[jlong; 5]> {
     if s.state() == SessionState::Ended {
         return None;
     }
     let lost = s.receivers().iter().any(|r| r.state == ReceiverState::Lost);
-    let (ms, frames, bytes) = s.stats().map_or((0, 0, 0), |st| {
-        let (frames, bytes) = st
-            .receivers
-            .first()
-            .map_or((0, 0), |r| (r.video_sent, r.video_bytes_sent));
-        (st.elapsed_ms, frames, bytes)
+    let stats = s.stats().unwrap_or_default();
+    let (sent, bytes, dropped) = stats.receivers.first().map_or((0, 0, 0), |r| {
+        (r.video_sent, r.video_bytes_sent, r.video_dropped)
     });
-    Some([ms as jlong, frames as jlong, bytes as jlong, lost.into()])
+    let numbers = [stats.elapsed_ms, sent, bytes, dropped, lost.into()];
+    Some(numbers.map(|n| n as jlong))
 }
 
 #[no_mangle]
@@ -441,7 +489,18 @@ mod tests {
         let b = table.add("b");
         assert_ne!(a, b);
         assert!(table.get(a).is_none());
-        // 0 is Kotlin's "no stream".
-        assert!(Table::<()>::new().add(()) != 0 && table.get(0).is_none());
+    }
+
+    #[test]
+    fn errors_have_codes() {
+        let e = |kind| crabplay_core::Error::new(kind, "x");
+        assert_eq!(
+            code(&e(ErrorKind::Io).with_code("unreachable")),
+            "unreachable"
+        );
+        assert_eq!(code(&e(ErrorKind::Timeout)), "connection-lost");
+        assert_eq!(code(&e(ErrorKind::Unsupported)), "unsupported");
+        assert_eq!(code(&e(ErrorKind::Crypto)), "other");
+        assert_eq!(code(&std::fmt::Error), "other");
     }
 }
