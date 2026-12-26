@@ -1,6 +1,8 @@
 package io.github.crabplay
 
 import android.Manifest
+import android.annotation.SuppressLint
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -14,19 +16,21 @@ import android.media.projection.MediaProjectionManager
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import androidx.core.util.component1
+import androidx.core.util.component2
 
 /** Shares the screen and the sound other apps play. */
 class ScreenSession(
     context: Context,
-    settings: Settings,
-    private val resultCode: Int,
-    private val resultData: Intent,
-) : Session(context, settings) {
+    job: Job,
+    options: Options,
+    private val consent: Intent,
+) : Session(context, job, options) {
 
     override fun play() {
         val projection = context.getSystemService(MediaProjectionManager::class.java)
-            .getMediaProjection(resultCode, resultData)
-            ?: throw RuntimeException("screen capture was not allowed")
+            .getMediaProjection(Activity.RESULT_OK, consent)
+            ?: throw CodedException("not-captured", "screen capture was not allowed")
         val callback = object : MediaProjection.Callback() {
             override fun onStop() = stop()
         }
@@ -40,18 +44,19 @@ class ScreenSession(
     }
 
     private fun share(projection: MediaProjection) {
-        val sound = settings.sound &&
+        val sound = options.sound &&
             context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-        connect(WIDTH, HEIGHT, settings.fps, if (sound) AUDIO_RATE else 0, 2)
-        Encoder(this, WIDTH, HEIGHT, settings.fps).use { encoder ->
+        val (width, height) = options.resolution
+        connect(width, height, options.fps, if (sound) AUDIO_RATE else 0, 2)
+        Encoder(this, width, height, options.fps).use { encoder ->
             // The system fits the screen into the picture, however the phone is turned.
             val display = projection.createVirtualDisplay(
-                "crabplay", WIDTH, HEIGHT, context.resources.displayMetrics.densityDpi,
+                "crabplay", width, height, context.resources.displayMetrics.densityDpi,
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, encoder.surface, null, null,
             )
             val audio = if (sound) startThread("screen-audio") { captureAudio(projection) } else null
             try {
-                monitor("Sharing the screen") { false }
+                monitor(silent = options.sound && !sound)
             } finally {
                 end()
                 audio?.join()
@@ -60,6 +65,8 @@ class ScreenSession(
         }
     }
 
+    /** Only with the permission to record, which [share] checks. */
+    @SuppressLint("MissingPermission")
     private fun captureAudio(projection: MediaProjection) {
         val pcm = ShortArray(AUDIO_RATE) // half a second
         val record = try {

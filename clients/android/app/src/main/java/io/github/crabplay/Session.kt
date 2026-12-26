@@ -1,8 +1,11 @@
 package io.github.crabplay
 
 import android.content.Context
+import android.os.SystemClock
 import android.util.Log
+import java.io.FileNotFoundException
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
@@ -12,26 +15,34 @@ import kotlin.concurrent.thread
  * [play]. Everything a session starts watches [isOver] and ends within moments,
  * so whoever started a thread joins it before closing what the thread uses.
  */
-abstract class Session(protected val context: Context, protected val settings: Settings) {
-    data class Settings(val receiver: String, val fps: Int, val latencyMs: Int, val sound: Boolean)
+abstract class Session(
+    protected val context: Context,
+    job: Job,
+    protected val options: Options,
+) : PinSource {
+    sealed interface End {
+        /** The user stopped it, or the file played to its end. */
+        data object Quiet : End
+        data object ByReceiver : End
+        data class Failed(val failure: Failure) : End
+    }
 
-    val receiver get() = settings.receiver
+    @Volatile var job = job
+        protected set
 
     private val over = CountDownLatch(1)
     private val error = AtomicReference<Throwable>()
     @Volatile private var cancelled = false
 
-    @Volatile var stream = 0L
-        private set
+    val stream = Native.streamNew()
     val isOver get() = over.count == 0L
 
     /** Connects, streams, and releases everything it made. */
     protected abstract fun play()
 
-    /** Runs the session and returns how it ended; throws what made it fail. */
-    fun run(): String {
+    fun run(): End {
         try {
-            play()
+            if (!isOver) play()
         } catch (e: Throwable) {
             fail(e)
         }
@@ -41,14 +52,31 @@ abstract class Session(protected val context: Context, protected val settings: S
         } catch (e: RuntimeException) {
             error.compareAndSet(null, e)
         }
-        if (!cancelled) error.get()?.let { throw it }
-        return if (byReceiver) "The receiver ended the session" else "Idle"
+        val failure = error.get()?.let(::failure)
+        return when {
+            cancelled || failure?.code == "pin-missing" -> End.Quiet
+            failure != null -> End.Failed(failure)
+            byReceiver -> End.ByReceiver
+            else -> End.Quiet
+        }
+    }
+
+    private fun failure(e: Throwable): Failure {
+        if (!cancelled) Log.w(TAG, "the session failed", e)
+        val code = when (e) {
+            is CodedException -> e.code
+            // Moved, deleted, or the permission to read it is gone.
+            is FileNotFoundException, is SecurityException -> "unreadable"
+            else -> "other"
+        }
+        return Failure(code, e.message ?: e.toString())
     }
 
     /** Stops the session; does not wait for its end. Any thread. */
     fun stop() {
         cancelled = true
         end()
+        pins.offer("") // whoever waits for one
         Native.streamStop(stream)
     }
 
@@ -64,11 +92,38 @@ abstract class Session(protected val context: Context, protected val settings: S
     protected fun end() = over.countDown()
 
     protected fun connect(width: Int, height: Int, fps: Int, audioRate: Int, audioChannels: Int) {
-        stream = Native.streamStart(
-            receiver, width, height, fps, settings.latencyMs, audioRate, audioChannels,
-        )
-        // stop() may have come before there was a stream to stop.
-        if (isOver) Native.streamStop(stream)
+        while (true) {
+            val asked = pinsAsked
+            try {
+                return Native.streamConnect(
+                    stream, job.receiver.id, width, height, fps,
+                    options.latencyMs, audioRate, audioChannels, this,
+                )
+            } catch (e: CodedException) {
+                // A wrong PIN; the TV shows a new one.
+                if (e.code != "pairing-rejected" || pinsAsked == asked || isOver) throw e
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Pairing
+
+    private val pins = LinkedBlockingQueue<String>()
+    private var pinsAsked = 0
+
+    /** Called by the core while it connects. */
+    override fun ask(): String? {
+        pins.clear()
+        if (isOver) return null
+        Controller.report(this, Phase.Pairing(again = pinsAsked++ > 0))
+        val pin = pins.poll(PIN_TIMEOUT_MIN, TimeUnit.MINUTES)?.ifEmpty { null }
+        if (pin != null) Controller.report(this, Phase.Connecting)
+        return pin
+    }
+
+    fun answerPin(pin: String) {
+        pins.offer(pin)
     }
 
     /** A thread of the session; the session fails when [body] throws. */
@@ -76,45 +131,31 @@ abstract class Session(protected val context: Context, protected val settings: S
         try {
             body()
         } catch (e: Throwable) {
-            Log.w(TAG, "$name failed", e)
             fail(e)
         }
     }
 
-    /** Sleeps until [System.nanoTime] is [timeNs]; false when the session is over. */
+    /** Waits until [timeNs] ([System.nanoTime]); false when the session is over. */
     protected fun sleepUntil(timeNs: Long): Boolean =
         !over.await(timeNs - System.nanoTime(), TimeUnit.NANOSECONDS)
 
-    /** Posts [title] and statistics until [done] or the session is over. */
-    protected fun monitor(title: String, done: () -> Boolean) {
-        var (lastMs, lastFrames, lastBytes) = longArrayOf(0, 0, 0)
-        var rates = ""
+    /** Reports how it goes until [done] or the session is over. */
+    protected fun monitor(durationMs: Long? = null, silent: Boolean = false, done: () -> Boolean = { false }) {
+        val meter = Meter()
+        var startedAt = 0L
         while (!done() && !over.await(500, TimeUnit.MILLISECONDS)) {
-            val (ms, frames, bytes, reconnecting) = Native.streamStats(stream) ?: return
-            if (reconnecting != 0L) {
-                Controller.post("Reconnecting to $receiver…", true)
-                continue
+            val stats = Native.streamStats(stream) ?: return
+            if (startedAt == 0L) {
+                if (stats[0] == 0L) continue // still connecting
+                startedAt = SystemClock.elapsedRealtime() - stats[0]
             }
-            // The counters move once a second.
-            if (ms > lastMs) {
-                val seconds = (ms - lastMs) / 1000.0
-                rates = " · %.0f fps · %.1f Mbit/s".format(
-                    (frames - lastFrames) / seconds, (bytes - lastBytes) * 8 / 1e6 / seconds,
-                )
-                lastMs = ms
-                lastFrames = frames
-                lastBytes = bytes
-            }
-            Controller.post("$title\n${clock(ms / 1000)}$rates", true)
+            val (health, rates) = meter.next(stats, SystemClock.elapsedRealtime())
+            Controller.report(this, Phase.Playing(startedAt, health, rates, durationMs, silent))
         }
     }
 
-    protected fun clock(seconds: Long): String = "%d:%02d".format(seconds / 60, seconds % 60)
-
     companion object {
         const val TAG = "crabplay"
-        /** The canvas for pictures of any shape: what every receiver takes. */
-        const val WIDTH = 1920
-        const val HEIGHT = 1080
+        private const val PIN_TIMEOUT_MIN = 5L
     }
 }

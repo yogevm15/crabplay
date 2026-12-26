@@ -1,4 +1,126 @@
-<?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">CrabPlay</string>
+    <string name="app_name" translatable="false">CrabPlay</string>
+
+    <!-- Actions -->
+    <string name="share_screen">Share screen</string>
+    <string name="play_video">Play video</string>
+    <string name="play_music">Play music</string>
+    <string name="stop">Stop</string>
+    <string name="cancel">Cancel</string>
+    <string name="close">Close</string>
+    <string name="back">Back</string>
+    <string name="try_again">Try again</string>
+    <string name="start_again">Start again</string>
+    <string name="choose_file">Choose another file</string>
+    <string name="copy">Copy</string>
+    <string name="allow">Allow</string>
+    <string name="not_now">Not now</string>
+    <string name="continue_">Continue</string>
+
+    <!-- Home -->
+    <string name="receivers">Play on</string>
+    <string name="searching">Looking for receivers…</string>
+    <string name="needs_pin">Needs a PIN</string>
+    <string name="needs_password">Needs a password, which isn’t supported</string>
+    <string name="not_found">No receiver found yet</string>
+    <string name="not_found_searching">Still looking. In the meantime, check this:</string>
+    <string name="help_power">Is it on?</string>
+    <string name="help_power_text">Switch the TV or receiver on, and AirPlay in its settings.</string>
+    <string name="help_network">Is it in the same network?</string>
+    <string name="help_network_text">Guest networks and mobile data keep this phone apart from it.</string>
+    <string name="help_vpn">Is a VPN active?</string>
+    <string name="help_vpn_text">It can hide what is in your own network. Pause it.</string>
+    <string name="connect_by_address">Connect by address</string>
+    <string name="a_video">A video</string>
+    <string name="a_song">A song</string>
+
+    <!-- Connect by address -->
+    <string name="address_text">The receiver’s network settings show its IP address.</string>
+    <string name="address">IP address</string>
+    <string name="address_example" translatable="false">192.168.1.20</string>
+    <string name="address_invalid">Enter an address like 192.168.1.20</string>
+    <string name="add">Add</string>
+    <string name="remove">Remove</string>
+
+    <!-- Permissions -->
+    <string name="permission_title">Before it starts</string>
+    <string name="permission_sound">Sound of other apps</string>
+    <string name="permission_sound_text">To send it along, Android asks for the microphone permission. CrabPlay never records the microphone.</string>
+    <string name="permission_notifications">Stop from anywhere</string>
+    <string name="permission_notifications_text">A notification shows what plays and has a Stop button.</string>
+
+    <!-- Session. The first argument is the receiver's name. -->
+    <string name="connecting">Connecting to %1$s</string>
+    <string name="connecting_text">This takes a few seconds.</string>
+    <string name="sharing_screen">Sharing the screen</string>
+    <string name="playing_video">Playing a video</string>
+    <string name="playing_music">Playing music</string>
+    <string name="music">Music</string>
+    <string name="time_of">%1$s / %2$s</string>
+    <string name="health_smooth">Running smoothly</string>
+    <string name="health_slow">The network is slow, the picture may stutter</string>
+    <string name="health_reconnecting">Connection lost, reconnecting…</string>
+    <string name="silent">No sound without the microphone permission</string>
+    <string name="details">Details</string>
+    <string name="details_shown">Shown</string>
+    <string name="details_hidden">Hidden</string>
+    <string name="fps">Pictures per second</string>
+    <string name="data_rate">Data rate</string>
+    <string name="mbit">%1$.1f Mbit/s</string>
+    <string name="number" translatable="false">%1$d</string>
+    <string name="dropped">Pictures dropped</string>
+
+    <!-- Pairing -->
+    <string name="pin_title">Enter the PIN</string>
+    <string name="pin_text">%1$s shows it on the screen now.</string>
+    <string name="pin_again">That was not the right PIN. %1$s shows a new one.</string>
+    <string name="pin">PIN</string>
+    <string name="pair">Pair</string>
+
+    <!-- How a session ended. The argument is the receiver's name. -->
+    <string name="ended_by_receiver">%1$s ended the session</string>
+    <string name="ended_by_receiver_text">It was stopped there or switched off.</string>
+    <string name="error_unreachable">%1$s doesn’t answer</string>
+    <string name="error_unreachable_text">Check that it is on and in the same network as this phone.</string>
+    <string name="error_pairing">Pairing with %1$s failed</string>
+    <string name="error_pairing_text">Try again with the PIN it shows. After several wrong ones, wait a minute first.</string>
+    <string name="error_pair_again">%1$s wants to be paired again</string>
+    <string name="error_pair_again_text">Try again, and enter the PIN it shows.</string>
+    <string name="error_unsupported">This doesn’t work with %1$s</string>
+    <string name="error_unsupported_text">It lacks something that CrabPlay needs. The details say what.</string>
+    <string name="error_connection">The connection to %1$s was lost</string>
+    <string name="error_connection_text">Check the Wi-Fi and that the receiver is on.</string>
+    <string name="error_unreadable">The file can’t be opened</string>
+    <string name="error_unreadable_text">It may have been moved or deleted.</string>
+    <string name="error_unplayable">This phone can’t play the file</string>
+    <string name="error_unplayable_text">It is damaged, or in a format Android doesn’t know.</string>
+    <string name="error_not_captured">The screen can’t be shared</string>
+    <string name="error_not_captured_text">Try again, and confirm when Android asks.</string>
+    <string name="error_other">Something went wrong</string>
+    <string name="error_other_text">Try again. If that doesn’t help, the details may.</string>
+
+    <!-- Settings -->
+    <string name="settings">Settings</string>
+    <string name="picture">Picture</string>
+    <string name="resolution">Resolution</string>
+    <string name="resolution_text">720p looks softer, but copes better with slow Wi-Fi.</string>
+    <string name="lines">%1$dp</string>
+    <string name="frame_rate">Frame rate of the shared screen</string>
+    <string name="frame_rate_text">30 needs less battery and Wi-Fi, 60 moves more smoothly.</string>
+    <string name="frames">%1$d fps</string>
+    <string name="sound">Sound</string>
+    <string name="send_sound">Send sound</string>
+    <string name="send_sound_text">Screen and videos play with sound on the receiver.</string>
+    <string name="send_sound_blocked">Sharing the screen needs the microphone permission for it.</string>
+    <string name="delay">Delay between phone and receiver</string>
+    <string name="delay_automatic">Automatic</string>
+    <string name="delay_automatic_text">What suits the receiver</string>
+    <string name="delay_short">Short</string>
+    <string name="delay_short_text">Reacts quickly, for games. May stutter.</string>
+    <string name="delay_long">Long</string>
+    <string name="delay_long_text">Half a second later, steadier on busy Wi-Fi.</string>
+    <string name="delay_longest">Longest</string>
+    <string name="delay_longest_text">One second later, for weak Wi-Fi.</string>
+
+    <string name="notification_channel">Running session</string>
 </resources>

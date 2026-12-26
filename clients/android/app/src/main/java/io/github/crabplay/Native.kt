@@ -1,12 +1,37 @@
 package io.github.crabplay
 
+import android.os.Parcelable
+import androidx.annotation.Keep
 import java.nio.ByteBuffer
+import kotlinx.parcelize.Parcelize
+
+/** A receiver on the network. [id] stays the same as long as its name does. */
+@Keep
+@Parcelize
+data class Receiver(
+    val id: String,
+    val name: String,
+    /** The TV will show a PIN: it is not paired yet. */
+    val needsPin: Boolean = false,
+    /** It asks for a password, which the core cannot give. */
+    val needsPassword: Boolean = false,
+) : Parcelable
+
+/** A failure the app has words for: [code] says which, the message is technical. */
+@Keep
+class CodedException(val code: String, message: String) : RuntimeException(message)
+
+/** Where the core gets the PIN the TV shows. */
+fun interface PinSource {
+    /** Waits for the user; null: gave up. */
+    @Keep fun ask(): String?
+}
 
 /**
  * The Rust core (`crates/crabplay-ffi`).
  *
- * Failures throw RuntimeException. Pairings and streams are ids; a call on
- * one that is gone, or on 0, does nothing, so threads may end in any order.
+ * Failures throw [CodedException]. Streams are ids; a call on one that is not
+ * connected or gone does nothing, so threads may end in any order.
  */
 object Native {
     init {
@@ -16,25 +41,22 @@ object Native {
     /** Sets where pairings are kept, and logs to logcat (tag `crabplay`). */
     @JvmStatic external fun init(filesDir: String)
 
-    /** The names of the AirPlay receivers on the network; blocks for [timeoutMs]. */
-    @JvmStatic external fun discover(timeoutMs: Int): Array<String>
+    /** Looks for receivers in the background, or pauses that. */
+    @JvmStatic external fun discover(on: Boolean)
+    /** The receivers found so far that take pictures; also while paused. */
+    @JvmStatic external fun receivers(): Array<Receiver>
 
-    @JvmStatic external fun pairStart(receiver: String): Long
-    /** `connecting`, `pin` (the TV shows one), `done` or `failed:<message>`. */
-    @JvmStatic external fun pairState(pairing: Long): String
-    @JvmStatic external fun pairSubmit(pairing: Long, pin: String)
-    /** Gives up unless it is done. The last call on a pairing. */
-    @JvmStatic external fun pairFree(pairing: Long)
-
+    /** A stream that is not connected yet; [streamEnd] frees it. */
+    @JvmStatic external fun streamNew(): Long
     /**
-     * Connects (blocks for seconds) and returns a stream. [latencyMs] 0:
-     * automatic; [audioRate] 0: no sound. The exception's message starts with
-     * `pairing-required` when the receiver needs a PIN.
+     * Connects (blocks for seconds), pairs first if needed, with the PIN from
+     * [pin] on the calling thread. [receiver] is a [Receiver.id] or an
+     * address. [latencyMs] 0: automatic; [audioRate] 0: no sound.
      */
-    @JvmStatic external fun streamStart(
-        receiver: String, width: Int, height: Int, fps: Int,
-        latencyMs: Int, audioRate: Int, audioChannels: Int,
-    ): Long
+    @JvmStatic external fun streamConnect(
+        stream: Long, receiver: String, width: Int, height: Int, fps: Int,
+        latencyMs: Int, audioRate: Int, audioChannels: Int, pin: PinSource,
+    )
     /** The encoder's SPS and PPS (Annex B). */
     @JvmStatic external fun streamConfig(stream: Long, config: ByteBuffer, offset: Int, size: Int)
     /**
@@ -49,11 +71,11 @@ object Native {
     /** Whether a receiver asked for a keyframe since the last call. */
     @JvmStatic external fun streamWantsKeyframe(stream: Long): Boolean
     /**
-     * Milliseconds streamed, pictures and video bytes sent, and 1 while the
-     * connection is being restored; null when the session is over.
+     * Milliseconds streamed, pictures sent, their bytes, pictures dropped, and
+     * 1 while the connection is being restored; null when the session is over.
      */
     @JvmStatic external fun streamStats(stream: Long): LongArray?
-    /** Asks the session to stop at once; any thread, does not block. */
+    /** Asks the session to stop at once; any thread, any time, does not block. */
     @JvmStatic external fun streamStop(stream: Long)
     /**
      * Plays out what is queued (unless stopped), then disconnects. The last

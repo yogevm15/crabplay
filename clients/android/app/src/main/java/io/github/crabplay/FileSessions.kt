@@ -2,25 +2,39 @@ package io.github.crabplay
 
 import android.content.Context
 import android.graphics.Canvas
-import android.graphics.Color
 import android.graphics.Paint
 import android.media.MediaCodec
 import android.media.MediaCodecList
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.text.TextPaint
+import android.text.TextUtils
+import android.text.format.DateUtils.formatElapsedTime
 import android.util.Log
 import android.view.Surface
 
-/** What the two kinds of file have in common. */
-abstract class FileSession(context: Context, settings: Settings, protected val uri: Uri) :
-    Session(context, settings) {
+/** A file's name for people; null if it has none, like what the photo picker gives (`1000012.mp4`). */
+fun titleOf(context: Context, uri: Uri): String? = try {
+    context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+        ?.use { if (it.moveToFirst()) it.getString(0) else null }
+        ?.substringBeforeLast('.')
+        ?.takeUnless { name -> name.all { it.isDigit() } }
+} catch (e: RuntimeException) {
+    // Whatever another app's provider throws; opening the file will tell.
+    Log.w(Session.TAG, "no name for $uri", e)
+    null
+}
 
-    protected val name: String by lazy {
-        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-            ?.use { if (it.moveToFirst()) it.getString(0) else null }
-            ?: uri.lastPathSegment ?: "file"
+/** What the two kinds of file have in common. */
+abstract class FileSession(context: Context, job: Job, options: Options) : Session(context, job, options) {
+
+    protected val uri = job.media.uri!!
+
+    protected fun setTitle(title: String?) {
+        job = job.copy(media = job.media.copy(title = title))
     }
 
     /** When the file's media times play, on the clock of [System.nanoTime]. */
@@ -42,9 +56,9 @@ abstract class FileSession(context: Context, settings: Settings, protected val u
     }
 
     /** Waits until all [threads] played to their end or the session is over. */
-    protected fun playToEnd(threads: List<Thread>, encoder: Encoder) {
+    protected fun playToEnd(threads: List<Thread>, encoder: Encoder, durationUs: Long) {
         try {
-            monitor("Playing $name") { threads.none { it.isAlive } }
+            monitor(durationMs = (durationUs / 1000).takeIf { it > 0 }) { threads.none { it.isAlive } }
         } finally {
             if (threads.any { it.isAlive }) end()
             threads.forEach { it.join() }
@@ -54,29 +68,33 @@ abstract class FileSession(context: Context, settings: Settings, protected val u
 }
 
 /** Plays a video file: decoded, and encoded again as mirroring needs it. */
-class VideoSession(context: Context, settings: Settings, uri: Uri) : FileSession(context, settings, uri) {
+class VideoSession(context: Context, job: Job, options: Options) : FileSession(context, job, options) {
+    private val width = options.resolution.width
+    private val height = options.resolution.height
 
     override fun play() {
+        setTitle(titleOf(context, uri))
         val extractor = MediaExtractor()
         try {
-            extractor.setDataSource(context, uri, null)
-            val format = extractor.selectFirst("video/") ?: throw RuntimeException("the file has no video")
+            extractor.open(context, uri)
+            val format = extractor.selectFirst("video/")
+                ?: throw CodedException("unplayable", "the file has no video")
             val fps = format.getInteger(MediaFormat.KEY_FRAME_RATE, 30).coerceIn(15, MAX_FPS)
             // A decoder too slow for the frame rate is still worth a try.
             format.removeKey(MediaFormat.KEY_FRAME_RATE)
             val decoder = MediaCodecList(MediaCodecList.REGULAR_CODECS).findDecoderForFormat(format)
-                ?: throw RuntimeException("this phone cannot decode ${format.getString(MediaFormat.KEY_MIME)}")
-            val audio = if (settings.sound) openAudio() else null
+                ?: throw CodedException("unplayable", "no decoder for ${format.getString(MediaFormat.KEY_MIME)}")
+            val audio = if (options.sound) openAudio() else null
             try {
-                connect(WIDTH, HEIGHT, fps, audio?.rate ?: 0, audio?.channels ?: 0)
+                connect(width, height, fps, audio?.rate ?: 0, audio?.channels ?: 0)
                 // The file's rate is an average: a phone's video varies around it.
-                Encoder(this, WIDTH, HEIGHT, fps, MAX_FPS).use { encoder ->
+                Encoder(this, width, height, fps, MAX_FPS).use { encoder ->
                     val timeline = Timeline(minOf(extractor.sampleTime, audio?.firstPtsUs ?: Long.MAX_VALUE))
                     val threads = listOfNotNull(
                         startThread("video") { playVideo(extractor, format, decoder, encoder.surface, timeline) },
                         audio?.let { startThread("audio") { playAudio(it, timeline) } },
                     )
-                    playToEnd(threads, encoder)
+                    playToEnd(threads, encoder, format.getLong(MediaFormat.KEY_DURATION, 0))
                 }
             } finally {
                 audio?.close()
@@ -100,7 +118,7 @@ class VideoSession(context: Context, settings: Settings, uri: Uri) : FileSession
         // The canvas turns the pictures, so the decoder must not.
         format.setInteger(MediaFormat.KEY_ROTATION, 0)
         VideoCanvas(
-            output, WIDTH, HEIGHT,
+            output, width, height,
             format.getInteger(MediaFormat.KEY_WIDTH), format.getInteger(MediaFormat.KEY_HEIGHT), rotation,
         ).use { canvas ->
             val codec = MediaCodec.createByCodecName(codecName)
@@ -132,9 +150,10 @@ class VideoSession(context: Context, settings: Settings, uri: Uri) : FileSession
 }
 
 /** Plays an audio file; the picture is a title card with a progress bar. */
-class AudioSession(context: Context, settings: Settings, uri: Uri) : FileSession(context, settings, uri) {
+class AudioSession(context: Context, job: Job, options: Options) : FileSession(context, job, options) {
 
     override fun play() {
+        setTitle(tagged() ?: titleOf(context, uri))
         AudioDecoder(context, uri).use { audio ->
             connect(CARD_WIDTH, CARD_HEIGHT, 30, audio.rate, audio.channels)
             Encoder(this, CARD_WIDTH, CARD_HEIGHT, 30).use { encoder ->
@@ -151,33 +170,49 @@ class AudioSession(context: Context, settings: Settings, uri: Uri) : FileSession
                         sleepUntil(System.nanoTime() + 200_000_000)
                     }
                 }
-                playToEnd(listOf(sound, card), encoder)
+                playToEnd(listOf(sound, card), encoder, audio.durationUs)
             }
         }
     }
 
-    private val title = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.WHITE
+    /** The song's name as its tags have it. */
+    private fun tagged(): String? = MediaMetadataRetriever().use { tags ->
+        try {
+            tags.setDataSource(context, uri)
+            tags.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)?.trim()?.ifEmpty { null }
+        } catch (_: RuntimeException) {
+            null // no tags it can read; the decoder may do better
+        }
+    }
+
+    private val title = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = context.getColor(R.color.card_text)
         textSize = 56f
         textAlign = Paint.Align.CENTER
     }
     private val time = Paint(title).apply {
-        color = Color.LTGRAY
+        color = context.getColor(R.color.card_quiet)
         textSize = 32f
     }
-    private val track = Paint().apply { color = Color.rgb(60, 66, 80) }
-    private val bar = Paint().apply { color = Color.rgb(30, 136, 229) }
+    private val track = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = context.getColor(R.color.card_track) }
+    private val bar = Paint(track).apply { color = context.getColor(R.color.coral) }
+    private val name by lazy {
+        val name = job.media.title ?: context.getString(R.string.music)
+        TextUtils.ellipsize(name, title, CARD_WIDTH * 0.8f, TextUtils.TruncateAt.END).toString()
+    }
 
     /** [duration] 0: unknown. */
     private fun draw(canvas: Canvas, elapsed: Float, duration: Float) {
         val at = elapsed.coerceIn(0f, if (duration > 0) duration else Float.MAX_VALUE)
-        canvas.drawColor(Color.rgb(20, 24, 31))
+        canvas.drawColor(context.getColor(R.color.card))
         canvas.drawText(name, CARD_WIDTH / 2f, 340f, title)
-        val total = if (duration > 0) " / ${clock(duration.toLong())}" else ""
-        canvas.drawText(clock(at.toLong()) + total, CARD_WIDTH / 2f, 410f, time)
+        val total = if (duration > 0) " / ${formatElapsedTime(duration.toLong())}" else ""
+        canvas.drawText(formatElapsedTime(at.toLong()) + total, CARD_WIDTH / 2f, 410f, time)
+        // Nothing to fill without a length.
+        if (duration <= 0) return
         val (left, right) = CARD_WIDTH * 0.2f to CARD_WIDTH * 0.8f
-        canvas.drawRect(left, 450f, right, 458f, track)
-        if (duration > 0) canvas.drawRect(left, 450f, left + (right - left) * at / duration, 458f, bar)
+        canvas.drawRoundRect(left, 450f, right, 460f, 5f, 5f, track)
+        canvas.drawRoundRect(left, 450f, left + (right - left) * at / duration, 460f, 5f, 5f, bar)
     }
 
     private companion object {
