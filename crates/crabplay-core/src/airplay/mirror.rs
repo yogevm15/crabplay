@@ -164,8 +164,8 @@ impl VideoCipher {
         }
     }
 
-    pub fn aes_ctr(key: &[u8; 16], iv: &[u8; 16]) -> Result<VideoCipher> {
-        Ok(VideoCipher::AesCtr(Ctr::new(key, iv)))
+    pub fn aes_ctr(key: &[u8; 16], iv: &[u8; 16]) -> VideoCipher {
+        VideoCipher::AesCtr(Ctr::new(key, iv))
     }
 
     /// Bytes the cipher adds to a payload.
@@ -267,7 +267,7 @@ mod tests {
             ));
             let key: [u8; 16] = b.hex("key").try_into().unwrap();
             let iv: [u8; 16] = b.hex("iv").try_into().unwrap();
-            let c = cipher.get_or_insert_with(|| VideoCipher::aes_ctr(&key, &iv).unwrap());
+            let c = cipher.get_or_insert_with(|| VideoCipher::aes_ctr(&key, &iv));
             let pt = b.hex("plaintext");
             let pkt = c.frame_packet(pt.clone(), 1, false, 0).unwrap();
             assert_eq!(

@@ -52,11 +52,12 @@ pub const STOP_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(4);
 pub const DATA_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long to wait for an asynchronous PTP clock id (§4.1).
 const ASYNC_CLOCK_WAIT: Duration = Duration::from_secs(2);
-/// Statuses that mean "use the other ordering / layout" (§4.1, §4.6).
+/// Statuses that mean "use the other ordering" of the SETUPs.
 const SETUP1_REFUSED: [u16; 6] = [400, 405, 406, 415, 455, 501];
-const LAYOUT_REFUSED: [u16; 5] = [400, 406, 415, 455, 501];
+/// Statuses that mean "not with these stream parameters" (the audio layout,
+/// or PTP in a media-first SETUP).
+const STREAM_REFUSED: [u16; 5] = [400, 406, 415, 455, 501];
 const MDC_MIN_VERSION: (u64, u64, u64) = (450, 1, 0);
-const MEDIA_FIRST_PTP_REFUSED: [u16; 5] = [400, 406, 415, 455, 501];
 
 /// A control connection's stream: gives access to the socket for timeouts.
 pub trait ControlStream: Read + Write + Send + 'static {
@@ -140,10 +141,6 @@ impl<S: ControlStream> Control<S> {
         }
     }
 
-    pub fn is_broken(&self) -> bool {
-        self.broken
-    }
-
     fn socket(&mut self) -> &TcpStream {
         self.client.conn().get_ref().tcp()
     }
@@ -160,9 +157,7 @@ fn plist_of(resp: &Response, what: &str) -> Result<Plist> {
     Plist::from_bytes(&resp.body).map_err(|e| Error::malformed(format!("airplay: {what}: {e}")))
 }
 
-pub use crate::airplay::options::MirrorOptions;
-
-pub use crate::airplay::options::ReceiverKey;
+pub use crate::airplay::options::{MirrorOptions, ReceiverKey};
 
 /// The receiver's [`ReceiverKey`], if its `/info` has a `deviceID`.
 fn receiver_key(info: &Info, version: Option<&str>) -> Option<ReceiverKey> {
@@ -507,7 +502,7 @@ impl<S: ControlStream> Session<S> {
                 .map_err(|e| Error::io("airplay: clone timing socket", e))?;
             Some(NtpResponder::start(sock, peer.ip())?)
         };
-        let leads = Leads::for_transport(opts.latency_ms, opts.audio, hap && !ptp);
+        let leads = Leads::new(opts.latency_ms, opts.audio, hap && !ptp);
         let mut session = Session {
             control_sock: control.socket().try_clone().ok(),
             control: Arc::new(Mutex::new(control)),
@@ -644,13 +639,13 @@ impl<S: ControlStream> Session<S> {
             media_first = true;
             let session = Some(req.to_plist(false));
             let resp = self.audio_setup(layout, session.clone())?;
-            if ptp && MEDIA_FIRST_PTP_REFUSED.contains(&resp.status) {
+            if ptp && STREAM_REFUSED.contains(&resp.status) {
                 return Err(SetupError::PtpFailed(Error::protocol(format!(
                     "airplay: media-first PTP SETUP refused with {}",
                     resp.status
                 ))));
             }
-            let resp = if LAYOUT_REFUSED.contains(&resp.status) {
+            let resp = if STREAM_REFUSED.contains(&resp.status) {
                 self.audio_setup(layout.other(), session)?
             } else {
                 resp
@@ -745,7 +740,7 @@ impl<S: ControlStream> Session<S> {
             }
             // SETUP #2 (§4.6).
             let resp = self.audio_setup(layout, None)?;
-            let resp = if LAYOUT_REFUSED.contains(&resp.status) {
+            let resp = if STREAM_REFUSED.contains(&resp.status) {
                 debug!(
                     "airplay: audio SETUP refused ({}), other layout",
                     resp.status
@@ -844,7 +839,6 @@ impl<S: ControlStream> Session<S> {
         };
         let signals = self.signals.clone();
         let handler = move |ev: Event| match ev {
-            Event::UpdateInfo(_) => debug!("airplay event: updateInfo"),
             Event::UpdateTimingPeerInfo(id) => {
                 debug!("airplay event: updateTimingPeerInfo {id:?}");
                 if let (Some(c), Some(id)) = (&clock, id.filter(|&i| i != 0)) {

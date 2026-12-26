@@ -1,10 +1,11 @@
 //! Reconnecting receivers that drop out mid-session (`--reconnect`).
 //!
-//! Every sink of a session is wrapped in a [`Rejoining`] sink. When the inner sink fails with a connection error
-//! (the control channel broke, writes or feedback timed out: the
-//! receiver left the network or changed its address), the wrapper keeps
-//! its place in the fanout and a worker thread connects again with
-//! backoff ([`Backoff`]) for at most [`Rejoin::window`]:
+//! Every sink of a session is wrapped in a [`Rejoining`] sink. When the
+//! inner sink fails with a connection error (the control channel broke,
+//! writes or feedback timed out: the receiver left the network or changed
+//! its address), the wrapper keeps its place in the fanout and a worker
+//! thread connects again with backoff ([`Backoff`]) for at most
+//! [`Rejoin::window`]:
 //!
 //! - a receiver given by name is looked up again (mDNS; it may have a new
 //!   address); one given as an address is retried at that address;
@@ -20,8 +21,9 @@
 //! While the receiver is away, frames are dropped for it; the other sinks
 //! are not affected (each has its own fanout thread). A receiver that
 //! ended the session itself ([`SinkStatus::Finished`]: the user stopped
-//! mirroring, the receiver closed the stream) is not reconnected, and neither is a sink that failed for
-//! another reason (bad media, a protocol error).
+//! mirroring, the receiver closed the stream) is not reconnected, and
+//! neither is a sink that failed for another reason (bad media, a protocol
+//! error).
 //!
 //! Logs (INFO): "lost X (reason); reconnecting…", "X back after N s",
 //! "gave up on X after N s".
@@ -37,7 +39,10 @@ use crate::ctx::Ctx;
 use crate::error::{Error, ErrorKind, Result};
 use crate::events::{Events, ReceiverState};
 use crate::media::clock::SessionClock;
-use crate::types::{AudioInfo, Capabilities, EncodedFrame, Sink, SinkStatus, TrackKind, VideoInfo};
+use crate::types::{
+    AudioInfo, Capabilities, EncodedFrame, KeyframeNeed, Sink, SinkStatus, TrackKind, VideoInfo,
+    VideoProgress,
+};
 
 /// Looks a receiver up by name or address.
 pub(super) type Resolve = Arc<dyn Fn(&str) -> Result<Target> + Send + Sync>;
@@ -113,6 +118,7 @@ pub(super) fn wrap(
         }),
         clock: None,
         media: None,
+        before: VideoProgress::default(),
         state: State::Live {
             sink,
             need_key: false,
@@ -131,25 +137,28 @@ pub(super) fn is_loss(e: &Error) -> bool {
 
 /// Whether a (re)connected receiver takes the running stream: its limits
 /// may have changed (another device answers at that name, a different
-/// screen), and the session's encode does not change for one receiver.
-pub(super) fn compatible(caps: &Capabilities, video: &VideoInfo) -> Result<()> {
+/// screen), and the session's encode does not change for one receiver. One
+/// that takes as much as at the `first` connection is fine: H.264 a program
+/// encoded itself may be larger than what receivers ask for.
+fn compatible(caps: &Capabilities, first: &Capabilities, video: &VideoInfo) -> Result<()> {
     if !caps.video_codecs.contains(&video.codec) {
         return Err(Error::unsupported(format!(
             "it no longer takes {:?} (it offers {:?})",
             video.codec, caps.video_codecs
         )));
     }
-    if video.width > caps.max_width || video.height > caps.max_height {
+    let smaller = caps.max_width < first.max_width || caps.max_height < first.max_height;
+    if smaller && (video.width > caps.max_width || video.height > caps.max_height) {
         return Err(Error::unsupported(format!(
             "the stream is {}x{}, it now takes at most {}x{}",
             video.width, video.height, caps.max_width, caps.max_height
         )));
     }
-    let max_fps = caps.max_fps;
-    if max_fps.num > 0 && max_fps.den > 0 && video.fps.as_f64() > max_fps.as_f64() + 0.01 {
+    let (fps, max_fps) = (video.fps.as_f64(), caps.max_fps.as_f64());
+    if max_fps < first.max_fps.as_f64() && fps > max_fps + 0.01 {
         return Err(Error::unsupported(format!(
-            "the stream has {} fps, it now takes at most {max_fps}",
-            video.fps
+            "the stream has {} fps, it now takes at most {}",
+            video.fps, caps.max_fps
         )));
     }
     Ok(())
@@ -200,14 +209,23 @@ pub(super) struct Rejoining {
     clock: Option<SessionClock>,
     /// What `start` got, for the sinks that replace this one.
     media: Option<(VideoInfo, Option<AudioInfo>)>,
+    /// What the sinks that are gone sent.
+    before: VideoProgress,
     state: State,
 }
 
 impl Rejoining {
+    /// Keeps the counts of a sink that ends.
+    fn retire(&mut self, sink: &dyn Sink) {
+        self.before = add(self.before, sink.video_progress());
+        self.before.backlog = Duration::ZERO;
+    }
+
     /// The receiver is out of reach: start reconnecting.
     fn lose(&mut self, e: Error) {
         let old = std::mem::replace(&mut self.state, State::Gone);
         if let State::Live { sink, .. } = old {
+            self.retire(&*sink);
             // Tell it we are done, if it still listens (a TEARDOWN can
             // take seconds on a receiver that does not answer).
             stop_detached(sink);
@@ -226,6 +244,7 @@ impl Rejoining {
         let worker = Worker {
             job: self.job.clone(),
             clock: self.clock.clone(),
+            caps: self.caps.clone(),
             video,
             audio,
             cancel: cancel.clone(),
@@ -298,6 +317,15 @@ impl Rejoining {
     }
 }
 
+fn add(a: VideoProgress, b: VideoProgress) -> VideoProgress {
+    VideoProgress {
+        backlog: a.backlog.max(b.backlog),
+        sent: a.sent + b.sent,
+        bytes_sent: a.bytes_sent + b.bytes_sent,
+        dropped: a.dropped + b.dropped,
+    }
+}
+
 /// Stops a sink on a thread of its own.
 fn stop_detached(mut sink: Box<dyn Sink>) {
     let name = sink.name().to_owned();
@@ -340,7 +368,7 @@ impl Sink for Rejoining {
             self.retry_record = false;
             let _ = sink.stop();
             let mut replacement = (self.job.rejoin.connect)(&self.job.target, &self.job.mirror)?;
-            compatible(replacement.capabilities(), video)?;
+            compatible(replacement.capabilities(), &self.caps, video)?;
             if let Some(clock) = &self.clock {
                 replacement.set_clock(clock.clone());
             }
@@ -377,24 +405,29 @@ impl Sink for Rejoining {
         }
     }
 
-    fn wants_keyframe(&self) -> bool {
+    fn keyframe_need(&self) -> KeyframeNeed {
         match &self.state {
-            State::Live { sink, need_key } => *need_key || sink.wants_keyframe(),
+            State::Live { need_key: true, .. } => KeyframeNeed::Required,
+            State::Live { sink, .. } => sink.keyframe_need(),
             // Nobody to send one to.
-            State::Away { .. } | State::Gone => false,
+            State::Away { .. } | State::Gone => KeyframeNeed::None,
         }
     }
 
-    fn backlog(&self) -> Duration {
+    fn video_progress(&self) -> VideoProgress {
         match &self.state {
-            State::Live { sink, .. } => sink.backlog(),
-            State::Away { .. } | State::Gone => Duration::ZERO,
+            State::Live { sink, .. } => add(self.before, sink.video_progress()),
+            State::Away { .. } | State::Gone => self.before,
         }
     }
 
     fn stop(&mut self) -> Result<()> {
         match std::mem::replace(&mut self.state, State::Gone) {
-            State::Live { mut sink, .. } => sink.stop(),
+            State::Live { mut sink, .. } => {
+                let r = sink.stop();
+                self.retire(&*sink);
+                r
+            }
             State::Away { cancel, .. } => {
                 cancel.store(true, Ordering::Release);
                 Ok(())
@@ -414,6 +447,8 @@ impl Drop for Rejoining {
 struct Worker {
     job: Arc<Job>,
     clock: Option<SessionClock>,
+    /// The first connection's.
+    caps: Capabilities,
     video: VideoInfo,
     audio: Option<AudioInfo>,
     cancel: Arc<AtomicBool>,
@@ -500,7 +535,7 @@ impl Worker {
             Ok(s) => s,
             Err(e) => return Attempt::Failed(e),
         };
-        if let Err(e) = compatible(sink.capabilities(), &self.video) {
+        if let Err(e) = compatible(sink.capabilities(), &self.caps, &self.video) {
             let _ = sink.stop();
             return Attempt::Incompatible(e);
         }
@@ -568,31 +603,128 @@ mod tests {
             fps: Ratio::new(30000, 1001),
             avcc: Vec::new(),
         };
-        assert!(compatible(&caps, &video).is_ok());
+        let tv = Capabilities {
+            max_width: 1920,
+            max_height: 1080,
+            max_fps: Ratio::integer(60),
+            ..caps.clone()
+        };
+        assert!(compatible(&caps, &tv, &video).is_ok());
         let big = VideoInfo {
             width: 1920,
             height: 1080,
             ..video.clone()
         };
-        let e = compatible(&caps, &big).unwrap_err();
+        let e = compatible(&caps, &tv, &big).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::Unsupported);
         assert!(e.to_string().contains("1920x1080"), "{e}");
         let fast = VideoInfo {
             fps: Ratio::integer(60),
             ..video.clone()
         };
-        assert!(compatible(&caps, &fast).is_err());
+        assert!(compatible(&caps, &tv, &fast).is_err());
+        // A phone held upright was too tall from the start: the same TV
+        // takes it again.
+        let portrait = VideoInfo {
+            width: 864,
+            height: 1920,
+            ..video.clone()
+        };
+        assert!(compatible(&tv, &tv, &portrait).is_ok());
+        assert!(compatible(&caps, &tv, &portrait).is_err());
         let hevc = Capabilities {
             video_codecs: vec![VideoCodec::Hevc],
             ..caps.clone()
         };
-        assert!(compatible(&hevc, &video).is_err());
+        assert!(compatible(&hevc, &hevc, &video).is_err());
     }
+
+    use crate::airplay::fake_mirror::{Behaviour, FakeMirror};
+
+    /// Connects `fake` (again) without pairing.
+    fn rejoin_to(fake: &Arc<FakeMirror>, window: Duration) -> Rejoin {
+        let ctx = Ctx::new(crate::storage::Storage::memory());
+        let mut rejoin = Rejoin::system(window, &ctx);
+        rejoin.backoff.first = Duration::from_millis(50);
+        let fake = fake.clone();
+        rejoin.connect = Arc::new(move |target, opts| {
+            let sink = crate::airplay::sink::connect_with("fake".into(), opts, |_| {
+                let socket = std::net::TcpStream::connect(target.addr)?;
+                Ok((
+                    crate::net::rtsp::RtspClient::new(socket),
+                    target.addr,
+                    fake.secret.clone(),
+                    true,
+                ))
+            })?;
+            Ok(Box::new(sink))
+        });
+        rejoin
+    }
+
+    fn video_info(width: u32, height: u32) -> VideoInfo {
+        VideoInfo {
+            codec: VideoCodec::H264,
+            width,
+            height,
+            fps: Ratio::integer(30),
+            avcc: crate::util::vectors::load("airplay-mirror/video.txt")
+                .into_iter()
+                .find(|v| v.name() == "avcC record for codec packet")
+                .unwrap()
+                .hex("payload"),
+        }
+    }
+
+    /// A phone's picture is taller than the TV asks for. The TV takes it
+    /// again after it was away, and the counts go on.
+    #[test]
+    fn an_oversized_stream_comes_back() {
+        let fake = Arc::new(FakeMirror::start(Behaviour {
+            nack_after: None,
+            ..Behaviour::default()
+        }));
+        let target = Target {
+            addr: fake.addr,
+            device: None,
+        };
+        let mirror = MirrorOptions {
+            feedback_timeout: Duration::from_millis(2500),
+            ..MirrorOptions::default()
+        };
+        let rejoin = rejoin_to(&fake, Duration::from_secs(30));
+        let first = (rejoin.connect)(&target, &mirror);
+        let mut sink = wrap(&target, first, &rejoin, &mirror).unwrap();
+        sink.start(&video_info(864, 1920), None).unwrap();
+        let t0 = Instant::now();
+        let mut pts = 0;
+        // Pushes keyframes until `session` got one.
+        let mut reach = |session| loop {
+            assert!(t0.elapsed() < Duration::from_secs(30), "session {session}");
+            pts += 3000;
+            let idr = EncodedFrame {
+                track: TrackKind::Video,
+                pts,
+                keyframe: true,
+                data: vec![0, 0, 0, 2, 0x65, 0x88].into(),
+            };
+            sink.push(&idr).unwrap();
+            if fake.rec().video.iter().any(|p| p.session == session) {
+                return sink.video_progress().sent;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        reach(0);
+        let before = reach(0);
+        fake.vanish();
+        assert!(reach(1) >= before);
+        sink.stop().unwrap();
+        let received = fake.rec().video.iter().filter(|p| p.kind == 0).count();
+        assert!(sink.video_progress().sent >= received as u64);
+    }
+
     #[test]
     fn record_eof_restarts_setup_once() {
-        use crate::airplay::fake_mirror::{Behaviour, FakeMirror};
-        use crate::airplay::sink::connect_with;
-        use crate::net::rtsp::RtspClient;
         for audio in [true, false] {
             let receiver = Arc::new(FakeMirror::start(Behaviour {
                 close_first_record: true,
@@ -606,35 +738,10 @@ mod tests {
                 audio,
                 ..MirrorOptions::default()
             };
-            let ctx = Ctx::new(crate::storage::Storage::memory());
-            let mut rejoin = Rejoin::system(Duration::ZERO, &ctx);
-            let fake = receiver.clone();
-            rejoin.connect = Arc::new(move |target, opts| {
-                let sink = connect_with("fake".into(), opts, |_| {
-                    let socket = std::net::TcpStream::connect(target.addr)?;
-                    Ok((
-                        RtspClient::new(socket),
-                        target.addr,
-                        fake.secret.clone(),
-                        true,
-                    ))
-                })?;
-                Ok(Box::new(sink))
-            });
+            let rejoin = rejoin_to(&receiver, Duration::ZERO);
             let first = (rejoin.connect)(&target, &mirror);
             let mut sink = wrap(&target, first, &rejoin, &mirror).unwrap();
-            let video = VideoInfo {
-                codec: VideoCodec::H264,
-                width: 320,
-                height: 180,
-                fps: Ratio::integer(30),
-                avcc: crate::util::vectors::load("airplay-mirror/video.txt")
-                    .into_iter()
-                    .find(|v| v.name() == "avcC record for codec packet")
-                    .unwrap()
-                    .hex("payload"),
-            };
-            sink.start(&video, None).unwrap();
+            sink.start(&video_info(320, 180), None).unwrap();
             sink.stop().unwrap();
             assert_eq!(
                 receiver

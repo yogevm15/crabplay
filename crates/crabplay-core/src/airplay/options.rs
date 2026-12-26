@@ -5,7 +5,8 @@ use std::time::Duration;
 /// Options for a mirroring session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MirrorOptions {
-    /// `--latency`: explicit leads (else the normal profile, §2.7).
+    /// The playout delay the user asked for, else what suits the session
+    /// ([`Leads::new`](crate::airplay::policy::Leads::new)).
     pub latency_ms: Option<u32>,
     /// Whether the encode will carry audio for this receiver.
     pub audio: bool,
@@ -17,8 +18,7 @@ pub struct MirrorOptions {
     /// receiver is lost (`push` fails with a timeout).
     pub feedback_timeout: Duration,
     /// Plan up to the receiver's decoder maximum (`widthPixelsMax`),
-    /// not only its nominal canvas: a resolution chosen explicitly
-    /// (`share URL --resolution 1080p|4k`; docs/airplay-mirroring.md §2.6).
+    /// not only its nominal canvas: for a resolution chosen explicitly.
     pub decoder_max: bool,
 }
 

@@ -7,7 +7,7 @@
 //! [`FakeMirror::vanish`] makes the sessions so far go dark, like a
 //! receiver that left the network (the control connections break, the
 //! data connection stays open but is no longer read); new connections
-//! are new sessions, unless [`FakeMirror::set_refusing`] turns them away.
+//! are new sessions.
 //!
 //! Sources: docs/airplay-mirroring.md §4, §6, §8, §9, §11.
 
@@ -174,7 +174,6 @@ struct Ctx {
     raw: Mutex<Option<crate::airplay::legacy_pair::fake::RawReceiver>>,
     /// Bumped by `vanish`: connections of older generations are dark.
     generation: AtomicUsize,
-    refusing: AtomicBool,
     /// Requests until then go unanswered (`deaf_after_ptp`).
     deaf_until: Mutex<Option<Instant>>,
 }
@@ -188,7 +187,6 @@ impl Ctx {
 impl FakeMirror {
     pub fn start(behaviour: Behaviour) -> FakeMirror {
         crate::util::timer::raise_resolution();
-        let behaviour_raw = behaviour.raw_pairing;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let secret: Vec<u8> = (0x40u8..0x60).collect();
@@ -196,22 +194,22 @@ impl FakeMirror {
         let ctx = Arc::new(Ctx {
             rec: rec.clone(),
             secret: secret.clone(),
+            raw: Mutex::new(
+                behaviour
+                    .raw_pairing
+                    .map(crate::airplay::legacy_pair::fake::RawReceiver::new),
+            ),
             behaviour,
             audio_key: Mutex::new(None),
             session: AtomicBool::new(false),
             close_data: Arc::new(AtomicBool::new(false)),
-            raw: Mutex::new(behaviour_raw.map(crate::airplay::legacy_pair::fake::RawReceiver::new)),
             generation: AtomicUsize::new(0),
-            refusing: AtomicBool::new(false),
             deaf_until: Mutex::new(None),
         });
         let accept = ctx.clone();
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { break };
-                if accept.refusing.load(Ordering::Acquire) {
-                    continue; // dropped: the sender sees EOF
-                }
                 let ctx = accept.clone();
                 thread::spawn(move || {
                     let _ = serve(stream, &ctx);
