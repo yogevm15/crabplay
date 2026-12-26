@@ -13,8 +13,12 @@ A Kotlin app (Jetpack Compose, Material 3) on the Rust core through JNI
   decoded to PCM.
 - **Play music**: decoded to PCM; the picture is a drawn title card with a
   progress bar.
-- Files shared from other apps ("Share" → CrabPlay) play on the only
-  receiver, or ask which one.
+- Files shared from other apps ("Share" → CrabPlay) ask which receiver,
+  unless the only one around is the one that played last.
+
+While the network drops pictures, the encoder's bitrate goes down, and slowly
+up again after that. Android ends the capture of the screen when the phone
+locks, so it stays on while it is shared; files play on with the screen off.
 
 Receivers are found with mDNS (a Wi-Fi multicast lock is held while
 looking). A receiver that needs a PIN is asked for it while the session
@@ -48,4 +52,21 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
 minSdk 29 (Android 10), targetSdk 36. The tests run on the computer
-(Robolectric), with the core built for it.
+(Robolectric), with the core built for it. `smoke.py` goes through the app on an
+emulator and shares its screen with a receiver, as CI does with
+[UxPlay](https://github.com/FDH2/UxPlay).
+
+## Releases
+
+An update only installs over an app signed with the same key. Make one once,
+keep it safe, and give it to the release workflow as repository secrets:
+
+```sh
+keytool -genkeypair -storetype PKCS12 -keystore release.p12 -alias crabplay \
+    -keyalg RSA -keysize 4096 -validity 20000
+gh secret set ANDROID_KEYSTORE --body "$(base64 -w0 release.p12)"
+gh secret set ANDROID_KEYSTORE_PASSWORD
+```
+
+Without them the APK is signed with the debug key of the computer that builds
+it.

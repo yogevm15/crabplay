@@ -72,24 +72,29 @@ jobs:
             sudo tee /etc/udev/rules.d/99-kvm.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
+      - name: Start a receiver
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends avahi-daemon uxplay gstreamer1.0-libav gstreamer1.0-plugins-good
+          sudo systemctl start avahi-daemon
+          # With -p 7000 it listens on 7001. It cannot reach the emulator to ask for the time, and must not mind.
+          nohup uxplay -p 7000 -reset 0 -vs fakesink -as fakesink > uxplay.log 2>&1 &
       # The release build: only there the shrinker could remove what Rust needs.
-      - name: Start the app
+      - name: Share an emulator's screen
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 35
           arch: x86_64
-          target: google_apis
+          target: default
           working-directory: clients/android
           script: |
-            adb install app/build/outputs/apk/release/app-release.apk
-            adb shell am start -W -n io.github.crabplay/.MainActivity
-            sleep 15
-            adb exec-out screencap -p > app/build/started.png
+            python3 smoke.py app/build/outputs/apk/release/app-release.apk 10.0.2.2:7001 app/build/smoke || { adb exec-out screencap -p > app/build/smoke/failed.png; adb logcat -d -s AndroidRuntime:E crabplay:V; exit 1; }
             adb logcat -d -s AndroidRuntime:E crabplay:V
-            adb shell pidof io.github.crabplay
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: android-screenshot
-          path: clients/android/app/build/started.png
+          name: android-screenshots
+          path: |
+            clients/android/app/build/smoke/
+            uxplay.log
           if-no-files-found: ignore
