@@ -5,6 +5,7 @@ use std::net::IpAddr;
 
 use super::dns::Name;
 use super::mdns::{Cache, Instance};
+use crate::airplay::credentials::Query;
 use crate::airplay::discovery::{split_raop_name, AirPlayTxt, Source};
 use crate::error::{Error, Result};
 
@@ -33,9 +34,18 @@ pub struct Endpoint {
 impl Endpoint {
     fn from_instance(inst: &Instance) -> Option<Endpoint> {
         let port = inst.port?;
-        let mut addrs = inst.addrs.clone();
-        if addrs.is_empty() {
-            addrs.extend(inst.source);
+        // A link-local IPv6 address is of no use without its interface.
+        let mut addrs: Vec<IpAddr> = inst
+            .addrs
+            .iter()
+            .filter(|a| !matches!(a, IpAddr::V6(a) if a.is_unicast_link_local()))
+            .copied()
+            .collect();
+        // Without an A record, the sender's address will do.
+        if !addrs.iter().any(IpAddr::is_ipv4) {
+            if let Some(source) = inst.source.filter(|s| s.is_ipv4() || addrs.is_empty()) {
+                addrs.insert(0, source);
+            }
         }
         if addrs.is_empty() {
             return None;
@@ -70,6 +80,55 @@ pub struct Device {
 }
 
 impl Device {
+    fn new(airplay: Option<AirPlayEndpoint>, raop: Option<AirPlayEndpoint>) -> Device {
+        let name = match (&airplay, &raop) {
+            (Some(a), _) => a.endpoint.instance.clone(),
+            (None, Some(r)) => split_raop_name(&r.endpoint.instance).1.to_owned(),
+            (None, None) => String::new(),
+        };
+        Device {
+            name,
+            airplay,
+            raop,
+        }
+    }
+
+    /// The service to connect to: AirPlay, else RAOP (older receivers).
+    pub fn service(&self) -> Option<&AirPlayEndpoint> {
+        self.airplay.as_ref().or(self.raop.as_ref())
+    }
+
+    /// What to look for in the stored pairings.
+    pub fn query(&self) -> Query<'_> {
+        let service = self.service();
+        Query {
+            public_key: service.and_then(|s| s.txt.pk.as_deref()),
+            device_id: service.and_then(|s| s.txt.deviceid.as_deref()),
+            names: self.names(),
+            addr: service.map(|s| s.endpoint.addr()),
+        }
+    }
+
+    /// Whether both are the same receiver, which may have been renamed or
+    /// moved to another address: they share an id or a service instance.
+    pub fn same_receiver(&self, other: &Device) -> bool {
+        let instance =
+            |s: &Option<AirPlayEndpoint>| s.as_ref().map(|s| s.endpoint.instance.clone());
+        let ids = |d: &Device| {
+            let raop = d.raop.as_ref();
+            [
+                d.device_id().map(str::to_ascii_uppercase),
+                raop.and_then(|r| split_raop_name(&r.endpoint.instance).0),
+            ]
+        };
+        let theirs = ids(other);
+        ids(self)
+            .iter()
+            .any(|id| id.is_some() && theirs.contains(id))
+            || self.airplay.is_some() && instance(&self.airplay) == instance(&other.airplay)
+            || self.raop.is_some() && instance(&self.raop) == instance(&other.raop)
+    }
+
     /// All addresses of all services, without duplicates, IPv4 first.
     pub fn addrs(&self) -> Vec<IpAddr> {
         let mut out: Vec<IpAddr> = Vec::new();
@@ -158,48 +217,131 @@ pub fn devices(cache: &Cache) -> Vec<Device> {
             continue;
         };
         let txt = AirPlayTxt::parse(&inst.txt_pairs(), Source::AirPlay);
-        out.push(Device {
-            name: endpoint.instance.clone(),
-            airplay: Some(AirPlayEndpoint { endpoint, txt }),
-            raop: None,
-        });
+        out.push(Device::new(Some(AirPlayEndpoint { endpoint, txt }), None));
     }
 
+    // A matching MAC settles where a RAOP record belongs, so those go
+    // first; names and addresses only help with the rest.
+    let mut rest = Vec::new();
     for inst in lookup(RAOP_SERVICE) {
         let Some(endpoint) = usable(&inst) else {
             continue;
         };
         let txt = AirPlayTxt::parse(&inst.txt_pairs(), Source::Raop);
-        let (mac, name) = split_raop_name(&endpoint.instance);
-        let name = name.to_owned();
-        let free = |d: &&mut Device| d.raop.is_none();
-        let slot = match &mac {
-            Some(mac) => out
-                .iter_mut()
-                .filter(free)
-                .find(|d| d.device_id().is_some_and(|id| id.eq_ignore_ascii_case(mac))),
-            None => None,
-        };
-        let slot = match slot {
-            Some(d) => Some(d),
-            None => out
-                .iter_mut()
-                .filter(free)
-                .find(|d| d.shares_addr(&endpoint) || d.has_name(&name)),
-        };
+        let (mac, _) = split_raop_name(&endpoint.instance);
         let raop = AirPlayEndpoint { endpoint, txt };
+        let slot = out.iter_mut().find(|d| {
+            d.raop.is_none()
+                && d.device_id()
+                    .zip(mac.as_deref())
+                    .is_some_and(|(id, mac)| id.eq_ignore_ascii_case(mac))
+        });
         match slot {
             Some(d) => d.raop = Some(raop),
-            None => out.push(Device {
-                name,
-                airplay: None,
-                raop: Some(raop),
-            }),
+            None => rest.push((mac, raop)),
+        }
+    }
+    for (mac, raop) in rest {
+        let (_, name) = split_raop_name(&raop.endpoint.instance);
+        let slot = out.iter_mut().find(|d| {
+            let (name, addr) = (d.has_name(name), d.shares_addr(&raop.endpoint));
+            d.raop.is_none()
+                && if d.device_id().is_some() && mac.is_some() {
+                    // The ids differ: another receiver, unless everything
+                    // else agrees (a second network interface's MAC).
+                    name && addr
+                } else {
+                    name || addr
+                }
+        });
+        match slot {
+            Some(d) => d.raop = Some(raop),
+            None => out.push(Device::new(None, Some(raop))),
         }
     }
 
     out.sort_by_key(|d| d.name.to_lowercase());
     out
+}
+
+/// Rounds a service may be missing from before [`Known`] drops it.
+const MAX_MISSED: u32 = 5;
+
+/// The receivers found by browsing again and again. Multicast answers get
+/// lost, so a service stays until several rounds in a row lacked it.
+#[derive(Debug, Default)]
+pub struct Known(Vec<Seen>);
+
+#[derive(Debug)]
+struct Seen {
+    device: Device,
+    /// Rounds since the AirPlay and the RAOP record were last heard.
+    missed: [u32; 2],
+}
+
+impl Known {
+    /// Takes the result of one browse round.
+    pub fn round(&mut self, found: Vec<Device>) {
+        for seen in &mut self.0 {
+            seen.missed = seen.missed.map(|n| n + 1);
+        }
+        for device in found {
+            let (same, rest) = std::mem::take(&mut self.0)
+                .into_iter()
+                .partition(|s: &Seen| s.device.same_receiver(&device));
+            self.0 = rest;
+            let mut new = Seen {
+                device,
+                missed: [0, 0],
+            };
+            for old in same {
+                new.keep_missing_from(old);
+            }
+            self.0.push(new);
+        }
+        for seen in &mut self.0 {
+            let Device { airplay, raop, .. } = &mut seen.device;
+            for (service, missed) in [airplay, raop].into_iter().zip(seen.missed) {
+                if missed >= MAX_MISSED {
+                    *service = None;
+                }
+            }
+        }
+        self.0.retain(|s| s.device.service().is_some());
+    }
+
+    /// Every receiver, by name.
+    pub fn devices(&self) -> Vec<Device> {
+        let mut out: Vec<Device> = self
+            .0
+            .iter()
+            .map(|s| Device::new(s.device.airplay.clone(), s.device.raop.clone()))
+            .collect();
+        out.sort_by_key(|d| d.name.to_lowercase());
+        out
+    }
+}
+
+impl Seen {
+    /// Fills in what this round did not hear of a receiver.
+    fn keep_missing_from(&mut self, old: Seen) {
+        let new = [&mut self.device.airplay, &mut self.device.raop];
+        let old_services = [old.device.airplay, old.device.raop];
+        for (i, (new, old_service)) in new.into_iter().zip(old_services).enumerate() {
+            let Some(old_service) = old_service else {
+                continue;
+            };
+            match new {
+                None => {
+                    *new = Some(old_service);
+                    self.missed[i] = old.missed[i];
+                }
+                // Heard, but without its TXT record.
+                Some(new) if new.txt == AirPlayTxt::default() => new.txt = old_service.txt,
+                Some(_) => {}
+            }
+        }
+    }
 }
 
 /// Finds the receiver for a query: an address, an exact name
@@ -254,7 +396,7 @@ pub fn cache_from_packets<'a>(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::net::dns::Message;
+    use crate::net::dns::{Message, RData, Record, FLAG_QR};
     use crate::util::vectors;
 
     /// The captured LAN responses (see `tests/fixtures/net/lan-airplay.txt`).
@@ -323,6 +465,183 @@ pub(crate) mod tests {
                 assert!(Message::parse(&msg[..len]).is_err());
             }
         }
+    }
+
+    const TV_IP: &str = "192.168.1.9";
+
+    fn n(s: &str) -> Name {
+        Name::parse(s).unwrap()
+    }
+
+    /// Adds one service of a receiver at `ip`, as its responder answers.
+    fn announce(cache: &mut Cache, service: &str, label: &str, ip: &str, txt: &[&str]) {
+        let instance = n(service).child(label.as_bytes()).unwrap();
+        let host = n(&format!("host-{}.local", ip.replace('.', "-")));
+        let addr: IpAddr = ip.parse().unwrap();
+        let IpAddr::V4(a) = addr else { panic!() };
+        let srv = RData::Srv {
+            priority: 0,
+            weight: 0,
+            port: 7000,
+            target: host.clone(),
+        };
+        let txt = txt.iter().map(|s| s.as_bytes().to_vec()).collect();
+        let msg = Message {
+            flags: FLAG_QR,
+            answers: vec![
+                Record::new(n(service), 4500, RData::Ptr(instance.clone())),
+                Record::new(instance.clone(), 120, srv),
+                Record::new(instance, 4500, RData::Txt(txt)),
+                Record::new(host, 120, RData::A(a)),
+            ],
+            ..Message::default()
+        };
+        cache.insert(addr, &msg);
+    }
+
+    const ID: &str = "deviceid=AA:BB:CC:00:00:01";
+    const FEATURES: &str = "features=0x4A7FDFD5,0x3C177FDE";
+
+    /// One browse round that heard these services of the TV.
+    fn tv(airplay: bool, raop: bool) -> Vec<Device> {
+        let mut cache = Cache::new();
+        if airplay {
+            announce(&mut cache, AIRPLAY_SERVICE, "TV", TV_IP, &[ID, FEATURES]);
+        }
+        if raop {
+            announce(
+                &mut cache,
+                RAOP_SERVICE,
+                "AABBCC000001@TV",
+                TV_IP,
+                &["am=X"],
+            );
+        }
+        devices(&cache)
+    }
+
+    #[test]
+    fn raop_records_go_to_their_own_device() {
+        // Another receiver with the TV's name, first in the cache.
+        let mut cache = Cache::new();
+        announce(&mut cache, AIRPLAY_SERVICE, "TV", TV_IP, &[ID]);
+        announce(
+            &mut cache,
+            RAOP_SERVICE,
+            "DDEEFF000001@TV",
+            "192.168.1.7",
+            &[],
+        );
+        announce(&mut cache, RAOP_SERVICE, "AABBCC000001@TV", TV_IP, &[]);
+        let devs = devices(&cache);
+        assert_eq!(devs.len(), 2);
+        let tv = devs.iter().find(|d| d.airplay.is_some()).unwrap();
+        assert_eq!(
+            tv.raop.as_ref().unwrap().endpoint.instance,
+            "AABBCC000001@TV"
+        );
+
+        // The MAC of the receiver's other network interface.
+        let mut cache = Cache::new();
+        announce(&mut cache, AIRPLAY_SERVICE, "TV", TV_IP, &[ID]);
+        announce(&mut cache, RAOP_SERVICE, "DDEEFF000001@TV", TV_IP, &[]);
+        assert_eq!(devices(&cache).len(), 1);
+    }
+
+    #[test]
+    fn link_local_addresses_are_not_used() {
+        let mut instance = Instance {
+            name: n("TV._airplay._tcp.local"),
+            service: n(AIRPLAY_SERVICE),
+            host: Some(n("tv.local")),
+            port: Some(7000),
+            txt: Vec::new(),
+            has_txt: false,
+            addrs: vec!["fe80::1".parse().unwrap(), "2001:db8::1".parse().unwrap()],
+            source: Some(TV_IP.parse().unwrap()),
+        };
+        let addrs = |i: &Instance| Endpoint::from_instance(i).map(|e| e.addrs);
+        let v4: IpAddr = TV_IP.parse().unwrap();
+        assert_eq!(addrs(&instance).unwrap()[0], v4);
+        assert_eq!(addrs(&instance).unwrap().len(), 2);
+        instance.addrs = vec!["fe80::1".parse().unwrap()];
+        assert_eq!(addrs(&instance).unwrap(), [v4]);
+        instance.source = None;
+        assert_eq!(addrs(&instance), None);
+    }
+
+    #[test]
+    fn known_devices_survive_lost_answers() {
+        let mut known = Known::default();
+        known.round(tv(true, true));
+        let whole = known.devices();
+        assert_eq!(whole.len(), 1);
+
+        // Only one of the services, or nothing at all.
+        for round in [tv(false, true), tv(true, false), vec![], tv(false, true)] {
+            known.round(round);
+            assert_eq!(known.devices(), whole);
+        }
+
+        // Without its TXT record it keeps the last one.
+        let mut bare = tv(true, false);
+        bare[0].airplay.as_mut().unwrap().txt = AirPlayTxt::default();
+        known.round(bare);
+        assert_eq!(known.devices(), whole);
+
+        // A new address replaces the old one.
+        let mut moved = tv(true, true);
+        for d in &mut moved {
+            let addrs = &mut d.airplay.as_mut().unwrap().endpoint.addrs;
+            *addrs = vec!["192.168.1.77".parse().unwrap()];
+        }
+        known.round(moved.clone());
+        assert_eq!(known.devices(), moved);
+    }
+
+    #[test]
+    fn known_devices_expire() {
+        let mut known = Known::default();
+        known.round(tv(true, true));
+        // A service that is gone goes, the other one stays.
+        for _ in 0..MAX_MISSED {
+            assert!(known.devices()[0].airplay.is_some());
+            known.round(tv(false, true));
+        }
+        assert_eq!(known.devices(), tv(false, true));
+        for _ in 0..MAX_MISSED {
+            assert_eq!(known.devices().len(), 1);
+            known.round(Vec::new());
+        }
+        assert!(known.devices().is_empty());
+    }
+
+    #[test]
+    fn a_renamed_device_is_one_device() {
+        let mut known = Known::default();
+        known.round(tv(true, true));
+        let mut cache = Cache::new();
+        announce(
+            &mut cache,
+            AIRPLAY_SERVICE,
+            "Cinema",
+            TV_IP,
+            &[ID, FEATURES],
+        );
+        known.round(devices(&cache));
+        let devs = known.devices();
+        assert_eq!(devs.len(), 1);
+        assert_eq!(devs[0].name, "Cinema");
+
+        // First seen in two halves that turn out to be one.
+        let mut known = Known::default();
+        let mut half = tv(true, false);
+        half[0].airplay.as_mut().unwrap().txt = AirPlayTxt::default();
+        known.round(half);
+        known.round(tv(false, true));
+        assert_eq!(known.devices().len(), 2);
+        known.round(tv(true, true));
+        assert_eq!(known.devices(), tv(true, true));
     }
 
     #[test]

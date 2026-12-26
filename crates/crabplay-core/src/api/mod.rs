@@ -1,16 +1,16 @@
 //! The public API: discovery, pairing, and sessions that stream to
 //! receivers.
 
+mod discovery;
 mod options;
 mod session;
 pub(crate) mod stream;
 
-use std::collections::BTreeMap;
 use std::sync::mpsc;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
-use std::time::Duration;
 
+pub use discovery::{discover, discover_with, Discovery};
 pub use options::{Input, Options, PixelFormat};
 pub use session::{ReceiverInfo, Session, SessionState, Stopper};
 pub use stream::{AudioWriter, ConfigFormat, Frame, FrameBuffer, Stream, Written, H264};
@@ -27,108 +27,6 @@ fn callback(options: &Options) -> Option<session::Callback> {
     Some(Box::new(move |e: &Event| {
         (f.lock().unwrap_or_else(|e| e.into_inner()))(e)
     }))
-}
-
-// ---------------------------------------------------------------------------
-// Discovery
-
-/// The receivers on the local network, after browsing for `timeout`
-/// (the AirPlay and RAOP records of one TV are one
-/// [`Device`](DeviceInfo)). `paired` comes from the default storage.
-pub fn discover(timeout: Duration) -> Result<Vec<DeviceInfo>> {
-    discover_with(&Options::new(), timeout)
-}
-
-/// [`discover`] with the storage of `options` for `paired`.
-pub fn discover_with(options: &Options, timeout: Duration) -> Result<Vec<DeviceInfo>> {
-    let devices = crate::net::discover::discover(timeout, &[])?;
-    let store = crate::net::discover::stored_pairings(&options.ctx().storage);
-    Ok(devices
-        .iter()
-        .map(|d| DeviceInfo::new(d, store.as_ref()))
-        .collect())
-}
-
-/// Discovery in the background, for a program's receiver menu:
-/// [`devices`](Discovery::devices) is what was found so far. Stops when
-/// dropped.
-pub struct Discovery {
-    shared: Arc<DiscoveryShared>,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl std::fmt::Debug for Discovery {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Discovery").finish_non_exhaustive()
-    }
-}
-
-/// What [`Discovery`] found, and whether it should stop.
-type DiscoveryShared = (Mutex<(Vec<DeviceInfo>, bool)>, Condvar);
-
-/// How long one browse round of [`Discovery`] lasts.
-const DISCOVERY_ROUND: Duration = Duration::from_secs(3);
-
-impl Discovery {
-    /// Starts browsing (repeatedly, so devices that come later appear).
-    pub fn start(options: &Options) -> Result<Discovery> {
-        let shared: Arc<DiscoveryShared> =
-            Arc::new((Mutex::new((Vec::new(), false)), Condvar::new()));
-        let s = shared.clone();
-        let opts = options.clone();
-        let thread = std::thread::Builder::new()
-            .name("crabplay-discovery".into())
-            .spawn(move || loop {
-                let found = discover_with(&opts, DISCOVERY_ROUND);
-                let (lock, cv) = &*s;
-                let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                if g.1 {
-                    return;
-                }
-                match found {
-                    Ok(list) => {
-                        let mut by_name: BTreeMap<String, DeviceInfo> =
-                            g.0.drain(..).map(|d| (d.name.clone(), d)).collect();
-                        for d in list {
-                            by_name.insert(d.name.clone(), d);
-                        }
-                        g.0 = by_name.into_values().collect();
-                    }
-                    Err(e) => debug!("discovery: {e}"),
-                }
-                // A short pause between rounds; stop wakes it.
-                let (g, _) = cv
-                    .wait_timeout(g, Duration::from_millis(500))
-                    .unwrap_or_else(|e| e.into_inner());
-                if g.1 {
-                    return;
-                }
-            })
-            .map_err(|e| Error::io("spawn the discovery thread", e))?;
-        Ok(Discovery {
-            shared,
-            thread: Some(thread),
-        })
-    }
-
-    /// Every device found so far, by name.
-    pub fn devices(&self) -> Vec<DeviceInfo> {
-        self.shared
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .0
-            .clone()
-    }
-}
-
-impl Drop for Discovery {
-    fn drop(&mut self) {
-        self.shared.0.lock().unwrap_or_else(|e| e.into_inner()).1 = true;
-        self.shared.1.notify_all();
-        // The thread ends after its browse round; do not wait for it.
-        drop(self.thread.take());
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -341,7 +239,6 @@ fn pair_on_demand(options: &Options, e: Error) -> Result<()> {
         })?;
         return Ok(());
     }
-    let _ = options;
     Err(e)
 }
 

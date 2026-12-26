@@ -12,16 +12,16 @@
 //! section (RFC 6763 §12). All records are kept in a [`Cache`], which
 //! resolves them into [`Instance`]s.
 //!
-//! One socket per local address. std cannot set `IP_MULTICAST_IF`, so a
-//! socket bound to a non-default interface's address relies on the OS to
-//! route the query out of that interface (Linux does; other systems may
-//! use the default multicast route instead).
+//! There is one socket per local address, which sends its queries out of
+//! the interface that has the address.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
+
+use socket2::SockRef;
 
 use super::dns::{self, Message, Name, Question, RData, Record};
 use crate::error::{Error, Result};
@@ -32,6 +32,9 @@ pub const MDNS_PORT: u16 = 5353;
 
 /// Largest packet we accept (RFC 6762 §17: up to 9000 bytes).
 const MAX_PACKET: usize = 9000;
+
+/// Records a [`Cache`] keeps at most; a home network has a few hundred.
+const MAX_RECORDS: usize = 4096;
 
 /// One resolved DNS-SD service instance.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,9 +103,6 @@ impl Cache {
             return;
         }
         for rec in msg.records() {
-            if let RData::Ptr(target) = &rec.data {
-                self.sources.entry(target.clone()).or_insert(from);
-            }
             let pos = self
                 .records
                 .iter()
@@ -125,7 +125,12 @@ impl Cache {
                         self.records
                             .retain(|r| !(r.name == rec.name && r.rtype == rec.rtype));
                     }
-                    self.records.push(rec.clone());
+                    if self.records.len() < MAX_RECORDS {
+                        if let RData::Ptr(target) = &rec.data {
+                            self.sources.entry(target.clone()).or_insert(from);
+                        }
+                        self.records.push(rec.clone());
+                    }
                 }
             }
         }
@@ -212,7 +217,8 @@ impl Cache {
                     qs.push(Question::new(inst.name.clone(), dns::TYPE_TXT));
                 }
                 if let Some(host) = inst.host {
-                    if inst.addrs.is_empty() && !qs.iter().any(|q| q.name == host) {
+                    if !inst.addrs.iter().any(IpAddr::is_ipv4) && !qs.iter().any(|q| q.name == host)
+                    {
                         qs.push(Question::new(host, dns::TYPE_A));
                     }
                 }
@@ -237,9 +243,12 @@ impl BrowseOptions {
     pub const MDNS: SocketAddrV4 = SocketAddrV4::new(MDNS_GROUP, MDNS_PORT);
 }
 
-/// Browses until the timeout, or until `done` returns true for the cache
-/// (checked after every received packet).
-pub fn browse(opts: &BrowseOptions, mut done: impl FnMut(&Cache) -> bool) -> Result<Cache> {
+/// Browses until the timeout. After every received packet, `remaining` may
+/// say how much longer is enough for what the cache has (zero: stop now).
+pub fn browse(
+    opts: &BrowseOptions,
+    mut remaining: impl FnMut(&Cache) -> Option<Duration>,
+) -> Result<Cache> {
     #[cfg(test)]
     if !opts.target.ip().is_loopback() && !live_network_allowed() {
         return Err(Error::unsupported(format!(
@@ -247,22 +256,20 @@ pub fn browse(opts: &BrowseOptions, mut done: impl FnMut(&Cache) -> bool) -> Res
             opts.target
         )));
     }
-    let deadline = Instant::now() + opts.timeout;
+    let mut deadline = Instant::now() + opts.timeout;
     let stop = Arc::new(AtomicBool::new(false));
-    let (tx, rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>();
+    let (tx, rx) = mpsc::sync_channel::<(SocketAddr, Vec<u8>)>(64);
     let mut sockets = Vec::new();
     let mut readers = Vec::new();
     for &local in &opts.interfaces {
-        let sock = match open_socket(local) {
+        let opened = open_socket(local).and_then(|s| Ok((s.try_clone()?, s)));
+        let (reader, sock) = match opened {
             Ok(s) => s,
             Err(e) => {
                 warn!("cannot browse from {local}: {e}");
                 continue;
             }
         };
-        let reader = sock
-            .try_clone()
-            .map_err(|e| Error::io("mdns: clone socket", e))?;
         let tx = tx.clone();
         let stop = stop.clone();
         readers.push(std::thread::spawn(move || recv_loop(reader, tx, stop)));
@@ -327,8 +334,8 @@ pub fn browse(opts: &BrowseOptions, mut done: impl FnMut(&Cache) -> bool) -> Res
                 match Message::parse(&bytes) {
                     Ok(msg) => {
                         cache.insert(from.ip(), &msg);
-                        if done(&cache) {
-                            break Ok(());
+                        if let Some(d) = remaining(&cache) {
+                            deadline = deadline.min(Instant::now() + d);
                         }
                     }
                     Err(e) => debug!("ignoring packet from {from}: {e}"),
@@ -341,6 +348,8 @@ pub fn browse(opts: &BrowseOptions, mut done: impl FnMut(&Cache) -> bool) -> Res
         }
     };
     stop.store(true, Ordering::Relaxed);
+    // Before the join: a reader may be waiting to send.
+    drop(rx);
     for r in readers {
         let _ = r.join();
     }
@@ -366,6 +375,11 @@ fn open_socket(local: Ipv4Addr) -> Result<UdpSocket> {
     if let Err(e) = sock.set_multicast_ttl_v4(255) {
         debug!("set multicast TTL: {e}");
     }
+    if !local.is_unspecified() {
+        SockRef::from(&sock)
+            .set_multicast_if_v4(&local)
+            .map_err(|e| Error::io(format!("mdns: multicast from {local}"), e))?;
+    }
     sock.set_read_timeout(Some(Duration::from_millis(100)))
         .map_err(|e| Error::io("mdns: set read timeout", e))?;
     Ok(sock)
@@ -386,7 +400,7 @@ fn send(sockets: &[UdpSocket], target: SocketAddrV4, msg: &Message) {
     }
 }
 
-fn recv_loop(sock: UdpSocket, tx: mpsc::Sender<(SocketAddr, Vec<u8>)>, stop: Arc<AtomicBool>) {
+fn recv_loop(sock: UdpSocket, tx: mpsc::SyncSender<(SocketAddr, Vec<u8>)>, stop: Arc<AtomicBool>) {
     let mut buf = vec![0u8; MAX_PACKET];
     while !stop.load(Ordering::Relaxed) {
         match sock.recv_from(&mut buf) {
@@ -495,6 +509,33 @@ mod tests {
     }
 
     #[test]
+    fn asks_for_the_ipv4_address_when_only_ipv6_came() {
+        let svc = n("_airplay._tcp.local");
+        let inst = n("TV._airplay._tcp.local");
+        let host = n("tv.local");
+        let srv = RData::Srv {
+            priority: 0,
+            weight: 0,
+            port: 7000,
+            target: host.clone(),
+        };
+        let mut cache = Cache::new();
+        cache.insert(
+            SRC,
+            &response(vec![
+                Record::new(svc.clone(), 4500, RData::Ptr(inst.clone())),
+                Record::new(inst.clone(), 120, srv),
+                Record::new(inst, 4500, RData::Txt(vec![])),
+                Record::new(host.clone(), 120, RData::Aaaa("fe80::1".parse().unwrap())),
+            ]),
+        );
+        assert_eq!(
+            cache.follow_ups(&[svc]),
+            vec![Question::new(host, dns::TYPE_A)]
+        );
+    }
+
+    #[test]
     fn txt_update_and_goodbye() {
         let svc = n("_x._tcp.local");
         let inst = n("A._x._tcp.local");
@@ -552,7 +593,7 @@ mod tests {
             timeout: Duration::from_secs(5),
             target: BrowseOptions::MDNS,
         };
-        let e = browse(&opts, |_| false).unwrap_err();
+        let e = browse(&opts, |_| None).unwrap_err();
         assert!(e.to_string().contains(LIVE_MDNS_ENV), "{e}");
     }
 
@@ -614,12 +655,12 @@ mod tests {
         let start = Instant::now();
         let complete = |c: &Cache| {
             let found = c.instances(&svc);
-            !found.is_empty() && found.iter().all(Instance::is_complete)
+            (!found.is_empty() && found.iter().all(Instance::is_complete)).then_some(Duration::ZERO)
         };
         let cache = browse(&opts, complete).unwrap();
         assert!(
             start.elapsed() < Duration::from_secs(3),
-            "done callback stops early"
+            "a complete answer stops early"
         );
         let seen = thread.join().unwrap();
         assert_eq!(
