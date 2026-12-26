@@ -844,7 +844,6 @@ impl<S: ControlStream> Session<S> {
         };
         let signals = self.signals.clone();
         let handler = move |ev: Event| match ev {
-            Event::UpdateInfo(_) => debug!("airplay event: updateInfo"),
             Event::UpdateTimingPeerInfo(id) => {
                 debug!("airplay event: updateTimingPeerInfo {id:?}");
                 if let (Some(c), Some(id)) = (&clock, id.filter(|&i| i != 0)) {

@@ -29,8 +29,9 @@ pub struct Info {
     pub raw: Plist,
 }
 
-/// A 64-bit bitmask that may be sent as a negative signed integer.
-fn bits_of(p: Option<&Plist>) -> Option<u64> {
+/// A 64-bit value, which bplists carry as a (possibly negative) signed
+/// integer.
+pub fn bits64(p: Option<&Plist>) -> Option<u64> {
     p.and_then(Plist::as_i128)
         .filter(|v| *v >= i64::MIN as i128 && *v <= u64::MAX as i128)
         .map(|v| v as u64)
@@ -53,14 +54,14 @@ impl Info {
         let screen_formats = d
             .get("supportedFormats")
             .and_then(Plist::as_dict)
-            .and_then(|f| bits_of(f.get("screenStream")));
+            .and_then(|f| bits64(f.get("screenStream")));
         Ok(Info {
             name: string(d.get("name")),
             model: string(d.get("model")),
             device_id: string(d.get("deviceID")),
             source_version: string(d.get("sourceVersion")),
             // A 64-bit field sent as a signed integer.
-            features: bits_of(d.get("features")).unwrap_or_default(),
+            features: bits64(d.get("features")).unwrap_or_default(),
             pk: d.get("pk").and_then(Plist::as_data).map(<[u8]>::to_vec),
             screen_formats,
             raw,

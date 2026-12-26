@@ -10,6 +10,7 @@
 //! vectors tests/vectors/airplay-mirror/setup.txt, appletv-session.txt.
 
 use super::audio::{ALAC_FRAME_SAMPLES, SAMPLE_RATE};
+use super::info::bits64;
 use super::policy::format;
 use crate::codec::bplist::{Dict, Plist};
 
@@ -224,20 +225,12 @@ fn port(p: Option<&Plist>) -> Option<u16> {
         .filter(|&p| p > 0)
 }
 
-/// A 64-bit value sent as a (possibly negative) bplist int.
-pub fn bits64(p: Option<&Plist>) -> Option<u64> {
-    int(p)
-        .filter(|v| *v >= i64::MIN as i128 && *v <= u64::MAX as i128)
-        .map(|v| v as u64)
-}
-
 /// The session keys of a SETUP response (§4.1, §4.12).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SessionResponse {
     pub event_port: Option<u16>,
     /// `timingPeerInfo.ClockID` (0 counts as missing).
     pub clock_id: Option<u64>,
-    pub has_timing_peer_info: bool,
     pub async_ptp: bool,
     pub timing_port: Option<u16>,
     pub skip_record: bool,
@@ -251,7 +244,6 @@ impl SessionResponse {
         SessionResponse {
             event_port: port(p.get("eventPort")),
             clock_id: bits64(tpi.and_then(|d| d.get("ClockID"))).filter(|&c| c != 0),
-            has_timing_peer_info: tpi.is_some(),
             async_ptp: flag("asyncPTPClockConfig"),
             timing_port: port(p.get("timingPort")),
             skip_record: flag("skipRecord"),
@@ -411,7 +403,7 @@ pub(crate) mod tests {
         let s = SessionResponse::parse(&setups[0]);
         assert!(s.event_port.is_some());
         assert_eq!(s.clock_id, Some(0xaabb_ccff_fe00_000a));
-        assert!(s.has_timing_peer_info && !s.async_ptp && !s.skip_record);
+        assert!(!s.async_ptp && !s.skip_record);
         assert!(s.info.is_none() && s.timing_port.is_none());
         let a = parse_audio_response(&setups[1]).unwrap();
         assert!(a.rtp > 0 && a.rtcp > 0);

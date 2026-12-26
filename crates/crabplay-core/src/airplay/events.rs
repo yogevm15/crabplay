@@ -14,8 +14,8 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use crate::airplay::info::bits64;
 use crate::airplay::secure::{Keys, SecureStream};
-use crate::airplay::setup::bits64;
 use crate::codec::bplist::Plist;
 use crate::error::{Error, Result};
 use crate::net::http::{Conn, Limits, Response, Version};
@@ -27,8 +27,6 @@ const CLOSE_WAIT: Duration = Duration::from_secs(1);
 /// One receiver command.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
-    /// A fresh `/info` dict (with `displays`).
-    UpdateInfo(Plist),
     /// A new PTP timeline (`ClockID`), if the dict carried one.
     UpdateTimingPeerInfo(Option<u64>),
     ForceKeyFrame,
@@ -42,14 +40,9 @@ pub fn parse_command(body: &[u8]) -> Result<Event> {
         .get("type")
         .and_then(Plist::as_str)
         .ok_or_else(|| Error::malformed("airplay event: command without a type"))?;
-    let value = p.get("value");
     Ok(match kind {
-        "updateInfo" => match value {
-            Some(v) if v.as_dict().is_some() => Event::UpdateInfo(v.clone()),
-            _ => Event::Other("updateInfo".into()),
-        },
         "updateTimingPeerInfo" => {
-            Event::UpdateTimingPeerInfo(bits64(value.and_then(|v| v.get("ClockID"))))
+            Event::UpdateTimingPeerInfo(bits64(p.get("value").and_then(|v| v.get("ClockID"))))
         }
         "forceKeyFrame" => Event::ForceKeyFrame,
         other => Event::Other(other.to_owned()),
@@ -65,7 +58,8 @@ fn limits() -> Limits {
 }
 
 /// Serves requests on `conn` until EOF or a malformed message, answering
-/// each with `200 OK` and handing its command to `on_event`.
+/// each with `200 OK` and handing its command to `on_event`. A body we do
+/// not understand is skipped: the next command may matter.
 pub fn serve<S: Read + Write>(conn: &mut Conn<S>, mut on_event: impl FnMut(Event)) -> Result<()> {
     loop {
         let req = match conn.read_request() {
@@ -87,11 +81,7 @@ pub fn serve<S: Read + Write>(conn: &mut Conn<S>, mut on_event: impl FnMut(Event
         }
         match parse_command(&req.body) {
             Ok(ev) => on_event(ev),
-            Err(e) => {
-                return Err(Error::malformed(format!(
-                    "airplay event: bad command body: {e}"
-                )))
-            }
+            Err(e) => debug!("airplay event: bad command body: {e}"),
         }
     }
 }
@@ -193,10 +183,7 @@ mod tests {
         let mut events = Vec::new();
         serve(&mut conn, |e| events.push(e)).unwrap();
         assert_eq!(events.len(), 3);
-        match &events[0] {
-            Event::UpdateInfo(info) => assert!(info.get("displays").is_some()),
-            e => panic!("{e:?}"),
-        }
+        assert_eq!(events[0], Event::Other("updateInfo".into()));
         assert_eq!(
             events[1],
             Event::UpdateTimingPeerInfo(Some(0xaabb_ccff_fe00_000a))
@@ -212,12 +199,17 @@ mod tests {
     }
 
     #[test]
-    fn malformed_body_ends_channel() {
-        let mut conn = Conn::new(Duplex::new(&command(b"junk", 1)));
-        assert!(serve(&mut conn, |_| {}).is_err());
+    fn a_malformed_body_is_skipped() {
         let typeless = Plist::dict().with("value", 1i64).to_bytes();
-        let mut conn = Conn::new(Duplex::new(&command(&typeless, 1)));
-        assert!(serve(&mut conn, |_| {}).is_err());
+        let key = Plist::dict().with("type", "forceKeyFrame").to_bytes();
+        let input = [command(b"junk", 1), command(&typeless, 2), command(&key, 3)].concat();
+        let mut conn = Conn::new(Duplex::new(&input));
+        let mut events = Vec::new();
+        serve(&mut conn, |e| events.push(e)).unwrap();
+        assert_eq!(events, [Event::ForceKeyFrame]);
+        // Every request was answered.
+        let out = String::from_utf8(conn.get_ref().output.clone()).unwrap();
+        assert_eq!(out.matches("200 OK").count(), 3);
         // A truncated request ends the channel without a panic.
         let mut conn = Conn::new(Duplex::new(
             b"POST /x RTSP/1.0\r\nContent-Length: 99\r\n\r\nab",
