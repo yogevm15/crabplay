@@ -85,6 +85,12 @@ pub trait Input: Send {
         let _ = waiting;
     }
 
+    /// Whether the frames have a lower bitrate for now because of
+    /// [`network_wait`](Input::network_wait).
+    fn quality_lowered(&self) -> bool {
+        false
+    }
+
     /// The instant of pts 0, for inputs whose timestamps are capture
     /// times. The others are timed by when their frames come out.
     fn epoch(&self) -> Option<Instant> {

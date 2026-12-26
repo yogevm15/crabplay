@@ -226,6 +226,10 @@ pub struct Stats {
     pub audio_frames: u64,
     /// Bytes of the video frames it made.
     pub video_bytes: u64,
+    /// The picture is encoded with a lower bitrate for now, because the
+    /// network does not carry the planned one (screen shares only; files keep
+    /// theirs and lose frames).
+    pub quality_lowered: bool,
     /// Per receiver.
     pub receivers: Vec<ReceiverStats>,
 }

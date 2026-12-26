@@ -727,6 +727,8 @@ struct State {
     closed: bool,
     /// How long the last frames waited for the network.
     waiting: Duration,
+    /// The running encoder has a lower bitrate than planned.
+    lowered: bool,
     /// Since the last look: frames offered, frames replaced in the slot,
     /// bytes encoded.
     offered: u32,
@@ -1072,6 +1074,7 @@ impl Supervisor {
     /// Whether the encoder keeps up with the screen and the network with
     /// the encoder; starts a replacement if not.
     fn look(&mut self, st: &mut State) {
+        st.lowered = self.running.kbps < self.rate.max;
         let now = Instant::now();
         let elapsed = now - self.window;
         // Congestion does not wait for the window.
@@ -1159,6 +1162,10 @@ impl Input for LiveInput {
 
     fn network_wait(&mut self, waiting: Duration) {
         self.live.lock().waiting = waiting;
+    }
+
+    fn quality_lowered(&self) -> bool {
+        self.live.lock().lowered
     }
 
     fn describe(&self) -> String {
@@ -1468,6 +1475,7 @@ mod tests {
         let input = open(bin, probe, Encoder::X264, 200);
         let mut n = 0;
         let mut sizes = [(0, 0); 2];
+        let mut lowered = [false; 2];
         let (video, _) = collect(input, |input, f| {
             // Congested until the bitrate went down.
             let now = lock(&input.live.state.0).waiting;
@@ -1476,6 +1484,7 @@ mod tests {
             if now.as_millis() != waiting {
                 input.network_wait(Duration::from_millis(waiting as u64));
             }
+            lowered[usize::from(n > 130)] |= input.quality_lowered();
             if f.track == TrackKind::Video {
                 let s = &mut sizes[usize::from(n > 130)];
                 *s = (s.0 + f.data.len(), s.1 + 1);
@@ -1485,6 +1494,7 @@ mod tests {
         assert!(gap.unwrap() < 90 * 400, "{gap:?}");
         let mean = sizes.map(|(bytes, n)| bytes / n.max(1));
         assert!(mean[1] * 10 < mean[0] * 8, "{mean:?}");
+        assert!(lowered[1]);
     }
 
     /// An ffmpeg whose `h264_qsv` encodes until `trouble` (a shell command

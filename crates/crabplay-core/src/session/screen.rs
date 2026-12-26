@@ -163,7 +163,9 @@ fn screen_ffmpeg(target: ScreenTarget, opts: PlayOptions, ctx: &Ctx) -> Result<(
         windows: &Vec::new,
         filter: &filter,
     };
-    let input = screencap::ffmpeg_input(&env, &target, capture_fps(fps), !opts.no_audio)?;
+    // Whatever is missing, the receiver is not to blame.
+    let input = screencap::ffmpeg_input(&env, &target, capture_fps(fps), !opts.no_audio)
+        .map_err(|e| e.with_code("capture-unavailable"))?;
     for n in &input.notes {
         warn!("screen: {n}");
     }

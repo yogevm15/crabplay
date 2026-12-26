@@ -56,6 +56,11 @@ const AUDIO_BACKLOG: usize = 20;
 const AUDIO_START_TIMEOUT: Duration = Duration::from_secs(5);
 /// The pause before the monitor is started again.
 const AUDIO_RETRY: Duration = Duration::from_secs(1);
+/// The error code when the user does not want to share after all.
+const CANCELLED: &str = "cancelled";
+/// The error code when a capture breaks, and when there cannot be one.
+const CAPTURE_FAILED: &str = "capture-failed";
+const CAPTURE_UNAVAILABLE: &str = "capture-unavailable";
 /// The file holding the portal's restore token.
 const TOKEN_FILE: &str = "screencast-restore-token";
 
@@ -78,7 +83,13 @@ struct Latest {
     shape: Option<Shape>,
     sound: VecDeque<Sound>,
     /// Why the stream ended, once it did.
-    ended: Option<String>,
+    ended: Option<Ended>,
+}
+
+struct Ended {
+    why: String,
+    /// It broke; otherwise the user stopped the share from the desktop.
+    failed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,9 +124,14 @@ impl Shared {
             .0
     }
 
-    fn end(&self, why: String) {
-        self.lock().ended.get_or_insert(why);
+    fn end(&self, why: impl Into<String>, failed: bool) {
+        let why = why.into();
+        self.lock().ended.get_or_insert(Ended { why, failed });
         self.cv.notify_all();
+    }
+
+    fn fail(&self, why: String) {
+        self.end(why, true);
     }
 
     /// Waits for the first frame, which fixes the stream's shape.
@@ -123,8 +139,9 @@ impl Shared {
         let deadline = Instant::now() + FIRST_FRAME_TIMEOUT;
         let mut l = self.lock();
         loop {
-            if let Some(why) = &l.ended {
-                return Err(Error::closed(format!("screen: {why}")));
+            if let Some(e) = &l.ended {
+                let code = if e.failed { CAPTURE_FAILED } else { CANCELLED };
+                return Err(Error::closed(format!("screen: {}", e.why)).with_code(code));
             }
             if let Some(shape) = l.shape {
                 return Ok(shape);
@@ -135,7 +152,8 @@ impl Shared {
             if Instant::now() >= deadline {
                 return Err(Error::closed(
                     "screen: the portal's PipeWire stream sent no frame within 10 s",
-                ));
+                )
+                .with_code(CAPTURE_FAILED));
             }
             l = self.wait(l, Duration::from_millis(100));
         }
@@ -203,8 +221,10 @@ impl PortalCapture {
         };
         let sources = match target {
             ScreenTarget::Window(_) => SourceType::WINDOW,
-            ScreenTarget::Pick => SourceType::MONITOR | SourceType::WINDOW,
-            _ => SourceType::MONITOR,
+            ScreenTarget::Display(2..) => SourceType::MONITOR,
+            ScreenTarget::Display(_) | ScreenTarget::Pick => {
+                SourceType::MONITOR | SourceType::WINDOW
+            }
         };
         if matches!(target, ScreenTarget::Window(_) | ScreenTarget::Display(2..)) {
             warn!("screen: the desktop's picker chooses the screen or window (the portal cannot be told which)");
@@ -239,7 +259,7 @@ impl PortalCapture {
                 .name("crabplay-pipewire".into())
                 .spawn(move || {
                     if let Err(e) = pipewire_loop(opened.fd, node, fps, shared.clone(), quit_rx) {
-                        shared.end(format!("pipewire: {e}"));
+                        shared.fail(format!("pipewire: {e}"));
                     }
                 })
                 .map_err(|e| Error::io("portal: spawn the PipeWire thread", e))?
@@ -364,7 +384,7 @@ async fn open_portal(sources: SourceType, restore: Option<&str>, stop: &Stop) ->
 }
 
 fn portal_error(what: &str, e: ashpd::Error) -> Error {
-    Error::protocol(format!("portal: {what}: {e}"))
+    Error::protocol(format!("portal: {what}: {e}")).with_code(CAPTURE_UNAVAILABLE)
 }
 
 struct Choice {
@@ -404,15 +424,14 @@ async fn choose(
         .map_err(|e| match e {
             ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled) => {
                 Error::closed("screen: the screen-sharing dialog was cancelled")
-                    .with_code("cancelled")
+                    .with_code(CANCELLED)
             }
             e => portal_error("Start", e),
         })?;
-    let stream = response
-        .streams()
-        .first()
-        .cloned()
-        .ok_or_else(|| Error::closed("screen: nothing was chosen to share"))?;
+    let stream =
+        response.streams().first().cloned().ok_or_else(|| {
+            Error::closed("screen: nothing was chosen to share").with_code(CANCELLED)
+        })?;
     let restore_token = response.restore_token().map(str::to_owned);
     let fd = proxy
         .open_pipe_wire_remote(session, Default::default())
@@ -507,12 +526,12 @@ fn pipewire_loop(
                 debug!("pipewire: stream {old:?} -> {new:?}");
                 match new {
                     pw::stream::StreamState::Error(e) => {
-                        d.shared.end(format!("the screencast failed: {e}"));
+                        d.shared.fail(format!("the screencast failed: {e}"));
                         mainloop.quit();
                     }
                     pw::stream::StreamState::Unconnected => {
                         d.shared
-                            .end("the screencast ended (\"Stop sharing\")".into());
+                            .end("the screencast ended (\"Stop sharing\")", false);
                         mainloop.quit();
                     }
                     _ => {}
@@ -562,7 +581,7 @@ fn pipewire_loop(
                         format,
                     });
                 }
-                _ => d.shared.end(format!(
+                _ => d.shared.fail(format!(
                     "PipeWire offered {:?}, not a format crabplay takes",
                     d.info.format()
                 )),
@@ -1023,7 +1042,7 @@ impl PaceStats {
 }
 
 /// The capture as packets: see the module documentation. Ends when
-/// stopped or when the screencast ends.
+/// stopped or when the user ends the screencast; fails when it breaks.
 pub struct PortalSource {
     cap: PortalCapture,
     _monitor: Option<MonitorAudio>,
@@ -1085,7 +1104,11 @@ impl PacketSource for PortalSource {
             if self.stop.requested() {
                 return Ok(None);
             }
-            if let Some(why) = &l.ended {
+            if let Some(Ended { why, failed }) = &l.ended {
+                if *failed {
+                    let e = Error::closed(why.clone()).with_code(CAPTURE_FAILED);
+                    return Err(io::Error::other(e));
+                }
                 info!("screen: {why}");
                 return Ok(None);
             }
@@ -1251,6 +1274,23 @@ mod tests {
         // And then the still picture again, later.
         assert_eq!(next().kind, Kind::Video);
         assert!(t.elapsed() >= Duration::from_millis(50));
+    }
+
+    #[test]
+    fn stop_sharing_is_an_end_and_a_broken_capture_an_error() {
+        for failed in [false, true] {
+            let (_desk, cap) = fake::Desktop::capture(2, 2);
+            cap.shared.end("over", failed);
+            let mut source = PortalSource::new(cap, 60, None, Arc::default(), Stop::new());
+            match source.next_packet() {
+                Ok(packet) => assert!(packet.is_none() && !failed),
+                Err(e) => {
+                    let e = Error::io("capture", e);
+                    assert!(failed);
+                    assert_eq!(e.code(), Some(CAPTURE_FAILED));
+                }
+            }
+        }
     }
 
     #[test]
