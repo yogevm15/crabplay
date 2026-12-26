@@ -7,11 +7,22 @@ pub struct Failure {
     pub title: String,
     /// What the user can do about it.
     pub hint: String,
-    /// The technical message, for a details view.
+    /// The technical message, for a details view. Empty when there is no more
+    /// to tell: nothing broke.
     pub detail: String,
 }
 
 impl Failure {
+    /// The session ended well, but not because of the user or what was sent:
+    /// `device` ended it.
+    pub(crate) fn ended_by(device: Option<&str>) -> Failure {
+        Failure {
+            title: format!("{} ended the session", device.unwrap_or("The receiver")),
+            hint: "It was stopped there, or something else is playing on it now.".to_owned(),
+            detail: String::new(),
+        }
+    }
+
     /// `None` when there is nothing to tell: the user ended it.
     pub(crate) fn new(e: &Error) -> Option<Failure> {
         let device = e.device().unwrap_or("The receiver").to_owned();
