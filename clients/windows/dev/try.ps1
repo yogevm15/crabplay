@@ -11,9 +11,9 @@ trap { Get-Content "$config/log.txt" -ErrorAction Ignore; break }
 $silent = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
 $silent.Start()
 $off = "127.0.0.1:9"
-$config = Join-Path ([IO.Path]::GetTempPath()) "crabplay-try"
+$config = "$PSScriptRoot/../../../target/crabplay-try"
 Remove-Item -Recurse -Force $config -ErrorAction Ignore
-New-Item -ItemType Directory $config | Out-Null
+$config = (New-Item -ItemType Directory $config).FullName
 $env:CRABPLAY_CONFIG_DIR = $config
 # Nothing gets as far as using it.
 $env:CRABPLAY_FFMPEG = "C:\Windows\System32\where.exe"
@@ -75,7 +75,7 @@ Stop-App
 if (-not (Select-String -Quiet "sound=false" "$config/windows.txt")) { throw "It forgot a setting" }
 
 # A file. Closing the window ends the session, which is still connecting.
-$file = "$config/video.mp4"
+$file = "$config\video.mp4"
 "Not a video" | Set-Content $file
 $address = "$($silent.LocalEndpoint)"
 Start-App $address
@@ -83,7 +83,9 @@ Press "Play a video"
 # The dialog of Windows, with the keyboard in the file's name.
 [void](Find "File name:")
 Start-Sleep 1
-[System.Windows.Forms.SendKeys]::SendWait(($file -replace "[+^%~(){}]", '{$0}') + "{ENTER}")
+[System.Windows.Forms.SendKeys]::SendWait(($file -replace "[+^%~(){}]", '{$0}'))
+Start-Sleep 1
+[System.Windows.Forms.SendKeys]::SendWait("{ENTER}")
 [void](Find "Connecting to $address")
 Stop-App
 "It works."
