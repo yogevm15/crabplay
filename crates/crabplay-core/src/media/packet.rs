@@ -45,12 +45,14 @@ pub trait PacketSource: Send {
 
     /// Whether the source can be held back until the session wants frames
     /// (a generator). What the others deliver before that is dropped.
+    #[cfg_attr(not(any(feature = "ffmpeg", feature = "h264")), allow(dead_code))]
     fn waits(&self) -> bool {
         false
     }
 
     /// The instant of `pts_us == 0`, when the source stamps packets with
     /// the time they were captured.
+    #[cfg_attr(not(feature = "ffmpeg"), allow(dead_code))]
     fn epoch(&self) -> Option<Instant> {
         None
     }

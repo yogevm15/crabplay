@@ -3,107 +3,103 @@ package io.github.crabplay
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
+import android.os.Build
 import android.os.Bundle
-import android.util.Log
 import android.view.Surface
+import java.nio.ByteBuffer
 
 /**
- * A hardware H.264 encoder fed through its input [surface]; a thread drains
- * its output into the AirPlay stream. No B-frames (the stream needs
- * presentation order = decode order), low latency, and the last frame is
- * repeated when nothing changes so the receiver keeps getting pictures.
+ * A hardware H.264 encoder fed through its input [surface]; a thread sends
+ * its output to the session's stream. The pictures' timestamps are on the
+ * clock of [System.nanoTime].
+ *
+ * [fps] is what to expect, for the bitrate; more than [maxFps] are dropped.
  */
 class Encoder(
-    val width: Int,
-    val height: Int,
-    fps: Int,
-    bitrate: Int,
-    private val stream: Long,
-) {
-    private val codec: MediaCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+    private val session: Session, width: Int, height: Int, fps: Int, maxFps: Int = fps,
+) : AutoCloseable {
+    private val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
     val surface: Surface
-    @Volatile private var running = true
     private val thread: Thread
+    @Volatile private var closing = false
 
     init {
         val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-            setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
-            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
-            setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
-            setInteger(MediaFormat.KEY_PRIORITY, 0)
-            setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 1_000_000L / fps * 3)
-            if (android.os.Build.VERSION.SDK_INT >= 30) setInteger(MediaFormat.KEY_LATENCY, 1)
+            setInteger(
+                MediaFormat.KEY_BIT_RATE,
+                (width.toLong() * height * fps / 10).coerceIn(2_000_000, 16_000_000).toInt(),
+            )
             setInteger(
                 MediaFormat.KEY_BITRATE_MODE,
                 MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR,
             )
+            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+            // A screen may draw at 120 Hz.
+            setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, maxFps.toFloat())
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+            // Mirroring has no way to reorder pictures.
+            setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+            setInteger(MediaFormat.KEY_PRIORITY, 0)
+            if (Build.VERSION.SDK_INT >= 30) setInteger(MediaFormat.KEY_LATENCY, 1)
+            // Repeats a still picture a few times, which sharpens it; not a keepalive.
+            setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 3_000_000L / fps)
         }
-        codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        surface = codec.createInputSurface()
-        codec.start()
-        thread = Thread({ drain() }, "h264-encoder").apply { start() }
+        surface = try {
+            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            codec.createInputSurface().also { codec.start() }
+        } catch (e: Throwable) {
+            codec.release()
+            throw e
+        }
+        thread = session.startThread("encoder") {
+            try {
+                drain()
+            } catch (e: Throwable) {
+                // Whoever waits for room on the surface gets an error instead.
+                codec.release()
+                throw e
+            }
+        }
     }
 
+    /** Goes on after the session is over: whoever draws would block otherwise. */
     private fun drain() {
         val info = MediaCodec.BufferInfo()
-        while (running) {
-            val index = try {
-                codec.dequeueOutputBuffer(info, 10_000)
-            } catch (e: IllegalStateException) {
-                break
-            }
+        while (!closing) {
+            val index = codec.dequeueOutputBuffer(info, 10_000)
             if (index >= 0) {
-                val buf = codec.getOutputBuffer(index)
-                if (buf != null && info.size > 0) {
-                    try {
-                        if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
-                            Native.streamConfig(stream, buf, info.offset, info.size)
-                        } else {
-                            val key = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
-                            Native.streamVideo(stream, buf, info.offset, info.size, info.presentationTimeUs, key)
-                        }
-                    } catch (e: RuntimeException) {
-                        Log.w(TAG, "stream rejected a frame: ${e.message}")
-                    }
-                }
+                val data = codec.getOutputBuffer(index)
+                if (data != null && info.size > 0) send(data, info)
                 codec.releaseOutputBuffer(index, false)
-                if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) break
+                if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) return
             }
-            if (Native.streamWantsKeyframe(stream)) requestKeyframe()
+            if (Native.streamWantsKeyframe(session.stream)) {
+                codec.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) })
+            }
         }
     }
 
-    fun requestKeyframe() {
-        try {
-            codec.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) })
-        } catch (_: IllegalStateException) {
+    private fun send(data: ByteBuffer, info: MediaCodec.BufferInfo) {
+        if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
+            Native.streamConfig(session.stream, data, info.offset, info.size)
+        } else {
+            val keyframe = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
+            Native.streamVideo(session.stream, data, info.offset, info.size, info.presentationTimeUs, keyframe)
         }
     }
 
-    fun release() {
-        running = false
-        thread.join(1000)
-        try {
-            codec.stop()
-        } catch (_: IllegalStateException) {
-        }
+    /** Sends what was drawn so far. Nothing may be drawn after it. */
+    fun finish() {
+        codec.signalEndOfInputStream()
+        thread.join(2_000)
+    }
+
+    /** Nothing may draw on [surface] any more. */
+    override fun close() {
+        closing = true
+        thread.join()
         codec.release()
         surface.release()
-    }
-
-    companion object {
-        private const val TAG = "AirPlayEncoder"
-
-        /** Fits w×h inside 1920×1080 (either orientation), even sides. */
-        fun fit(w: Int, h: Int, maxLong: Int = 1920, maxShort: Int = 1080): Pair<Int, Int> {
-            val landscape = w >= h
-            val (mw, mh) = if (landscape) maxLong to maxShort else maxShort to maxLong
-            val scale = minOf(1.0, mw.toDouble() / w, mh.toDouble() / h)
-            val ow = ((w * scale).toInt() / 2) * 2
-            val oh = ((h * scale).toInt() / 2) * 2
-            return ow.coerceAtLeast(16) to oh.coerceAtLeast(16)
-        }
     }
 }

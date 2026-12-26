@@ -108,8 +108,9 @@ pub struct H264 {
     pub keyframe: bool,
     /// Start codes (Annex B); otherwise 4-byte big-endian lengths (AVCC).
     pub annex_b: bool,
-    /// When to show it; must increase (no B-frames). On the clock of the
-    /// sound's timestamps: with an [`AudioWriter`], [`Stream::elapsed`].
+    /// Presentation time; must increase (no B-frames). On the same clock as
+    /// the sound: any clock with [`Stream::write_audio`], but
+    /// [`Stream::elapsed`] with an [`AudioWriter`].
     pub pts: Duration,
 }
 
