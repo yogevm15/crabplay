@@ -45,7 +45,7 @@ jobs:
           install -Dm644 -t "$NAME/share/doc/crabplay" \
             LICENSE NOTICE crates/crabplay-fairplay/LICENSE-* crates/crabplay-core/LICENSES/*
           "$NAME/bin/crabplay" --help
-          ! ldd "$NAME/bin/crabplay-gnome" | grep "not found"
+          if ldd "$NAME/bin/crabplay-gnome" | grep "not found"; then exit 1; fi
           tar -czf "$NAME.tar.gz" "$NAME"
       - uses: actions/upload-artifact@v4
         with:

@@ -18,8 +18,8 @@ Rust.
 ## Install
 
 The [releases](https://github.com/yogevm15/crabplay/releases) have the apps for
-Linux, Windows and Android. On Linux (GTK 4.14, libadwaita 1.5 or newer), for
-the current user:
+Linux, Windows and Android. On Linux (Ubuntu 24.04, Fedora 40 or anything
+newer), for the current user:
 
 ```sh
 tar -xzf crabplay-*-linux-x86_64.tar.gz --strip-components=1 -C ~/.local
