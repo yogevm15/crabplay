@@ -52,7 +52,8 @@ const AUDIO_SAMPLES: u32 = AUDIO_RATE / 100;
 const AUDIO_CHUNK: usize = AUDIO_SAMPLES as usize * AUDIO_CHANNELS as usize * 2;
 /// Pieces kept when the session does not take them.
 const AUDIO_BACKLOG: usize = 20;
-const AUDIO_START_TIMEOUT: Duration = Duration::from_secs(2);
+/// The sound server can take two seconds to deliver the first piece.
+const AUDIO_START_TIMEOUT: Duration = Duration::from_secs(5);
 /// The pause before the monitor is started again.
 const AUDIO_RETRY: Duration = Duration::from_secs(1);
 /// The file holding the portal's restore token.
@@ -808,6 +809,8 @@ impl SoundClock {
 /// The default output's monitor through ffmpeg's PulseAudio input.
 pub struct MonitorAudio {
     stop: Arc<AtomicBool>,
+    /// ffmpeg ended (it is started again).
+    ended: Arc<AtomicBool>,
     process: Arc<Mutex<Option<Process>>>,
     thread: Option<JoinHandle<()>>,
 }
@@ -848,6 +851,7 @@ impl MonitorAudio {
         bin: &Path,
         slot: &Mutex<Option<Process>>,
         stop: &AtomicBool,
+        ended: &AtomicBool,
         first: Process,
     ) {
         let mut next = Some(first);
@@ -866,9 +870,10 @@ impl MonitorAudio {
                     if let Some(out) = out {
                         Self::read(shared, out);
                     }
-                    if !stop.load(Ordering::Acquire) {
-                        warn!("screen: the sound capture ended; starting it again");
+                    if !stop.load(Ordering::Acquire) && !ended.swap(true, Ordering::AcqRel) {
+                        warn!("screen: the sound capture ended; trying to start it again");
                     }
+                    shared.cv.notify_all();
                 }
                 Err(e) => debug!("screen: sound: {e}"),
             }
@@ -900,29 +905,30 @@ impl PortalCapture {
         let first = Process::spawn_logging(&bin, &monitor_args(), crate::log::Level::Warn)?;
         let mut audio = MonitorAudio {
             stop: Arc::default(),
+            ended: Arc::default(),
             process: Arc::default(),
             thread: None,
         };
-        let (shared, slot, stop) = (
+        let (shared, slot, stop, ended) = (
             self.shared.clone(),
             audio.process.clone(),
             audio.stop.clone(),
+            audio.ended.clone(),
         );
         audio.thread = Some(
             std::thread::Builder::new()
                 .name("crabplay-monitor-audio".into())
-                .spawn(move || MonitorAudio::run(&shared, &bin, &slot, &stop, first))
+                .spawn(move || MonitorAudio::run(&shared, &bin, &slot, &stop, &ended, first))
                 .map_err(|e| Error::io("screen: spawn the sound reader", e))?,
         );
         let until = Instant::now() + AUDIO_START_TIMEOUT;
         let mut l = self.shared.lock();
         while l.sound.is_empty() {
-            let now = Instant::now();
-            if now >= until {
+            if Instant::now() >= until || audio.ended.load(Ordering::Acquire) {
                 drop(l);
                 return Err(Error::process("screen: ffmpeg produced no monitor audio"));
             }
-            l = self.shared.wait(l, until - now);
+            l = self.shared.wait(l, Duration::from_millis(100));
         }
         drop(l);
         Ok(audio)
@@ -1150,6 +1156,53 @@ mod tests {
             &mut out,
             shape(4, 2)
         ));
+    }
+
+    /// Captures the PipeWire node `$NODE` as if the portal had handed it
+    /// over, with the sound of the default output if there is any.
+    #[test]
+    #[ignore = "needs PipeWire and a video node"]
+    fn captures_a_pipewire_node() {
+        crate::log::to_stderr(crate::log::Level::Debug);
+        let env = |k: &str| std::env::var(k).unwrap();
+        let socket = format!("{}/pipewire-0", env("XDG_RUNTIME_DIR"));
+        let fd = std::os::unix::net::UnixStream::connect(socket).unwrap();
+        let node = env("NODE").parse().unwrap();
+        let shared = Arc::<Shared>::default();
+        let (quit, quit_rx) = pw::channel::channel();
+        let thread = std::thread::spawn({
+            let shared = shared.clone();
+            move || pipewire_loop(fd.into(), node, 60, shared, quit_rx).unwrap()
+        });
+        let stop = Stop::new();
+        let shape = shared.first_shape(&stop).unwrap();
+        let cap = PortalCapture {
+            shared,
+            shape,
+            quit: Some(quit),
+            thread: Some(thread),
+            session: None,
+            runtime: None,
+        };
+        let audio = cap.start_audio(None);
+        println!("{cap:?}, sound: {:?}", audio.as_ref().err());
+        let mut source = PortalSource::new(cap, 60, audio.ok(), Arc::default(), stop);
+        let start = Instant::now();
+        let (mut frames, mut sounds, mut latest) = (0, 0, Duration::ZERO);
+        while start.elapsed() < Duration::from_secs(5) {
+            let p = source.next_packet().unwrap().expect("the capture ended");
+            let at = source.epoch + Duration::from_micros(p.pts_us);
+            match p.kind {
+                Kind::Video => {
+                    assert_eq!(p.payload.len(), (shape.width * shape.height * 4) as usize);
+                    frames += 1;
+                    latest = latest.max(at.elapsed());
+                }
+                _ => sounds += 1,
+            }
+        }
+        println!("{frames} frames (at most {latest:?} old), {sounds} pieces of sound");
+        assert!(frames > 100);
     }
 
     #[test]
