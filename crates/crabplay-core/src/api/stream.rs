@@ -332,7 +332,7 @@ struct AudioClock {
 impl Stream {
     /// Starts streaming and returns at once (state
     /// [`SessionState::Connecting`]); frames written before the receivers
-    /// are connected are dropped. [`stream`](crate::stream) waits for
+    /// are connected are dropped. [`stream`](crate::stream()) waits for
     /// them instead.
     pub fn start(options: Options) -> Result<Stream> {
         let video = options.video.ok_or_else(|| {

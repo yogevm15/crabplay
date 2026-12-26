@@ -25,6 +25,7 @@ impl FramePacer {
 
     /// Cuts a source of `from` down to `rate`; one that is not faster
     /// keeps every frame, however uneven they come.
+    #[cfg(any(feature = "h264", feature = "portal", test))]
     pub fn cutting(from: Ratio, rate: Ratio) -> FramePacer {
         let mut pacer = FramePacer::new(rate);
         if from.as_f64() < rate.as_f64() + 0.01 {
