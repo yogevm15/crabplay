@@ -198,19 +198,33 @@ pub struct ReceiverStats {
     pub dropped_stale: u64,
     /// Audio discarded before the audio timeline started.
     pub audio_preroll: u64,
+    /// Video frames written to the receiver's connection.
+    pub video_sent: u64,
+    /// Bytes of those frames on the wire.
+    pub video_bytes_sent: u64,
+    /// Video frames the receiver did not get, for whatever reason: a slow
+    /// network, a full queue, waiting for a keyframe, reconnecting.
+    pub video_dropped: u64,
 }
 
 /// Once a second while frames flow.
+///
+/// All counters count from the start. For the current rates, keep the last
+/// `Stats` and divide what was added since by the time between the two:
+/// `(video_sent - last.video_sent) * 1000 / (elapsed_ms - last.elapsed_ms)`
+/// is the frame rate a receiver gets now. Dividing by the whole session
+/// hides a slowdown for minutes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Stats {
     /// Time since streaming started.
     pub elapsed_ms: u64,
-    /// Video frames sent so far.
+    /// Video frames the input or encoder made, before any receiver dropped
+    /// one ([`ReceiverStats::video_sent`] counts what went out).
     pub video_frames: u64,
-    /// Audio frames sent so far.
+    /// Audio frames it made.
     pub audio_frames: u64,
-    /// Video bytes sent so far (for a bitrate).
+    /// Bytes of the video frames it made.
     pub video_bytes: u64,
     /// Per receiver.
     pub receivers: Vec<ReceiverStats>,

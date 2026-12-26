@@ -2,6 +2,7 @@
 //! descriptions, receiver capabilities, the encode plan and [`Sink`].
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::error::Result;
 use crate::util::ratio::Ratio;
@@ -166,6 +167,30 @@ pub enum SinkStatus {
     Finished,
 }
 
+/// Whether a receiver needs a keyframe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyframeNeed {
+    None,
+    /// It asked for one, but it lost nothing: the frames until then still
+    /// show.
+    Wanted,
+    /// It did not get every frame: nothing decodes until the next keyframe.
+    Required,
+}
+
+/// What became of the video frames a sink accepted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VideoProgress {
+    /// How long the frame that has waited longest for the network has
+    /// waited.
+    pub backlog: Duration,
+    /// Frames written to the receiver, and their bytes on the wire.
+    pub sent: u64,
+    pub bytes_sent: u64,
+    /// Accepted frames that were never written.
+    pub dropped: u64,
+}
+
 /// A receiver we stream to: the AirPlay mirroring sink, the reconnecting
 /// wrapper around it, and the tests' fakes.
 ///
@@ -179,12 +204,11 @@ pub trait Sink: Send {
     /// Valid after connect.
     fn capabilities(&self) -> &Capabilities;
 
-    /// The session's media clock, handed over by the fanout before [`Sink::start`]: the sink maps pts to instants on it
-    /// instead of anchoring a clock of its own on the first frame it gets,
-    /// so every receiver shares one timeline. Wrappers must forward it.
-    fn set_clock(&mut self, clock: crate::media::clock::SessionClock) {
-        let _ = clock;
-    }
+    /// The session's media clock, handed over by the fanout before
+    /// [`Sink::start`]: the sink maps pts to instants on it instead of
+    /// anchoring a clock of its own on the first frame it gets, so every
+    /// receiver shares one timeline.
+    fn set_clock(&mut self, clock: crate::media::clock::SessionClock);
 
     /// Sets up the media streams; `audio` is `None` for video only.
     fn start(&mut self, video: &VideoInfo, audio: Option<&AudioInfo>) -> Result<()>;
@@ -193,15 +217,12 @@ pub trait Sink: Send {
     /// return [`SinkStatus::Dropped`] when full.
     fn push(&mut self, frame: &EncodedFrame) -> Result<SinkStatus>;
 
-    /// True when the receiver asked for a keyframe (PLI, loss, join). The
-    /// fanout then drops video for this sink until the next keyframe.
-    fn wants_keyframe(&self) -> bool;
+    /// Whether the input should make a keyframe soon, and whether the
+    /// fanout can skip this sink's video until then.
+    fn keyframe_need(&self) -> KeyframeNeed;
 
-    /// How long the frame that has waited longest for the network has
-    /// waited.
-    fn backlog(&self) -> std::time::Duration {
-        std::time::Duration::ZERO
-    }
+    /// Counts from the sink's first frame, also after [`Sink::stop`].
+    fn video_progress(&self) -> VideoProgress;
 
     /// Tears the session down so the TV leaves mirroring mode. Must be safe
     /// to call more than once.

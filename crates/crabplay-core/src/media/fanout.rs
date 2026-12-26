@@ -8,7 +8,7 @@
 //! - When the queue is full, the new frame is dropped; if it was video, the
 //!   sink waits for the next keyframe again (later frames would reference
 //!   the dropped one).
-//! - When the sink reports [`Sink::wants_keyframe`] (PLI, loss), queued and
+//! - When the sink lost a frame ([`KeyframeNeed::Required`]), queued and
 //!   new non-key video is dropped until the next keyframe.
 //! - [`SinkStatus::Finished`] or an error removes the sink; the others go on.
 //!
@@ -27,7 +27,10 @@ use std::time::{Duration, Instant};
 use crate::error::{Error, Result};
 use crate::events::{Events, ReceiverState};
 use crate::media::clock::{MediaClock, SessionClock, Tolerance};
-use crate::types::{EncodedFrame, Sink, SinkStatus, StreamInfo, TrackKind, VIDEO_CLOCK_RATE};
+use crate::types::{
+    EncodedFrame, KeyframeNeed, Sink, SinkStatus, StreamInfo, TrackKind, VideoProgress,
+    VIDEO_CLOCK_RATE,
+};
 use crate::util::stop::Stop;
 
 #[derive(Debug, Clone)]
@@ -47,7 +50,7 @@ pub struct FanoutConfig {
 
 impl Default for FanoutConfig {
     fn default() -> FanoutConfig {
-        // About half a second of 60 fps video plus 10 ms audio.
+        // About half a second of 60 fps video and sound.
         FanoutConfig {
             max_frames: 96,
             max_age: Duration::from_millis(300),
@@ -73,6 +76,11 @@ pub struct SinkStats {
     pub dropped_stale: u64,
     /// Audio discarded before the audio timeline started.
     pub audio_preroll: u64,
+    /// Video frames written to the receiver, and their bytes.
+    pub video_sent: u64,
+    pub video_bytes_sent: u64,
+    /// Video frames lost anywhere on the way.
+    pub video_dropped: u64,
 }
 
 /// How a sink ended.
@@ -107,11 +115,12 @@ struct State {
     dead: bool,
     /// `start()` returned (successfully or not).
     started: bool,
-    /// What the sink's `wants_keyframe()` said when last polled (before
+    /// The sink wanted or needed a keyframe when last asked (before
     /// pushing a video frame).
     sink_wants_key: bool,
-    /// The sink's `backlog()` when last polled (after a push).
-    backlog: Duration,
+    /// The sink's `video_progress()` when last polled (after a push).
+    progress: VideoProgress,
+    /// The fanout's part; [`Fanout::stats`] adds the sink's.
     stats: SinkStats,
 }
 
@@ -171,7 +180,7 @@ impl Fanout {
                     dead: false,
                     started: false,
                     sink_wants_key: false,
-                    backlog: Duration::ZERO,
+                    progress: VideoProgress::default(),
                     stats: SinkStats::default(),
                 }),
                 cond: Condvar::new(),
@@ -226,6 +235,7 @@ impl Fanout {
             if video && st.waiting_for_key {
                 if !frame.keyframe {
                     st.stats.dropped_waiting += 1;
+                    st.stats.video_dropped += 1;
                     continue;
                 }
                 st.waiting_for_key = false;
@@ -235,6 +245,7 @@ impl Fanout {
             if full {
                 st.stats.dropped_full += 1;
                 if video {
+                    st.stats.video_dropped += 1;
                     if !st.waiting_for_key {
                         debug!("{}: queue full, skipping to the next keyframe", h.name);
                     }
@@ -280,11 +291,11 @@ impl Fanout {
     }
 
     /// Whether some running sink is waiting for a keyframe: it just
-    /// joined, its queue overflowed, or its receiver asked (PLI, loss).
+    /// joined, lost a frame, or its receiver asked.
     ///
     /// A *hint* polled by the session, not an event: it stays true until
-    /// a keyframe went through, and the sink's own `wants_keyframe()` is
-    /// only sampled when a video frame is about to be pushed to it. A
+    /// a keyframe went through, and the sink's own [`Sink::keyframe_need`]
+    /// is only sampled when a video frame is about to be pushed to it. A
     /// source that can make keyframes on demand (an encoding game) is
     /// asked for one while this is true, rate-limited by the source.
     pub fn keyframe_wanted(&self) -> bool {
@@ -300,7 +311,7 @@ impl Fanout {
             .iter()
             .map(|h| h.shared.lock())
             .filter(|st| !st.dead)
-            .map(|st| st.backlog)
+            .map(|st| st.progress.backlog)
             .max()
             .unwrap_or_default()
     }
@@ -322,7 +333,16 @@ impl Fanout {
     pub fn stats(&self) -> Vec<(String, SinkStats)> {
         self.sinks
             .iter()
-            .map(|h| (h.name.clone(), h.shared.lock().stats.clone()))
+            .map(|h| {
+                let st = h.shared.lock();
+                let stats = SinkStats {
+                    video_sent: st.progress.sent,
+                    video_bytes_sent: st.progress.bytes_sent,
+                    video_dropped: st.stats.video_dropped + st.progress.dropped,
+                    ..st.stats.clone()
+                };
+                (h.name.clone(), stats)
+            })
             .collect()
     }
 
@@ -416,6 +436,7 @@ fn run_sink(
             let mut st = shared.lock();
             st.stats.dropped_stale += 1;
             if frame.track == TrackKind::Video {
+                st.stats.video_dropped += 1;
                 lost_video = true;
                 st.sink_wants_key = true;
             }
@@ -424,18 +445,19 @@ fn run_sink(
         if frame.track == TrackKind::Video && frame.keyframe {
             lost_video = false;
         }
-        let wants_key = frame.track == TrackKind::Video && (lost_video || sink.wants_keyframe());
         if frame.track == TrackKind::Video {
-            shared.lock().sink_wants_key = wants_key && !frame.keyframe;
-        }
-        if wants_key {
+            let need = if lost_video {
+                KeyframeNeed::Required
+            } else {
+                sink.keyframe_need()
+            };
             let mut st = shared.lock();
-            if !frame.keyframe {
+            st.sink_wants_key = need != KeyframeNeed::None && !frame.keyframe;
+            if need == KeyframeNeed::Required && !frame.keyframe {
                 // Skip this and everything queued up to the next keyframe.
                 if !st.waiting_for_key {
-                    debug!("{name}: receiver wants a keyframe; skipping to the next one");
+                    debug!("{name}: a frame was lost; skipping to the next keyframe");
                 }
-                st.stats.dropped_waiting += 1;
                 let before = st.queue.len();
                 let mut removed = 0usize;
                 let mut seen_key = false;
@@ -449,8 +471,9 @@ fn run_sink(
                     !drop
                 });
                 st.bytes -= removed;
-                let dropped = (before - st.queue.len()) as u64;
+                let dropped = 1 + (before - st.queue.len()) as u64;
                 st.stats.dropped_waiting += dropped;
+                st.stats.video_dropped += dropped;
                 if !seen_key {
                     st.waiting_for_key = true;
                 }
@@ -461,7 +484,7 @@ fn run_sink(
             clock.pin(frame.pts, rate, t);
         }
         let pushed = sink.push(&frame);
-        shared.lock().backlog = sink.backlog();
+        shared.lock().progress = sink.video_progress();
         match pushed {
             Ok(SinkStatus::Accepted) => shared.lock().stats.pushed += 1,
             Ok(SinkStatus::AudioPreroll) => {
@@ -473,6 +496,7 @@ fn run_sink(
                 let mut st = shared.lock();
                 st.stats.pushed += 1;
                 st.stats.sink_dropped += 1;
+                st.stats.video_dropped += u64::from(frame.track == TrackKind::Video);
             }
             Ok(SinkStatus::Finished) => {
                 info!("{name}: receiver ended the session");
@@ -486,7 +510,9 @@ fn run_sink(
             }
         }
     }
-    if let Err(e) = sink.stop() {
+    let stopped = sink.stop();
+    shared.lock().progress = sink.video_progress();
+    if let Err(e) = stopped {
         warn!("{name}: stop failed: {e}");
         if matches!(end, SinkEnd::Stopped) {
             end = SinkEnd::Failed(e);
@@ -525,7 +551,10 @@ mod tests {
         /// Each push waits for a token (to simulate a stalled receiver).
         gate: Option<mpsc::Receiver<()>>,
         wants_key: Arc<AtomicBool>,
+        /// What `wants_key` means.
+        need: KeyframeNeed,
         finish_after: Option<usize>,
+        progress: VideoProgress,
     }
 
     impl Sink for MockSink {
@@ -553,13 +582,24 @@ mod tests {
             if f.keyframe && f.track == TrackKind::Video {
                 self.wants_key.store(false, Ordering::SeqCst);
             }
+            if f.track == TrackKind::Video {
+                self.progress.sent += 1;
+                self.progress.bytes_sent += f.data.len() as u64;
+            }
             if self.finish_after.is_some_and(|n| frames.len() >= n) {
                 return Ok(SinkStatus::Finished);
             }
             Ok(SinkStatus::Accepted)
         }
-        fn wants_keyframe(&self) -> bool {
-            self.wants_key.load(Ordering::SeqCst)
+        fn keyframe_need(&self) -> KeyframeNeed {
+            if self.wants_key.load(Ordering::SeqCst) {
+                self.need
+            } else {
+                KeyframeNeed::None
+            }
+        }
+        fn video_progress(&self) -> VideoProgress {
+            self.progress
         }
         fn stop(&mut self) -> Result<()> {
             self.log.stopped.store(true, Ordering::SeqCst);
@@ -589,7 +629,9 @@ mod tests {
                 log: log.clone(),
                 gate: None,
                 wants_key: wants.clone(),
+                need: KeyframeNeed::Required,
                 finish_after: None,
+                progress: VideoProgress::default(),
             },
             log,
             wants,
@@ -766,6 +808,12 @@ mod tests {
         let slow_stats = &stats.iter().find(|s| s.0 == "slow").unwrap().1;
         assert_eq!(slow_stats.dropped_full, 3); // 4, 5, 10
         assert_eq!(slow_stats.dropped_waiting, 8); // 6..=9, 11..=14
+
+        // Every frame of either sink either went out or was dropped.
+        for (name, s) in f.stats() {
+            assert_eq!(s.video_sent + s.video_dropped, 18, "{name}: {s:?}");
+            assert_eq!(s.video_bytes_sent, s.video_sent * 100, "{name}");
+        }
     }
 
     #[test]
@@ -797,7 +845,7 @@ mod tests {
     }
 
     #[test]
-    fn wants_keyframe_drops_queued_and_new_deltas() {
+    fn a_lost_frame_drops_queued_and_new_deltas() {
         let (mut s, log, wants) = mock("pli");
         let (gate_tx, gate_rx) = mpsc::channel();
         s.gate = Some(gate_rx);
@@ -806,7 +854,7 @@ mod tests {
         assert!(f.keyframe_wanted());
         f.push(&video(0, true));
         assert!(!f.keyframe_wanted());
-        // Let frame 0 through, then the receiver reports loss.
+        // Let frame 0 through, then the sink loses a frame.
         gate_tx.send(()).unwrap();
         while videos(&log).is_empty() {
             std::thread::yield_now();
@@ -834,8 +882,35 @@ mod tests {
         assert!(!f.keyframe_wanted());
         f.close(true);
         assert_eq!(videos(&log), [0, 6, 7]);
-        // Audio is not dropped for a keyframe request.
+        // Audio is not dropped for a keyframe.
         assert!(log.frames.lock().unwrap().iter().any(|f| f.1 == 99));
+        let stats = &f.stats()[0].1;
+        assert_eq!((stats.video_sent, stats.video_dropped), (3, 5));
+    }
+
+    /// The receiver asks for a keyframe although nothing is missing: the
+    /// input hears of it, and the frames go on.
+    #[test]
+    fn a_wanted_keyframe_drops_nothing() {
+        let (mut s, log, wants) = mock("asks");
+        s.need = KeyframeNeed::Wanted;
+        let mut f = Fanout::new(vec![Box::new(s)], &info(), FanoutConfig::default()).unwrap();
+        let push = |i, key| {
+            f.push(&video(i, key));
+            while videos(&log).len() <= i as usize {
+                std::thread::yield_now();
+            }
+        };
+        push(0, true);
+        wants.store(true, Ordering::SeqCst);
+        for i in 1..5 {
+            push(i, false);
+            assert!(f.keyframe_wanted());
+        }
+        push(5, true);
+        assert!(!f.keyframe_wanted());
+        f.close(true);
+        assert_eq!(f.stats()[0].1.video_dropped, 0);
     }
 
     #[test]
@@ -877,6 +952,7 @@ mod tests {
         fn capabilities(&self) -> &Capabilities {
             &self.caps
         }
+        fn set_clock(&mut self, _clock: SessionClock) {}
         fn start(&mut self, _v: &VideoInfo, _a: Option<&AudioInfo>) -> Result<()> {
             std::thread::sleep(self.delay);
             if self.fail {
@@ -887,8 +963,11 @@ mod tests {
         fn push(&mut self, _f: &EncodedFrame) -> Result<SinkStatus> {
             Ok(SinkStatus::Accepted)
         }
-        fn wants_keyframe(&self) -> bool {
-            false
+        fn keyframe_need(&self) -> KeyframeNeed {
+            KeyframeNeed::None
+        }
+        fn video_progress(&self) -> VideoProgress {
+            VideoProgress::default()
         }
         fn stop(&mut self) -> Result<()> {
             Ok(())

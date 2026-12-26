@@ -281,6 +281,7 @@ impl SinkClock {
 
     /// The instant of `pts` without moving the anchor (`None` before the
     /// first frame).
+    #[cfg(test)]
     pub fn instant_for(&self, pts: u64, rate: u32) -> Option<Instant> {
         match &self.session {
             Some(s) => s.instant_for(pts, rate),

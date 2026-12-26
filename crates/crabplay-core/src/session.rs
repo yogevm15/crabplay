@@ -407,11 +407,7 @@ fn latency(d: &Desired, caps: &[&Capabilities]) -> u32 {
 type Connector<'a> = &'a (dyn Fn(&Target, &MirrorOptions) -> Result<Box<dyn Sink>> + Sync);
 
 fn connect_one(t: &Target, mirror: &MirrorOptions, ctx: &Ctx) -> Result<Box<dyn Sink>> {
-    Ok(Box::new(crate::airplay::sink::connect_mirror(
-        t,
-        mirror,
-        &ctx.storage,
-    )?))
+    crate::airplay::sink::connect_mirror(t, mirror, &ctx.storage)
 }
 
 /// Keeps what worked: with several receivers, one that cannot be resolved
@@ -1018,7 +1014,7 @@ fn stream(
             break EndReason::Interrupted;
         }
         if ctx.events.active() && Instant::now() >= next_stats {
-            next_stats += STATS_INTERVAL;
+            next_stats = Instant::now() + STATS_INTERVAL;
             ctx.events.emit(Event::Stats(stats_event(
                 t0.elapsed(),
                 frames,
@@ -1067,7 +1063,7 @@ fn stream(
     let input_result = input.finish(clean_eof);
 
     info!(
-        "sent {} video and {} audio frames in {:.1} s",
+        "made {} video and {} audio frames in {:.1} s",
         frames[0],
         frames[1],
         elapsed.as_secs_f64()
@@ -1083,8 +1079,10 @@ fn stream(
             }
         };
         info!(
-            "{name}: {how}; {} frames pushed, {} dropped by the sink, {} on a full queue, \
-             {} waiting for a keyframe, {} stale, {} pre-roll audio",
+            "{name}: {how}; {} video frames sent, {} dropped; {} frames pushed, {} dropped by \
+             the sink, {} on a full queue, {} waiting for a keyframe, {} stale, {} pre-roll audio",
+            st.video_sent,
+            st.video_dropped,
             st.pushed,
             st.sink_dropped,
             st.dropped_full,
@@ -1152,6 +1150,9 @@ fn receiver_stats(name: &str, st: &SinkStats) -> ReceiverStats {
         dropped_waiting: st.dropped_waiting,
         dropped_stale: st.dropped_stale,
         audio_preroll: st.audio_preroll,
+        video_sent: st.video_sent,
+        video_bytes_sent: st.video_bytes_sent,
+        video_dropped: st.video_dropped,
     }
 }
 
