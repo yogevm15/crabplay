@@ -9,7 +9,12 @@ GTK 4 + libadwaita app on `crabplay-core`:
 - **Audio file**: anything ffmpeg plays, shown on the TV as a title card.
 
 Receivers are found automatically; receivers that need a PIN ask for it in a
-dialog.
+dialog. While it sends, the app shows the frame rate and the bitrate of the last
+second, and how many frames were dropped, if any. The options are kept in
+`~/.config/crabplay/gnome.ini`.
+
+"Hardware encoding" lets the graphics card compress the picture when it can.
+Turn it off if the picture is broken or the frame rate is too low.
 
 ## Build and run
 

@@ -198,6 +198,12 @@ pub struct ReceiverStats {
     pub dropped_stale: u64,
     /// Audio discarded before the audio timeline started.
     pub audio_preroll: u64,
+    /// Video frames written to the receiver.
+    pub video_sent: u64,
+    /// Video bytes written to the receiver.
+    pub video_bytes_sent: u64,
+    /// Video frames that were dropped on the way, for any reason.
+    pub video_dropped: u64,
 }
 
 /// Once a second while frames flow.

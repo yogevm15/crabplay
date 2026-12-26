@@ -3,7 +3,8 @@
 A Rust (egui) app on `crabplay-core`:
 
 - **Share screen**: a monitor (ffmpeg `ddagrab`, the Desktop Duplication
-  API) or a window by title (ffmpeg `gdigrab`), 60 or 30 fps.
+  API) or a window by a part of its title (ffmpeg `gdigrab`), 60 or 30 fps,
+  without sound: ffmpeg cannot record it on Windows.
 - **Video file** and **audio file**: anything ffmpeg plays; audio is shown on
   the TV as a title card.
 

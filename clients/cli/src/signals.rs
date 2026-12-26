@@ -13,10 +13,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 static REQUESTED: AtomicBool = AtomicBool::new(false);
 
-/// Installs the handler. Returns false if the platform refused; Ctrl-C
-/// then ends the process as usual.
-pub fn install() -> bool {
-    sys::install()
+/// Installs the handler. If the platform refuses, Ctrl-C ends the process
+/// as usual.
+pub fn install() {
+    sys::install();
+}
+
+/// Lets Ctrl-C end the process again.
+pub fn uninstall() {
+    sys::uninstall();
 }
 
 /// Whether Ctrl-C or SIGTERM came since [`install`].
@@ -34,8 +39,7 @@ mod sys {
     // POSIX signal numbers; identical on every unix we build for.
     const SIGINT: i32 = 2;
     const SIGTERM: i32 = 15;
-    /// `SIG_ERR` is `(sighandler_t)-1`.
-    const SIG_ERR: usize = usize::MAX;
+    const SIG_DFL: usize = 0;
 
     extern "C" {
         // `sighandler_t signal(int, sighandler_t)`; a handler is a
@@ -51,11 +55,22 @@ mod sys {
         }
     }
 
-    pub fn install() -> bool {
-        let handler = on_signal as extern "C" fn(i32) as usize;
-        // SAFETY: `signal` is the C library's; `on_signal` has the
-        // `void (*)(int)` ABI it expects and only touches an atomic.
-        unsafe { signal(SIGINT, handler) != SIG_ERR && signal(SIGTERM, handler) != SIG_ERR }
+    fn handle_with(handler: usize) {
+        // SAFETY: `signal` is the C library's; `handler` is SIG_DFL or
+        // `on_signal`, which has the `void (*)(int)` ABI it expects and
+        // only touches an atomic.
+        unsafe {
+            signal(SIGINT, handler);
+            signal(SIGTERM, handler);
+        }
+    }
+
+    pub fn install() {
+        handle_with(on_signal as extern "C" fn(i32) as usize);
+    }
+
+    pub fn uninstall() {
+        handle_with(SIG_DFL);
     }
 }
 
@@ -78,16 +93,22 @@ mod sys {
         }
     }
 
-    pub fn install() -> bool {
+    pub fn install() {
         // SAFETY: `on_ctrl` has the PHANDLER_ROUTINE ABI and only touches
         // an atomic; adding a handler has no other preconditions.
-        unsafe { SetConsoleCtrlHandler(Some(on_ctrl), 1) != 0 }
+        unsafe { SetConsoleCtrlHandler(Some(on_ctrl), 1) };
+    }
+
+    pub fn uninstall() {
+        // SAFETY: as above; removing a handler that is not there is an error
+        // and nothing more.
+        unsafe { SetConsoleCtrlHandler(Some(on_ctrl), 0) };
     }
 }
 
 #[cfg(not(any(unix, windows)))]
 mod sys {
-    pub fn install() -> bool {
-        false
-    }
+    pub fn install() {}
+
+    pub fn uninstall() {}
 }

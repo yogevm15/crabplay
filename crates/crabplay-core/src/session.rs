@@ -1156,6 +1156,7 @@ fn receiver_stats(name: &str, st: &SinkStats) -> ReceiverStats {
         dropped_waiting: st.dropped_waiting,
         dropped_stale: st.dropped_stale,
         audio_preroll: st.audio_preroll,
+        ..ReceiverStats::default()
     }
 }
 

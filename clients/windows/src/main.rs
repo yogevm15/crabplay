@@ -14,23 +14,13 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use crabplay_core::{Device, Discovery, Event, Options, ScreenSource, Stopper};
+use crabplay_client::{Job, Msg};
+use crabplay_core::{Device, Discovery, Options, ScreenSource, Stopper};
 use eframe::egui;
 
-/// From the worker threads to the UI.
-enum Msg {
-    Pin(String, mpsc::Sender<Option<String>>),
-    Started(Stopper, String),
-    Stats(String),
-    Ended(Option<String>),
-}
-
-#[derive(Clone)]
-enum Job {
-    Video(PathBuf),
-    Audio(PathBuf),
-    Screen(ScreenSource),
-}
+/// How long a closed window waits for its session to end (the receiver has
+/// to answer) before the program quits anyway.
+const CLOSE_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(PartialEq, Clone, Copy)]
 enum ShareWhat {
@@ -42,7 +32,7 @@ struct App {
     discovery: Option<Discovery>,
     discovery_error: Option<String>,
     devices: Vec<Device>,
-    last_refresh: Instant,
+    last_refresh: Option<Instant>,
     selected: Option<String>,
     // Options.
     fps60: bool,
@@ -54,12 +44,22 @@ struct App {
     // Session.
     tx: mpsc::Sender<Msg>,
     rx: mpsc::Receiver<Msg>,
-    busy: bool,
+    /// While a session runs.
     stopper: Option<Stopper>,
     status: String,
     stats: String,
     notice: Option<String>,
-    pin: Option<(String, String, mpsc::Sender<Option<String>>)>,
+    pin: Option<PinPrompt>,
+}
+
+/// The receiver waits for the PIN it shows.
+struct PinPrompt {
+    receiver: String,
+    text: String,
+    /// Dropping it gives up.
+    answer: mpsc::Sender<String>,
+    /// Whether the text field got the keyboard when the prompt opened.
+    focused: bool,
 }
 
 impl App {
@@ -73,7 +73,7 @@ impl App {
             discovery,
             discovery_error,
             devices: Vec::new(),
-            last_refresh: Instant::now() - Duration::from_secs(10),
+            last_refresh: None,
             selected: None,
             fps60: true,
             latency_ms: 0,
@@ -83,7 +83,6 @@ impl App {
             window_title: String::new(),
             tx,
             rx,
-            busy: false,
             stopper: None,
             status: "Idle".into(),
             stats: String::new(),
@@ -93,10 +92,13 @@ impl App {
     }
 
     fn refresh(&mut self) {
-        if self.last_refresh.elapsed() < Duration::from_secs(1) {
+        if self
+            .last_refresh
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
+        {
             return;
         }
-        self.last_refresh = Instant::now();
+        self.last_refresh = Some(Instant::now());
         if let Some(d) = &self.discovery {
             let mut found: Vec<Device> = d
                 .devices()
@@ -116,107 +118,101 @@ impl App {
             .devices
             .iter()
             .find(|d| Some(&d.name) == self.selected.as_ref())
-            .cloned()
         else {
             self.notice = Some("No AirPlay receiver selected".into());
             return;
         };
-        self.busy = true;
+        self.notice = None;
         self.status = format!("Connecting to {}…", device.name);
         self.stats.clear();
 
-        let mut options = Options::new().to_device(&device);
+        let mut options = Options::new().to_device(device);
         if matches!(job, Job::Screen(_)) {
             options = options.fps(if self.fps60 { 60 } else { 30 });
         }
         if self.latency_ms > 0 {
             options = options.latency(Duration::from_millis(self.latency_ms as u64));
         }
-        if !self.sound {
-            options = options.no_audio();
-        }
-        let (events, ectx) = (self.tx.clone(), ctx.clone());
-        let (pins, pctx) = (self.tx.clone(), ctx.clone());
-        options = options
-            .on_event(move |e| {
-                if let Event::Stats(s) = e {
-                    let secs = s.elapsed_ms as f64 / 1000.0;
-                    let fps = if secs > 0.0 {
-                        s.video_frames as f64 / secs
-                    } else {
-                        0.0
-                    };
-                    let mbps = if secs > 0.0 {
-                        s.video_bytes as f64 * 8.0 / secs / 1e6
-                    } else {
-                        0.0
-                    };
-                    let t = s.elapsed_ms / 1000;
-                    let _ = events.send(Msg::Stats(format!(
-                        "{}:{:02} · {fps:.0} fps · {mbps:.1} Mbit/s",
-                        t / 60,
-                        t % 60
-                    )));
-                    ectx.request_repaint();
-                }
-            })
-            .on_pin(move |req| {
-                let (back, answer) = mpsc::channel();
-                pins.send(Msg::Pin(req.name.clone(), back)).ok()?;
-                pctx.request_repaint();
-                answer.recv_timeout(Duration::from_secs(300)).ok().flatten()
-            });
-
-        let title = match &job {
-            Job::Video(p) | Job::Audio(p) => format!(
-                "Playing {}",
-                p.file_name()
-                    .map(|n| n.to_string_lossy())
-                    .unwrap_or_default()
-            ),
-            Job::Screen(_) => "Sharing the screen".into(),
-        };
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
-        std::thread::spawn(move || {
-            let started = match job {
-                Job::Video(p) => crabplay_core::play(crabplay_core::Input::path(p), options),
-                Job::Audio(p) => crabplay_core::play_audio(p, options),
-                Job::Screen(s) => crabplay_core::screen(s, options),
-            };
-            match started {
-                Ok(session) => {
-                    let _ = tx.send(Msg::Started(session.stopper(), title));
-                    ctx.request_repaint();
-                    let end = session.wait();
-                    let _ = tx.send(Msg::Ended(end.err().map(|e| e.to_string())));
-                }
-                Err(e) => {
-                    let _ = tx.send(Msg::Ended(Some(e.to_string())));
-                }
-            }
-            ctx.request_repaint();
-        });
+        self.stopper = Some(crabplay_client::start(
+            job,
+            options,
+            self.sound,
+            move |msg| {
+                let _ = tx.send(msg);
+                ctx.request_repaint();
+            },
+        ));
     }
 
-    fn drain(&mut self) {
-        while let Ok(msg) = self.rx.try_recv() {
-            match msg {
-                Msg::Started(s, title) => {
-                    self.stopper = Some(s);
-                    self.status = title;
-                }
-                Msg::Stats(s) => self.stats = s,
-                Msg::Ended(err) => {
-                    self.busy = false;
-                    self.stopper = None;
-                    self.status = "Idle".into();
-                    self.stats.clear();
-                    if let Some(e) = err {
-                        self.notice = Some(e);
-                    }
-                }
-                Msg::Pin(name, back) => self.pin = Some((name, String::new(), back)),
+    fn stop(&mut self) {
+        if let Some(s) = &self.stopper {
+            s.stop();
+            self.pin = None;
+            self.status = "Stopping…".into();
+            self.stats.clear();
+        }
+    }
+
+    fn stopping(&self) -> bool {
+        self.stopper.as_ref().is_some_and(Stopper::stopped)
+    }
+
+    fn handle(&mut self, msg: Msg) {
+        match msg {
+            Msg::Status(_) | Msg::Stats(_) | Msg::Pin(..) if self.stopping() => {}
+            Msg::Status(title) => self.status = title,
+            Msg::Stats(line) => self.stats = line,
+            Msg::NoSound => self.notice = Some("Sharing the screen without sound".into()),
+            Msg::Pin(receiver, answer) => {
+                self.pin = Some(PinPrompt {
+                    receiver,
+                    text: String::new(),
+                    answer,
+                    focused: false,
+                })
             }
+            Msg::Ended(error) => {
+                self.stopper = None;
+                self.pin = None;
+                self.status = "Idle".into();
+                self.stats.clear();
+                if error.is_some() {
+                    self.notice = error;
+                }
+            }
+        }
+    }
+
+    fn show_pin(&mut self, ctx: &egui::Context) {
+        let Some(prompt) = &mut self.pin else { return };
+        let (mut pair, mut cancel) = (false, false);
+        egui::Window::new("Pair with the receiver")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(format!("Enter the PIN shown on {}", prompt.receiver));
+                let field = ui.text_edit_singleline(&mut prompt.text);
+                if !prompt.focused {
+                    field.request_focus();
+                    prompt.focused = true;
+                }
+                // Enter makes the field give up the keyboard.
+                let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                ui.horizontal(|ui| {
+                    pair = ui.button("Pair").clicked() || entered;
+                    cancel = ui.button("Cancel").clicked();
+                });
+            });
+        let pin = prompt.text.trim();
+        if pair && !pin.is_empty() {
+            let _ = prompt.answer.send(pin.to_owned());
+            self.pin = None;
+        } else if cancel {
+            self.pin = None;
+        } else if pair {
+            prompt.focused = false;
         }
     }
 }
@@ -239,7 +235,9 @@ const AUDIO_EXTS: &[&str] = &[
 impl eframe::App for App {
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = &root.ctx().clone();
-        self.drain();
+        while let Ok(msg) = self.rx.try_recv() {
+            self.handle(msg);
+        }
         self.refresh();
         // Keep discovery fresh while idle.
         ctx.request_repaint_after(Duration::from_secs(1));
@@ -276,7 +274,7 @@ impl eframe::App for App {
             });
 
             ui.add_space(8.0);
-            ui.add_enabled_ui(!self.busy, |ui| {
+            ui.add_enabled_ui(self.stopper.is_none(), |ui| {
                 ui.group(|ui| {
                     ui.set_min_width(ui.available_width());
                     ui.label(egui::RichText::new("Send").strong());
@@ -337,7 +335,13 @@ impl eframe::App for App {
                                 .speed(10),
                         );
                     });
-                    ui.checkbox(&mut self.sound, "Send sound");
+                    // ffmpeg cannot record the computer's sound there.
+                    let label = if cfg!(windows) {
+                        "Send sound (files only)"
+                    } else {
+                        "Send sound"
+                    };
+                    ui.checkbox(&mut self.sound, label);
                 });
             });
 
@@ -352,13 +356,9 @@ impl eframe::App for App {
                         }
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add_enabled(self.stopper.is_some(), egui::Button::new("Stop"))
-                            .clicked()
-                        {
-                            if let Some(s) = &self.stopper {
-                                s.stop();
-                            }
+                        let running = self.stopper.is_some() && !self.stopping();
+                        if ui.add_enabled(running, egui::Button::new("Stop")).clicked() {
+                            self.stop();
                         }
                     });
                 });
@@ -366,7 +366,7 @@ impl eframe::App for App {
 
             if let Some(n) = self.notice.clone() {
                 ui.add_space(8.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.colored_label(egui::Color32::from_rgb(230, 160, 60), n);
                     if ui.small_button("Dismiss").clicked() {
                         self.notice = None;
@@ -375,39 +375,20 @@ impl eframe::App for App {
             }
         });
 
-        // PIN dialog.
-        let mut answer: Option<Option<String>> = None;
-        if let Some((name, text, _)) = &mut self.pin {
-            egui::Window::new("Pair with the receiver")
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
-                    ui.label(format!("Enter the PIN shown on {name}"));
-                    let r = ui.text_edit_singleline(text);
-                    r.request_focus();
-                    ui.horizontal(|ui| {
-                        if ui.button("Pair").clicked()
-                            || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                        {
-                            answer = Some(Some(text.trim().to_owned()));
-                        }
-                        if ui.button("Cancel").clicked() {
-                            answer = Some(None);
-                        }
-                    });
-                });
-        }
-        if let Some(a) = answer {
-            if let Some((_, _, back)) = self.pin.take() {
-                let _ = back.send(a.filter(|p| !p.is_empty()));
-            }
-        }
+        self.show_pin(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        if let Some(s) = &self.stopper {
-            s.stop();
+        // The session has to end first, or the receiver would keep showing
+        // its last picture.
+        self.stop();
+        let deadline = Instant::now() + CLOSE_WAIT;
+        while self.stopper.is_some() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.rx.recv_timeout(left) {
+                Ok(msg) => self.handle(msg),
+                Err(_) => return,
+            }
         }
     }
 }
