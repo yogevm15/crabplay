@@ -12,5 +12,5 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "AirPlaySender"
+rootProject.name = "crabplay"
 include(":app")
