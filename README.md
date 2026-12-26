@@ -23,6 +23,7 @@ newer), for the current user:
 
 ```sh
 tar -xzf crabplay-*-linux-x86_64.tar.gz --strip-components=1 -C ~/.local
+update-desktop-database ~/.local/share/applications
 ```
 
 All but the Android app need ffmpeg (6 or newer).
