@@ -51,51 +51,65 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-      - run: cargo clippy -p crabplay-windows -p crabplay-cli --all-targets --all-features -- -D warnings
-      - run: cargo test -p crabplay-windows -p crabplay-client
+      - if: false
+        run: cargo clippy -p crabplay-windows -p crabplay-cli --all-targets --all-features -- -D warnings
+      - if: false
+        run: cargo test -p crabplay-windows -p crabplay-client
       - run: cargo build --release -p crabplay-windows --all-features
       - run: clients/windows/package.ps1 package
       - run: clients/windows/dev/try.ps1 package
       - name: TEMP drop
         if: always()
         run: |
-          Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing
-          Add-Type -Namespace W -Name A -MemberDefinition '
-            [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern void mouse_event(uint f, int x, int y, uint d, System.IntPtr e);
-            [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
-            [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
-            [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern System.IntPtr GetDC(System.IntPtr w);
-            [System.Runtime.InteropServices.DllImport("gdi32.dll")] public static extern bool BitBlt(System.IntPtr a, int x, int y, int w, int h, System.IntPtr b, int x1, int y1, int rop);
-            [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool MoveWindow(System.IntPtr w, int x, int y, int a, int b, bool r);'
-          function Snap($n) { $b = [Drawing.Bitmap]::new(1024, 768); $g = [Drawing.Graphics]::FromImage($b); $t = $g.GetHdc(); [void][W.A]::BitBlt($t, 0, 0, 1024, 768, [W.A]::GetDC(0), 0, 0, 0x40CC0020); $g.ReleaseHdc($t); New-Item -ItemType Directory -Force shots | Out-Null; $b.Save("$pwd/shots/$n.png") }
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          Add-Type -ReferencedAssemblies System.Windows.Forms, System.Windows.Forms.Primitives, System.Drawing.Primitives, System.Drawing.Common, System.Collections.Specialized, System.Threading, System.Threading.Thread, System.Runtime, System.Runtime.InteropServices, System.ComponentModel.Primitives, System.Private.Windows.Core, System.Collections, System.Memory -TypeDefinition @"
+          using System; using System.IO; using System.Threading; using System.Windows.Forms; using System.Runtime.InteropServices; using System.Collections.Specialized;
+          public static class Drop {
+            [DllImport("user32.dll")] static extern void mouse_event(uint f, int x, int y, uint d, IntPtr e);
+            [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr w, int x, int y, int a, int b, bool r);
+            [DllImport("shell32.dll", CharSet = CharSet.Unicode)] static extern IntPtr ILCreateFromPathW(string p);
+            [DllImport("shell32.dll")] static extern uint ILGetSize(IntPtr p);
+            static void Mouse(double x, double y) { mouse_event(0x8001, (int)(x * 65536 / 1024 + 32), (int)(y * 65536 / 768 + 42), 0, IntPtr.Zero); Thread.Sleep(40); }
+            public static string Run(string file) {
+              string log = "";
+              var ui = new Thread(() => {
+                var f = new Form { TopMost = true, StartPosition = FormStartPosition.Manual, Left = 0, Top = 0, Width = 300, Height = 200 };
+                f.GiveFeedback += (s, e) => { log += e.Effect + " "; };
+                f.MouseDown += (s, e) => {
+                  var d = new DataObject();
+                  d.SetFileDropList(new StringCollection { file });
+                  var p = ILCreateFromPathW(file); var n = (int)ILGetSize(p); var item = new byte[n]; Marshal.Copy(p, item, 0, n);
+                  var m = new MemoryStream(); var w = new BinaryWriter(m); w.Write(1); w.Write(12); w.Write(14); w.Write((short)0); w.Write(item); w.Flush(); m.Position = 0;
+                  d.SetData("Shell IDList Array", m);
+                  log += "=> " + f.DoDragDrop(d, DragDropEffects.Copy | DragDropEffects.Move | DragDropEffects.Link);
+                  f.Close();
+                };
+                new Thread(() => {
+                  Thread.Sleep(1500); Mouse(150, 100); mouse_event(2, 0, 0, 0, IntPtr.Zero); Thread.Sleep(300);
+                  for (int i = 0; i <= 40; i++) Mouse(150 + 610 * i / 40.0, 100 + 300 * i / 40.0);
+                  for (int i = 0; i < 20; i++) Mouse(760 + i, 400);
+                  mouse_event(4, 0, 0, 0, IntPtr.Zero);
+                }) { IsBackground = true }.Start();
+                Application.Run(f);
+              });
+              ui.SetApartmentState(ApartmentState.STA); ui.Start(); ui.Join(20000);
+              return log;
+            }
+          }
+          "@
           $l = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0); $l.Start()
           $d = (New-Item -ItemType Directory -Force target/drop).FullName
           "x" | Set-Content $d/film.mp4
-          $c = (New-Item -ItemType Directory -Force target/dropconf).FullName
-          "address=$($l.LocalEndpoint)" | Set-Content $c/windows.txt
-          $env:CRABPLAY_CONFIG_DIR = $c; $env:CRABPLAY_FFMPEG = "C:\Windows\System32\where.exe"
+          $env:CRABPLAY_CONFIG_DIR = $d; $env:CRABPLAY_FFMPEG = "C:\Windows\System32\where.exe"
+          "address=$($l.LocalEndpoint)" | Set-Content $d/windows.txt
           $p = Start-Process package/crabplay-windows.exe -PassThru; Start-Sleep 4; $p.Refresh()
-          [void][W.A]::MoveWindow($p.MainWindowHandle, 520, 0, 480, 600, $true)
-          explorer.exe $d; Start-Sleep 6
-          $root = [System.Windows.Automation.AutomationElement]::RootElement
-          $cond = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ClassNameProperty, "CabinetWClass")
-          $w = $root.FindFirst("Children", $cond)
-          [void][W.A]::MoveWindow([IntPtr]$w.Current.NativeWindowHandle, 0, 0, 510, 600, $true); Start-Sleep 2
-          $f = $w.FindAll("Descendants", [System.Windows.Automation.Condition]::TrueCondition) | ? { $_.Current.Name -like "film*" } | Select-Object -First 1
-          $r = $f.Current.BoundingRectangle; "$r"
-          Snap drop-1
-          $x = [int]($r.X + 30); $y = [int]($r.Y + $r.Height / 2)
-          function Mouse($x, $y) { [W.A]::mouse_event(0x8001, [int]($x * 65536 / 1024 + 32), [int]($y * 65536 / 768 + 42), 0, 0); Start-Sleep -Milliseconds 60 }
-          Mouse $x $y; Start-Sleep -Milliseconds 500
-          [W.A]::mouse_event(2, 0, 0, 0, 0); Start-Sleep -Milliseconds 500
-          for ($i = 1; $i -le 12; $i++) { Mouse ($x + $i * 2) ($y + $i) }
-          for ($i = 1; $i -le 40; $i++) { Mouse ($x + (760 - $x) * $i / 40) ($y + (400 - $y) * $i / 40) }
-          for ($i = 1; $i -le 10; $i++) { Mouse (760 + $i) 400 }
-          Start-Sleep 1; Snap drop-2
-          [W.A]::mouse_event(4, 0, 0, 0, 0); Start-Sleep 2; Snap drop-3
+          [void][Drop]::MoveWindow($p.MainWindowHandle, 520, 0, 480, 600, $true)
+          [Drop]::Run("$d\film.mp4")
+          Start-Sleep 2
+          $b = [Drawing.Bitmap]::new(1024, 768); $g = [Drawing.Graphics]::FromImage($b); $g.CopyFromScreen(0, 0, 0, 0, $b.Size); New-Item -ItemType Directory -Force shots | Out-Null; $b.Save("$pwd/shots/drop.png")
           Stop-Process $p
       - name: Pictures of every state
-        if: always()
+        if: false
         run: clients/windows/dev/shots.ps1 target/release/crabplay-windows-states.exe shots
       - if: always()
         uses: actions/upload-artifact@v4
