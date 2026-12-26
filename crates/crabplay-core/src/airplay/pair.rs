@@ -22,6 +22,7 @@ use crate::net::device::Device;
 use crate::net::discover;
 use crate::net::http::Conn;
 use crate::net::rtsp::RtspClient;
+use crate::util::stop::Stop;
 
 /// The AirPlay control port when only an address is given.
 pub const DEFAULT_PORT: u16 = 7000;
@@ -352,6 +353,7 @@ fn pairing_required(target: &Target, why: &str) -> Error {
 pub fn pair_with(
     target: &Target,
     store: &mut Store,
+    stop: &Stop,
     pin: Option<&str>,
     get_pin: impl FnOnce() -> Result<String>,
 ) -> Result<Receiver> {
@@ -362,9 +364,9 @@ pub fn pair_with(
     let receiver = match pin {
         Some(pin) => {
             let pin = pin.to_owned();
-            pairing::pair_setup_pin(&mut client, &store.identity, false, move || Ok(pin))?
+            pairing::pair_setup_pin(&mut client, &store.identity, false, stop, move || Ok(pin))?
         }
-        None => pairing::pair_setup_pin(&mut client, &store.identity, true, get_pin)?,
+        None => pairing::pair_setup_pin(&mut client, &store.identity, true, stop, get_pin)?,
     };
     drop(client);
     if let Some(pk) = plain_info.as_ref().and_then(|i| i.pk.as_deref()) {
@@ -417,7 +419,7 @@ pub fn pair(
     let label = target.label();
     let (record, addr) = reach(&target, |target| {
         info!("pairing with {label} at {}", target.addr);
-        let record = pair_with(target, &mut store, pin, || {
+        let record = pair_with(target, &mut store, &ctx.stop, pin, || {
             let req = PinRequest {
                 name: label.clone(),
                 address: target.addr.to_string(),
@@ -512,7 +514,10 @@ mod tests {
         });
         let path = Storage::dir(temp_dir("pair-pin"));
         let mut store = Store::open(&path).unwrap();
-        let record = pair_with(&target(&fake), &mut store, None, || Ok("1234".into())).unwrap();
+        let record = pair_with(&target(&fake), &mut store, &Stop::new(), None, || {
+            Ok("1234".into())
+        })
+        .unwrap();
         assert_eq!(record.id, fake.config.id);
         assert_eq!(record.public_key, fake.public_key());
         assert_eq!(record.name, "Fake TV");
@@ -546,9 +551,35 @@ mod tests {
         fake.state.lock().unwrap().pin_backoffs = 1;
         let path = Storage::dir(temp_dir("pair-backoff"));
         let mut store = Store::open(&path).unwrap();
-        let record = pair_with(&target(&fake), &mut store, None, || Ok("1234".into())).unwrap();
+        let record = pair_with(&target(&fake), &mut store, &Stop::new(), None, || {
+            Ok("1234".into())
+        })
+        .unwrap();
         assert_eq!(record.id, fake.config.id);
         assert_eq!(fake.state.lock().unwrap().pin_starts, 2);
+    }
+
+    #[test]
+    fn a_stop_ends_the_back_off() {
+        let fake = FakeReceiver::start(Config {
+            allow_transient: false,
+            ..Config::default()
+        });
+        fake.state.lock().unwrap().pin_backoffs = 1;
+        let mut store = Store::open(&Storage::memory()).unwrap();
+        let stop = Stop::new();
+        let asked = stop.clone();
+        let user = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            asked.request();
+        });
+        let e = pair_with(&target(&fake), &mut store, &stop, None, || {
+            panic!("asked for a PIN after the stop")
+        })
+        .unwrap_err();
+        user.join().unwrap();
+        assert_eq!(e.code(), Some("stopped"));
+        assert_eq!(fake.state.lock().unwrap().pin_starts, 1);
     }
 
     #[test]
@@ -589,7 +620,7 @@ mod tests {
         // It takes only PIN pairing and there is none yet.
         let e = check(&tv, &store).unwrap_err();
         assert_eq!(e.code(), Some("pairing-required"));
-        pair_with(&tv, &mut store, None, || Ok("1234".into())).unwrap();
+        pair_with(&tv, &mut store, &Stop::new(), None, || Ok("1234".into())).unwrap();
         check(&tv, &store).unwrap();
         // It is off.
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -603,9 +634,13 @@ mod tests {
         let fake = FakeReceiver::start(Config::default());
         let path = Storage::dir(temp_dir("pair-fixed-pin"));
         let mut store = Store::open(&path).unwrap();
-        pair_with(&target(&fake), &mut store, Some("1234"), || {
-            panic!("not asked")
-        })
+        pair_with(
+            &target(&fake),
+            &mut store,
+            &Stop::new(),
+            Some("1234"),
+            || panic!("not asked"),
+        )
         .unwrap();
         assert_eq!(fake.state.lock().unwrap().pin_starts, 0);
     }
@@ -615,7 +650,10 @@ mod tests {
         let fake = FakeReceiver::start(Config::default());
         let path = Storage::dir(temp_dir("pair-wrong-pin"));
         let mut store = Store::open(&path).unwrap();
-        let err = pair_with(&target(&fake), &mut store, None, || Ok("9999".into())).unwrap_err();
+        let err = pair_with(&target(&fake), &mut store, &Stop::new(), None, || {
+            Ok("9999".into())
+        })
+        .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Auth, "{err}");
         assert!(store.receivers.is_empty());
     }
@@ -737,13 +775,19 @@ mod tests {
         let fake = FakeReceiver::start(Config::default());
         let path = Storage::dir(temp_dir("pair-forget"));
         let mut store = Store::open(&path).unwrap();
-        pair_with(&target(&fake), &mut store, None, || Ok("1234".into())).unwrap();
+        pair_with(&target(&fake), &mut store, &Stop::new(), None, || {
+            Ok("1234".into())
+        })
+        .unwrap();
         let no_browse = |_: &str| -> Result<Target> { panic!("should not browse") };
         let removed = forget(&mut store, "fake tv", no_browse).unwrap();
         assert_eq!(removed.len(), 1);
         assert!(Store::open(&path).unwrap().receivers.is_empty());
 
-        pair_with(&target(&fake), &mut store, None, || Ok("1234".into())).unwrap();
+        pair_with(&target(&fake), &mut store, &Stop::new(), None, || {
+            Ok("1234".into())
+        })
+        .unwrap();
         let ip = fake.addr.ip().to_string();
         assert_eq!(forget(&mut store, &ip, no_browse).unwrap().len(), 1);
 
@@ -757,7 +801,10 @@ mod tests {
         let fake = FakeReceiver::start(Config::default());
         let path = Storage::dir(temp_dir("pair-repeat"));
         let mut store = Store::open(&path).unwrap();
-        pair_with(&target(&fake), &mut store, None, || Ok("1234".into())).unwrap();
+        pair_with(&target(&fake), &mut store, &Stop::new(), None, || {
+            Ok("1234".into())
+        })
+        .unwrap();
         let mut secrets = Vec::new();
         for _ in 0..3 {
             let mut c = connect(&target(&fake), &store).unwrap();
@@ -768,7 +815,10 @@ mod tests {
         // Fresh ephemeral keys every time.
         assert_ne!(secrets[0], secrets[1]);
         // Pairing again replaces the record instead of adding one.
-        pair_with(&target(&fake), &mut store, None, || Ok("1234".into())).unwrap();
+        pair_with(&target(&fake), &mut store, &Stop::new(), None, || {
+            Ok("1234".into())
+        })
+        .unwrap();
         assert_eq!(Store::open(&path).unwrap().receivers.len(), 1);
     }
 
@@ -777,7 +827,10 @@ mod tests {
         let fake = FakeReceiver::start(Config::default());
         let path = Storage::dir(temp_dir("pair-forgotten"));
         let mut store = Store::open(&path).unwrap();
-        pair_with(&target(&fake), &mut store, None, || Ok("1234".into())).unwrap();
+        pair_with(&target(&fake), &mut store, &Stop::new(), None, || {
+            Ok("1234".into())
+        })
+        .unwrap();
         fake.state.lock().unwrap().pairings.clear();
         let err = connect(&target(&fake), &store).unwrap_err();
         assert_eq!(err.code(), Some("pairing-required"), "{err}");
@@ -805,7 +858,14 @@ mod tests {
             id: b"old".to_vec(),
             ..Config::default()
         });
-        pair_with(&device(&old), &mut store, Some("1234"), || panic!()).unwrap();
+        pair_with(
+            &device(&old),
+            &mut store,
+            &Stop::new(),
+            Some("1234"),
+            || panic!(),
+        )
+        .unwrap();
         let reset = FakeReceiver::start(Config {
             id: b"new".to_vec(),
             seed: [8; 32],
@@ -814,7 +874,7 @@ mod tests {
         let t = device(&reset);
         let err = connect(&t, &store).unwrap_err();
         assert_eq!(err.code(), Some("pairing-required"), "{err}");
-        pair_with(&t, &mut store, Some("1234"), || panic!()).unwrap();
+        pair_with(&t, &mut store, &Stop::new(), Some("1234"), || panic!()).unwrap();
         assert_eq!(store.receivers.len(), 1);
         assert!(matches!(
             connect(&t, &store).unwrap().auth,
@@ -905,7 +965,7 @@ mod hardware {
     fn hardware_pair() {
         let Some(t) = atv() else { return };
         let mut store = Store::open(&crate::storage::Storage::cli()).unwrap();
-        let r = pair_with(&t, &mut store, None, || {
+        let r = pair_with(&t, &mut store, &Stop::new(), None, || {
             eprint!("PIN: ");
             let mut line = String::new();
             std::io::stdin().read_line(&mut line).unwrap();

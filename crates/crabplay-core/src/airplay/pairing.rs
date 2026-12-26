@@ -28,7 +28,7 @@
 
 use std::borrow::Cow;
 use std::io::{Read, Write};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::airplay::credentials::Identity;
 use crate::airplay::secure::Keys;
@@ -41,6 +41,7 @@ use crate::crypto::srp::{SrpClient, HAP_USERNAME, HASH_LEN};
 use crate::error::{Error, ErrorKind, Result};
 use crate::net::http::Response;
 use crate::net::rtsp::RtspClient;
+use crate::util::stop::Stop;
 
 /// The PIN of transient pair-setup.
 pub const TRANSIENT_PIN: &str = "3939";
@@ -400,8 +401,14 @@ pub fn pair_setup_pin<S: Read + Write>(
     client: &mut RtspClient<S>,
     identity: &Identity,
     show_pin: bool,
+    stop: &Stop,
     get_pin: impl FnOnce() -> Result<String>,
 ) -> Result<ReceiverIdentity> {
+    let stopped = || match stop.requested() {
+        true => Err(Error::closed("pairing was stopped").with_code("stopped")),
+        false => Ok(()),
+    };
+    stopped()?;
     let mut m1 = pin_setup_m1(client, show_pin)?;
     if let Some(wait) = backoff(&m1).filter(|w| *w <= MAX_BACKOFF) {
         // The LG answers M1 this way right after the transient tries fail.
@@ -409,7 +416,11 @@ pub fn pair_setup_pin<S: Read + Write>(
             "pair-setup: receiver asks to back off {} s; waiting",
             wait.as_secs()
         );
-        std::thread::sleep(wait + Duration::from_millis(500));
+        let until = Instant::now() + wait + Duration::from_millis(500);
+        while Instant::now() < until {
+            stopped()?;
+            std::thread::sleep(Duration::from_millis(50));
+        }
         m1 = pin_setup_m1(client, show_pin)?;
     }
     let m2 = parse_setup_m2(&m1)?;
@@ -418,6 +429,7 @@ pub fn pair_setup_pin<S: Read + Write>(
         m2.salt.len(),
         m2.public_key.len()
     );
+    stopped()?;
     let pin = get_pin()?;
     let pin = pin.trim();
     if pin.is_empty() {

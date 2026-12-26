@@ -278,12 +278,17 @@ fn session_options(args: &Args) -> crabplay_core::Result<Options> {
     }
     let pin = args.pin.clone();
     let mut stats = StatsLine::default();
+    let mut lost: Option<String> = None;
     Ok(options
         .on_pin(move |req| pin.clone().or_else(|| ask_pin_in_session(&req.name)))
         .on_event(move |e| match e {
-            Event::Stats(s) => status(&stats.next(s)),
-            Event::Receiver(r) if r.state == ReceiverState::Lost => {
-                status(&format!("Reconnecting to {}…", r.name));
+            Event::Stats(s) => {
+                let line = stats.next(s);
+                status(lost.as_deref().unwrap_or(&line));
+            }
+            Event::Receiver(r) => {
+                lost = (r.state == ReceiverState::Lost)
+                    .then(|| format!("Reconnecting to {}…", r.name));
             }
             _ => {}
         }))

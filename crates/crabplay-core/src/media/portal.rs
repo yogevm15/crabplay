@@ -751,25 +751,54 @@ fn buffers_pod() -> Vec<u8> {
 /// pieces get lost while the computer is busy, so counting samples alone
 /// drifts away from the picture; the time a piece was read is late by
 /// however long the reader had to wait for the CPU. So: samples are
-/// counted, and compared with the *least* delayed read of every couple of
-/// seconds.
+/// counted, and compared with the *least* delayed read of a while.
 struct SoundClock {
     start: Instant,
     samples: u64,
-    /// The smallest delay (seconds) seen since then.
-    window: Option<(Instant, f64)>,
+    drift: DelayWindow,
+    jump: DelayWindow,
+}
+
+/// The smallest delay within a stretch of time.
+struct DelayWindow {
+    length: Duration,
+    /// Seconds off that are corrected; each correction is audible.
+    limit: f64,
+    /// When it began, and the smallest delay (seconds) since.
+    current: Option<(Instant, f64)>,
+}
+
+impl DelayWindow {
+    fn new(length: Duration, limit: f64) -> DelayWindow {
+        DelayWindow {
+            length,
+            limit,
+            current: None,
+        }
+    }
+
+    /// What to correct by, at the end of the window.
+    fn note(&mut self, now: Instant, delay: f64) -> Option<f64> {
+        let (since, least) = self.current.get_or_insert((now, delay));
+        *least = least.min(delay);
+        if now - *since < self.length {
+            return None;
+        }
+        let least = *least;
+        self.current = None;
+        (least.abs() > self.limit).then_some(least)
+    }
 }
 
 impl SoundClock {
-    const WINDOW: Duration = Duration::from_secs(2);
-    /// Corrected in steps of at least this (each is audible).
-    const DRIFT: f64 = 0.06;
-
     fn new(now: Instant) -> SoundClock {
         SoundClock {
             start: now - AUDIO_INTERVAL,
             samples: 0,
-            window: None,
+            drift: DelayWindow::new(Duration::from_secs(2), 0.06),
+            // After a gap (the output was switched) everything is late, and
+            // not heard until this is noticed.
+            jump: DelayWindow::new(Duration::from_millis(250), 0.1),
         }
     }
 
@@ -786,19 +815,15 @@ impl SoundClock {
         } else {
             -(counted - read).as_secs_f64()
         };
-        let (since, least) = self.window.get_or_insert((now, delay));
-        *least = least.min(delay);
-        if now - *since >= Self::WINDOW {
-            let drift = *least;
-            self.window = None;
-            if drift.abs() > Self::DRIFT {
-                debug!("screen: sound is {:.0} ms off; corrected", drift * 1000.0);
-                if drift < 0.0 {
-                    self.start -= Duration::from_secs_f64(-drift);
-                } else {
-                    self.start += Duration::from_secs_f64(drift);
-                }
+        let jump = self.jump.note(now, delay);
+        if let Some(off) = self.drift.note(now, delay).or(jump) {
+            debug!("screen: sound is {:.0} ms off; corrected", off * 1000.0);
+            if off < 0.0 {
+                self.start -= Duration::from_secs_f64(-off);
+            } else {
+                self.start += Duration::from_secs_f64(off);
             }
+            (self.drift.current, self.jump.current) = (None, None);
         }
         let at = self.counted();
         self.samples += u64::from(samples);
@@ -1256,6 +1281,16 @@ mod tests {
             let at = c.stamp(AUDIO_SAMPLES, t0 + piece * n + jitter);
             assert!(ahead(at, t0 + piece * n - piece).abs() < 0.001, "{n}");
         }
+        // Nothing for a second (the output was switched): the sound after it
+        // is on time again soon.
+        let mut c = SoundClock::new(t0);
+        let mut late = 0;
+        for n in 0..1000u32 {
+            let gap = Duration::from_secs(u64::from(n >= 300));
+            let now = t0 + piece * n + gap;
+            late += u32::from(ahead(c.stamp(AUDIO_SAMPLES, now), now) < -0.1);
+        }
+        assert!(late <= 55, "{late} pieces are late");
         // A sound card 1 % slow or fast, for ten minutes.
         for speed in [0.99, 1.01] {
             let mut c = SoundClock::new(t0);

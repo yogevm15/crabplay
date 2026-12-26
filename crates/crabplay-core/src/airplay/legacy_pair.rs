@@ -168,6 +168,17 @@ fn raw_setup_and_verify(target: &Target, store: &mut Store) -> Result<Connected>
         // there is nobody to ask: a reinstalled UxPlay looks like this.
         warn!("{}: has a new key since the last time", target.label());
     }
+    let mut record = record;
+    if target.device.is_none() {
+        // An address says less than what is known from finding it.
+        let known = |r: &&Receiver| r.raw && r.public_key == key;
+        if let Some(old) = store.receivers.iter().find(known) {
+            record = Receiver {
+                addr: record.addr,
+                ..old.clone()
+            };
+        }
+    }
     if !store.receivers.contains(&record) {
         store.update(|s| s.upsert(record))?;
     }
@@ -318,6 +329,33 @@ mod tests {
             Connected::Legacy { .. }
         ));
         assert_eq!(Store::open(&path).unwrap().receivers, [current]);
+    }
+
+    /// What is known from finding a receiver is not lost by connecting to
+    /// its address.
+    #[test]
+    fn an_address_keeps_the_stored_name() {
+        use crate::airplay::fake_mirror::{Behaviour, FakeMirror};
+        let fake = FakeMirror::start(Behaviour {
+            raw_pairing: Some([5; 32]),
+            legacy: Some(([0; 16], [0; 16])),
+            ..Behaviour::default()
+        });
+        let mut store = Store::open(&crate::storage::Storage::memory()).unwrap();
+        let target = Target {
+            addr: fake.addr,
+            device: None,
+        };
+        connect(&target, &mut store).unwrap();
+        store
+            .update(|s| {
+                s.receivers[0].name = "Living PC".into();
+                s.receivers[0].device_id = Some("AA:BB:CC:00:00:01".into());
+            })
+            .unwrap();
+        let known = store.receivers.clone();
+        connect(&target, &mut store).unwrap();
+        assert_eq!(store.receivers, known);
     }
 
     #[test]

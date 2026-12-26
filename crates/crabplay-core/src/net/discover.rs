@@ -28,11 +28,18 @@ pub fn resolve(query: &str, timeout: Duration) -> Result<Device> {
 
 /// Finds a receiver again that may have a new address or name.
 pub fn find_again(known: &Device, timeout: Duration) -> Result<Device> {
-    let same = |d: &Device| d.same_receiver(known);
-    let cache = browse(timeout, |cache| enough(cache, same))?;
-    device::devices(&cache)
-        .into_iter()
-        .find(same)
+    let cache = browse(timeout, |cache| {
+        enough(cache, |d| d.same_service(known)).or_else(|| {
+            // Renamed, or another program on the same computer.
+            enough(cache, |d| d.same_receiver(known)).map(|_| GRACE)
+        })
+    })?;
+    let found = device::devices(&cache);
+    found
+        .iter()
+        .find(|d| d.same_service(known))
+        .or_else(|| found.iter().find(|d| d.same_receiver(known)))
+        .cloned()
         .ok_or_else(|| {
             Error::not_found(format!("{:?} does not answer on the network", known.name))
                 .with_code("no-receiver")

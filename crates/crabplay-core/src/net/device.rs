@@ -121,8 +121,6 @@ impl Device {
     /// Whether both are the same receiver, which may have been renamed or
     /// moved to another address: they share an id or a service instance.
     pub fn same_receiver(&self, other: &Device) -> bool {
-        let instance =
-            |s: &Option<AirPlayEndpoint>| s.as_ref().map(|s| s.endpoint.instance.clone());
         let ids = |d: &Device| {
             let raop = d.raop.as_ref();
             [
@@ -134,8 +132,17 @@ impl Device {
         ids(self)
             .iter()
             .any(|id| id.is_some() && theirs.contains(id))
-            || self.airplay.is_some() && instance(&self.airplay) == instance(&other.airplay)
-            || self.raop.is_some() && instance(&self.raop) == instance(&other.raop)
+            || self.same_service(other)
+    }
+
+    /// Whether they share a service instance. Unlike ids, no two programs
+    /// have the same (two UxPlay on one computer do share its MAC address).
+    pub fn same_service(&self, other: &Device) -> bool {
+        let same = |a: &Option<AirPlayEndpoint>, b: &Option<AirPlayEndpoint>| match (a, b) {
+            (Some(a), Some(b)) => a.endpoint.instance == b.endpoint.instance,
+            _ => false,
+        };
+        same(&self.airplay, &other.airplay) || same(&self.raop, &other.raop)
     }
 
     /// All addresses of all services, without duplicates, IPv4 first.
@@ -294,20 +301,32 @@ impl Known {
         for seen in &mut self.0 {
             seen.missed = seen.missed.map(|n| n + 1);
         }
-        for device in found {
-            let (same, rest) = std::mem::take(&mut self.0)
-                .into_iter()
-                .partition(|s: &Seen| s.device.same_receiver(&device));
-            self.0 = rest;
+        let mut heard = Vec::new();
+        for device in &found {
+            let take = |known: &mut Vec<Seen>, same: &dyn Fn(&Device) -> bool| {
+                let (same, rest) = std::mem::take(known)
+                    .into_iter()
+                    .partition(|s: &Seen| same(&s.device));
+                *known = rest;
+                same
+            };
+            let mut same: Vec<Seen> = take(&mut self.0, &|old| device.same_service(old));
+            if same.is_empty() {
+                // Renamed, unless that name still answers as well.
+                same = take(&mut self.0, &|old| {
+                    device.same_receiver(old) && !found.iter().any(|d| d.same_service(old))
+                });
+            }
             let mut new = Seen {
-                device,
+                device: Device::new(device.airplay.clone(), device.raop.clone()),
                 missed: [0, 0],
             };
             for old in same {
                 new.keep_missing_from(old);
             }
-            self.0.push(new);
+            heard.push(new);
         }
+        self.0.append(&mut heard);
         for seen in &mut self.0 {
             let Device { airplay, raop, .. } = &mut seen.device;
             for (service, missed) in [airplay, raop].into_iter().zip(seen.missed) {
@@ -651,6 +670,28 @@ pub(crate) mod tests {
         assert_eq!(known.devices().len(), 2);
         known.round(tv(true, true));
         assert_eq!(known.devices(), tv(true, true));
+    }
+
+    /// Two UxPlay on one computer have the same id.
+    #[test]
+    fn programs_that_share_an_id_stay_apart() {
+        let both = || {
+            let mut cache = Cache::new();
+            for name in ["A", "B"] {
+                announce(&mut cache, AIRPLAY_SERVICE, name, TV_IP, &[ID, FEATURES]);
+            }
+            devices(&cache)
+        };
+        let names =
+            |k: &Known| -> Vec<String> { k.devices().iter().map(|d| d.name.clone()).collect() };
+        let mut known = Known::default();
+        for _ in 0..3 {
+            known.round(both());
+            assert_eq!(names(&known), ["A", "B"]);
+        }
+        // One answer got lost.
+        known.round(both().into_iter().take(1).collect());
+        assert_eq!(names(&known), ["A", "B"]);
     }
 
     #[test]

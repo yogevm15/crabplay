@@ -121,7 +121,8 @@ impl Queue {
             let Item::Frame { idr, .. } = i else {
                 return true;
             };
-            resumed |= *idr && !std::mem::take(&mut first);
+            let late = std::mem::take(&mut first);
+            resumed |= *idr && !late;
             resumed
         });
         self.bytes = self.items.iter().map(Item::len).sum();
@@ -289,6 +290,15 @@ mod tests {
         assert!(!q.drop_late(now));
         assert_eq!(ages(&q), [0, 500, 480]);
         assert_eq!((q.bytes, q.progress(now).dropped), (25, 2));
+        // The late one is no keyframe: the next keyframe stays.
+        let mut q = queue(vec![
+            frame(800, 750, false),
+            frame(780, 750, false),
+            frame(500, 750, true),
+            frame(480, 750, false),
+        ]);
+        assert!(!q.drop_late(now));
+        assert_eq!(ages(&q), [500, 480]);
         // No keyframe: everything goes, and one is needed.
         let mut q = queue(vec![Item::Codec(vec![1; 5]), frame(800, 750, false)]);
         assert!(q.drop_late(now));

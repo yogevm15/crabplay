@@ -17,6 +17,8 @@
 //!   carries by one with a lower bitrate ([`Rate`]). The replacement
 //!   starts (and proves that it works) beside the running encoder, which
 //!   then finishes its frames; the stream goes on with a keyframe.
+//! - A hardware encoder gets a trial first, and x264 takes over from one
+//!   that stops working.
 
 use std::collections::VecDeque;
 use std::ffi::OsString;
@@ -52,6 +54,9 @@ const START_TIMEOUT: Duration = Duration::from_secs(5);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 /// Encoded frames and sound waiting for the session.
 const OUT_QUEUE: usize = 512;
+/// A hardware encoder that keeps a frame this long hangs (its driver was
+/// reset, the computer slept).
+const STALLED: Duration = Duration::from_secs(2);
 /// The encoder is judged over windows this long.
 const LOAD_WINDOW: Duration = Duration::from_secs(2);
 
@@ -103,6 +108,9 @@ impl Engine {
     /// What to try for `wanted`, best first. A listed hardware encoder may
     /// still not work here; starting it tells.
     fn candidates(wanted: Encoder, probe: &ffmpeg::Probe, gpus: &[PathBuf]) -> Vec<Engine> {
+        if wanted == Encoder::Builtin {
+            return Vec::new();
+        }
         let has =
             |e| ffmpeg::encoder_name(e, VideoCodec::H264).is_some_and(|n| probe.has_encoder(n));
         let mut out = Vec::new();
@@ -119,11 +127,7 @@ impl Engine {
         if any && has(Encoder::Nvenc) && Path::new("/dev/nvidiactl").exists() {
             out.push(Engine::Hardware(Encoder::Nvenc));
         }
-        if !matches!(
-            wanted,
-            Encoder::Auto | Encoder::Vaapi | Encoder::X264 | Encoder::Builtin
-        ) && has(wanted)
-        {
+        if !matches!(wanted, Encoder::Auto | Encoder::Vaapi | Encoder::X264) && has(wanted) {
             out.push(Engine::Hardware(wanted));
         }
         if has(Encoder::X264) {
@@ -281,6 +285,8 @@ fn padded(iw: u32, ih: u32, w: u32, h: u32) -> (u32, u32) {
 struct Lane {
     /// Capture times of the frames inside ffmpeg, oldest first.
     flight: VecDeque<u64>,
+    /// Since when the oldest of them is the oldest.
+    waiting: Option<Instant>,
     /// The first access unit came, with this configuration.
     ready: Option<VideoInfo>,
     /// The output ended.
@@ -300,11 +306,26 @@ struct Running {
 }
 
 impl Running {
-    /// Starts `engine` and waits until it encoded a (black) frame.
+    /// Whether a hardware encoder works here. Listed ones often do not, and
+    /// ffmpeg then says so but keeps waiting for input: this gives it one
+    /// frame and no more.
+    fn trial(opts: &LiveOptions, engine: &Engine, kbps: u32, live: &Live) -> Result<()> {
+        let mut encoder = Running::spawn_ffmpeg(opts, engine.clone(), kbps, live)?;
+        encoder.frames = None;
+        encoder.wait_ready(live)
+    }
+
+    /// Starts `engine` and waits until it encoded a frame.
     fn start(opts: &LiveOptions, engine: Engine, kbps: u32, live: &Live) -> Result<Running> {
+        let mut encoder = Running::spawn_ffmpeg(opts, engine, kbps, live)?;
+        encoder.wait_ready(live)?;
+        Ok(encoder)
+    }
+
+    /// Starts `engine` with a black frame.
+    fn spawn_ffmpeg(opts: &LiveOptions, engine: Engine, kbps: u32, live: &Live) -> Result<Running> {
         let args = arguments(&engine, &opts.video_in, &opts.video_out, kbps);
         let bytes = opts.video_in.frame_size()?;
-        let t0 = Instant::now();
         // What a hardware encoder says when it does not work here is not
         // the user's concern.
         let level = if engine.is_hardware() {
@@ -337,35 +358,38 @@ impl Running {
             shared.wake();
         })?;
         me.send(0, Arc::new(vec![0; bytes].into()));
+        Ok(me)
+    }
+
+    fn wait_ready(&mut self, live: &Live) -> Result<()> {
+        let t0 = Instant::now();
         let mut st = live.lock();
         loop {
-            {
-                let l = lock(&me.lane);
-                if l.ended {
-                    break;
-                }
-                if l.ready.is_some() {
-                    debug!(
-                        "live: {} at {kbps} kbit/s ready after {} ms",
-                        me.engine,
-                        t0.elapsed().as_millis()
-                    );
-                    drop(l);
-                    drop(st);
-                    return Ok(me);
-                }
+            let (ready, ended) = {
+                let l = lock(&self.lane);
+                (l.ready.is_some(), l.ended)
+            };
+            if ready {
+                debug!(
+                    "live: {} at {} kbit/s ready after {} ms",
+                    self.engine,
+                    self.kbps,
+                    t0.elapsed().as_millis()
+                );
+                return Ok(());
             }
-            if t0.elapsed() > START_TIMEOUT || st.closed {
+            if live.stop.requested() {
+                return Err(Error::closed("stopped").with_code("stopped"));
+            }
+            if ended || st.closed || t0.elapsed() > START_TIMEOUT {
                 break;
             }
             st = live.wait(st);
         }
         drop(st);
-        let failure = me.failure();
-        Err(failure.unwrap_or_else(|| {
-            Error::process(format!("ffmpeg ({}) encoded nothing", me.engine))
-                .with_code("encoder-failed")
-        }))
+        Err(self
+            .failure()
+            .unwrap_or_else(|| Error::process(format!("ffmpeg ({}) encoded nothing", self.engine))))
     }
 
     fn spawn(&mut self, name: &str, f: impl FnOnce() + Send + 'static) -> Result<()> {
@@ -386,6 +410,11 @@ impl Running {
         lock(&self.lane).ended
     }
 
+    fn stalled(&self) -> bool {
+        let since = lock(&self.lane).waiting;
+        self.engine.is_hardware() && since.is_some_and(|t| t.elapsed() > STALLED)
+    }
+
     fn info(&self) -> Option<VideoInfo> {
         lock(&self.lane).ready.clone()
     }
@@ -398,7 +427,11 @@ impl Running {
     }
 
     fn send(&mut self, pts_us: u64, frame: Arc<Buffer>) {
-        lock(&self.lane).flight.push_back(pts_us);
+        {
+            let mut l = lock(&self.lane);
+            l.flight.push_back(pts_us);
+            l.waiting.get_or_insert_with(Instant::now);
+        }
         if let Some(tx) = &self.frames {
             // Never full (`has_room`); closed when ffmpeg died, which the
             // reader reports.
@@ -549,7 +582,9 @@ fn read_frames(stdout: ChildStdout, fps: Ratio, lane: &Mutex<Lane>, live: &Live)
                 }
                 l.ready = info.take();
             }
-            (warm, l.flight.pop_front())
+            let pts_us = l.flight.pop_front();
+            l.waiting = (!l.flight.is_empty()).then(Instant::now);
+            (warm, pts_us)
         };
         let pts_us =
             pts_us.ok_or_else(|| Error::protocol("ffmpeg gave more frames than it got"))?;
@@ -704,6 +739,7 @@ struct State {
 struct Live {
     state: Arc<(Mutex<State>, Condvar)>,
     out: SyncSender<Result<EncodedFrame>>,
+    stop: Stop,
 }
 
 impl Live {
@@ -730,6 +766,57 @@ impl Live {
     }
 }
 
+/// A working encoder, for [`LiveInput::new`].
+pub struct LiveEncoder {
+    opts: LiveOptions,
+    live: Live,
+    rx: Receiver<Result<EncodedFrame>>,
+    running: Running,
+    video: VideoInfo,
+}
+
+impl LiveEncoder {
+    /// Starts the first encoder that works.
+    pub fn start(opts: LiveOptions, stop: Stop) -> Result<LiveEncoder> {
+        let (out, rx) = mpsc::sync_channel(OUT_QUEUE);
+        let live = Live {
+            state: Arc::default(),
+            out,
+            stop,
+        };
+        let kbps = opts.video_out.bitrate_kbps;
+        let mut error = Error::unsupported("ffmpeg has no H.264 encoder we know");
+        for engine in Engine::candidates(opts.video_out.encoder, &opts.probe, &gpus()) {
+            let trial = if engine.is_hardware() {
+                Running::trial(&opts, &engine, kbps, &live)
+            } else {
+                Ok(())
+            };
+            match trial.and_then(|()| Running::start(&opts, engine.clone(), kbps, &live)) {
+                Ok(running) => {
+                    info!("encoding with {engine}");
+                    let video = running
+                        .info()
+                        .ok_or_else(|| Error::process("the encoder has no configuration"))?;
+                    return Ok(LiveEncoder {
+                        opts,
+                        live,
+                        rx,
+                        running,
+                        video,
+                    });
+                }
+                Err(e) if live.stop.requested() => return Err(e),
+                Err(e) => {
+                    debug!("live: {engine} does not work here: {e}");
+                    error = e;
+                }
+            }
+        }
+        Err(error)
+    }
+}
+
 /// Raw frames encoded live, sound beside them (module docs).
 pub struct LiveInput {
     live: Live,
@@ -743,45 +830,21 @@ pub struct LiveInput {
 }
 
 impl LiveInput {
-    /// Starts the first encoder that works. `hurry` is set while a
-    /// keyframe is wanted: keyframes come by frame count, so a source that
-    /// sends a still screen rarely should send it faster.
-    pub fn open(
+    /// Encodes `source`. `hurry` is set while a keyframe is wanted:
+    /// keyframes come by frame count, so a source that sends a still screen
+    /// rarely should send it faster.
+    pub fn new(
+        encoder: LiveEncoder,
         source: Box<dyn PacketSource>,
-        opts: LiveOptions,
         hurry: Arc<AtomicBool>,
-        stop: Stop,
     ) -> Result<LiveInput> {
-        let (out, rx) = mpsc::sync_channel(OUT_QUEUE);
-        let live = Live {
-            state: Arc::default(),
-            out,
-        };
-        let kbps = opts.video_out.bitrate_kbps;
-        let mut error = None;
-        let mut encoder = None;
-        for engine in Engine::candidates(opts.video_out.encoder, &opts.probe, &gpus()) {
-            if stop.requested() {
-                return Err(Error::closed("stopped"));
-            }
-            match Running::start(&opts, engine.clone(), kbps, &live) {
-                Ok(e) => {
-                    encoder = Some(e);
-                    break;
-                }
-                Err(e) => {
-                    debug!("live: {engine} does not work here: {e}");
-                    error = Some(e);
-                }
-            }
-        }
-        let encoder = encoder.ok_or_else(|| {
-            error.unwrap_or_else(|| Error::unsupported("ffmpeg has no H.264 encoder we know"))
-        })?;
-        info!("encoding with {}", encoder.engine);
-        let video = encoder
-            .info()
-            .ok_or_else(|| Error::process("the encoder has no configuration"))?;
+        let LiveEncoder {
+            opts,
+            live,
+            rx,
+            running,
+            video,
+        } = encoder;
         let audio = opts.audio.clone().map(PcmTrack::new);
         let mut me = LiveInput {
             live: live.clone(),
@@ -791,10 +854,10 @@ impl LiveInput {
                 audio: audio.as_ref().map(PcmTrack::info),
             },
             epoch: source.epoch(),
-            engine: encoder.engine.to_string(),
+            engine: running.engine.to_string(),
             hurry,
             threads: Vec::new(),
-            stop,
+            stop: live.stop.clone(),
         };
         let pacer = FramePacer::cutting(opts.video_in.fps, opts.video_out.fps);
         let shared = live.clone();
@@ -802,7 +865,7 @@ impl LiveInput {
             read_source(source, audio, pacer, &shared)
         })?;
         me.spawn("live-encoder", move || {
-            Supervisor::new(opts, live, encoder).run()
+            Supervisor::new(opts, live, running).run()
         })?;
         Ok(me)
     }
@@ -883,7 +946,7 @@ enum Next {
     Frame(u64, Arc<Buffer>),
     /// The replacement encoder started, or did not.
     Replacement(Result<Running>),
-    /// The running encoder ended by itself.
+    /// The running encoder ended by itself, or hangs.
     Died,
     /// The source ended and everything is encoded.
     Finished,
@@ -970,7 +1033,7 @@ impl Supervisor {
             if st.closed {
                 return Next::Closed;
             }
-            if self.running.ended() {
+            if self.running.ended() || self.running.stalled() {
                 return Next::Died;
             }
             if let Some(rx) = &self.replacement {
@@ -1156,6 +1219,7 @@ mod tests {
             Engine::candidates(Encoder::X264, &all, &gpus),
             std::slice::from_ref(&x264)
         );
+        assert!(Engine::candidates(Encoder::Builtin, &all, &gpus).is_empty());
         let old = probe(&["mpeg4"]);
         assert!(Engine::candidates(Encoder::Auto, &old, &gpus).is_empty());
         assert_eq!(x264.cheaper(), Some(Engine::X264(1)));
@@ -1330,7 +1394,8 @@ mod tests {
             sounds: 0,
             end,
         };
-        LiveInput::open(Box::new(screen), opts, Arc::default(), Stop::new()).unwrap()
+        let encoder = LiveEncoder::start(opts, Stop::new()).unwrap();
+        LiveInput::new(encoder, Box::new(screen), Arc::default()).unwrap()
     }
 
     /// Everything until the end; `each` sees every frame.
@@ -1422,42 +1487,92 @@ mod tests {
         assert!(mean[1] * 10 < mean[0] * 8, "{mean:?}");
     }
 
-    /// A hardware encoder that works for a second and then dies.
+    /// An ffmpeg whose `h264_qsv` encodes until `trouble` (a shell command
+    /// with the encoder's process in `$pid`) strikes.
+    struct BrokenHardware {
+        dir: PathBuf,
+        probe: ffmpeg::Probe,
+    }
+
+    impl BrokenHardware {
+        fn new(name: &str, trouble: &str) -> Option<BrokenHardware> {
+            use std::os::unix::fs::PermissionsExt;
+            let (bin, mut probe) = real_ffmpeg()?;
+            probe.encoders.insert("h264_qsv".into());
+            let dir =
+                std::env::temp_dir().join(format!("crabplay-live-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            // `exec` keeps the encoder the process that gets killed.
+            let script = format!(
+                "#!/bin/sh\ncase \"$*\" in\n*h264_qsv*)\n  pid=$$; ({trouble}) >&- 2>&- <&- &\n  \
+                 exec {bin} -loglevel error \
+                 -f rawvideo -pixel_format bgr0 -video_size 160x90 -framerate 30 -i pipe:0 \
+                 -vf format=yuv420p -fps_mode passthrough -c:v libx264 -tune zerolatency \
+                 -forced-idr 1 -force_key_frames 'expr:lt(n,2)' -f flv -flush_packets 1 pipe:1;;\n\
+                 *) exec {bin} \"$@\";;\nesac\n",
+                bin = bin.display()
+            );
+            let me = BrokenHardware { dir, probe };
+            std::fs::write(me.ffmpeg(), script).unwrap();
+            let mode = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(me.ffmpeg(), mode).unwrap();
+            Some(me)
+        }
+
+        fn ffmpeg(&self) -> PathBuf {
+            self.dir.join("ffmpeg")
+        }
+
+        /// Shares a screen with it for `frames`; x264 has to take over.
+        fn share(&self, frames: u64) {
+            let input = open(self.ffmpeg(), self.probe.clone(), Encoder::Qsv, frames);
+            let engine = input.describe();
+            assert!(engine.contains("h264_qsv"), "{engine}");
+            let (video, _) = collect(input, |_, _| {});
+            let end = video.last().unwrap().pts;
+            assert!(end > 3_000 * (frames - 15), "it stopped at {end}");
+            let mut configs: Vec<_> = video
+                .iter()
+                .filter(|f| f.keyframe)
+                .map(parameter_sets_of)
+                .collect();
+            configs.dedup();
+            assert_eq!(configs.len(), 2);
+        }
+    }
+
+    impl Drop for BrokenHardware {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
     #[test]
-    fn x264_takes_over_from_a_broken_hardware_encoder() {
-        use std::os::unix::fs::PermissionsExt;
-        let Some((bin, mut probe)) = real_ffmpeg() else {
+    fn x264_takes_over_from_a_hardware_encoder_that_dies() {
+        if let Some(gpu) = BrokenHardware::new("dies", "sleep 1.2; kill -9 $pid") {
+            gpu.share(90);
+        }
+    }
+
+    #[test]
+    fn x264_takes_over_from_a_hardware_encoder_that_hangs() {
+        if let Some(gpu) = BrokenHardware::new("hangs", "sleep 1.2; kill -STOP $pid") {
+            gpu.share(150);
+        }
+    }
+
+    /// ffmpeg reports an encoder it cannot open, but waits for more input.
+    #[test]
+    fn hardware_that_does_not_work_is_skipped_at_once() {
+        let Some((bin, probe)) = real_ffmpeg() else {
             return;
         };
-        probe.encoders.insert("h264_qsv".into());
-        let dir = std::env::temp_dir().join(format!("crabplay-live-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let fake = dir.join("ffmpeg");
-        let script = format!(
-            "#!/bin/sh\ncase \"$*\" in\n*h264_qsv*)\n  exec timeout 1.2 {bin} -loglevel error \
-             -f rawvideo -pixel_format bgr0 -video_size 160x90 -framerate 30 -i pipe:0 \
-             -vf format=yuv420p -fps_mode passthrough -c:v libx264 -tune zerolatency \
-             -forced-idr 1 -force_key_frames 'expr:lt(n,2)' -f flv -flush_packets 1 pipe:1;;\n\
-             *) exec {bin} \"$@\";;\nesac\n",
-            bin = bin.display()
-        );
-        std::fs::write(&fake, script).unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let input = open(fake, probe, Encoder::Qsv, 90);
-        assert!(
-            input.describe().contains("h264_qsv"),
-            "{}",
-            input.describe()
-        );
-        let (video, _) = collect(input, |_, _| {});
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(video.last().unwrap().pts > 90_000 * 5 / 2, "it stopped");
-        let mut configs: Vec<_> = video
-            .iter()
-            .filter(|f| f.keyframe)
-            .map(parameter_sets_of)
-            .collect();
-        configs.dedup();
-        assert_eq!(configs.len(), 2);
+        if !probe.has_encoder("h264_nvenc") || Path::new("/dev/nvidiactl").exists() {
+            return;
+        }
+        let t0 = Instant::now();
+        let input = open(bin, probe, Encoder::Nvenc, 15);
+        assert!(t0.elapsed() < START_TIMEOUT, "{:?}", t0.elapsed());
+        assert!(input.describe().contains("libx264"), "{}", input.describe());
     }
 }

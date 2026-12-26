@@ -646,7 +646,8 @@ impl<S: ControlStream> MirrorSink<S> {
 
     fn queue_video(shared: &Shared, items: Vec<Item>, keyframe: bool) -> SinkStatus {
         let mut q = shared.queue();
-        if q.closed {
+        // The writer may have dropped what this frame refers to just now.
+        if q.closed || (!keyframe && shared.need_key.load(Ordering::Acquire)) {
             return SinkStatus::Dropped;
         }
         if !q.push(items) {

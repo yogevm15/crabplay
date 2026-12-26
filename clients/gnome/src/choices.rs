@@ -40,6 +40,19 @@ const SIZES: &[(&str, (u32, u32))] = &[
     ("540p", (960, 540)),
 ];
 
+/// Which of the receivers `names` to select. One the user acted on
+/// (`settled`) stays; before that, the one used last is taken once it is
+/// found, whatever is `shown` until then.
+pub fn receiver(names: &[&str], shown: Option<&str>, last: Option<&str>, settled: bool) -> usize {
+    let find = |name: Option<&str>| names.iter().position(|n| Some(*n) == name);
+    let (first, second) = if settled {
+        (shown, last)
+    } else {
+        (last, shown)
+    };
+    find(first).or_else(|| find(second)).unwrap_or(0)
+}
+
 /// The frame rates within `limits` (at least the lowest one), and which of
 /// them is the best for someone who wants `wanted`.
 pub fn fps(limits: Limits, wanted: u32) -> (Vec<u32>, usize) {
@@ -163,6 +176,21 @@ mod tests {
         assert_eq!(fps(TV_4K, 120).1, 2);
         assert_eq!(sizes(Limits::default(), "4K").1, 0); // automatic
         assert_eq!(sizes(TV_4K, "4K").1, 1);
+    }
+
+    #[test]
+    fn the_receiver_does_not_change_under_the_user() {
+        // The one used last is off: another one is shown, and stays when a
+        // third one comes.
+        let last = Some("Living Room");
+        assert_eq!(receiver(&["Bedroom"], None, last, false), 0);
+        let shown = Some("Bedroom");
+        assert_eq!(receiver(&["Attic", "Bedroom"], shown, last, false), 1);
+        // The one used last comes: taken, unless the user did something.
+        let names = ["Attic", "Bedroom", "Living Room"];
+        assert_eq!(receiver(&names, shown, last, false), 2);
+        assert_eq!(receiver(&names, shown, last, true), 1);
+        assert_eq!(receiver(&[], None, None, false), 0);
     }
 
     #[test]

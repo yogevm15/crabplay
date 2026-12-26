@@ -388,7 +388,11 @@ fn stats(s: &Stream) -> Option<[jlong; 4]> {
     }
     let lost = s.receivers().iter().any(|r| r.state == ReceiverState::Lost);
     let (ms, frames, bytes) = s.stats().map_or((0, 0, 0), |st| {
-        (st.elapsed_ms, st.video_frames, st.video_bytes)
+        let (frames, bytes) = st
+            .receivers
+            .first()
+            .map_or((0, 0), |r| (r.video_sent, r.video_bytes_sent));
+        (st.elapsed_ms, frames, bytes)
     });
     Some([ms as jlong, frames as jlong, bytes as jlong, lost.into()])
 }

@@ -49,6 +49,8 @@ struct App {
     probes: RefCell<Probes>,
     discovery: OnceCell<Discovery>,
     session: RefCell<Option<Running>>,
+    /// The user chose or used the selected receiver.
+    settled: Cell<bool>,
     /// The program changes the rows: that is not the user choosing.
     filling: Cell<bool>,
 }
@@ -183,6 +185,7 @@ pub fn open(application: &adw::Application) {
         devices: RefCell::default(),
         probes: RefCell::default(),
         discovery: OnceCell::new(),
+        settled: Cell::new(false),
         session: RefCell::default(),
         filling: Cell::new(false),
     });
@@ -200,7 +203,7 @@ pub fn open(application: &adw::Application) {
         } else {
             ScreenSource::Main
         };
-        a.start(Job::Screen(source));
+        a.start(Job::Screen(source), a.device());
     });
     let a = app.clone();
     app.stop_button.connect_clicked(move |_| a.stop());
@@ -209,6 +212,7 @@ pub fn open(application: &adw::Application) {
     let a = app.clone();
     app.device_row.connect_selected_notify(move |row| {
         if !a.filling.get() {
+            a.settled.set(true);
             a.remember(|s| s.receiver = label(row));
             a.update_choices();
         }
@@ -320,13 +324,17 @@ impl App {
         found.sort_by(|a, b| a.name.cmp(&b.name));
         let names: Vec<&str> = found.iter().map(|d| d.name.as_str()).collect();
         if names != labels(&self.names) {
-            // Keep the selection; at first, take the receiver used last.
             let shown = label(&self.device_row);
-            let wanted = self.settings.borrow().receiver.clone().or(shown);
-            let index = names.iter().position(|n| Some(*n) == wanted.as_deref());
+            let last = self.settings.borrow().receiver.clone();
+            let index = choices::receiver(
+                &names,
+                shown.as_deref(),
+                last.as_deref(),
+                self.settled.get(),
+            );
             self.fill(|| {
                 self.names.splice(0, self.names.n_items(), &names);
-                self.device_row.set_selected(index.unwrap_or(0) as u32);
+                self.device_row.set_selected(index as u32);
             });
             self.device_row.set_subtitle(if names.is_empty() {
                 "Looking for AirPlay receivers…"
@@ -404,26 +412,30 @@ impl App {
             .default_filter(&filter)
             .build();
         let app = self.clone();
+        // The list may change while the user looks for the file.
+        let device = self.device();
+        self.settled.set(true);
         dialog.open(Some(&self.window), gio::Cancellable::NONE, move |file| {
             // An error is the user closing the dialog.
             let Ok(file) = file else { return };
             match file.path() {
-                Some(path) => app.start(job(path)),
+                Some(path) => app.start(job(path), device.clone()),
                 None => app.toast("Only files on this computer can be played"),
             }
         });
     }
 
-    /// Starts `job` on the selected receiver.
-    fn start(&self, job: Job) {
+    /// Starts `job` on `device`.
+    fn start(&self, job: Job, device: Option<Device>) {
         // The rows cannot be activated without a receiver or during a
         // session, but a file dialog can outlast both.
         if self.session.borrow().is_some() {
             return self.toast("Stop the current session first");
         }
-        let Some(device) = self.device() else {
+        let Some(device) = device else {
             return self.toast("No AirPlay receiver found yet");
         };
+        self.settled.set(true);
         self.remember(|s| s.receiver = Some(device.name.clone()));
 
         let settings = self.settings.borrow().clone();

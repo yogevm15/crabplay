@@ -45,7 +45,7 @@ use crate::media::ffmpeg::{self, Source};
 use crate::media::input::FfmpegInput;
 use crate::media::input::{self, EncodedInput, EncodedOptions, Input};
 #[cfg(all(target_os = "linux", feature = "portal"))]
-use crate::media::live::{self, LiveInput, LiveOptions};
+use crate::media::live::{self, LiveEncoder, LiveInput, LiveOptions};
 use crate::media::packet::{Nothing, PacketSource};
 use crate::opts::{InputSpec, PlayOptions, RawAudioSpec, Size};
 use crate::types::{AudioCodec, Capabilities, Encoder, Sink, StreamInfo, TrackKind, VideoCodec};
@@ -775,7 +775,7 @@ fn play_with(
     let opened = open_input(
         route, &opts, &d, &input, audio, &sinks, frames, &mut tools, ctx,
     );
-    let (input, latency_ms) = match opened {
+    let (input, latency_ms, route) = match opened {
         Ok(v) => v,
         Err(e) => {
             stop_all(sinks);
@@ -785,11 +785,6 @@ fn play_with(
             }
             return Err(e);
         }
-    };
-    let route = match route {
-        Route::Encoded => events::Route::Encoded,
-        Route::Builtin => events::Route::Builtin,
-        Route::Ffmpeg => events::Route::Ffmpeg,
     };
     if stream(input, route, latency_ms, sinks, ctx)? == EndReason::Interrupted {
         info!("stopped");
@@ -827,7 +822,7 @@ fn open_input(
     frames: Frames,
     tools: &mut Tools<'_>,
     ctx: &Ctx,
-) -> Result<(Box<dyn Input>, u32)> {
+) -> Result<(Box<dyn Input>, u32, events::Route)> {
     let stop = &ctx.stop;
     let caps: Vec<&Capabilities> = sinks.iter().map(|s| s.capabilities()).collect();
     let named: Vec<(&str, &Capabilities)> =
@@ -848,7 +843,7 @@ fn open_input(
                 },
                 stop.clone(),
             )?;
-            Ok((Box::new(i), latency(d, &caps)))
+            Ok((Box::new(i), latency(d, &caps), events::Route::Encoded))
         }
         #[cfg(not(feature = "h264"))]
         Route::Builtin => Err(Error::feature("h264", "the built-in H.264 encoder")),
@@ -897,7 +892,7 @@ fn open_input(
                     stop.clone(),
                 )?
             };
-            Ok((Box::new(i), plan.latency_ms))
+            Ok((Box::new(i), plan.latency_ms, events::Route::Builtin))
         }
         #[cfg(not(feature = "ffmpeg"))]
         Route::Ffmpeg => {
@@ -930,12 +925,35 @@ fn open_input(
                     video_out: plan.video,
                     audio: program_audio(opts.raw_audio.as_ref(), audio, &named),
                 };
-                let i = LiveInput::open(frames.source, live, frames.keyframe, stop.clone())?;
-                return Ok((Box::new(i), plan.latency_ms));
+                let encoder = match LiveEncoder::start(live, stop.clone()) {
+                    Ok(encoder) => encoder,
+                    Err(e) if stop.requested() || !cfg!(feature = "h264") => return Err(e),
+                    Err(e) => {
+                        warn!("{e}; using the slower built-in encoder: 720p at 30 fps");
+                        let slower = Desired {
+                            size: fit(d.size.width, d.size.height, 1280, 720),
+                            fps: ratio_min(d.fps, FALLBACK_FPS),
+                            ..*d
+                        };
+                        return open_input(
+                            Route::Builtin,
+                            opts,
+                            &slower,
+                            input,
+                            audio,
+                            sinks,
+                            frames,
+                            tools,
+                            ctx,
+                        );
+                    }
+                };
+                let i = LiveInput::new(encoder, frames.source, frames.keyframe)?;
+                return Ok((Box::new(i), plan.latency_ms, events::Route::Ffmpeg));
             }
             let source = ffmpeg_source(opts, input)?;
             let i = FfmpegInput::start(bin, probe, &source, &plan, stop.clone())?;
-            Ok((Box::new(i), plan.latency_ms))
+            Ok((Box::new(i), plan.latency_ms, events::Route::Ffmpeg))
         }
     }
 }

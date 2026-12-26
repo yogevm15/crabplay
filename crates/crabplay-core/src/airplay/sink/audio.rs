@@ -97,6 +97,9 @@ pub(super) struct AudioState {
     offset: u32,
     /// `None` until the first frame went out.
     last: Option<Last>,
+    /// Seconds the media clock crept back that the RTP timeline has not
+    /// followed yet.
+    crept: f64,
     last_sync: Option<Instant>,
     /// The next sync packet starts a new mapping.
     first_sync: bool,
@@ -120,6 +123,7 @@ impl AudioState {
             late: 0,
             offset: 0,
             last: None,
+            crept: 0.0,
             last_sync: None,
             first_sync: true,
             generation: 0,
@@ -128,6 +132,7 @@ impl AudioState {
 
     /// Announces a new sample to time mapping with the next frame.
     fn remap(&mut self) {
+        self.crept = 0.0;
         self.first_sync = true;
         self.last_sync = None;
     }
@@ -207,10 +212,27 @@ impl AudioState {
                     let gap = ((capture - predicted).as_secs_f64() * SAMPLE_RATE as f64).round();
                     debug!("airplay: audio clock moved {gap} samples ahead; RTP gap");
                     self.offset = self.offset.wrapping_add(gap as u32);
+                    self.crept = 0.0;
                 } else if capture + CLOCK_SHIFT_TOLERANCE < predicted {
                     // Moved back (a jump in the input).
                     debug!("airplay: audio clock moved back; new sync mapping");
                     self.remap();
+                } else {
+                    // The clock takes back the delay of a stall bit by bit,
+                    // and the picture with it. Leaving out a frame now and
+                    // then keeps the sound with them, on the same mapping.
+                    self.crept += predicted.saturating_duration_since(capture).as_secs_f64();
+                    self.crept -= capture.saturating_duration_since(predicted).as_secs_f64();
+                    let frame_secs = f64::from(ALAC_FRAME_SAMPLES) / f64::from(SAMPLE_RATE);
+                    if self.crept >= frame_secs {
+                        self.crept -= frame_secs;
+                        self.offset = self.offset.wrapping_sub(ALAC_FRAME_SAMPLES);
+                        self.last = Some(Last {
+                            pts: frame.pts,
+                            capture,
+                        });
+                        return Ok(SinkStatus::Accepted);
+                    }
                 }
             }
         }
@@ -246,7 +268,7 @@ impl AudioState {
 mod tests {
     use super::*;
     use crate::airplay::audio::{AudioCipher, Redundancy};
-    use crate::media::clock::{MediaClock, SessionClock};
+    use crate::media::clock::{MediaClock, SessionClock, Tolerance};
     use crate::types::TrackKind;
     use std::sync::mpsc::sync_channel;
 
@@ -337,6 +359,51 @@ mod tests {
         assert_eq!(status, SinkStatus::Accepted);
         assert!(matches!(packets.try_recv(), Ok(Packet::Sync(_))));
         assert!(matches!(packets.try_recv(), Ok(Packet::Audio { .. })));
+    }
+
+    /// After a stall the picture's delay goes back to normal bit by bit; the
+    /// sound's has to as well, on the mapping the receiver has.
+    #[test]
+    fn sound_follows_the_picture_after_a_stall() {
+        let (out, packets) = sync_channel(QUEUE);
+        let mut a = state(out, 750);
+        let media = Arc::new(MediaClock::new());
+        let view = SessionClock::new(media.clone());
+        let clock = SinkClock::shared(view.clone());
+        let t0 = Instant::now();
+        let piece = Duration::from_secs(352) / 44_100;
+        let stall = t0 + Duration::from_secs(1)..t0 + Duration::from_millis(1300);
+        let mut lines = Vec::new();
+        for i in 0..20_000 {
+            let mut now = t0 + piece * i;
+            if stall.contains(&now) {
+                now = stall.end;
+            }
+            let f = frame(i.into());
+            let at = media.schedule(f.pts, SAMPLE_RATE, now, Tolerance::DEFAULT);
+            view.pin(f.pts, SAMPLE_RATE, at);
+            a.push(&f, &clock, &Timeline::Ntp).unwrap();
+            for p in packets.try_iter() {
+                let Packet::Audio { data, .. } = p else {
+                    continue;
+                };
+                // The first packet of a frame carries its RTP time.
+                let rtp = u32::from_be_bytes(data[4..8].try_into().unwrap());
+                let secs = (at - t0).as_secs_f64();
+                lines.push((secs, f64::from(rtp) / 44_100.0));
+                break;
+            }
+            packets.try_iter().for_each(drop);
+        }
+        // RTP time and capture time stay on one line throughout.
+        let (at0, rtp0) = lines[0];
+        for (at, rtp) in &lines {
+            let off = (rtp - rtp0) - (at - at0);
+            assert!(off.abs() < 0.012, "{:.0} ms off at {at:.1} s", off * 1000.0);
+        }
+        // And the delay did go back.
+        let delay = lines.last().unwrap().0 - (piece * 19_999).as_secs_f64();
+        assert!(delay < 0.03, "{delay}");
     }
 
     /// The receiver changed to another clock: it needs a new mapping.
