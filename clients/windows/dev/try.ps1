@@ -1,0 +1,91 @@
+# Uses the packaged app like a user, through UI Automation as a screen reader
+# does, and fails if it does not do what it should:
+#   try.ps1 <directory of the package>
+param([string]$Package)
+$ErrorActionPreference = "Stop"
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms
+$ui = [System.Windows.Automation.AutomationElement]
+trap { Get-Content "$config/log.txt" -ErrorAction Ignore; break }
+
+# A receiver that takes connections and never answers, and one that is off.
+$silent = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+$silent.Start()
+$off = "127.0.0.1:9"
+$config = "$PSScriptRoot/../../../target/crabplay-try"
+Remove-Item -Recurse -Force $config -ErrorAction Ignore
+$config = (New-Item -ItemType Directory $config).FullName
+$env:CRABPLAY_CONFIG_DIR = $config
+# Nothing gets as far as using it.
+$env:CRABPLAY_FFMPEG = "C:\Windows\System32\where.exe"
+
+function Start-App([string]$Address) {
+    if ($Address) { "address=$Address" | Set-Content "$config/windows.txt" }
+    $script:app = Start-Process "$Package/crabplay-windows.exe" -PassThru -RedirectStandardError "$config/log.txt"
+    for ($i = 0; $app.MainWindowHandle -eq 0; $i++) {
+        if ($app.HasExited -or $i -gt 100) { throw "The app does not start" }
+        Start-Sleep -Milliseconds 100
+        $app.Refresh()
+    }
+    $script:window = $ui::FromHandle($app.MainWindowHandle)
+}
+
+# The control called $Name that can be used, with what $Pattern does.
+function Find([string]$Name, $Pattern) {
+    $all = [System.Windows.Automation.Condition]::TrueCondition
+    for ($i = 0; $i -lt 150; $i++) {
+        $names = [Collections.Generic.List[string]]::new()
+        foreach ($e in $window.FindAll("Descendants", $all)) {
+            $names.Add($e.Current.Name)
+            $found = $null
+            if ($e.Current.Name -ne $Name -or -not $e.Current.IsEnabled) { continue }
+            if (-not $Pattern) { return $e }
+            if ($e.TryGetCurrentPattern($Pattern::Pattern, [ref]$found)) { return $found }
+        }
+        Start-Sleep -Milliseconds 100
+    }
+    throw "There is no '$Name', but: $($names -join ' | ')"
+}
+
+function Press([string]$Name) {
+    (Find $Name ([System.Windows.Automation.InvokePattern])).Invoke()
+}
+
+function Stop-App {
+    [void]$app.CloseMainWindow()
+    if (-not $app.WaitForExit(10000)) { throw "The app does not end" }
+    if ($app.ExitCode -ne 0) { throw "The app ended with $($app.ExitCode)" }
+}
+
+Start-App $off
+# It uses its own Windows App Runtime and no installed one.
+$app.Modules | Where-Object ModuleName -in "Microsoft.ui.xaml.dll", "Microsoft.WindowsAppRuntime.dll" | ForEach-Object {
+    $_.FileName
+    if (-not $_.FileName.StartsWith((Resolve-Path $Package))) { throw "That is not the app's own" }
+}
+Press "Share screen"
+Press "Share to $off"
+[void](Find "Try again")
+Press "Details"
+Press "Copy"
+Start-Sleep 1
+if ((Get-Clipboard -Raw) -notmatch $off) { throw "It copied: $(Get-Clipboard -Raw)" }
+Press "Settings"
+(Find "Send the sound of videos" ([System.Windows.Automation.TogglePattern])).Toggle()
+Stop-App
+if (-not (Select-String -Quiet "sound=false" "$config/windows.txt")) { throw "It forgot a setting" }
+
+# A file. Closing the window ends the session, which is still connecting.
+$file = "$config\video.mp4"
+"Not a video" | Set-Content $file
+$address = "$($silent.LocalEndpoint)"
+Start-App $address
+Press "Play a video"
+# The dialog of Windows, with the keyboard in the file's name.
+[void](Find "File name:")
+Start-Sleep 1
+[System.Windows.Forms.SendKeys]::SendWait(($file -replace "[+^%~(){}]", '{$0}'))
+Start-Sleep 1
+[System.Windows.Forms.SendKeys]::SendWait("{ENTER}")
+[void](Find "Connecting to $address")
+Stop-App
+"It works."

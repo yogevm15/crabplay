@@ -1,41 +1,55 @@
 # CrabPlay for Windows
 
-A Rust (egui) app on `crabplay-core`:
+A WinUI 3 app in Rust ([windows-reactor](https://docs.rs/windows-reactor)) on
+`crabplay-core`, for Windows 11 and Windows 10 (1809 or newer):
 
-- **Share screen**: a monitor (ffmpeg `ddagrab`, the Desktop Duplication
-  API) or a window by a part of its title (ffmpeg `gdigrab`), 60 or 30 fps,
-  without sound: ffmpeg cannot record it on Windows.
-- **Video file** and **audio file**: anything ffmpeg plays; audio is shown on
-  the TV as a title card.
+- **Share screen**: a screen (ffmpeg `ddagrab`) or a window, chosen from a list
+  with previews. For windows, use ffmpeg 8.1 or newer (`gfxcapture`): older
+  ones (`gdigrab`) get a black picture of many. The sound stays on the
+  computer: ffmpeg cannot record it on Windows.
+- **Play a video** and **play music**: anything ffmpeg plays. A file can also
+  be dropped onto the window. Music gets a title card on the TV.
 
-Receivers are found automatically (mDNS); a PIN dialog appears for receivers
-that need pairing.
+Receivers are found automatically, or added by their IP address. One that
+needs a PIN is paired the first time.
 
-## Runtime
+## Run
 
-Needs `ffmpeg.exe` and `ffprobe.exe`: put them next to
-`crabplay-windows.exe` (preferred) or on `PATH`. A static build from
-https://www.gyan.dev/ffmpeg/builds/ or https://github.com/BtbN/FFmpeg-Builds
-works. Windows Firewall may ask to allow incoming connections the first time
-(AirPlay receivers connect back for timing and events): allow on private
-networks.
+Unpack the whole archive and start `crabplay-windows.exe`. The files next to it
+are the Windows App Runtime and have to stay there.
+
+It needs `ffmpeg.exe` and `ffprobe.exe` (6 or newer), next to
+`crabplay-windows.exe` or on `PATH`: `winget install Gyan.FFmpeg`, or a build
+from https://www.gyan.dev/ffmpeg/builds/.
+
+Windows Firewall may ask to allow incoming connections the first time
+(receivers connect back for timing and events): allow them on private networks.
+
+Settings and pairings are in `%APPDATA%\crabplay`.
 
 ## Build
 
-On Windows:
+On Windows, with Visual Studio's C++ build tools:
 
 ```sh
 cargo build --release -p crabplay-windows
+powershell -File clients/windows/package.ps1 CrabPlay
 ```
 
-Cross-compiling from Linux (Debian/Ubuntu):
+The first build downloads the Windows App Runtime; the script collects what
+the app needs into the directory `CrabPlay`.
+
+`model.rs` and `settings.rs` hold the logic and are tested on every system.
+From Linux, the rest can be type-checked:
 
 ```sh
 sudo apt install gcc-mingw-w64-x86-64
 rustup target add x86_64-pc-windows-gnu
-cargo build --release -p crabplay-windows --target x86_64-pc-windows-gnu
-x86_64-w64-mingw32-strip target/x86_64-pc-windows-gnu/release/crabplay-windows.exe
+cargo clippy -p crabplay-windows --target x86_64-pc-windows-gnu
 ```
 
-The same app also builds and runs on Linux and macOS (`cargo run -p crabplay-windows`),
-which is useful for working on the UI.
+To look at the UI in any state without a receiver:
+
+```sh
+cargo run -p crabplay-windows --features states --bin crabplay-windows-states several
+```

@@ -1,0 +1,111 @@
+//! Which screen or window to share.
+
+use windows_reactor::*;
+
+use super::parts::*;
+use super::Send;
+use crate::app::Message;
+use crate::model::{State, Tile};
+
+/// The narrowest tile in which a window can be recognized.
+const MIN: f64 = 143.0;
+
+pub fn view(state: &State, start: &ElementRef, send: &Send) -> View {
+    let mut parts: Vec<View> = vec![heading("What do you want to share?", 20.0).into()];
+    match &state.tiles {
+        None => parts.push(
+            ProgressRing::new()
+                .width(32.0)
+                .height(32.0)
+                .margin(48.0)
+                .into(),
+        ),
+        Some(tiles) => {
+            let (screens, windows): (Vec<&Tile>, Vec<&Tile>) =
+                tiles.iter().partition(|t| t.is_screen());
+            for (name, tiles) in [("Screens", screens), ("Windows", windows)] {
+                if !tiles.is_empty() {
+                    parts.push(strong(name).margin(above(8.0)).into());
+                    parts.push(group(name, &tiles, state, send));
+                }
+            }
+        }
+    }
+    let label = state
+        .ready()
+        .map_or("Share".to_owned(), |to| format!("Share to {}", to.name));
+    let share = action(SCREEN, &label)
+        .element_ref(start)
+        .style(ButtonStyle::Accent)
+        .is_enabled(state.chosen_tile().is_some() && state.ready().is_some())
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .min_height(48.0)
+        .on_click(send.callback(|()| Message::Share));
+    let sound = quiet("The sound stays on this computer.", 12.0);
+    let below = centered(column(
+        12.0,
+        (sound.text_alignment(TextAlignment::Center), share),
+    ))
+    .grid_row(1);
+    Grid::new()
+        .rows([GridLength::STAR, GridLength::Auto])
+        .children((page(column(8.0, parts)), below))
+        .into()
+}
+
+fn group(name: &str, tiles: &[&Tile], state: &State, send: &Send) -> View {
+    let width = item_width(state, MIN);
+    let sources: Vec<_> = tiles.iter().map(|t| t.source.clone()).collect();
+    let selected = sources
+        .iter()
+        .position(|s| Some(s) == state.chosen.as_ref());
+    let items = tiles.iter().map(|t| {
+        keyed(
+            format!("{:?}", t.source),
+            GridViewItem::new()
+                .automation_name(&t.title)
+                .content(tile(t, width)),
+        )
+    });
+    let send = send.clone();
+    GridView::new()
+        .automation_name(name)
+        .margin(OVERHANG)
+        .keyed_items(items)
+        .selected_index(selected)
+        .on_selection_changed(move |index: Option<usize>| {
+            if let Some(source) = index.and_then(|i| sources.get(i)) {
+                let _ = send.send(Message::Choose(source.clone()));
+            }
+        })
+        .into()
+}
+
+fn tile(tile: &Tile, width: f64) -> View {
+    const PADDING: f64 = 8.0;
+    let width = width - 2.0 * PADDING;
+    let picture: View = match &tile.picture {
+        Some(bytes) => Image::new()
+            .source_data(EncodedImage::new(bytes.clone()))
+            .stretch(Stretch::Uniform)
+            .into(),
+        None => glyph(if tile.is_screen() { SCREEN } else { WINDOW }, 24.0).into(),
+    };
+    column(
+        6.0,
+        (
+            Border::new()
+                .width(width)
+                .height((width * 9.0 / 16.0).round())
+                .corner_radius(4.0)
+                .background(ThemeBrush::CardBackground)
+                .content(picture),
+            text(&tile.title, 12.0)
+                .text_wrapping(TextWrapping::NoWrap)
+                .text_trimming(TextTrimming::CharacterEllipsis),
+        ),
+    )
+    .width(width)
+    .margin(PADDING)
+    .into()
+}
