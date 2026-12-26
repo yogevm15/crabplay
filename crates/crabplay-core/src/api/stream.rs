@@ -106,7 +106,9 @@ pub struct H264 {
     pub keyframe: bool,
     /// Start codes (Annex B); otherwise 4-byte big-endian lengths (AVCC).
     pub annex_b: bool,
-    /// Presentation time; must increase (no B-frames).
+    /// Presentation time; must increase (no B-frames). On the same clock as
+    /// the sound: any clock with [`Stream::write_audio`], but
+    /// [`Stream::elapsed`] with an [`AudioWriter`].
     pub pts: Duration,
 }
 
@@ -489,7 +491,8 @@ impl Stream {
                 .is_none_or(|l| pts >= l + self.min_gap || pts < l)
     }
 
-    /// Interleaved 16-bit PCM in the stream's rate and channels.
+    /// Interleaved 16-bit PCM in the stream's rate and channels; `pts` is
+    /// on the pictures' clock.
     pub fn write_audio(&mut self, pcm: &[i16], pts: Duration) -> Result<()> {
         let Some((_, ch)) = self.audio else {
             return Err(Error::usage("this stream has no audio (Options::audio)"));

@@ -97,6 +97,7 @@ pub trait Input: Send {
     fn finish(self: Box<Self>, clean_eof: bool) -> Result<()>;
 }
 
+#[cfg(feature = "ffmpeg")]
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -712,5 +713,60 @@ impl Input for EncodedInput {
     fn finish(self: Box<Self>, _clean_eof: bool) -> Result<()> {
         // The reader thread ends when the program closes its stream.
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod encoded_tests {
+    use super::*;
+    use crate::opts::Size;
+    use crate::util::ratio::Ratio;
+
+    /// A phone stamps its pictures and its sound with the time since boot:
+    /// the two stay aligned and no sound is lost.
+    #[test]
+    fn both_tracks_share_a_clock_that_starts_anywhere() {
+        let mut st = EncodedState::new(
+            RawVideoSpec {
+                size: Size {
+                    width: 1280,
+                    height: 720,
+                },
+                fps: Ratio::integer(30),
+                pix_fmt: crate::opts::H264_PIX_FMT.into(),
+            },
+            Some(RawAudioSpec {
+                sample_rate: 44_100,
+                channels: 2,
+            }),
+        );
+        let boot_us = 100_000_000_000;
+        let sps = "2742001f898a300a00b74d40434041e10084d0";
+        let config = crate::util::hex::decode(&format!("00000001{sps}0000000168ce3c80")).unwrap();
+        st.handle(Packet::new(Kind::H264Config { annex_b: true }, 0, config))
+            .unwrap();
+        let mut frames = Vec::new();
+        for ms in (0..10_000).step_by(20) {
+            let pts = boot_us + ms * 1000;
+            let au = vec![0, 0, 0, 1, if ms == 0 { 0x65 } else { 0x61 }, 0x88, 0x80];
+            st.handle(Packet::new(Kind::H264 { annex_b: true }, pts, au))
+                .unwrap();
+            // The sound was captured a little after the picture.
+            let pcm = vec![0; 882 * 4];
+            st.handle(Packet::new(Kind::Audio, pts + 5_000, pcm))
+                .unwrap();
+            frames.extend(st.out.drain(..));
+        }
+        let pts = |track| {
+            let of = move |f: &&EncodedFrame| f.track == track;
+            frames.iter().filter(of).map(|f| f.pts).collect::<Vec<_>>()
+        };
+        let video = pts(TrackKind::Video);
+        assert_eq!(video.len(), 500);
+        assert!(video.windows(2).all(|w| w[1] - w[0] == 1800));
+        let audio = pts(TrackKind::Audio);
+        assert_eq!(audio.len(), 500 * 882 / 352);
+        assert_eq!(audio[0], 44_100 * 5 / 1000);
+        assert!(audio.windows(2).all(|w| w[1] - w[0] == 352));
     }
 }
