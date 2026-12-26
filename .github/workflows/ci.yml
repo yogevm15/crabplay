@@ -44,7 +44,30 @@ jobs:
   windows:
     if: inputs.only == '' || inputs.only == 'windows'
     runs-on: windows-latest
+    env:
+      RUSTFLAGS: -C target-feature=+crt-static
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build -p crabplay-windows -p crabplay-cli
+      - run: cargo clippy -p crabplay-windows -p crabplay-cli --all-targets --all-features -- -D warnings
+      - run: cargo test -p crabplay-windows -p crabplay-client
+      - run: cargo build --release -p crabplay-windows --all-features
+      # What users get has to start without anything installed.
+      - name: Package and start
+        run: |
+          clients/windows/package.ps1 package
+          Get-AppxPackage -AllUsers *WindowsAppRuntime* | Select-Object Name, Version
+          $app = Start-Process package/crabplay-windows.exe -PassThru
+          Start-Sleep 5
+          $app.Refresh()
+          if ($app.HasExited -or $app.MainWindowHandle -eq 0) { throw "it does not start" }
+          [void]$app.CloseMainWindow()
+          if (-not $app.WaitForExit(10000)) { throw "it does not end" }
+          if ($app.ExitCode -ne 0) { throw "it ended with $($app.ExitCode)" }
+      - name: Pictures of every state
+        run: clients/windows/dev/shots.ps1 target/release/crabplay-windows-states.exe shots
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-shots
+          path: shots

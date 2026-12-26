@@ -6,12 +6,44 @@ rust-version.workspace = true
 license.workspace = true
 description = "CrabPlay for Windows: mirror the screen, play video and audio files to AirPlay receivers"
 
+[lib]
+name = "crabplay_windows"
+
 [[bin]]
 name = "crabplay-windows"
 path = "src/main.rs"
 
+# Shows any state of the UI, to look at it without a receiver. Not shipped.
+[[bin]]
+name = "crabplay-windows-states"
+path = "dev/states.rs"
+required-features = ["states"]
+
+[features]
+states = []
+
 [dependencies]
 crabplay-client = { path = "../common" }
 crabplay-core = { path = "../../crates/crabplay-core", features = ["fairplay"] }
-eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
-rfd = "0.18"
+
+[target.'cfg(windows)'.dependencies]
+# A preview: its API changes between versions, and the setup crate's runtime
+# has to match.
+windows-reactor = "=0.101.0"
+windows = { version = "0.101", features = [
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_Xps",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+windows-reactor-setup = "=0.101.0"
+winresource = "0.1"
