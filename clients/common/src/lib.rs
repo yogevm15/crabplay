@@ -67,7 +67,8 @@ pub enum Msg {
     Rates(Rates),
     /// The screen is shared, but there is no sound to go with it.
     NoSound,
-    /// The job is over, with what went wrong. Always the last message.
+    /// The job is over, with what went wrong or that the receiver ended it.
+    /// Always the last message.
     Ended(Option<Failure>),
 }
 
@@ -120,10 +121,12 @@ pub fn start(
             Job::Audio(p) => crabplay_core::play_audio(p, options),
             Job::Screen(s) => crabplay_core::screen(s, options),
         };
-        let error = session.and_then(Session::wait).err();
+        let failure = match session.and_then(Session::wait) {
+            Ok(end) => Failure::of_end(&end),
+            Err(e) => Failure::new(&e),
+        };
         // What fails because the user stopped it is not news.
-        let error = error.filter(|_| !asked.stopped());
-        send(Msg::Ended(error.as_ref().and_then(Failure::new)));
+        send(Msg::Ended(failure.filter(|_| !asked.stopped())));
     });
     stopper
 }

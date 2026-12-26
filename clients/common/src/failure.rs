@@ -1,3 +1,4 @@
+use crabplay_core::events::{EndInfo, EndReason};
 use crabplay_core::{Error, ErrorKind};
 
 /// Why a session ended, for people.
@@ -7,11 +8,26 @@ pub struct Failure {
     pub title: String,
     /// What the user can do about it.
     pub hint: String,
-    /// The technical message, for a details view.
+    /// The technical message, for a details view. Empty when nothing went
+    /// wrong: the receiver ended the session.
     pub detail: String,
 }
 
 impl Failure {
+    /// `None` when the file is over or the user ended the session.
+    pub(crate) fn of_end(end: &EndInfo) -> Option<Failure> {
+        (end.reason == EndReason::ReceiversGone)
+            .then(|| Failure::left(end.receivers.first().map(|r| r.stats.name.as_str())))
+    }
+
+    fn left(device: Option<&str>) -> Failure {
+        Failure {
+            title: format!("{} ended the session", device.unwrap_or("The receiver")),
+            hint: "Someone stopped it there, or something else plays now.".to_owned(),
+            detail: String::new(),
+        }
+    }
+
     /// `None` when there is nothing to tell: the user ended it.
     pub(crate) fn new(e: &Error) -> Option<Failure> {
         let device = e.device().unwrap_or("The receiver").to_owned();
@@ -65,6 +81,13 @@ mod tests {
             let e = Error::new(ErrorKind::Closed, "x").with_code(code);
             assert_eq!(Failure::new(&e), None);
         }
+    }
+
+    #[test]
+    fn a_receiver_that_left_is_no_error() {
+        let f = Failure::left(Some("Living Room"));
+        assert_eq!(f.title, "Living Room ended the session");
+        assert!(f.detail.is_empty());
     }
 
     #[test]

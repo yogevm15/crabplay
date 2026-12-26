@@ -427,7 +427,10 @@ fn keep_working<T>(what: &str, results: Vec<(String, Result<T>)>) -> Result<Vec<
             Ok(v) => ok.push(v),
             Err(e) => {
                 error!("{name}: {e}");
-                first_err.get_or_insert(e);
+                first_err.get_or_insert(match e.device() {
+                    Some(_) => e,
+                    None => e.with_device(name),
+                });
             }
         }
     }
