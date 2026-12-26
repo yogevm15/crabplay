@@ -74,6 +74,7 @@ struct App {
     discovery: Option<Discovery>,
     running: Option<Running>,
     window: Option<Window>,
+    start: ElementRef,
     seconds: u64,
     timer: Option<ComponentTimer>,
 }
@@ -202,6 +203,7 @@ impl Component for App {
             discovery,
             running: None,
             window: None,
+            start: ElementRef::new(),
             seconds: 0,
             timer: None,
         };
@@ -323,7 +325,7 @@ impl Component for App {
     fn view(&self, _: &(), cx: &mut ViewContext<Self>) -> View {
         cx.on_window_placement(cx.sender().callback(Message::Moved));
         cx.on_window_size(cx.sender().callback(Message::Resized));
-        ui::window(&self.state, cx)
+        ui::window(&self.state, &self.start, cx)
     }
 }
 

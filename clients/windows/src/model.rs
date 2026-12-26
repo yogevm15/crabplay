@@ -55,41 +55,39 @@ pub struct Receiver {
     pub name: String,
     /// What to know before choosing it.
     pub note: Option<&'static str>,
-    pub location: Location,
-}
-
-/// Where a receiver is.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Location {
-    Found(Box<Device>),
-    /// The user typed it.
-    Address(String),
+    /// The user typed its address, and can take it back.
+    pub added: bool,
+    /// `None`: `name` is the address.
+    device: Option<Box<Device>>,
 }
 
 impl Receiver {
+    /// One at the address `name`.
+    pub fn new(name: &str, note: Option<&'static str>) -> Receiver {
+        Receiver {
+            name: name.to_owned(),
+            note,
+            added: false,
+            device: None,
+        }
+    }
+
     /// `None` when it takes no pictures.
-    fn new(device: Device) -> Option<Receiver> {
+    fn found(device: Device) -> Option<Receiver> {
         let airplay = device.airplay.as_ref().filter(|a| a.mirroring)?;
         let note = note(airplay.pin, airplay.password, airplay.paired == Some(true));
         Some(Receiver {
             name: device.name.clone(),
             note,
-            location: Location::Found(Box::new(device)),
+            added: false,
+            device: Some(Box::new(device)),
         })
     }
 
-    fn at(address: &str) -> Receiver {
-        Receiver {
-            name: address.to_owned(),
-            note: Some("Added by address"),
-            location: Location::Address(address.to_owned()),
-        }
-    }
-
     fn options(&self) -> Options {
-        match &self.location {
-            Location::Found(device) => Options::new().to_device(device),
-            Location::Address(address) => Options::new().to(address),
+        match &self.device {
+            Some(device) => Options::new().to_device(device),
+            None => Options::new().to(&self.name),
         }
     }
 }
@@ -329,7 +327,7 @@ impl State {
     pub fn new(settings: Settings) -> State {
         let mut state = State {
             page: Page::Home,
-            width: 0.0,
+            width: 480.0,
             settings,
             receivers: Vec::new(),
             selected: None,
@@ -369,7 +367,7 @@ impl State {
 
     /// Discovery's current list.
     pub fn found(&mut self, devices: Vec<Device>) {
-        self.show(devices.into_iter().filter_map(Receiver::new).collect());
+        self.show(devices.into_iter().filter_map(Receiver::found).collect());
     }
 
     /// Lists `found` and the one with an address. The user's selection stays.
@@ -377,7 +375,10 @@ impl State {
     /// is there, and any other one until then.
     pub fn show(&mut self, mut found: Vec<Receiver>) {
         found.sort_by_key(|r| r.name.to_lowercase());
-        found.extend(self.settings.address.as_deref().map(Receiver::at));
+        found.extend(self.settings.address.as_deref().map(|address| Receiver {
+            added: true,
+            ..Receiver::new(address, None)
+        }));
         let there = |name: &Option<String>| {
             let mut names = found.iter().map(|r| &r.name);
             names.find(|n| Some(*n) == name.as_ref()).cloned()
@@ -430,7 +431,7 @@ impl State {
 
     pub fn replace_address(&mut self, address: Option<String>) {
         let mut found = std::mem::take(&mut self.receivers);
-        found.retain(|r| matches!(r.location, Location::Found(_)));
+        found.retain(|r| !r.added);
         self.settings.address = address;
         self.show(found);
     }
@@ -546,11 +547,7 @@ mod tests {
     use super::*;
 
     fn receiver(name: &str) -> Receiver {
-        Receiver {
-            name: name.into(),
-            note: None,
-            location: Location::Address(name.into()),
-        }
+        Receiver::new(name, None)
     }
 
     fn state(names: &[&str], last: Option<&str>) -> State {

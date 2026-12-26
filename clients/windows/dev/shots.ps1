@@ -7,18 +7,22 @@ Add-Type -AssemblyName System.Drawing
 Add-Type -Namespace Win -Name Api -MemberDefinition @"
 [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(System.IntPtr c);
 [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool SetForegroundWindow(System.IntPtr w);
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool SetWindowPos(System.IntPtr w, System.IntPtr after, int x, int y, int cx, int cy, uint flags);
 [System.Runtime.InteropServices.DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(System.IntPtr w, int a, int[] r, int size);
 "@
 [void][Win.Api]::SetProcessDpiAwarenessContext(-4)
 New-Item -ItemType Directory -Force $Out | Out-Null
 
+$failed = @()
 function Shot([string]$Name, [string[]]$Arguments) {
     $p = Start-Process $App -ArgumentList $Arguments -PassThru -RedirectStandardError "$Out/$Name.txt"
     for ($i = 0; $i -lt 100 -and $p.MainWindowHandle -eq 0; $i++) { Start-Sleep -Milliseconds 100; $p.Refresh() }
+    # Topmost and at the top: the screen is small.
+    [void][Win.Api]::SetWindowPos($p.MainWindowHandle, -1, 10, 0, 0, 0, 1)
     [void][Win.Api]::SetForegroundWindow($p.MainWindowHandle)
     Start-Sleep -Milliseconds 1800
     $p.Refresh()
-    if ($p.HasExited) { throw "$Name exited with $($p.ExitCode): $(Get-Content -Raw "$Out/$Name.txt")" }
+    if ($p.HasExited) { $script:failed += $Name; return }
     $r = [int[]]::new(4)
     [void][Win.Api]::DwmGetWindowAttribute($p.MainWindowHandle, 9, $r, 16)
     $picture = [Drawing.Bitmap]::new($r[2] - $r[0], $r[3] - $r[1])
@@ -34,7 +38,7 @@ function Shot([string]$Name, [string[]]$Arguments) {
 $themes = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
 $access = "HKCU:\Software\Microsoft\Accessibility"
 New-Item -Force $themes, $access | Out-Null
-$states = @("searching", "nothing-found", "one", "several", "many", "no-ffmpeg", "address", "share",
+$states = @("searching", "nothing-found", "one", "several", "many", "no-ffmpeg", "address", "added", "share",
     "connecting", "connecting-long", "pin", "playing", "music", "sharing-details", "slow",
     "reconnecting", "error", "error-details", "ended-by-receiver", "settings")
 
@@ -54,3 +58,4 @@ foreach ($s in "several", "nothing-found", "share", "pin", "sharing-details", "s
     Shot "$s-large-text" @($s)
 }
 Set-ItemProperty $access TextScaleFactor 100 -Type DWord
+if ($failed) { throw "These did not run: $failed" }

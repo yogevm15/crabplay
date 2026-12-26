@@ -10,7 +10,7 @@ use crate::model::{columns, State, Tile};
 /// Between two tiles: the margins of a grid view's items.
 const GAP: f64 = 4.0;
 
-pub fn view(state: &State, send: &Send) -> View {
+pub fn view(state: &State, start: &ElementRef, send: &Send) -> View {
     let mut parts: Vec<View> = vec![heading("What do you want to share?", 20.0).into()];
     match &state.tiles {
         None => parts.push(
@@ -46,6 +46,7 @@ pub fn view(state: &State, send: &Send) -> View {
                 quiet("The sound stays on this computer.", 12.0)
                     .text_alignment(TextAlignment::Center),
                 Button::new()
+                    .element_ref(start)
                     .style(ButtonStyle::Accent)
                     .is_enabled(state.chosen_tile().is_some() && state.ready().is_some())
                     .horizontal_alignment(HorizontalAlignment::Stretch)

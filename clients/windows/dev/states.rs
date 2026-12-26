@@ -29,7 +29,7 @@ mod scene {
     use crabplay_client::{Failure, Msg, Rates};
     use crabplay_core::{ScreenSource, Shareable};
     use crabplay_windows::app::Message;
-    use crabplay_windows::model::{tiles, Location, Notice, Page, Prompt, Receiver, State, What};
+    use crabplay_windows::model::{tiles, Notice, Page, Prompt, Receiver, State, What};
     use crabplay_windows::settings::{Place, Settings};
     use crabplay_windows::{system, ui};
     use windows_reactor::*;
@@ -42,6 +42,7 @@ mod scene {
         "many",
         "no-ffmpeg",
         "address",
+        "added",
         "share",
         "connecting",
         "connecting-long",
@@ -57,7 +58,7 @@ mod scene {
         "settings",
     ];
 
-    pub struct Scene(State);
+    pub struct Scene(State, ElementRef);
 
     impl Component for Scene {
         type Input = (String, Option<(i32, i32)>);
@@ -72,7 +73,7 @@ mod scene {
                 height,
                 maximized: false,
             });
-            Scene(state)
+            Scene(state, ElementRef::new())
         }
 
         fn update(&mut self, message: Message, _: &ComponentContext<Self>) {
@@ -83,15 +84,7 @@ mod scene {
 
         fn view(&self, _: &Self::Input, cx: &mut ViewContext<Self>) -> View {
             cx.on_window_size(cx.sender().callback(Message::Resized));
-            ui::window(&self.0, cx)
-        }
-    }
-
-    fn receiver(name: &str, note: Option<&'static str>) -> Receiver {
-        Receiver {
-            name: name.into(),
-            note,
-            location: Location::Address(String::new()),
+            ui::window(&self.0, &self.1, cx)
         }
     }
 
@@ -104,7 +97,7 @@ mod scene {
         ];
         let names: &[_] = match name {
             "searching" | "nothing-found" | "address" => &[],
-            "one" | "no-ffmpeg" => &several[2..],
+            "one" | "no-ffmpeg" | "added" => &several[2..],
             "many" => &[
                 ("Bedroom", Some("Needs a PIN")),
                 (
@@ -124,10 +117,15 @@ mod scene {
             _ => &several,
         };
         s.settings.receiver = Some("Living Room".into());
-        s.show(names.iter().map(|(n, note)| receiver(n, *note)).collect());
+        s.show(
+            names
+                .iter()
+                .map(|(n, note)| Receiver::new(n, *note))
+                .collect(),
+        );
         let video = || What::Video(r"C:\Videos\Holiday in Rome.mp4".into());
         let screen = || What::Screen(ScreenSource::Display(1), "Entire screen".into());
-        let tv = receiver("Living Room", None);
+        let tv = Receiver::new("Living Room", None);
         let run = |s: &mut State, what: What, msgs: Vec<Msg>| {
             s.begin(what, tv.clone());
             msgs.into_iter().for_each(|m| s.handle(m));
@@ -205,6 +203,7 @@ mod scene {
                 run(&mut s, video(), vec![Msg::Ended(Some(failure))]);
                 let _: Option<()> = s.notice.as_mut().map(|n: &mut Notice| n.details = true);
             }
+            "added" => s.replace_address(Some("192.168.1.20".into())),
             "ended-by-receiver" => run(
                 &mut s,
                 video(),

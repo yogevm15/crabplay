@@ -52,18 +52,22 @@ jobs:
       - run: cargo clippy -p crabplay-windows -p crabplay-cli --all-targets --all-features -- -D warnings
       - run: cargo test -p crabplay-windows -p crabplay-client
       - run: cargo build --release -p crabplay-windows --all-features
-      # What users get has to start without anything installed.
-      - name: Package and start
+      - run: clients/windows/package.ps1 package
+      - run: clients/windows/dev/try.ps1 package
+      - name: TEMP capture
         run: |
-          clients/windows/package.ps1 package
-          Get-AppxPackage -AllUsers *WindowsAppRuntime* | Select-Object Name, Version
-          $app = Start-Process package/crabplay-windows.exe -PassThru
-          Start-Sleep 5
-          $app.Refresh()
-          if ($app.HasExited -or $app.MainWindowHandle -eq 0) { throw "it does not start" }
-          [void]$app.CloseMainWindow()
-          if (-not $app.WaitForExit(10000)) { throw "it does not end" }
-          if ($app.ExitCode -ne 0) { throw "it ended with $($app.ExitCode)" }
+          choco install ffmpeg -y --no-progress | Select-Object -Last 3
+          ffmpeg -version | Select-Object -First 1
+          ffmpeg -hide_banner -filters | Select-String grab, capture
+          New-Item -ItemType Directory -Force shots | Out-Null
+          $p = Start-Process target/release/crabplay-windows-states.exe several -PassThru
+          Start-Sleep 4; $p.Refresh()
+          $h = [int64]$p.MainWindowHandle
+          ffmpeg -hide_banner -y -f lavfi -i "gfxcapture=hwnd=${h}:max_framerate=30:resize_mode=scale_aspect,hwdownload,format=bgra" -t 2 -r 10 -update 1 shots/gfx.png
+          ffmpeg -hide_banner -y -f gdigrab -framerate 30 -i title=CrabPlay -t 2 -r 10 -update 1 shots/gdi.png
+          ffmpeg -hide_banner -y -f lavfi -i "ddagrab=output_idx=0:framerate=30:draw_mouse=1,hwdownload,format=bgra" -t 2 -r 10 -update 1 shots/dda.png
+          Stop-Process $p
+          exit 0
       - name: Pictures of every state
         run: clients/windows/dev/shots.ps1 target/release/crabplay-windows-states.exe shots
       - if: always()

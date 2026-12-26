@@ -7,7 +7,7 @@ use super::Send;
 use crate::app::Message;
 use crate::model::{Phase, Session, What};
 
-pub fn view(session: &Session, send: &Send) -> View {
+pub fn view(session: &Session, start: &ElementRef, send: &Send) -> View {
     let busy = session.phase != Phase::Playing;
     let center = |t: TextBlock| t.text_alignment(TextAlignment::Center);
     let clock = if session.rates.elapsed_ms > 0 {
@@ -30,7 +30,7 @@ pub fn view(session: &Session, send: &Send) -> View {
                 .margin(Thickness::new(0.0, 16.0, 0.0, 0.0))
                 .automation_name("Elapsed time"),
             health(session),
-            stop(session, send),
+            stop(session, start, send),
             details(session, send),
         ),
     );
@@ -76,12 +76,13 @@ fn health(session: &Session) -> View {
         .into()
 }
 
-fn stop(session: &Session, send: &Send) -> View {
+fn stop(session: &Session, start: &ElementRef, send: &Send) -> View {
     let label = match session.phase {
         Phase::Connecting => "Cancel",
         _ => "Stop",
     };
     let button = Button::new()
+        .element_ref(start)
         .is_enabled(session.phase != Phase::Stopping)
         .width(200.0)
         .height(48.0)

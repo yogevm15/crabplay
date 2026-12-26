@@ -14,3 +14,7 @@ crates/crabplay-fairplay is derived from doubletake
 (https://github.com/omarroth/doubletake), Copyright the doubletake authors,
 and licensed under the GNU Lesser General Public License, version 3 or later
 (see its README.md), not under the Apache License.
+
+The Windows release contains the Windows App Runtime
+(https://github.com/microsoft/WindowsAppSDK), Copyright Microsoft Corporation,
+under the Microsoft Software License Terms of the Windows App SDK.

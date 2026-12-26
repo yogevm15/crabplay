@@ -18,7 +18,7 @@ use parts::*;
 
 /// The size of the first run, and the smallest one: half of a small screen,
 /// for snapping.
-const SIZE: (f64, f64) = (480.0, 700.0);
+const SIZE: (f64, f64) = (480.0, 600.0);
 const SMALLEST: (f64, f64) = (340.0, 420.0);
 
 const ICON: &[u8] = include_bytes!("../../../icons/crabplay.svg");
@@ -26,8 +26,9 @@ const ICON: &[u8] = include_bytes!("../../../icons/crabplay.svg");
 /// Callbacks to the component that shows the views.
 pub type Send = LocalSender<Message>;
 
-/// The whole window.
-pub fn window<C>(state: &State, cx: &mut ViewContext<C>) -> View
+/// The whole window. `start` is the control of the page the keyboard starts
+/// at; it stays the same between calls.
+pub fn window<C>(state: &State, start: &ElementRef, cx: &mut ViewContext<C>) -> View
 where
     C: Component<Message = Message>,
 {
@@ -49,13 +50,17 @@ where
     cx.window_title("CrabPlay");
 
     // Keyed, so that another page is another element and slides in.
-    let (key, page, main) = match (&state.session, state.page) {
-        (Some(s), _) => ("session", session::view(s, send), Some(&s.what)),
-        (None, Page::Home) => ("home", home::view(state, send), None),
-        (None, Page::Share) => ("share", share::view(state, send), None),
-        (None, Page::Settings) => ("settings", options::view(state, send), None),
+    let (key, page) = match (&state.session, state.page) {
+        (Some(s), _) => ("session", session::view(s, start, send)),
+        (None, Page::Home) => ("home", home::view(state, start, send)),
+        (None, Page::Share) => ("share", share::view(state, start, send)),
+        (None, Page::Settings) => ("settings", options::view(state, start, send)),
     };
-    let _ = main;
+    let first = start.clone();
+    cx.use_effect("focus", key, move || {
+        let _ = first.request_focus();
+        None
+    });
     let back = state.session.is_none() && state.page != Page::Home;
 
     let content = Grid::new()

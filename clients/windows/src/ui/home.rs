@@ -5,11 +5,11 @@ use windows_reactor::*;
 use super::parts::*;
 use super::Send;
 use crate::app::Message;
-use crate::model::{Location, Notice, Page, Receiver, State};
+use crate::model::{Notice, Page, Receiver, State};
 
 const FFMPEG: &str = "https://www.gyan.dev/ffmpeg/builds/";
 
-pub fn view(state: &State, send: &Send) -> View {
+pub fn view(state: &State, start: &ElementRef, send: &Send) -> View {
     let mut above: Vec<View> = Vec::new();
     above.extend(state.notice.as_ref().map(|n| failed(n, send)));
     if !state.ffmpeg {
@@ -28,7 +28,10 @@ pub fn view(state: &State, send: &Send) -> View {
 
     Grid::new()
         .rows([GridLength::STAR, GridLength::Auto])
-        .children((page(column(12.0, above)), actions(state, send).grid_row(1)))
+        .children((
+            page(column(12.0, above)),
+            actions(state, start, send).grid_row(1),
+        ))
         .into()
 }
 
@@ -66,7 +69,7 @@ fn receiver(r: &Receiver, send: &Send) -> View {
             .vertical_alignment(VerticalAlignment::Center)
             .into(),
     ];
-    if let Location::Address(_) = r.location {
+    if r.added {
         parts.push(
             Button::new()
                 .grid_column(2)
@@ -87,6 +90,8 @@ fn receiver(r: &Receiver, send: &Send) -> View {
 
 fn by_address(send: &Send) -> View {
     HyperlinkButton::new()
+        // Its text lines up with the rest.
+        .margin(Thickness::new(-11.0, 0.0, 0.0, 0.0))
         .on_click(send.callback(|()| Message::AskAddress))
         .content("Connect by address")
         .into()
@@ -159,7 +164,7 @@ fn cannot_search(error: &str, send: &Send) -> View {
 }
 
 /// What to send. Always in the same place, whatever is above.
-fn actions(state: &State, send: &Send) -> Border {
+fn actions(state: &State, start: &ElementRef, send: &Send) -> Border {
     let ready = state.ready().is_some();
     let small = |icon, label| {
         Button::new()
@@ -180,6 +185,7 @@ fn actions(state: &State, send: &Send) -> Border {
                 .children((
                     Button::new()
                         .grid_column_span(2)
+                        .element_ref(start)
                         .style(ButtonStyle::Accent)
                         .is_enabled(ready)
                         .horizontal_alignment(HorizontalAlignment::Stretch)
@@ -199,6 +205,7 @@ fn actions(state: &State, send: &Send) -> Border {
 
 fn no_ffmpeg() -> View {
     let get = HyperlinkButton::new()
+        .margin(Thickness::new(-11.0, 0.0, 0.0, 0.0))
         .navigate_uri(FFMPEG)
         .expect("a valid address")
         .content("Get ffmpeg");
