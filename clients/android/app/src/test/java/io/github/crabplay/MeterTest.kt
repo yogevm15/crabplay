@@ -19,13 +19,30 @@ class MeterTest {
     }
 
     @Test
-    fun `calls the network slow for a while`() {
-        next(1_000, 60, 0, 0)
+    fun `lowers the quality while the network is slow`() {
+        next(10_000, 600, 0, 0)
         // One lost picture is nothing.
-        assertEquals(Health.SMOOTH, next(2_000, 119, 0, 1).first)
-        assertEquals(Health.SLOW, next(3_000, 160, 0, 20).first)
-        assertEquals(Health.SLOW, next(6_000, 340, 0, 20).first)
-        assertEquals(Health.RECONNECTING, next(6_000, 340, 0, 20, lost = 1).first)
-        assertEquals(Health.SMOOTH, next(9_000, 520, 0, 20).first)
+        assertEquals(Health.SMOOTH, next(11_000, 659, 0, 1).first)
+        assertEquals(1f, meter.quality)
+        assertEquals(Health.SLOW, next(12_000, 700, 0, 20).first)
+        assertEquals(.7f, meter.quality, .01f)
+        // The encoder has not followed yet.
+        next(13_000, 740, 0, 40)
+        assertEquals(.7f, meter.quality, .01f)
+        next(14_000, 780, 0, 60)
+        assertEquals(.49f, meter.quality, .01f)
+        // Slowly up again.
+        next(15_000, 840, 0, 60)
+        assertEquals(.49f, meter.quality, .01f)
+        for (s in 16..45) next(s * 1000L, 840 + s * 60L, 0, 60)
+        assertEquals(1f, meter.quality)
+        assertEquals(Health.SMOOTH, next(46_000, 5000, 0, 60).first)
+    }
+
+    @Test
+    fun `a lost connection does not lower the quality`() {
+        next(10_000, 600, 0, 0)
+        assertEquals(Health.RECONNECTING, next(11_000, 600, 0, 60, lost = 1).first)
+        assertEquals(1f, meter.quality)
     }
 }

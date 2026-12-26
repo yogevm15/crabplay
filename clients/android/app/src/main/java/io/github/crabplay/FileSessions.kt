@@ -58,7 +58,7 @@ abstract class FileSession(context: Context, job: Job, options: Options) : Sessi
     /** Waits until all [threads] played to their end or the session is over. */
     protected fun playToEnd(threads: List<Thread>, encoder: Encoder, durationUs: Long) {
         try {
-            monitor(durationMs = (durationUs / 1000).takeIf { it > 0 }) { threads.none { it.isAlive } }
+            monitor(encoder, durationMs = (durationUs / 1000).takeIf { it > 0 }) { threads.none { it.isAlive } }
         } finally {
             if (threads.any { it.isAlive }) end()
             threads.forEach { it.join() }

@@ -54,7 +54,7 @@ abstract class Session(
         }
         val failure = error.get()?.let(::failure)
         return when {
-            cancelled || failure?.code == "pin-missing" -> End.Quiet
+            cancelled -> End.Quiet
             failure != null -> End.Failed(failure)
             byReceiver -> End.ByReceiver
             else -> End.Quiet
@@ -80,7 +80,7 @@ abstract class Session(
         Native.streamStop(stream)
     }
 
-    private fun fail(e: Throwable) {
+    protected fun fail(e: Throwable) {
         // What breaks while everything is torn down is not the reason.
         if (isOver) return
         error.compareAndSet(null, e)
@@ -139,8 +139,10 @@ abstract class Session(
     protected fun sleepUntil(timeNs: Long): Boolean =
         !over.await(timeNs - System.nanoTime(), TimeUnit.NANOSECONDS)
 
-    /** Reports how it goes until [done] or the session is over. */
-    protected fun monitor(durationMs: Long? = null, silent: Boolean = false, done: () -> Boolean = { false }) {
+    /** Reports how it goes, and has [encoder] adapt to it, until [done] or the session is over. */
+    protected fun monitor(
+        encoder: Encoder, durationMs: Long? = null, silent: Boolean = false, done: () -> Boolean = { false },
+    ) {
         val meter = Meter()
         var startedAt = 0L
         while (!done() && !over.await(500, TimeUnit.MILLISECONDS)) {
@@ -148,8 +150,10 @@ abstract class Session(
             if (startedAt == 0L) {
                 if (stats[0] == 0L) continue // still connecting
                 startedAt = SystemClock.elapsedRealtime() - stats[0]
+                Preferences(context).receiver = job.receiver.id
             }
             val (health, rates) = meter.next(stats, SystemClock.elapsedRealtime())
+            encoder.quality = meter.quality
             Controller.report(this, Phase.Playing(startedAt, health, rates, durationMs, silent))
         }
     }

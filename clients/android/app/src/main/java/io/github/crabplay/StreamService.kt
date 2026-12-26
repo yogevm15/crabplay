@@ -67,7 +67,7 @@ class StreamService : Service() {
             startForeground(RUNNING_ID, notification(Notice(State.Running(job))), type)
             val session = session(job, intent)
             Controller.begin(session)
-            sessions.execute { Controller.ended(session, awake { session.run() }) }
+            sessions.execute { Controller.ended(session, awake(screen = job.media.kind == Kind.SCREEN) { session.run() }) }
         }
         // Once everything asked for so far is over; not if more was asked for by then.
         sessions.execute { main.post { if (stopSelfResult(startId)) tellEnd() } }
@@ -86,12 +86,19 @@ class StreamService : Service() {
         }
     }
 
-    /** Keeps the CPU and Wi-Fi going meanwhile, also with the screen off. */
+    /**
+     * Keeps the CPU and Wi-Fi going meanwhile, also with the screen off. A shared
+     * [screen] stays on: Android stops sharing when the phone locks itself.
+     */
     // No timeout: a film has any length. Lint misses that `finally` releases what is held.
     @SuppressLint("WakelockTimeout", "Wakelock")
-    private fun <T> awake(body: () -> T): T {
-        val wake = getSystemService(PowerManager::class.java)
-            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "crabplay:session")
+    private fun <T> awake(screen: Boolean, body: () -> T): T {
+        val power = getSystemService(PowerManager::class.java)
+        // For the screen: the window's flag would only help while the app itself is in front.
+        @Suppress("DEPRECATION")
+        val wake = listOfNotNull(
+            PowerManager.PARTIAL_WAKE_LOCK, PowerManager.SCREEN_DIM_WAKE_LOCK.takeIf { screen },
+        ).map { power.newWakeLock(it, "crabplay:session") }
         val wifi = applicationContext.getSystemService(WifiManager::class.java)
         // Low latency only works in the foreground with the screen on.
         @Suppress("DEPRECATION")
@@ -99,12 +106,12 @@ class StreamService : Service() {
             .map { wifi.createWifiLock(it, "crabplay") }
         val multicast = wifi.createMulticastLock("crabplay")
         try {
-            wake.acquire()
+            wake.forEach { it.acquire() }
             fast.forEach { it.acquire() }
             multicast.acquire()
             return body()
         } finally {
-            if (wake.isHeld) wake.release()
+            wake.forEach { if (it.isHeld) it.release() }
             if (multicast.isHeld) multicast.release()
             fast.forEach { if (it.isHeld) it.release() }
         }

@@ -23,13 +23,14 @@ class Encoder(
     private val thread: Thread
     @Volatile private var closing = false
 
+    /** The part of the full bitrate to use; for networks that do not take it all. */
+    @Volatile var quality = 1f
+    private val fullBitrate = (width.toLong() * height * fps / 10).coerceIn(MIN_BITRATE, 16_000_000)
+
     init {
         val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-            setInteger(
-                MediaFormat.KEY_BIT_RATE,
-                (width.toLong() * height * fps / 10).coerceIn(2_000_000, 16_000_000).toInt(),
-            )
+            setInteger(MediaFormat.KEY_BIT_RATE, fullBitrate.toInt())
             setInteger(
                 MediaFormat.KEY_BITRATE_MODE,
                 MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR,
@@ -66,6 +67,7 @@ class Encoder(
     /** Goes on after the session is over: whoever draws would block otherwise. */
     private fun drain() {
         val info = MediaCodec.BufferInfo()
+        var used = quality
         while (!closing) {
             val index = codec.dequeueOutputBuffer(info, 10_000)
             if (index >= 0) {
@@ -75,10 +77,19 @@ class Encoder(
                 if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) return
             }
             if (Native.streamWantsKeyframe(session.stream)) {
-                codec.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) })
+                set(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+            }
+            if (used != quality) {
+                used = quality
+                set(
+                    MediaCodec.PARAMETER_KEY_VIDEO_BITRATE,
+                    (fullBitrate * used).toInt().coerceAtLeast(MIN_BITRATE.toInt()),
+                )
             }
         }
     }
+
+    private fun set(key: String, value: Int) = codec.setParameters(Bundle().apply { putInt(key, value) })
 
     private fun send(data: ByteBuffer, info: MediaCodec.BufferInfo) {
         if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
@@ -101,5 +112,9 @@ class Encoder(
         thread.join()
         codec.release()
         surface.release()
+    }
+
+    private companion object {
+        const val MIN_BITRATE = 2_000_000L
     }
 }

@@ -3,6 +3,7 @@ package io.github.crabplay
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -32,7 +33,13 @@ class ScreenSession(
             .getMediaProjection(Activity.RESULT_OK, consent)
             ?: throw CodedException("not-captured", "screen capture was not allowed")
         val callback = object : MediaProjection.Callback() {
-            override fun onStop() = stop()
+            // Stopped from the status bar, or by Android because the phone was locked.
+            override fun onStop() =
+                if (context.getSystemService(KeyguardManager::class.java).isKeyguardLocked) {
+                    fail(CodedException("locked", "Android ended the screen capture: the phone is locked"))
+                } else {
+                    stop()
+                }
         }
         projection.registerCallback(callback, Handler(Looper.getMainLooper()))
         try {
@@ -56,7 +63,7 @@ class ScreenSession(
             )
             val audio = if (sound) startThread("screen-audio") { captureAudio(projection) } else null
             try {
-                monitor(silent = options.sound && !sound)
+                monitor(encoder, silent = options.sound && !sound)
             } finally {
                 end()
                 audio?.join()
