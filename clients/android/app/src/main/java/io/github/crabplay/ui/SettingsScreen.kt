@@ -3,36 +3,25 @@ package io.github.crabplay.ui
 import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawing
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ButtonGroupDefaults
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LargeFlexibleTopAppBar
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.RadioButton
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SegmentedListItem
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.ToggleButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -45,31 +34,15 @@ import io.github.crabplay.R
 /** [soundBlocked]: the sound is on, but the permission it needs with the screen is missing. */
 @Composable
 fun SettingsScreen(options: Options, soundBlocked: Boolean, onBack: () -> Unit, actions: AppActions) {
-    val scroll = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
-    BoxWithConstraints {
-        val low = maxHeight < 640.dp
-        Scaffold(
-            modifier = Modifier.nestedScroll(scroll.nestedScrollConnection),
-            containerColor = MaterialTheme.colorScheme.surfaceContainer,
-            contentWindowInsets = WindowInsets.safeDrawing,
-            topBar = {
-                val title = @Composable { Text(stringResource(R.string.settings)) }
-                val back = @Composable { BarButton(R.drawable.ic_back, R.string.back, onBack) }
-                if (low) {
-                    TopAppBar(title, navigationIcon = back, colors = barColors())
-                } else {
-                    LargeFlexibleTopAppBar(title, navigationIcon = back, colors = barColors(), scrollBehavior = scroll)
-                }
-            },
-        ) { insets ->
-            Box(Modifier.verticalScroll(rememberScrollState()).fillMaxWidth().padding(insets), Alignment.TopCenter) {
-                Column(
-                    Modifier.widthIn(max = 640.dp).padding(horizontal = 16.dp).padding(bottom = 24.dp),
-                    Arrangement.spacedBy(ListItemDefaults.SegmentedGap),
-                ) {
-                    Settings(options, soundBlocked, actions)
-                }
-            }
+    Page(
+        R.string.settings, width = 672.dp,
+        navigation = { BarButton(R.drawable.ic_back, R.string.back, onBack) },
+    ) { insets ->
+        Column(
+            Modifier.verticalScroll(rememberScrollState()).padding(insets).padding(horizontal = 16.dp).padding(bottom = 24.dp),
+            Arrangement.spacedBy(ListItemDefaults.SegmentedGap),
+        ) {
+            Settings(options, soundBlocked, actions)
         }
     }
 }
@@ -108,11 +81,12 @@ private fun Settings(options: Options, soundBlocked: Boolean, actions: AppAction
 
     SectionTitle(R.string.delay)
     Column(Modifier.selectableGroup(), Arrangement.spacedBy(ListItemDefaults.SegmentedGap)) {
-        Delays.forEachIndexed { i, (ms, title, text) ->
+        Options.DELAYS_MS.zip(DelayTexts).forEachIndexed { i, (ms, texts) ->
+            val (title, text) = texts
             SegmentedListItem(
                 selected = options.latencyMs == ms,
                 onClick = { actions.setOptions(options.copy(latencyMs = ms)) },
-                shapes = ListItemDefaults.segmentedShapes(i, Delays.size),
+                shapes = ListItemDefaults.segmentedShapes(i, DelayTexts.size),
                 leadingContent = { RadioButton(options.latencyMs == ms, onClick = null) },
                 supportingContent = { Text(stringResource(text)) },
                 colors = plainColors(),
@@ -121,12 +95,12 @@ private fun Settings(options: Options, soundBlocked: Boolean, actions: AppAction
     }
 }
 
-/** Milliseconds between the phone and the picture on the TV. 0: the core decides. */
-private val Delays = listOf(
-    Triple(0, R.string.delay_automatic, R.string.delay_automatic_text),
-    Triple(100, R.string.delay_short, R.string.delay_short_text),
-    Triple(500, R.string.delay_long, R.string.delay_long_text),
-    Triple(1000, R.string.delay_longest, R.string.delay_longest_text),
+/** For [Options.DELAYS_MS]. */
+private val DelayTexts = listOf(
+    R.string.delay_automatic to R.string.delay_automatic_text,
+    R.string.delay_short to R.string.delay_short_text,
+    R.string.delay_long to R.string.delay_long_text,
+    R.string.delay_longest to R.string.delay_longest_text,
 )
 
 /** The switch or radio button already shows what is on. */

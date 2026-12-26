@@ -14,6 +14,7 @@ import androidx.navigation3.runtime.NavEntry
 import androidx.navigation3.ui.NavDisplay
 import io.github.crabplay.Home
 import io.github.crabplay.Job
+import io.github.crabplay.Media
 import io.github.crabplay.Options
 import io.github.crabplay.Receiver
 import io.github.crabplay.State
@@ -25,8 +26,11 @@ interface AppActions {
     fun setAddress(address: String?)
     /** Asks for the file or the screen if [job] lacks it. */
     fun start(job: Job)
-    fun dropShared()
+    /** Asks for a receiver for [media]; null: not any more. */
+    fun setMedia(media: Media?)
     fun answerExplanation(allow: Boolean)
+    /** Not even without the permissions. */
+    fun cancelStart()
     fun answerPin(pin: String)
     fun stop()
     fun dismiss()
@@ -34,7 +38,7 @@ interface AppActions {
     fun allowSound()
 }
 
-private enum class Screen { HOME, SETTINGS, SESSION }
+private enum class Screen { HOME, PICKER, SETTINGS, SESSION }
 
 @Composable
 fun App(
@@ -46,10 +50,14 @@ fun App(
     explained: Set<String>,
     actions: AppActions,
 ) {
+    val running = state is State.Running
+    val media = home.media
     var settings by rememberSaveable { mutableStateOf(false) }
-    // The session's screen still shows its last state while it goes away.
+    // What a screen is about, also while it goes away.
     var session by remember { mutableStateOf(state) }
     if (state != State.Idle) session = state
+    var picked by remember { mutableStateOf(media) }
+    if (media != null) picked = media
 
     // An entry is made once; what it shows changes.
     val shownHome by rememberUpdatedState(home)
@@ -57,41 +65,53 @@ fun App(
     val shownOptions by rememberUpdatedState(options)
     val blocked by rememberUpdatedState(soundBlocked)
 
-    val shared = home.shared
-    LaunchedEffect(shared, home.single, home.selected) {
-        if (shared != null && home.single) home.selected?.let { actions.start(Job(shared, it)) }
+    // Once for each: the user may have refused the screen, or turned the phone since.
+    var tried by rememberSaveable(media?.kind, media?.uri) { mutableStateOf(false) }
+    LaunchedEffect(media, home.obvious, running) {
+        if (media != null && home.obvious != null && !running && !tried) {
+            tried = true
+            actions.start(Job(media, home.obvious))
+        }
+    }
+    LaunchedEffect(running, media != null) {
+        if (running || media != null) settings = false
     }
 
-    val screens = when {
-        // Back leaves the app then, and the session goes on.
-        state is State.Running && shared == null -> listOf(Screen.SESSION)
-        state is State.Over && shared == null -> listOf(Screen.HOME, Screen.SESSION)
-        settings && shared == null -> listOf(Screen.HOME, Screen.SETTINGS)
-        else -> listOf(Screen.HOME)
+    val screens = buildList {
+        // Back leaves the app while a session runs, and it goes on.
+        add(if (running) Screen.SESSION else Screen.HOME)
+        when {
+            media != null -> add(Screen.PICKER)
+            state is State.Over -> add(Screen.SESSION)
+            settings && !running -> add(Screen.SETTINGS)
+        }
     }
     Surface(color = MaterialTheme.colorScheme.surfaceContainer) {
-        val enter = MaterialTheme.motionScheme.defaultSpatialSpec<Float>()
-        val fade = MaterialTheme.motionScheme.defaultEffectsSpec<Float>()
+        val spatial = MaterialTheme.motionScheme.defaultSpatialSpec<Float>()
+        val effects = MaterialTheme.motionScheme.defaultEffectsSpec<Float>()
         NavDisplay(
             backStack = screens,
             onBack = {
                 when (screens.last()) {
+                    Screen.PICKER -> actions.setMedia(null)
                     Screen.SETTINGS -> settings = false
                     Screen.SESSION -> actions.dismiss()
                     Screen.HOME -> {}
                 }
             },
-            transitionSpec = { grow(enter, fade) },
-            popTransitionSpec = { grow(enter, fade) },
+            transitionSpec = { open(spatial, effects) },
+            popTransitionSpec = { close(spatial, effects) },
+            predictivePopTransitionSpec = { close(spatial, effects) },
         ) { screen ->
             NavEntry(screen) {
                 when (screen) {
                     Screen.HOME -> HomeScreen(shownHome, shownAddress, { settings = true }, actions)
+                    Screen.PICKER -> picked?.let { PickerScreen(it, shownHome, shownAddress, actions) }
                     Screen.SETTINGS -> SettingsScreen(shownOptions, blocked, { settings = false }, actions)
                     Screen.SESSION -> SessionScreen(session, actions)
                 }
             }
         }
-        if (explained.isNotEmpty()) PermissionDialog(explained, actions::answerExplanation)
+        if (explained.isNotEmpty()) PermissionDialog(explained, actions::answerExplanation, actions::cancelStart)
     }
 }

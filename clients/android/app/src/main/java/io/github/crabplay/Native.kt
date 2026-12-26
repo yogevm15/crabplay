@@ -43,6 +43,8 @@ object Native {
 
     /** Looks for receivers in the background, or pauses that. */
     @JvmStatic external fun discover(on: Boolean)
+    /** Starts over: what was found is on another network. */
+    @JvmStatic external fun forgetReceivers()
     /** The receivers found so far that take pictures; also while paused. */
     @JvmStatic external fun receivers(): Array<Receiver>
 

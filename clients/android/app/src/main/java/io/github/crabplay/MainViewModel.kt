@@ -1,6 +1,8 @@
 package io.github.crabplay
 
 import android.app.Application
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.wifi.WifiManager
 import android.os.SystemClock
 import androidx.compose.runtime.getValue
@@ -22,19 +24,23 @@ import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.runningFold
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-/** Where to play, and what if another app shared a file. */
+/** Where to play, and what if that is known first. */
 data class Home(
     val receivers: List<Receiver> = emptyList(),
     val selected: Receiver? = null,
-    /** Nothing was found for a while: time for some help. */
-    val needsHelp: Boolean = false,
-    val shared: Media? = null,
-    /** There is no choice: the one receiver that was found is the only one listed. */
-    val single: Boolean = false,
+    /** The [Receiver.id] of the one used last. */
+    val lastUsed: String? = null,
+    /** The search has gone on for a while: time to offer some help. */
+    val late: Boolean = false,
+    /** Waits for a receiver: another app shared it, or none was selected. */
+    val media: Media? = null,
+    /** Where [media] plays without asking: the only receiver around, and the one used last. */
+    val obvious: Receiver? = null,
 )
 
 /** Finds the receivers and remembers the user's choices. */
@@ -43,8 +49,7 @@ class MainViewModel(app: Application, private val saved: SavedStateHandle) : And
 
     private val preferences = Preferences(app)
 
-    /** What another app shared and still needs a receiver. */
-    private val shared = saved.getStateFlow<Media?>(SHARED, null)
+    private val media = saved.getStateFlow<Media?>(MEDIA, null)
     private val chosen = MutableStateFlow(preferences.receiver)
     private val typed = MutableStateFlow(preferences.address)
     private val chosenOptions = MutableStateFlow(preferences.options)
@@ -63,32 +68,52 @@ class MainViewModel(app: Application, private val saved: SavedStateHandle) : And
     private data class Found(val receivers: List<Receiver> = emptyList(), val late: Boolean = false)
 
     // Not while streaming: it would share the Wi-Fi with the stream.
-    private val found = combine(Controller.state, shared) { state, shared ->
-        state !is State.Running || shared != null
+    private val found = combine(Controller.state, media) { state, media ->
+        state !is State.Running || media != null
     }.distinctUntilChanged().flatMapLatest { if (it) search() else emptyFlow() }
 
-    val home: StateFlow<Home> = combine(found, chosen, typed, shared) { found, chosen, typed, shared ->
-        val receivers = found.receivers + listOfNotNull(typed?.let { Receiver(id = it, name = it) })
+    /** Those that played since the app started: paired, even if the search does not know yet. */
+    private val played = Controller.state.runningFold(emptySet<String>()) { played, state ->
+        if (state is State.Running && state.phase is Phase.Playing) played + state.job.receiver.id else played
+    }.distinctUntilChanged()
+
+    val home: StateFlow<Home> = combine(found, chosen, typed, media, played) { found, chosen, typed, media, played ->
+        val around = found.receivers.map { if (it.id in played) it.copy(needsPin = false) else it }
+        val receivers = around + listOfNotNull(typed?.let { Receiver(id = it, name = it) })
         val usable = receivers.filterNot { it.needsPassword }
+        val lastUsed = preferences.receiver
         Home(
             receivers = receivers,
             selected = usable.find { it.id == chosen } ?: usable.singleOrNull(),
-            needsHelp = found.late && receivers.isEmpty(),
-            shared = shared,
-            single = found.receivers.size == 1 && receivers.size == 1,
+            lastUsed = lastUsed,
+            late = found.late,
+            media = media,
+            obvious = usable.singleOrNull()?.takeIf { it.id == lastUsed && it in around },
         )
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(), Home())
+        // Turning the phone does not start the search anew.
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), Home())
+
+    /** The network searched so far, and since when. */
+    private var searched: Network? = null
+    private var since = 0L
 
     /** Looks for receivers as long as somebody listens. */
     private fun search(): Flow<Found> = flow {
-        val lock = getApplication<Application>().getSystemService(WifiManager::class.java)
-            .createMulticastLock("crabplay-discovery")
-        val start = SystemClock.elapsedRealtime()
+        val app = getApplication<Application>()
+        val networks = app.getSystemService(ConnectivityManager::class.java)
+        val lock = app.getSystemService(WifiManager::class.java).createMulticastLock("crabplay-discovery")
         lock.acquire()
         try {
-            Native.discover(true)
             while (true) {
-                emit(Found(Native.receivers().asList(), SystemClock.elapsedRealtime() - start > HELP_AFTER_MS))
+                val network = networks.activeNetwork
+                if (network != searched || since == 0L) {
+                    // Another network has other receivers, maybe of the same name.
+                    Native.forgetReceivers()
+                    searched = network
+                    since = SystemClock.elapsedRealtime()
+                }
+                Native.discover(true)
+                emit(Found(Native.receivers().asList(), SystemClock.elapsedRealtime() - since > HELP_AFTER_MS))
                 delay(POLL_MS)
             }
         } finally {
@@ -99,12 +124,6 @@ class MainViewModel(app: Application, private val saved: SavedStateHandle) : And
 
     fun select(receiver: Receiver) {
         chosen.value = receiver.id
-    }
-
-    /** [receiver] is the one to offer next time. */
-    fun remember(receiver: Receiver) {
-        chosen.value = receiver.id
-        preferences.receiver = receiver.id
     }
 
     /** Lists the receiver at [address] as well (null: no longer) and selects it. */
@@ -119,24 +138,39 @@ class MainViewModel(app: Application, private val saved: SavedStateHandle) : And
         chosenOptions.value = options
     }
 
-    fun setShared(media: Media?) {
-        saved[SHARED] = media
+    /** [media] waits for a receiver from now on; null: nothing does. */
+    fun setMedia(media: Media?) {
+        saved[MEDIA] = media
         val uri = media?.uri ?: return
         viewModelScope.launch {
             val title = withContext(Dispatchers.IO) { titleOf(getApplication(), uri) }
-            if (shared.value == media) saved[SHARED] = media.copy(title = title)
+            if (this@MainViewModel.media.value == media) saved[MEDIA] = media.copy(title = title)
         }
     }
 
-    /** Those of [permissions] nobody asked the user for yet; not asked for again. */
-    fun askOnce(permissions: Set<String>): Set<String> = permissions - preferences.asked
-
-    fun asked(permissions: Set<String>) {
-        preferences.asked += permissions
+    /** Explains those of [permissions] that were not explained yet; false if there are none. */
+    fun explain(permissions: Set<String>): Boolean {
+        explained = permissions - preferences.explained
+        return explained.isNotEmpty()
     }
 
+    /** The user has read it and answered. */
+    fun answered(): Set<String> = explained.also {
+        preferences.explained += it
+        explained = emptySet()
+    }
+
+    /** Nothing starts after all. */
+    fun cancel() {
+        explained = emptySet()
+        pending = null
+    }
+
+    /** Android has asked for these; it asks twice at most. */
+    var asked: Set<String> by preferences::asked
+
     private companion object {
-        const val SHARED = "shared"
+        const val MEDIA = "media"
         const val PENDING = "pending"
         const val POLL_MS = 500L
         const val HELP_AFTER_MS = 8_000

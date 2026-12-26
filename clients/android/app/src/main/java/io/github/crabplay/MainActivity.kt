@@ -37,12 +37,13 @@ class MainActivity : ComponentActivity() {
     private val model: MainViewModel by viewModels()
     private var hearsApps by mutableStateOf(false)
 
-    private val permissions = registerForActivityResult(RequestMultiplePermissions()) {
+    private val permissions = registerForActivityResult(RequestMultiplePermissions()) { answers ->
+        model.asked += answers.keys
         updatePermissions()
         next()
     }
     private val screen = registerForActivityResult(StartActivityForResult()) { result ->
-        if (result.resultCode == RESULT_OK) start(result.data) else model.pending = null
+        if (result.resultCode == RESULT_OK) start(result.data) else model.cancel()
     }
     private val video = registerForActivityResult(PickVisualMedia(), ::picked)
     private val audio = registerForActivityResult(OpenDocument(), ::picked)
@@ -50,6 +51,8 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         installSplashScreen()
         enableEdgeToEdge()
+        // The app draws behind the buttons itself, in the same colour.
+        window.isNavigationBarContrastEnforced = false
         super.onCreate(savedInstanceState)
         Native.init(filesDir.absolutePath)
         // The intent is still there after a rotation; its file may have played.
@@ -87,7 +90,7 @@ class MainActivity : ComponentActivity() {
         if (intent.action != Intent.ACTION_SEND) return
         val uri = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java) ?: return
         val kind = if (intent.type?.startsWith("audio/") == true) Kind.AUDIO else Kind.VIDEO
-        model.setShared(Media(kind, uri))
+        model.setMedia(Media(kind, uri))
     }
 
     // -----------------------------------------------------------------------
@@ -95,19 +98,16 @@ class MainActivity : ComponentActivity() {
 
     private fun ask(job: Job) {
         model.pending = job
-        model.remember(job.receiver)
+        model.select(job.receiver)
         val wanted = buildSet {
             if (job.media.kind == Kind.SCREEN && model.options.value.sound) add(RECORD_AUDIO)
             if (Build.VERSION.SDK_INT >= 33) add(POST_NOTIFICATIONS)
         }.filterNot(::isGranted).toSet()
-        model.explained = model.askOnce(wanted)
-        if (model.explained.isEmpty()) next()
+        if (!model.explain(wanted)) next()
     }
 
     private fun answerExplanation(allow: Boolean) {
-        val wanted = model.explained
-        model.explained = emptySet()
-        model.asked(wanted)
+        val wanted = model.answered()
         if (allow) permissions.launch(wanted.toTypedArray()) else next()
     }
 
@@ -131,7 +131,7 @@ class MainActivity : ComponentActivity() {
     private fun start(consent: Intent? = null) {
         val job = model.pending ?: return
         model.pending = null
-        model.setShared(null)
+        model.setMedia(null)
         StreamService.start(this, job, consent)
     }
 
@@ -141,21 +141,21 @@ class MainActivity : ComponentActivity() {
         override fun select(receiver: Receiver) = model.select(receiver)
         override fun setAddress(address: String?) = model.setAddress(address)
         override fun start(job: Job) = ask(job)
-        override fun dropShared() = model.setShared(null)
+        override fun setMedia(media: Media?) = model.setMedia(media)
         override fun answerExplanation(allow: Boolean) = this@MainActivity.answerExplanation(allow)
+        override fun cancelStart() = model.cancel()
         override fun answerPin(pin: String) = Controller.answerPin(pin)
         override fun stop() = Controller.stop()
         override fun dismiss() = Controller.dismiss()
         override fun setOptions(options: Options) = model.setOptions(options)
 
         override fun allowSound() {
-            // Android asks twice at most; then only its settings help.
-            if (model.askOnce(setOf(RECORD_AUDIO)).isEmpty() && !shouldShowRequestPermissionRationale(RECORD_AUDIO)) {
+            // Refused for good; only Android's settings help then.
+            if (RECORD_AUDIO in model.asked && !shouldShowRequestPermissionRationale(RECORD_AUDIO)) {
                 startActivity(
                     Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)),
                 )
             } else {
-                model.asked(setOf(RECORD_AUDIO))
                 permissions.launch(arrayOf(RECORD_AUDIO))
             }
         }

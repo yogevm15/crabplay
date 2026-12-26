@@ -31,6 +31,7 @@ fun CrabPlayTheme(dynamic: Boolean = Build.VERSION.SDK_INT >= 31, content: @Comp
 
 // From Material's colour utilities with the icon's coral as the seed; the light
 // primary is as close to it as white text on it and it as text allow.
+// The third colour is the sea's: a running session must not look like an alarm.
 private val CoralLight = lightColorScheme(
     primary = Color(0xFFC23A2B),
     onPrimary = Color(0xFFFFFFFF),
@@ -41,10 +42,10 @@ private val CoralLight = lightColorScheme(
     onSecondary = Color(0xFFFFFFFF),
     secondaryContainer = Color(0xFFFFDAD5),
     onSecondaryContainer = Color(0xFF5D3F3B),
-    tertiary = Color(0xFF705C2E),
+    tertiary = Color(0xFF00696D),
     onTertiary = Color(0xFFFFFFFF),
-    tertiaryContainer = Color(0xFFFCDFA6),
-    onTertiaryContainer = Color(0xFF574419),
+    tertiaryContainer = Color(0xFFB9ECEE),
+    onTertiaryContainer = Color(0xFF004F52),
     background = Color(0xFFFFF8F6),
     onBackground = Color(0xFF1E1B1A),
     surface = Color(0xFFFFF8F6),
@@ -80,10 +81,10 @@ private val CoralDark = darkColorScheme(
     onSecondary = Color(0xFF442925),
     secondaryContainer = Color(0xFF5D3F3B),
     onSecondaryContainer = Color(0xFFFFDAD5),
-    tertiary = Color(0xFFDEC38C),
-    onTertiary = Color(0xFF3E2E04),
-    tertiaryContainer = Color(0xFF574419),
-    onTertiaryContainer = Color(0xFFFCDFA6),
+    tertiary = Color(0xFF80D4D8),
+    onTertiary = Color(0xFF003739),
+    tertiaryContainer = Color(0xFF004F52),
+    onTertiaryContainer = Color(0xFFB9ECEE),
     background = Color(0xFF161312),
     onBackground = Color(0xFFE9E1DF),
     surface = Color(0xFF161312),

@@ -186,6 +186,11 @@ pub extern "system" fn Java_io_github_crabplay_Native_discover(
     });
 }
 
+#[no_mangle]
+pub extern "system" fn Java_io_github_crabplay_Native_forgetReceivers(_: JNIEnv, _: JClass) {
+    *lock(&DISCOVERY) = None;
+}
+
 /// The receivers found so far that take pictures.
 fn screens() -> Vec<Device> {
     let mut found = lock(&DISCOVERY)

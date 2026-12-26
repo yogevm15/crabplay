@@ -6,7 +6,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsSelected
@@ -19,6 +18,8 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeDown
 import io.github.crabplay.ui.App
 import io.github.crabplay.ui.AppActions
 import io.github.crabplay.ui.CrabPlayTheme
@@ -27,6 +28,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 
 /** What the screens say and do for each state. */
 @RunWith(RobolectricTestRunner::class)
@@ -43,8 +45,9 @@ class AppTest {
         override fun select(receiver: Receiver) { home = home.copy(selected = receiver) }
         override fun setAddress(address: String?) { done += address }
         override fun start(job: Job) { done += job }
-        override fun dropShared() { done += "drop" }
+        override fun setMedia(media: Media?) { home = home.copy(media = media) }
         override fun answerExplanation(allow: Boolean) { done += allow }
+        override fun cancelStart() { done += "cancel" }
         override fun answerPin(pin: String) { done += pin }
         override fun stop() { done += "stop" }
         override fun dismiss() { state = State.Idle }
@@ -63,31 +66,67 @@ class AppTest {
         home = Home(listOf(TV, BED))
         show()
         rule.onNodeWithText("Needs a PIN").assertIsDisplayed()
-        rule.onNodeWithText("Share screen").assertIsNotEnabled()
+        rule.onNodeWithContentDescription("2 receivers found").assertIsDisplayed()
         click("Bedroom")
         rule.onNodeWithText("Bedroom").assertIsSelected()
-        rule.onNodeWithText("Play music").assertIsEnabled()
+        rule.onNodeWithContentDescription("2 receivers found, Bedroom selected").assertIsDisplayed()
         click("Share screen")
         assertEquals(listOf(Job(Media(Kind.SCREEN), BED)), done)
+    }
+
+    @Test
+    fun `without a receiver it asks for one`() {
+        show()
+        click("Play music")
+        rule.onNodeWithText("Play on").assertIsDisplayed()
+        home = home.copy(receivers = listOf(TV, BED))
+        click("Bedroom")
+        assertEquals(listOf(Job(Media(Kind.AUDIO), BED)), done)
+        rule.onNodeWithContentDescription("Cancel").performClick()
+        rule.onNodeWithText("Share screen").assertIsDisplayed()
+    }
+
+    @Test
+    fun `a missing receiver gets help, too`() {
+        home = Home(listOf(TV), TV)
+        show()
+        rule.onNodeWithText("Still looking…").assertIsDisplayed()
+        home = home.copy(late = true)
+        click("Receiver not listed?")
+        rule.onNodeWithText("Is a VPN active?").assertIsDisplayed()
+    }
+
+    @Test
+    @Config(qualifiers = "w320dp-h480dp")
+    fun `a small phone shows the selected receiver and scrolls`() {
+        val many = List(9) { Receiver("$it", "Room $it") }
+        home = Home(many, many[7])
+        show()
+        rule.onNodeWithText("Room 7").assertIsDisplayed()
+        rule.onNodeWithText("Room 7").performTouchInput { swipeDown(startY = 0f, endY = 3000f) }
+        rule.onNodeWithText("Room 0").assertIsDisplayed()
     }
 
     @Test
     fun `helps when nothing is found`() {
         show()
         rule.onNodeWithText("Looking for receivers…").assertIsDisplayed()
-        home = Home(needsHelp = true)
+        home = Home(late = true)
         rule.onNodeWithText("Is a VPN active?").assertIsDisplayed()
         rule.onNodeWithText("Connect by address").performScrollTo().performClick()
-        rule.onNode(hasSetTextAction()).performTextInput("192.168")
+        rule.onNode(hasSetTextAction()).performTextInput("192,168")
         click("Add")
         rule.onNodeWithText("Enter an address like 192.168.1.20").assertIsDisplayed()
         assertEquals(emptyList<Any>(), done)
+        rule.onNode(hasSetTextAction()).performTextInput(".1.34")
+        click("Add")
+        assertEquals(listOf("192.168.1.34"), done)
     }
 
     @Test
     fun `a shared file asks where to`() {
         val film = Media(Kind.VIDEO, title = "Norway")
-        home = Home(listOf(TV, BED), selected = TV, shared = film)
+        home = Home(listOf(TV, BED), selected = TV, media = film)
         show()
         rule.onNodeWithText("Norway").assertIsDisplayed()
         rule.onAllNodesWithText("Share screen").assertCountEquals(0)
@@ -97,12 +136,28 @@ class AppTest {
     }
 
     @Test
-    fun `a shared file plays at once on the only receiver`() {
-        val film = Media(Kind.VIDEO)
-        home = Home(listOf(TV), selected = TV, shared = film, single = true)
+    fun `a shared file plays at once only where the last one did`() {
+        val film = Media(Kind.VIDEO, title = "Norway")
+        home = Home(listOf(TV), selected = TV, media = film)
         show()
         rule.waitForIdle()
+        assertEquals(emptyList<Any>(), done)
+        home = home.copy(lastUsed = TV.id, obvious = TV)
+        rule.waitForIdle()
         assertEquals(listOf(Job(film, TV)), done)
+        // The user said no to something; no second try.
+        home = home.copy(media = film.copy(title = "Sweden"))
+        rule.waitForIdle()
+        assertEquals(1, done.size)
+    }
+
+    @Test
+    fun `a shared file does not replace a session by itself`() {
+        state = State.Running(SCREEN)
+        home = Home(listOf(TV), TV, media = Media(Kind.VIDEO), obvious = TV)
+        show()
+        rule.onNodeWithText("Play on").assertIsDisplayed()
+        assertEquals(emptyList<Any>(), done)
     }
 
     @Test
@@ -130,7 +185,7 @@ class AppTest {
         click("Details")
         rule.onNodeWithText("8.1 Mbit/s", useUnmergedTree = true).assertExists()
         state = State.Running(SCREEN, playing.copy(health = Health.RECONNECTING))
-        rule.onNodeWithText("Connection lost, reconnecting…").assertExists()
+        rule.onNodeWithText("Connection lost. Reconnecting…").assertExists()
         click("Stop")
         assertEquals(listOf("stop", "stop"), done)
     }
@@ -139,7 +194,7 @@ class AppTest {
     fun `an error says what to do`() {
         state = State.Over(SCREEN, Failure("unreachable", "connect to 10.0.0.7: refused"))
         show()
-        rule.onNodeWithText("Living Room doesn’t answer").assertIsDisplayed()
+        rule.onNodeWithText("Living Room isn’t responding").assertIsDisplayed()
         rule.onAllNodesWithText("connect to 10.0.0.7: refused").assertCountEquals(0)
         click("Details")
         rule.onNodeWithText("connect to 10.0.0.7: refused").assertExists()
@@ -166,7 +221,7 @@ class AppTest {
         click("720p")
         rule.onNodeWithText("Send sound").performScrollTo().performClick()
         rule.onNodeWithText("Long").performScrollTo().performClick()
-        assertEquals(Options(lines = 720, latencyMs = 500, sound = false), options)
+        assertEquals(Options(lines = 720, latencyMs = 1000, sound = false), options)
         rule.onNodeWithContentDescription("Back").performClick()
         rule.onNodeWithText("Share screen").assertIsDisplayed()
     }

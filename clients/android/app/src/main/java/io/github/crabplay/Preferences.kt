@@ -3,6 +3,7 @@ package io.github.crabplay
 import android.content.Context
 import android.util.Size
 import androidx.core.content.edit
+import io.github.crabplay.Options.Companion.DELAYS_MS
 
 /** What the user chose in the settings. */
 data class Options(
@@ -15,6 +16,11 @@ data class Options(
     val sound: Boolean = true,
 ) {
     val resolution get() = if (lines == 720) Size(1280, 720) else Size(1920, 1080)
+
+    companion object {
+        /** Automatic is up to 750 ms, so the long ones are longer; the core takes 2000 at most. */
+        val DELAYS_MS = listOf(0, 100, 1000, 2000)
+    }
 }
 
 /** What the app remembers. */
@@ -26,7 +32,7 @@ class Preferences(context: Context) {
             Options(
                 store.getInt("lines", lines),
                 store.getInt("fps", fps),
-                store.getInt("latencyMs", latencyMs),
+                store.getInt("latencyMs", latencyMs).takeIf { it in DELAYS_MS } ?: latencyMs,
                 store.getBoolean("sound", sound),
             )
         }
@@ -37,7 +43,7 @@ class Preferences(context: Context) {
             putBoolean("sound", value.sound)
         }
 
-    /** The [Receiver.id] used last. */
+    /** The [Receiver.id] of the last session that played. */
     var receiver: String?
         get() = store.getString("receiver", null)
         set(value) = store.edit { putString("receiver", value) }
@@ -47,7 +53,12 @@ class Preferences(context: Context) {
         get() = store.getString("address", null)
         set(value) = store.edit { putString("address", value) }
 
-    /** Permissions asked for once; the system's settings change them after that. */
+    /** Permissions the user knows the reason for. */
+    var explained: Set<String>
+        get() = store.getStringSet("explained", null).orEmpty()
+        set(value) = store.edit { putStringSet("explained", value) }
+
+    /** Permissions Android has asked the user for. */
     var asked: Set<String>
         get() = store.getStringSet("asked", null).orEmpty()
         set(value) = store.edit { putStringSet("asked", value) }

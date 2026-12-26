@@ -93,6 +93,12 @@ private val OnlyDigits = InputTransformation {
     if (digits != typed) replace(0, length, digits)
 }
 
+/** Some languages have a comma on that keyboard. */
+private val OnlyDots = InputTransformation {
+    val typed = asCharSequence().toString()
+    if (',' in typed) replace(0, length, typed.replace(',', '.'))
+}
+
 /** For networks where searching does not work. [onDone] gets null to forget the [address]. */
 @Composable
 fun AddressDialog(address: String?, onDone: (String?) -> Unit, onDismiss: () -> Unit) {
@@ -117,7 +123,9 @@ fun AddressDialog(address: String?, onDone: (String?) -> Unit, onDismiss: () -> 
                     placeholder = { Text(stringResource(R.string.address_example)) },
                     supportingText = if (wrong) ({ Text(stringResource(R.string.address_invalid)) }) else null,
                     isError = wrong,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Done),
+                    inputTransformation = OnlyDots,
+                    // Digits; the rare port or IPv6 address can be pasted.
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal, imeAction = ImeAction.Done),
                     onKeyboardAction = { send() },
                     lineLimits = TextFieldLineLimits.SingleLine,
                 )
@@ -144,9 +152,9 @@ private fun isIp(text: String) = (':' in text || text.count { it == '.' } == 3) 
 
 /** Says what [permissions] are for before Android asks. */
 @Composable
-fun PermissionDialog(permissions: Set<String>, onAnswer: (Boolean) -> Unit) {
+fun PermissionDialog(permissions: Set<String>, onAnswer: (Boolean) -> Unit, onCancel: () -> Unit) {
     AlertDialog(
-        onDismissRequest = { onAnswer(false) },
+        onDismissRequest = onCancel,
         title = { Text(stringResource(R.string.permission_title)) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), Arrangement.spacedBy(16.dp)) {

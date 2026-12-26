@@ -43,5 +43,5 @@ enum class Health { SMOOTH, SLOW, RECONNECTING }
 /** What reached the receiver during the last second, and what did not. */
 data class Rates(val fps: Double = 0.0, val mbitPerS: Double = 0.0, val dropped: Long = 0)
 
-/** Why a session failed: a code (see [failureTexts]) and the technical message. */
+/** Why a session failed: a code (see [ended]) and the technical message. */
 data class Failure(val code: String, val detail: String)
