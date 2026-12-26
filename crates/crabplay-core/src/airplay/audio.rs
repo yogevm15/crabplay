@@ -26,6 +26,8 @@ pub const MAX_DATAGRAM: usize = 1472;
 pub const CHACHA_OVERHEAD: usize = 24;
 pub const HISTORY_PACKETS: usize = 512;
 const MAX_RED_BLOCKS: usize = 2;
+/// How many packets later [`Redundancy::Resend`] sends one again.
+const RESEND_AFTER: u16 = 2;
 
 // ---------------------------------------------------------------------------
 // ALAC
@@ -211,7 +213,11 @@ pub enum Redundancy {
     None,
     /// Feature 61: PT 97 packets with up to two RFC 2198 blocks.
     Rfc2198,
-    /// No feature 61: packets N, N−1, N−2 back to back.
+    /// No feature 61: packet N, then N−2 again. Any two packets in a row
+    /// may get lost, as with the usual three copies (N, N−1, N−2) but with
+    /// a third less traffic: this is uncompressed sound, 1.5 Mbit/s a copy,
+    /// which takes its airtime from the video. Longer gaps are for the
+    /// receiver's retransmit requests.
     Resend,
 }
 
@@ -263,10 +269,8 @@ impl Packetizer {
                     .packet(&rtp_header(PT_AUDIO, seq, ts), &[], payload)?;
                 out.push(p.clone());
                 if self.redundancy == Redundancy::Resend {
-                    for back in 1..=MAX_RED_BLOCKS as u16 {
-                        if let Some(old) = self.lookup(seq.wrapping_sub(back)) {
-                            out.push(old.to_vec());
-                        }
+                    if let Some(old) = self.lookup(seq.wrapping_sub(RESEND_AFTER)) {
+                        out.push(old.to_vec());
                     }
                 }
                 self.remember(seq, p);
@@ -518,9 +522,27 @@ mod tests {
         let a = p.frame(352, &[1]).unwrap();
         let b = p.frame(704, &[2]).unwrap();
         let c = p.frame(1056, &[3]).unwrap();
-        assert_eq!(a.len(), 1);
-        assert_eq!(b, vec![b[0].clone(), a[0].clone()]);
-        assert_eq!(c, vec![c[0].clone(), b[0].clone(), a[0].clone()]);
+        assert_eq!((a.len(), b.len()), (1, 1));
+        assert_eq!(c, vec![c[0].clone(), a[0].clone()]);
+    }
+
+    /// Any two frames in a row may lose all their packets.
+    #[test]
+    fn resend_repairs_two_lost_frames() {
+        let mut p = Packetizer::new(AudioCipher::Clear, Redundancy::Resend);
+        let frames: Vec<_> = (0..20).map(|i| p.frame(i * 352, &[1]).unwrap()).collect();
+        let seq = |p: &Vec<u8>| u16::from_be_bytes([p[2], p[3]]);
+        for lost in 0..16 {
+            let mut got: Vec<u16> = frames
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !(lost..lost + 2).contains(i))
+                .flat_map(|(_, packets)| packets.iter().map(seq))
+                .collect();
+            got.sort_unstable();
+            got.dedup();
+            assert_eq!(got, (1..=20).collect::<Vec<u16>>(), "lost {lost}");
+        }
     }
 
     #[test]
