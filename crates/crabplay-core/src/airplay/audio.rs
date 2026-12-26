@@ -147,11 +147,11 @@ impl AudioCipher {
         }
     }
 
-    pub fn aes_cbc(key: &[u8; 16], iv: &[u8; 16]) -> Result<AudioCipher> {
-        Ok(AudioCipher::AesCbc {
+    pub fn aes_cbc(key: &[u8; 16], iv: &[u8; 16]) -> AudioCipher {
+        AudioCipher::AesCbc {
             aes: Aes::new(key.into()),
             iv: *iv,
-        })
+        }
     }
 
     pub fn overhead(&self) -> usize {
@@ -528,7 +528,7 @@ mod tests {
         let b = block("AES-128-CBC audio packet");
         let key: [u8; 16] = b.hex("key").try_into().unwrap();
         let iv: [u8; 16] = b.hex("iv").try_into().unwrap();
-        let mut p = Packetizer::new(AudioCipher::aes_cbc(&key, &iv).unwrap(), Redundancy::None);
+        let mut p = Packetizer::new(AudioCipher::aes_cbc(&key, &iv), Redundancy::None);
         let out = p.frame(352, &b.hex("payload")).unwrap();
         assert_eq!(out, vec![b.hex("packet")]);
         // The IV restarts for every packet.

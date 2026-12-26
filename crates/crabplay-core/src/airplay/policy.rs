@@ -189,52 +189,30 @@ pub struct Leads {
 }
 
 impl Leads {
-    #[cfg(test)]
-    pub const NORMAL: Leads = Leads {
-        video_ms: 75,
-        audio_ms: 85,
-    };
-    pub const WIRELESS: Leads = Leads {
-        video_ms: 100,
-        audio_ms: 170,
-    };
-
-    /// An explicit user latency (clamped to 5–2000 ms), else the wireless
-    /// profile. §2.7 allows either profile without a route query; the
-    /// dev Apple TV reported ~1 audio glitch per second with the normal
-    /// profile's 85 ms audio lead (its MediaDataControl `rrmt` reports,
-    /// `RenderDeadlineMinMs` slightly negative) and none at 170 ms.
-    pub fn new(explicit_ms: Option<u32>) -> Leads {
+    /// The asked latency (clamped to 5-2000 ms), else what works:
+    ///
+    /// - 170 ms for sound. With 85 ms, as Apple devices use on a wire, the
+    ///   Apple TV reported about one glitch per second over Wi-Fi.
+    /// - 750 ms for sound over encrypted NTP (`encrypted_ntp`): an LG OLED
+    ///   stayed silent at 170 ms and stuttered at 500 ms.
+    /// - 100 ms for a picture alone.
+    ///
+    /// With sound, both share one lead: the receiver presents everything at
+    /// its capture time plus its lead, so any difference is late sound.
+    pub fn new(explicit_ms: Option<u32>, audio: bool, encrypted_ntp: bool) -> Leads {
+        let both = |ms| Leads {
+            video_ms: ms,
+            audio_ms: ms,
+        };
         match explicit_ms {
-            Some(l) => {
-                let l = l.clamp(5, 2000);
-                Leads {
-                    video_ms: l,
-                    audio_ms: l,
-                }
-            }
-            None => Leads::WIRELESS,
+            Some(ms) => both(ms.clamp(5, 2000)),
+            None if audio && encrypted_ntp => both(750),
+            None if audio => both(170),
+            None => Leads {
+                video_ms: 100,
+                audio_ms: 170,
+            },
         }
-    }
-
-    /// [`Leads::new`], with the video lead raised to the audio lead when
-    /// the session carries sound: the receiver shows each picture and
-    /// plays each sample at capture time plus its lead, so unequal leads
-    /// put the sound behind the picture by the difference (70 ms with the
-    /// wireless profile, which people notice as late sound).
-    pub fn for_session(explicit_ms: Option<u32>, audio: bool) -> Leads {
-        let mut l = Leads::new(explicit_ms);
-        if audio {
-            l.video_ms = l.video_ms.max(l.audio_ms);
-        }
-        l
-    }
-
-    /// Encrypted NTP audio can require a larger playout window even when
-    /// the receiver reports zero latency. Explicit settings take precedence.
-    pub fn for_transport(explicit_ms: Option<u32>, audio: bool, encrypted_ntp: bool) -> Leads {
-        let automatic = (audio && encrypted_ntp).then_some(750);
-        Self::for_session(explicit_ms.or(automatic), audio)
     }
 
     /// `latencyMax`: the audio lead in 44.1 kHz samples, truncated.
@@ -431,19 +409,23 @@ mod tests {
 
     #[test]
     fn leads() {
-        assert_eq!(Leads::NORMAL.audio_samples(), 3748);
-        assert_eq!(Leads::new(None), Leads::WIRELESS);
+        let ms = |explicit, audio, encrypted_ntp| {
+            let l = Leads::new(explicit, audio, encrypted_ntp);
+            (l.video_ms, l.audio_ms)
+        };
+        assert_eq!(ms(None, false, false), (100, 170));
+        assert_eq!(ms(None, false, true), (100, 170));
         // With sound, picture and sound share one lead.
-        let l = Leads::for_session(None, true);
-        assert_eq!((l.video_ms, l.audio_ms), (170, 170));
-        assert_eq!(Leads::for_session(None, false), Leads::WIRELESS);
-        let l = Leads::for_session(Some(40), true);
-        assert_eq!((l.video_ms, l.audio_ms), (40, 40));
-        assert_eq!(Leads::WIRELESS.audio_samples(), 7497);
+        assert_eq!(ms(None, true, false), (170, 170));
+        assert_eq!(ms(None, true, true), (750, 750));
+        // What the user asks for wins, within limits.
+        assert_eq!(ms(Some(40), true, true), (40, 40));
+        assert_eq!(ms(Some(1), true, false), (5, 5));
+        assert_eq!(ms(Some(5000), false, false), (2000, 2000));
+        assert_eq!(Leads::new(None, true, false).audio_samples(), 7497);
+        assert_eq!(ms_to_samples(85), 3748);
         assert_eq!(ms_to_samples(100), 4410);
         assert_eq!(ms_to_samples(75), 3307);
-        assert_eq!(Leads::new(Some(1)).video_ms, 5);
-        assert_eq!(Leads::new(Some(5000)).audio_ms, 2000);
     }
 
     fn info_with(model: &str, features: u64, extra: &[(&str, Plist)]) -> Info {
@@ -454,15 +436,6 @@ mod tests {
             d = d.with(*k, v.clone());
         }
         Info::from_plist(d).unwrap()
-    }
-
-    #[test]
-    fn encrypted_ntp_audio_defaults_to_a_larger_playout_window() {
-        let with_audio = Leads::for_transport(None, true, true);
-        assert_eq!((with_audio.video_ms, with_audio.audio_ms), (750, 750));
-        assert_eq!(Leads::for_transport(Some(100), true, true).audio_ms, 100);
-        assert_eq!(Leads::for_transport(None, false, true), Leads::WIRELESS);
-        assert_eq!(Leads::for_transport(None, true, false).audio_ms, 170);
     }
 
     #[test]

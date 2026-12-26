@@ -738,7 +738,7 @@ fn play_with(
     if !opts.no_audio && !audio {
         info!("the input has no audio; streaming video only");
     }
-    let leads = crate::airplay::policy::Leads::for_session(opts.latency_ms, audio);
+    let leads = crate::airplay::policy::Leads::new(opts.latency_ms, audio, false);
     let d = desired(&opts, &input, leads.video_ms);
 
     // 2. Receivers, before ffmpeg.

@@ -98,15 +98,10 @@ pub fn media_data_control_keys(pair_secret: &[u8], seed: u64) -> Result<Keys> {
 /// Legacy raw pair-verify: the AES-128-CTR key and IV that protect the
 /// signatures (Appendix A).
 pub fn legacy_pair_verify_key_iv(secret: &[u8]) -> ([u8; 16], [u8; 16]) {
-    let half = |label: &[u8]| {
-        let mut h = Sha512::new();
-        h.update(label).update(secret);
-        let d = h.finish();
-        let mut out = [0u8; 16];
-        out.copy_from_slice(&d[..16]);
-        out
-    };
-    (half(b"Pair-Verify-AES-Key"), half(b"Pair-Verify-AES-IV"))
+    (
+        sha512_16(&[b"Pair-Verify-AES-Key", secret]),
+        sha512_16(&[b"Pair-Verify-AES-IV", secret]),
+    )
 }
 
 #[cfg(test)]

@@ -1045,7 +1045,7 @@ impl<S: ControlStream> MirrorSink<S> {
         let ip = self.session.peer.ip();
         let cipher = match (&self.session.audio.key, &self.session.fairplay) {
             (Some(k), _) => AudioCipher::chacha(k),
-            (None, Some(fp)) => AudioCipher::aes_cbc(&fp.master, &fp.eiv)?,
+            (None, Some(fp)) => AudioCipher::aes_cbc(&fp.master, &fp.eiv),
             (None, None) => AudioCipher::Clear,
         };
         let features = self.session.info.features;
@@ -1127,7 +1127,7 @@ impl<S: ControlStream> MirrorSink<S> {
                 (None, None) => return Err(Error::protocol("airplay: no video key")),
             };
             let (k, iv) = keys::legacy_video_key_iv(&shk, self.session.video_id);
-            VideoCipher::aes_ctr(&k, &iv)?
+            VideoCipher::aes_ctr(&k, &iv)
         };
         // Register resources before starting workers so stop() also
         // cleans up when cloning a socket or spawning a worker fails.
@@ -1391,12 +1391,11 @@ fn feedback_loop<S: ControlStream>(
                     clock.reanchor(t1, r1);
                 }
             }
-            Err(e) if c.is_broken() => {
+            Err(e) => {
                 drop(c);
                 shared.fail(e);
                 return;
             }
-            Err(e) => warn!("airplay: /feedback: {e}"),
         }
     }
 }
@@ -1901,7 +1900,7 @@ mod tests {
         // First sync: X bit, PTP form, rtp_play = rtp_now - 3748.
         assert_eq!(&r.sync[0][..4], &[0x90, 0xd7, 0, 4]);
         let play = u32::from_be_bytes(r.sync[0][4..8].try_into().unwrap());
-        assert_eq!(play, 352u32.wrapping_sub(Leads::new(None).audio_samples()));
+        assert_eq!(play, 352u32.wrapping_sub(Leads::new(None, true, false).audio_samples()));
         assert_eq!(&r.sync[0][20..28], &CLOCK_ID.to_be_bytes());
         assert!(r.sync.len() >= 2 && r.sync[1][0] == 0x80);
         // Retransmit answers for seq 1 and 2 carry the stored PT 96 copies.
