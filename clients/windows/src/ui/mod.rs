@@ -92,6 +92,8 @@ where
             DragDropAction::new(DragDropOperation::Copy).caption(format!("Play on {}", to.name));
         root = root
             .drop_policy(DragDropPolicy::new().storage_items(play))
+            // Only with this one does the window accept what is dragged.
+            .on_drag_over(|_: DragKind| ())
             .on_drop(send.callback(|dropped| Message::Dropped(files(dropped))));
     }
     root.content_dialog(dialog(state.prompt.as_ref(), send))
