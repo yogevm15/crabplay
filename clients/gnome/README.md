@@ -3,8 +3,8 @@
 GTK 4 + libadwaita app on `crabplay-core`:
 
 - **Share screen**: through the desktop's screen-sharing portal and PipeWire
-  (Wayland). The desktop asks once which screen or window; the option "Always
-  Ask What to Share" asks every time.
+  (Wayland). The desktop asks once which screen or window, and every time with
+  the option "Always Ask What to Share". On X11 it is the whole screen.
 - **Play video** and **play music**: anything ffmpeg plays, chosen in the app,
   dropped onto its window, or opened with it from the file manager. Music is
   shown on the TV as a title card.

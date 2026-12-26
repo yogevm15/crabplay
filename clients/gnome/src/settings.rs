@@ -26,12 +26,20 @@ pub const FPS: [u32; 4] = [30, 60, 120, 144];
 /// receiver.
 pub const LATENCIES: [u32; 5] = [0, 100, 250, 500, 1000];
 
+/// A receiver the user added by address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Added {
+    /// An IP address, maybe with a port.
+    pub address: String,
+    /// What it calls itself, once it said so.
+    pub name: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
-    /// The receiver used last.
+    /// The receiver used last: its name, or its address if it was added.
     pub receiver: Option<String>,
-    /// Receivers the user added by address.
-    pub addresses: Vec<String>,
+    pub added: Vec<Added>,
     /// One of [`SIZES`]; `None` leaves it to the input and the receiver.
     pub size: Option<(u32, u32)>,
     /// One of [`FPS`]; a receiver may take less.
@@ -39,7 +47,7 @@ pub struct Settings {
     /// One of [`LATENCIES`].
     pub latency_ms: u32,
     pub sound: bool,
-    /// Ask which screen to share every time.
+    /// Ask which screen or window to share every time.
     pub pick: bool,
     pub hardware_encoding: bool,
     pub window: (i32, i32),
@@ -50,7 +58,7 @@ impl Default for Settings {
     fn default() -> Settings {
         Settings {
             receiver: None,
-            addresses: Vec::new(),
+            added: Vec::new(),
             size: None,
             fps: 60,
             latency_ms: 0,
@@ -99,11 +107,18 @@ impl Settings {
         let switch = |key, default| keys.boolean(OPTIONS, key).unwrap_or(default);
         let length = |key| keys.integer(WINDOW, key).ok().filter(|n| *n > 0);
         let size = text("resolution");
+        let names = text("address-names").unwrap_or_default();
         Settings {
             receiver: text("receiver"),
-            addresses: text("addresses")
-                .map(|list| list.split_whitespace().map(str::to_owned).collect())
-                .unwrap_or_default(),
+            added: text("addresses")
+                .unwrap_or_default()
+                .split_whitespace()
+                .zip(names.split('\n').chain(std::iter::repeat("")))
+                .map(|(address, name)| Added {
+                    address: address.to_owned(),
+                    name: Some(name.to_owned()).filter(|name| !name.is_empty()),
+                })
+                .collect(),
             size: SIZES
                 .iter()
                 .find(|(name, _)| Some(*name) == size.as_deref())
@@ -129,8 +144,13 @@ impl Settings {
         if let Some(r) = &self.receiver {
             keys.set_string(OPTIONS, "receiver", r);
         }
-        if !self.addresses.is_empty() {
-            keys.set_string(OPTIONS, "addresses", &self.addresses.join(" "));
+        if !self.added.is_empty() {
+            let addresses: Vec<&str> = self.added.iter().map(|a| a.address.as_str()).collect();
+            keys.set_string(OPTIONS, "addresses", &addresses.join(" "));
+            // One line for each address, empty where there is none.
+            let names = self.added.iter().map(|a| a.name.as_deref());
+            let names: Vec<&str> = names.map(Option::unwrap_or_default).collect();
+            keys.set_string(OPTIONS, "address-names", &names.join("\n"));
         }
         let size = SIZES.iter().find(|(_, pixels)| Some(*pixels) == self.size);
         keys.set_string(OPTIONS, "resolution", size.map_or(AUTOMATIC, |s| s.0));
@@ -168,7 +188,16 @@ mod tests {
     fn survive_the_file() {
         let s = Settings {
             receiver: Some("Tom's TV; [2] = \"näh\"\n ".into()),
-            addresses: vec!["192.168.1.20".into(), "[fe80::1]:7000".into()],
+            added: vec![
+                Added {
+                    address: "192.168.1.20".into(),
+                    name: None,
+                },
+                Added {
+                    address: "[fe80::1]:7000".into(),
+                    name: Some("Tom; Jerry".into()),
+                },
+            ],
             size: Some((3840, 2160)),
             fps: 120,
             latency_ms: 250,
@@ -192,11 +221,15 @@ mod tests {
     #[test]
     fn files_of_older_versions() {
         let s = parse(
-            "[Options]\nreceiver=Bedroom\nfps=144\nresolution=1440p\nlatency-ms=180\n\
+            "[Options]\nreceiver=Bedroom\naddresses=10.0.0.7\nfps=144\nresolution=1440p\nlatency-ms=180\n\
              sound=false\nask-what-to-share=true\nhardware-encoding=false\n",
         );
         let expected = Settings {
             receiver: Some("Bedroom".into()),
+            added: vec![Added {
+                address: "10.0.0.7".into(),
+                name: None,
+            }],
             size: Some((2560, 1440)),
             fps: 144,
             latency_ms: 250,

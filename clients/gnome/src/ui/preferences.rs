@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use adw::prelude::*;
+use crabplay_core::ScreenSource;
 
 use crate::i18n::gettext;
 use crate::settings::{Settings, FPS, LATENCIES, SIZES};
@@ -44,32 +45,18 @@ pub fn preferences(settings: &Shared) -> adw::PreferencesDialog {
         now.latency_ms,
         |s, ms| s.latency_ms = ms,
     );
+    latency.set_subtitle(&gettext("Longer is smoother, shorter is faster"));
     let sound = switch(
         settings,
         &gettext("Send _Sound"),
-        &gettext("Of the screen or a video. Music always has sound."),
+        &gettext("For screen sharing and videos"),
         now.sound,
         |s, on| s.sound = on,
     );
-    let hardware = switch(
-        settings,
-        &gettext("_Hardware Encoding"),
-        &gettext("Uses the graphics card if it can. Turn it off if the picture is broken."),
-        now.hardware_encoding,
-        |s, on| s.hardware_encoding = on,
-    );
     let general = adw::PreferencesGroup::new();
     general.add(&size);
+    general.add(&latency);
     general.add(&sound);
-    general.add(&hardware);
-    // A subtitle would leave the chosen value no room with large text.
-    let smooth = adw::PreferencesGroup::builder()
-        .title(gettext("Smooth Playback"))
-        .description(gettext(
-            "A short delay reacts faster, a long one stutters less.",
-        ))
-        .build();
-    smooth.add(&latency);
 
     let fps = choice(
         settings,
@@ -79,23 +66,37 @@ pub fn preferences(settings: &Shared) -> adw::PreferencesDialog {
         now.fps,
         |s, fps| s.fps = fps,
     );
-    let pick = switch(
-        settings,
-        &gettext("_Always Ask What to Share"),
-        &gettext("Otherwise the last choice is used again."),
-        now.pick,
-        |s, on| s.pick = on,
-    );
     let screen = adw::PreferencesGroup::builder()
         .title(gettext("Screen Sharing"))
         .build();
     screen.add(&fps);
-    screen.add(&pick);
+    // Elsewhere there is no dialog that could ask.
+    if ScreenSource::can_pick() {
+        screen.add(&switch(
+            settings,
+            &gettext("_Always Ask What to Share"),
+            &gettext(
+                "Choose a screen or window each time. When off, your last choice is shared again.",
+            ),
+            now.pick,
+            |s, on| s.pick = on,
+        ));
+    }
+
+    let hardware = switch(
+        settings,
+        &gettext("_Hardware Encoding"),
+        &gettext("Uses the graphics card if it can. Turn it off if the picture is broken."),
+        now.hardware_encoding,
+        |s, on| s.hardware_encoding = on,
+    );
+    let last = adw::PreferencesGroup::new();
+    last.add(&hardware);
 
     let page = adw::PreferencesPage::new();
     page.add(&general);
     page.add(&screen);
-    page.add(&smooth);
+    page.add(&last);
     let dialog = adw::PreferencesDialog::new();
     dialog.add(&page);
     dialog

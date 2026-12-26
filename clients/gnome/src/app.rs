@@ -3,6 +3,7 @@
 
 use std::cell::{OnceCell, RefCell};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -13,8 +14,8 @@ use crabplay_core::{Device, Discovery, Encoder, Options, ScreenSource, Stopper};
 use gtk::{gio, glib};
 
 use crate::i18n::{self, gettext, gettext_with};
-use crate::model::{self, Home, Media, Phase, Session};
-use crate::settings::Settings;
+use crate::model::{self, explain, Home, Media, Phase, Receiver, Session};
+use crate::settings::{Added, Settings};
 use crate::ui::{self, dialogs, Window, ACTIONS};
 use crate::APP_ID;
 
@@ -24,6 +25,10 @@ const HELP_AFTER: Duration = Duration::from_secs(8);
 /// How long a closed window waits for its session to end (the receiver has
 /// to answer) before the program quits anyway.
 const CLOSE_WAIT: Duration = Duration::from_secs(5);
+
+/// How long checking a PIN takes at most when the receiver does not make the
+/// user wait.
+const PIN_CHECK: Duration = Duration::from_secs(5);
 
 const NOTIFICATION: &str = "session";
 
@@ -60,8 +65,6 @@ struct App {
     home: RefCell<Home>,
     session: RefCell<Option<Session>>,
 
-    /// The receiver the user chose or used in this run.
-    chosen: RefCell<Option<String>>,
     /// All found so far.
     devices: RefCell<Vec<Device>>,
     discovery: Option<Discovery>,
@@ -75,7 +78,7 @@ struct Running {
     stopper: Stopper,
     /// Keeps the desktop from going to sleep.
     inhibitor: u32,
-    /// The PIN dialog, while it is open.
+    /// The PIN dialog, the last one if there were several.
     pin: Option<adw::AlertDialog>,
 }
 
@@ -98,7 +101,6 @@ impl App {
             settings: Rc::new(RefCell::new(settings)),
             home: RefCell::default(),
             session: RefCell::default(),
-            chosen: RefCell::default(),
             devices: RefCell::default(),
             discovery,
             running: RefCell::default(),
@@ -108,6 +110,7 @@ impl App {
         app.connect_window();
         app.show();
         app.find_receivers();
+        app.ask_names();
 
         let a = app.clone();
         glib::timeout_add_seconds_local(1, move || {
@@ -117,6 +120,7 @@ impl App {
         let a = app.clone();
         glib::timeout_add_local_once(HELP_AFTER, move || {
             a.home.borrow_mut().help = true;
+            a.preselect();
             a.show();
         });
         let a = app.clone();
@@ -176,9 +180,8 @@ impl App {
             }
         });
         self.add_action("copy-details", |app| {
-            let details = app.session.borrow().as_ref().and_then(Session::details);
-            if let Some(details) = details {
-                app.ui.window.clipboard().set_text(&details);
+            if let Some(Phase::Over(failure)) = app.session.borrow().as_ref().map(|s| &s.phase) {
+                app.ui.window.clipboard().set_text(&failure.detail);
                 app.ui.toast(&gettext("Copied"));
             }
         });
@@ -192,19 +195,21 @@ impl App {
         let text = Some(glib::VariantTy::STRING);
         let receiver = gio::SimpleAction::new_stateful("receiver", text, &"".to_variant());
         let app = self.clone();
-        receiver.connect_activate(move |_, name| {
-            if let Some(name) = name.and_then(glib::Variant::get::<String>) {
-                app.choose_receiver(name);
-            }
+        receiver.connect_activate(move |_, id| {
+            app.home.borrow_mut().chosen = id.and_then(glib::Variant::get);
+            app.show();
         });
         self.ui.window.add_action(&receiver);
         let remove = gio::SimpleAction::new("remove-address", text);
         let app = self.clone();
         remove.connect_activate(move |_, address| {
-            if let Some(address) = address.and_then(glib::Variant::get::<String>) {
-                app.remember(|s| s.addresses.retain(|a| *a != address));
-                app.find_receivers();
+            let address = address.and_then(glib::Variant::get::<String>);
+            app.remember(|s| s.added.retain(|a| Some(&a.address) != address.as_ref()));
+            // Another one can be preselected now.
+            if app.home.borrow().chosen == address {
+                app.home.borrow_mut().chosen = None;
             }
+            app.find_receivers();
         });
         self.ui.window.add_action(&remove);
     }
@@ -229,8 +234,15 @@ impl App {
             app.show();
         });
         let app = self.clone();
-        self.ui.connect_dropped(move |file| {
-            app.open_file(&file);
+        let free =
+            move || app.running.borrow().is_none() && app.ui.window.visible_dialog().is_none();
+        let app = self.clone();
+        self.ui.connect_dropped(free, move |files| {
+            let [file] = files.as_slice() else {
+                app.ui.toast(&gettext("Drop one file at a time"));
+                return;
+            };
+            app.open_file(file);
             // Unlike a file opened from elsewhere, it was dropped with the
             // receiver in view.
             let file = app.home.borrow().file.clone();
@@ -255,7 +267,7 @@ impl App {
     fn show(&self) {
         // Copies: leaving the session's view comes back here.
         let (home, session) = (self.home.borrow().clone(), self.session.borrow().clone());
-        let selected = home.selected.clone().unwrap_or_default();
+        let selected = home.selected().map(Receiver::id).unwrap_or_default();
         self.ui
             .window
             .change_action_state("receiver", &selected.to_variant());
@@ -266,6 +278,9 @@ impl App {
         let stoppable = !matches!(phase, None | Some(Phase::Stopping | Phase::Over(_)));
         self.enable("stop", stoppable);
         self.enable("try-again", matches!(phase, Some(Phase::Over(_))));
+        // It counts for the next session.
+        self.enable("preferences", self.running.borrow().is_none());
+        self.enable("add-address", phase.is_none());
         self.ui.show(&home, session.as_ref());
     }
 
@@ -290,19 +305,27 @@ impl App {
             self.devices.replace(discovery.devices());
         }
         self.forget_found_addresses();
-        let settings = self.settings.borrow();
-        let receivers = model::receivers(&self.devices.borrow(), &settings.addresses);
-        let mut home = self.home.borrow_mut();
-        if home.receivers == receivers {
+        let receivers = model::receivers(&self.devices.borrow(), &self.settings.borrow().added);
+        if self.home.borrow().receivers == receivers {
             return;
         }
-        home.receivers = receivers;
-        home.select(
-            self.chosen.borrow().as_deref(),
-            settings.receiver.as_deref(),
-        );
-        drop((home, settings));
+        let was = self.home.borrow().selected().cloned();
+        self.home.borrow_mut().receivers = receivers;
+        self.preselect();
         self.show();
+        if let (Some(was), None) = (was, self.home.borrow().selected()) {
+            self.ui
+                .announce(&gettext_with("{} is no longer available", &was.name));
+        }
+    }
+
+    fn preselect(&self) {
+        let mut home = self.home.borrow_mut();
+        let was = home.selected().cloned();
+        home.preselect(self.settings.borrow().receiver.as_deref());
+        if let (None, Some(now)) = (was, home.selected()) {
+            self.ui.announce(&gettext_with("{} is selected", &now.name));
+        }
     }
 
     /// An address the user added is of no use once its receiver is found.
@@ -312,17 +335,18 @@ impl App {
         let found: Vec<(String, String)> = devices
             .iter()
             .filter(|d| d.plays_video())
-            .flat_map(|d| settings.addresses.iter().map(move |a| (a, d)))
+            .flat_map(|d| settings.added.iter().map(move |a| (&a.address, d)))
             .filter(|(address, device)| is_at(device, address))
             .map(|(address, device)| (address.clone(), device.name.clone()))
             .collect();
         drop(settings);
         for (address, name) in found {
-            if self.chosen.borrow().as_ref() == Some(&address) {
-                self.chosen.replace(Some(name.clone()));
+            let mut home = self.home.borrow_mut();
+            if home.chosen.as_ref() == Some(&address) {
+                home.chosen = Some(name.clone());
             }
             self.remember(|s| {
-                s.addresses.retain(|a| *a != address);
+                s.added.retain(|a| a.address != address);
                 if s.receiver.as_ref() == Some(&address) {
                     s.receiver = Some(name);
                 }
@@ -330,29 +354,47 @@ impl App {
         }
     }
 
-    fn choose_receiver(&self, name: String) {
-        self.home.borrow_mut().selected = Some(name.clone());
-        self.chosen.replace(Some(name));
-        self.show();
-    }
-
     fn ask_address(self: &Rc<Self>) {
         let app = self.clone();
         let dialog = dialogs::address(move |address| {
             app.remember(|s| {
-                if !s.addresses.contains(&address) {
-                    s.addresses.push(address.clone());
+                if s.added.iter().all(|a| a.address != address) {
+                    s.added.push(Added {
+                        address: address.clone(),
+                        name: None,
+                    });
                 }
             });
             // Before the search, which replaces it if it finds a name.
-            app.chosen.replace(Some(address));
+            app.home.borrow_mut().chosen = Some(address);
             app.find_receivers();
-            let chosen = app.chosen.borrow().clone();
-            if let Some(name) = chosen {
-                app.choose_receiver(name);
-            }
+            app.show();
+            app.ask_names();
         });
         dialog.present(Some(&self.ui.window));
+    }
+
+    /// Asks the receivers that the user added for their names: nobody knows
+    /// a TV by its address.
+    fn ask_names(self: &Rc<Self>) {
+        let added = self.settings.borrow().added.clone();
+        for Added { address, .. } in added.into_iter().filter(|a| a.name.is_none()) {
+            let app = self.clone();
+            glib::spawn_future_local(async move {
+                let asked = address.clone();
+                let name = gio::spawn_blocking(move || crabplay_core::receiver_name(&asked));
+                // One that is off is asked again after it played something.
+                let Ok(Ok(Some(name))) = name.await else {
+                    return;
+                };
+                app.remember(|s| {
+                    if let Some(added) = s.added.iter_mut().find(|a| a.address == address) {
+                        added.name = Some(name);
+                    }
+                });
+                app.find_receivers();
+            });
+        }
     }
 
     // Files.
@@ -365,9 +407,8 @@ impl App {
             .default_filter(&filter)
             .build();
         let app = self.clone();
-        let receiver = self.home.borrow().selected.clone();
         // The list may change while the user looks for the file.
-        self.chosen.replace(receiver.clone());
+        let receiver = self.home.borrow().selected().cloned();
         dialog.open(Some(&self.ui.window), gio::Cancellable::NONE, move |file| {
             // An error is the user closing the dialog.
             let media = file.ok().and_then(|f| app.media(&f));
@@ -422,24 +463,24 @@ impl App {
     // Sessions.
 
     fn can_start(&self) -> bool {
-        self.home.borrow().selected.is_some() && self.running.borrow().is_none()
+        self.home.borrow().selected().is_some() && self.running.borrow().is_none()
     }
 
     /// Sends `media` to the selected receiver.
     fn start(&self, media: Media) {
-        let receiver = self.home.borrow().selected.clone();
+        let receiver = self.home.borrow().selected().cloned();
         if let Some(receiver) = receiver {
             self.start_on(media, receiver);
         }
     }
 
-    fn start_on(&self, media: Media, receiver: String) {
+    fn start_on(&self, media: Media, receiver: Receiver) {
         // A file dialog can outlast the start of another session.
         if self.running.borrow().is_some() {
             return;
         }
-        self.chosen.replace(Some(receiver.clone()));
-        self.remember(|s| s.receiver = Some(receiver.clone()));
+        self.home.borrow_mut().chosen = Some(receiver.id().to_owned());
+        self.remember(|s| s.receiver = Some(receiver.id().to_owned()));
 
         // The laptop's own screen may go dark while it plays a file.
         let mut awake = gtk::ApplicationInhibitFlags::SUSPEND;
@@ -471,16 +512,18 @@ impl App {
             discovery.pause();
         }
         self.home.borrow_mut().file = None;
-        self.session.replace(Some(Session::new(media, receiver)));
+        let artwork = artwork(&media);
+        self.session
+            .replace(Some(Session::new(media, artwork, receiver)));
         self.show();
     }
 
-    fn options(&self, media: &Media, receiver: &str, settings: &Settings) -> Options {
+    fn options(&self, media: &Media, receiver: &Receiver, settings: &Settings) -> Options {
         let devices = self.devices.borrow();
-        let mut options = match devices.iter().find(|d| d.name == receiver) {
+        let mut options = match devices.iter().find(|d| d.name == receiver.id()) {
             Some(device) => Options::new().to_device(device),
             // An address, or it just went away.
-            None => Options::new().to(receiver),
+            None => Options::new().to(receiver.id()),
         };
         if !settings.hardware_encoding {
             options = options.encoder(Encoder::X264);
@@ -498,31 +541,51 @@ impl App {
         options
     }
 
-    fn handle(&self, msg: Msg) {
-        match msg {
-            Msg::Pin(receiver, answer) => self.ask_pin(&receiver, answer),
-            Msg::Ended(failure) => self.ended(failure),
-            msg => {
-                if let Some(session) = &mut *self.session.borrow_mut() {
-                    session.update(&msg);
-                }
-                self.show();
-            }
+    fn handle(self: &Rc<Self>, msg: Msg) {
+        if let Some(session) = &mut *self.session.borrow_mut() {
+            session.update(&msg);
         }
+        match msg {
+            Msg::Pin(_, answer) => self.ask_pin(answer),
+            Msg::Ended(failure) => return self.ended(failure),
+            _ => {}
+        }
+        self.show();
     }
 
-    fn ask_pin(&self, receiver: &str, answer: mpsc::Sender<String>) {
+    fn ask_pin(self: &Rc<Self>, answer: mpsc::Sender<String>) {
         let mut running = self.running.borrow_mut();
         // After a stop, dropping `answer` ends the pairing.
         let Some(running) = running.as_mut().filter(|r| !r.stopper.stopped()) else {
             return;
         };
-        let dialog = dialogs::pin(receiver, move |pin| {
+        let session = self.session.borrow();
+        let receiver = session.as_ref().map(|s| s.receiver.name.as_str());
+        let again = running.pin.is_some();
+        let app = self.clone();
+        let dialog = dialogs::pin(receiver.unwrap_or_default(), again, move |pin| {
             let _ = answer.send(pin);
+            glib::timeout_add_local_once(PIN_CHECK, move || app.checks_slowly());
         });
         dialog.present(Some(&self.ui.window));
         close_pin(&mut running.pin);
         running.pin = Some(dialog);
+    }
+
+    /// Says why, if the receiver still has not taken the PIN.
+    fn checks_slowly(&self) {
+        // While it asks for the next one, that is what it waits for.
+        if self.ui.window.visible_dialog().is_some() {
+            return;
+        }
+        if let Some(Session {
+            phase: Phase::Pairing { slow },
+            ..
+        }) = &mut *self.session.borrow_mut()
+        {
+            *slow = true;
+        }
+        self.show();
     }
 
     fn stop(&self) {
@@ -536,7 +599,7 @@ impl App {
         self.show();
     }
 
-    fn ended(&self, failure: Option<Failure>) {
+    fn ended(self: &Rc<Self>, failure: Option<Failure>) {
         if let Some(mut running) = self.running.take() {
             close_pin(&mut running.pin);
             if running.inhibitor != 0 {
@@ -549,21 +612,26 @@ impl App {
         let Some(mut session) = self.session.take() else {
             return self.quit_if_closed();
         };
-        match failure {
-            Some(failure) => {
-                self.notify(&failure.title, &failure.hint);
-                session.phase = Phase::Over(failure);
-                self.session.replace(Some(session));
-            }
-            // Played to its end.
-            None if session.phase == Phase::Playing && session.media != Media::Screen => {
-                let text = gettext_with("“{}” has ended", &session.media.title());
-                self.notify(&text, "");
-                self.ui.toast(&text);
-            }
-            None => {}
+        let mut news = None;
+        if let Some(failure) = failure {
+            let (title, hint) = explain(failure.reason, &session.receiver.name);
+            self.notify(&title, &hint);
+            session.phase = Phase::Over(failure);
+            self.session.replace(Some(session));
+        } else if session.played && session.phase != Phase::Stopping {
+            // Played to its end, or stopped from the desktop's own controls.
+            let text = match &session.media {
+                Media::Screen => gettext("Screen sharing has ended"),
+                file => gettext_with("“{}” has ended", &file.title()),
+            };
+            self.notify(&text, "");
+            news = Some(text);
         }
+        self.ask_names();
         self.show();
+        if let Some(text) = news {
+            self.ui.toast(&text);
+        }
         self.quit_if_closed();
     }
 
@@ -619,9 +687,28 @@ fn job(media: &Media, settings: &Settings) -> Job {
     match media {
         Media::Video(path) => Job::Video(path.clone()),
         Media::Music(path) => Job::Audio(path.clone()),
-        Media::Screen if settings.pick => Job::Screen(ScreenSource::Pick),
+        Media::Screen if settings.pick && ScreenSource::can_pick() => {
+            Job::Screen(ScreenSource::Pick)
+        }
         Media::Screen => Job::Screen(ScreenSource::Main),
     }
+}
+
+/// The picture that the file manager shows for a file.
+fn artwork(media: &Media) -> Option<PathBuf> {
+    let (Media::Video(path) | Media::Music(path)) = media else {
+        return None;
+    };
+    let thumbnail = gio::FILE_ATTRIBUTE_THUMBNAIL_PATH;
+    let file = gio::File::for_path(path);
+    let info = file.query_info(
+        thumbnail,
+        gio::FileQueryInfoFlags::NONE,
+        gio::Cancellable::NONE,
+    );
+    info.ok()?
+        .attribute_byte_string(thumbnail)
+        .map(PathBuf::from)
 }
 
 /// Closing the dialog gives the pairing up, if it still waits.

@@ -3,10 +3,10 @@
 use std::cell::RefCell;
 
 use adw::prelude::*;
-use gtk::{gio, glib};
+use gtk::{gio, glib, pango};
 
-use super::pill;
-use crate::i18n::{gettext, gettext_with};
+use super::{clamp, icon, pill, set_classes, set_margins};
+use crate::i18n::gettext;
 use crate::model::{Home, Receiver};
 
 const SEARCH: &str = "search";
@@ -14,17 +14,34 @@ const CHOICE: &str = "choice";
 
 pub struct HomeView {
     pub page: adw::NavigationPage,
+    pub toasts: adw::ToastOverlay,
+    view: adw::ToolbarView,
     stack: gtk::Stack,
+
+    /// The file the user opened, if there is one.
+    file: adw::Clamp,
+    file_icon: gtk::Image,
+    file_name: gtk::Label,
 
     search: adw::StatusPage,
     add_address: gtk::Button,
 
     group: adw::PreferencesGroup,
+    list: gtk::ListBox,
     rows: RefCell<Vec<(Receiver, adw::ActionRow)>>,
+    /// The last row: the search goes on, or what to do about it.
+    more: adw::ActionRow,
+    more_spinner: gtk::Spinner,
+    more_help: gtk::Image,
+
+    below: gtk::Box,
+    /// What to do with a receiver.
     actions: gtk::Box,
-    /// Playing video and music, side by side if there is room.
+    /// The two actions for files, side by side if there is room.
     files: gtk::Box,
-    file: gtk::Box,
+    /// All of them, with their CSS class in windows with room.
+    buttons: Vec<(gtk::Button, Option<&'static str>)>,
+    play_file: gtk::Button,
 }
 
 impl HomeView {
@@ -38,7 +55,7 @@ impl HomeView {
             .width_request(32)
             .height_request(32)
             .build();
-        let add_address = pill(&gettext("_Connect by Address…"), "win.add-address");
+        let add_address = pill(&gettext("_Add by Address…"), "win.add-address");
         let child = gtk::Box::new(gtk::Orientation::Vertical, 24);
         child.append(&spinner);
         child.append(&add_address);
@@ -48,124 +65,153 @@ impl HomeView {
             .build();
 
         // Choosing a receiver.
-        let add = gtk::Button::builder()
-            .icon_name("list-add-symbolic")
-            .tooltip_text(gettext("Connect by Address"))
-            .action_name("win.add-address")
-            .valign(gtk::Align::Center)
-            .css_classes(["flat"])
-            .build();
+        let more = adw::ActionRow::new();
+        let more_spinner = gtk::Spinner::new();
+        let more_help = gtk::Image::from_icon_name("list-add-symbolic");
+        for sign in [
+            more_spinner.upcast_ref::<gtk::Widget>(),
+            more_help.upcast_ref(),
+        ] {
+            // Below the radio buttons.
+            sign.set_margin_start(5);
+            sign.set_margin_end(5);
+            more.add_prefix(sign);
+        }
+        let list = boxed_list();
+        list.append(&more);
         let group = adw::PreferencesGroup::new();
-        group.set_header_suffix(Some(&add));
+        group.add(&list);
         set_margins(&group, 12);
-        let list = gtk::ScrolledWindow::builder()
+        let choice = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
-            .propagate_natural_height(true)
-            .min_content_height(120)
-            .css_classes(["undershoot-top", "undershoot-bottom"])
             .child(&clamp(&group))
             .build();
 
-        // What to send.
+        let stack = gtk::Stack::builder()
+            .transition_type(gtk::StackTransitionType::Crossfade)
+            .vexpand(true)
+            .build();
+        stack.add_named(&search, Some(SEARCH));
+        stack.add_named(&choice, Some(CHOICE));
+
+        let (file, file_icon, file_name) = file_row();
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        content.append(&file);
+        content.append(&stack);
+        let toasts = adw::ToastOverlay::new();
+        toasts.set_child(Some(&content));
+
+        // What to send. Below the list, so that no button moves when a
+        // receiver comes or goes.
         let screen = action(
             &gettext("_Share Screen"),
             "screen-shared-symbolic",
             "win.share-screen",
         );
-        screen.add_css_class("suggested-action");
-        let files = gtk::Box::builder().spacing(12).homogeneous(true).build();
-        files.append(&action(
+        let video = action(
             &gettext("Play _Video…"),
             "video-x-generic-symbolic",
             "win.play-video",
-        ));
-        files.append(&action(
+        );
+        let music = action(
             &gettext("Play _Music…"),
             "audio-x-generic-symbolic",
             "win.play-music",
-        ));
-        let actions = gtk::Box::new(gtk::Orientation::Vertical, 12);
-        actions.append(&screen);
-        actions.append(&files);
-
-        // The same for a file the user opened.
-        let play = action(
+        );
+        let play_file = action(
             &gettext("_Play"),
             "media-playback-start-symbolic",
             "win.play-file",
         );
-        play.add_css_class("suggested-action");
-        let file = gtk::Box::new(gtk::Orientation::Vertical, 12);
-        file.append(&play);
-        file.append(&action(&gettext("_Cancel"), "", "win.discard-file"));
-
+        let files = gtk::Box::builder().spacing(12).homogeneous(true).build();
+        files.append(&video);
+        files.append(&music);
+        let actions = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        actions.append(&screen);
+        actions.append(&files);
         let below = gtk::Box::new(gtk::Orientation::Vertical, 0);
         set_margins(&below, 12);
+        below.set_margin_bottom(24);
         below.append(&actions);
-        below.append(&file);
-        let choice = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .valign(gtk::Align::Center)
-            .margin_bottom(12)
-            .build();
-        choice.append(&list);
-        choice.append(&clamp(&below));
-
-        let stack = gtk::Stack::builder()
-            .transition_type(gtk::StackTransitionType::Crossfade)
-            .build();
-        stack.add_named(&search, Some(SEARCH));
-        stack.add_named(&choice, Some(CHOICE));
+        below.append(&play_file);
 
         let view = adw::ToolbarView::new();
         view.add_top_bar(&header);
-        view.set_content(Some(&stack));
+        view.set_content(Some(&toasts));
+        view.add_bottom_bar(&clamp(&below));
         let page = adw::NavigationPage::new(&view, "CrabPlay");
+        let primary = Some("suggested-action");
+        let buttons = vec![
+            (screen, primary),
+            (video, None),
+            (music, None),
+            (play_file.clone(), primary),
+        ];
+        for (button, class) in &buttons {
+            button.set_css_classes(&classes(Some("pill"), *class));
+        }
         HomeView {
             page,
+            toasts,
+            view,
             stack,
+            file,
+            file_icon,
+            file_name,
             search,
             add_address,
             group,
+            list,
             rows: RefCell::default(),
+            more,
+            more_spinner,
+            more_help,
+            below,
             actions,
             files,
-            file,
+            buttons,
+            play_file,
         }
     }
 
-    /// Stacks the buttons when their labels need the width: in a narrow
-    /// window or with large text.
-    pub fn breakpoint(&self) -> adw::Breakpoint {
-        let narrow = adw::BreakpointCondition::new_length(
-            adw::BreakpointConditionLengthType::MaxWidth,
-            380.0,
-            adw::LengthUnit::Sp,
-        );
-        let breakpoint = adw::Breakpoint::new(narrow);
+    /// Makes room in `narrow` and in `short` windows.
+    pub fn adapt(&self, narrow: &adw::Breakpoint, short: &adw::Breakpoint) {
+        // One below the other when the labels need the width.
         let vertical = gtk::Orientation::Vertical.to_value();
-        breakpoint.add_setter(&self.files, "orientation", Some(&vertical));
-        breakpoint
+        narrow.add_setter(&self.files, "orientation", Some(&vertical));
+        for (button, class) in &self.buttons {
+            set_classes(short, button, &classes(None, *class));
+        }
+        set_classes(short, &self.search, &["compact"]);
+        short.add_setter(&self.below, "margin-bottom", Some(&12.to_value()));
     }
 
     pub fn show(&self, home: &Home) {
+        self.file.set_visible(home.file.is_some());
+        if let Some(file) = &home.file {
+            self.file_icon.set_icon_name(Some(icon(file)));
+            let name = file.title();
+            self.file_name.set_label(&name);
+            self.file_name.set_tooltip_text(Some(&name));
+        }
         self.show_search(home);
         self.show_receivers(&home.receivers);
+        self.show_more(home.help);
 
-        let title = match &home.file {
-            Some(file) => gettext_with("Play “{}” On", &file.title()),
-            None if home.selected.is_none() => gettext("Choose Where to Play"),
-            None => gettext("Play On"),
-        };
-        self.group.set_title(&glib::markup_escape_text(&title));
-        self.actions.set_visible(home.file.is_none());
-        self.file.set_visible(home.file.is_some());
-
-        let shown = if home.receivers.is_empty() {
-            SEARCH
+        let title = if home.selected().is_none() {
+            gettext("Choose Where to Play")
         } else {
-            CHOICE
+            gettext("Play On")
         };
+        self.group.set_title(&title);
+        self.list
+            .update_property(&[gtk::accessible::Property::Label(&title)]);
+        self.actions.set_visible(home.file.is_none());
+        self.play_file.set_visible(home.file.is_some());
+
+        let found = !home.receivers.is_empty();
+        self.view.set_reveal_bottom_bars(found);
+        let shown = if found { CHOICE } else { SEARCH };
         if self.stack.visible_child_name().as_deref() != Some(shown) {
             self.stack.set_visible_child_name(shown);
         }
@@ -180,58 +226,60 @@ impl HomeView {
                 ),
             )
         } else {
-            let description = match &home.file {
-                Some(file) => gettext_with("“{}” can play once one is found.", &file.title()),
-                None => gettext("TVs and other AirPlay receivers on your network appear here."),
-            };
-            (gettext("Looking for TVs…"), description)
+            (
+                gettext("Looking for TVs…"),
+                gettext("TVs and other AirPlay receivers on your network appear here."),
+            )
         };
         if self.search.title() != title {
             self.search.set_title(&title);
+            self.search.set_description(Some(&description));
             if home.receivers.is_empty() {
                 self.announce(&title);
             }
         }
-        let description = glib::markup_escape_text(&description);
-        self.search.set_description(Some(&description));
         self.add_address.set_visible(home.help);
     }
 
     /// Changes only the rows that have to: the others may be in use.
     fn show_receivers(&self, receivers: &[Receiver]) {
         let mut rows = self.rows.borrow_mut();
-        if rows.iter().map(|(r, _)| r).eq(receivers) {
-            return;
-        }
-        let mut old = std::mem::take(&mut *rows);
-        for receiver in receivers {
-            let row = match old.iter().position(|(r, _)| r == receiver) {
-                Some(i) => old.remove(i).1,
-                None => {
-                    self.announce(&receiver.name);
-                    row(receiver)
-                }
-            };
-            rows.push((receiver.clone(), row));
-        }
-        for (_, row) in old {
-            self.group.remove(&row);
-        }
-        // The group can only append. Where a new row comes in between, those
-        // after it move.
-        let mut in_order = true;
-        for (i, (_, row)) in rows.iter().enumerate() {
-            in_order &= row.parent().is_some() && row.index() == i as i32;
-            if !in_order {
-                if row.parent().is_some() {
-                    self.group.remove(row);
-                }
-                self.group.add(row);
+        rows.retain(|(receiver, row)| {
+            let stays = receivers.contains(receiver);
+            if !stays {
+                self.list.remove(row);
+            }
+            stays
+        });
+        for (i, receiver) in receivers.iter().enumerate() {
+            if rows.get(i).map(|(r, _)| r) != Some(receiver) {
+                let row = row(receiver);
+                self.list.insert(&row, i as i32);
+                rows.insert(i, (receiver.clone(), row));
+                self.announce(&receiver.name);
             }
         }
     }
 
-    fn announce(&self, text: &str) {
+    fn show_more(&self, help: bool) {
+        self.more.set_title(&if help {
+            gettext("TV Not Listed?")
+        } else {
+            gettext("Looking for More TVs…")
+        });
+        self.more_spinner.set_visible(!help);
+        self.more_spinner.set_spinning(!help);
+        self.more_help.set_visible(help);
+        self.more.set_activatable(help);
+        self.more.set_action_name(help.then_some("win.add-address"));
+        if help {
+            self.more.remove_css_class("dim-label");
+        } else {
+            self.more.add_css_class("dim-label");
+        }
+    }
+
+    pub fn announce(&self, text: &str) {
         self.stack
             .announce(text, gtk::AccessibleAnnouncementPriority::Low);
     }
@@ -242,31 +290,70 @@ fn row(receiver: &Receiver) -> adw::ActionRow {
         .title(&receiver.name)
         .use_markup(false)
         .build();
-    let name = receiver.name.to_variant();
+    let id = receiver.id().to_variant();
     // The target makes it a radio button.
     let radio = gtk::CheckButton::builder()
         .valign(gtk::Align::Center)
         .action_name("win.receiver")
-        .action_target(&name)
+        .action_target(&id)
         .build();
     radio.update_property(&[gtk::accessible::Property::Label(&receiver.name)]);
+    row.add_prefix(&radio);
+    row.set_activatable_widget(Some(&radio));
     if receiver.needs_pin {
         row.set_subtitle(&gettext("Needs a PIN"));
     }
-    row.add_prefix(&radio);
-    row.set_activatable_widget(Some(&radio));
-    if receiver.added {
-        let remove = gtk::Button::builder()
-            .icon_name("user-trash-symbolic")
-            .tooltip_text(gettext("Remove"))
-            .valign(gtk::Align::Center)
-            .css_classes(["flat"])
-            .action_name("win.remove-address")
-            .action_target(&name)
-            .build();
-        row.add_suffix(&remove);
+    if let Some(address) = &receiver.address {
+        if *address != receiver.name {
+            row.set_subtitle(address);
+        }
+        row.add_suffix(&flat_button(
+            "user-trash-symbolic",
+            &gettext("Remove"),
+            "win.remove-address",
+            Some(&id),
+        ));
     }
     row
+}
+
+/// The file to play. Not an `AdwActionRow`: the end of a file's name says as
+/// much as its beginning.
+fn file_row() -> (adw::Clamp, gtk::Image, gtk::Label) {
+    let icon = gtk::Image::new();
+    let name = gtk::Label::builder()
+        .ellipsize(pango::EllipsizeMode::Middle)
+        .hexpand(true)
+        .xalign(0.0)
+        .build();
+    let content = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    content.append(&icon);
+    content.append(&name);
+    content.append(&flat_button(
+        "window-close-symbolic",
+        &gettext("Do Not Play This File"),
+        "win.discard-file",
+        None,
+    ));
+    content.set_margin_start(12);
+    content.set_margin_end(6);
+    let row = gtk::ListBoxRow::builder()
+        .activatable(false)
+        .focusable(false)
+        .height_request(50)
+        .child(&content)
+        .build();
+    let list = boxed_list();
+    list.append(&row);
+    set_margins(&list, 12);
+    (clamp(&list), icon, name)
+}
+
+fn boxed_list() -> gtk::ListBox {
+    gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .css_classes(["boxed-list"])
+        .build()
 }
 
 fn menu_button() -> gtk::MenuButton {
@@ -286,28 +373,35 @@ fn menu_button() -> gtk::MenuButton {
 }
 
 fn action(label: &str, icon: &str, action: &str) -> gtk::Button {
-    let button = pill("", action);
-    button.set_halign(gtk::Align::Fill);
-    if icon.is_empty() {
-        button.set_label(label);
-    } else {
-        let content = adw::ButtonContent::builder()
-            .label(label)
-            .icon_name(icon)
-            .use_underline(true)
-            .build();
-        button.set_child(Some(&content));
-    }
+    let content = adw::ButtonContent::builder()
+        .label(label)
+        .icon_name(icon)
+        .use_underline(true)
+        .can_shrink(true)
+        .build();
+    gtk::Button::builder()
+        .child(&content)
+        .action_name(action)
+        .build()
+}
+
+fn flat_button(
+    icon: &str,
+    tooltip: &str,
+    action: &str,
+    target: Option<&glib::Variant>,
+) -> gtk::Button {
+    let button = gtk::Button::builder()
+        .icon_name(icon)
+        .tooltip_text(tooltip)
+        .action_name(action)
+        .valign(gtk::Align::Center)
+        .css_classes(["flat"])
+        .build();
+    button.set_action_target_value(target);
     button
 }
 
-fn clamp(child: &impl IsA<gtk::Widget>) -> adw::Clamp {
-    adw::Clamp::builder().maximum_size(440).child(child).build()
-}
-
-fn set_margins(widget: &impl IsA<gtk::Widget>, margin: i32) {
-    widget.set_margin_top(margin);
-    widget.set_margin_bottom(margin);
-    widget.set_margin_start(margin);
-    widget.set_margin_end(margin);
+fn classes(shape: Option<&'static str>, class: Option<&'static str>) -> Vec<&'static str> {
+    shape.into_iter().chain(class).collect()
 }

@@ -1,31 +1,52 @@
 //! What plays, from connecting to its end.
 
 use adw::prelude::*;
-use crabplay_client::Failure;
+use crabplay_client::{Failure, Rates, Reason};
 use gtk::glib;
 
-use super::pill;
+use super::{icon, pill, set_classes, set_margins};
 use crate::i18n::{gettext, gettext_with};
-use crate::model::{Media, Phase, Session};
+use crate::model::{explain, Health, Media, Phase, Session};
+
+const RUNNING: &str = "running";
+const OVER: &str = "over";
 
 pub struct SessionView {
     pub page: adw::NavigationPage,
-    status: adw::StatusPage,
-    /// Below the title.
-    body: gtk::Box,
+    pub toasts: adw::ToastOverlay,
+    view: adw::ToolbarView,
+    stack: gtk::Stack,
+    running: Running,
+    over: Over,
+    stop: gtk::Button,
+}
+
+/// While it connects and plays. What comes later keeps its place from the
+/// start, so that nothing jumps.
+struct Running {
+    picture: gtk::Picture,
+    icon: gtk::Image,
+    title: gtk::Label,
+    receiver: gtk::Label,
     clock: gtk::Label,
-    health: gtk::Box,
     spinner: gtk::Spinner,
     health_icon: gtk::Image,
-    health_text: gtk::Label,
+    health: gtk::Label,
     note: gtk::Label,
-    stop: gtk::Button,
-    try_again: gtk::Button,
+    /// The technical side.
+    details: gtk::ListBox,
+    frame_rate: adw::ActionRow,
+    data_rate: adw::ActionRow,
+    lost: adw::ActionRow,
+}
 
-    /// The disclosure of the technical side: numbers, or an error.
+/// After an end that the user did not ask for.
+struct Over {
+    status: adw::StatusPage,
+    try_again: gtk::Button,
     details: gtk::ListBox,
     expander: adw::ExpanderRow,
-    technical: adw::ActionRow,
+    message: adw::ActionRow,
 }
 
 /// The sign before the health line.
@@ -37,148 +58,219 @@ enum Sign {
 
 impl SessionView {
     pub fn new() -> SessionView {
-        let clock = gtk::Label::builder()
-            .css_classes(["numeric", "clock"])
+        let (running, playing) = Running::new();
+        let over = Over::new();
+        let stack = gtk::Stack::builder()
+            .transition_type(gtk::StackTransitionType::Crossfade)
             .build();
+        stack.add_named(&playing, Some(RUNNING));
+        stack.add_named(&over.status, Some(OVER));
+
+        let toasts = adw::ToastOverlay::new();
+        toasts.set_child(Some(&stack));
+
+        let stop = pill("", "win.stop");
+        set_margins(&stop, 12);
+        stop.set_margin_bottom(24);
+
+        let view = adw::ToolbarView::new();
+        view.add_top_bar(&adw::HeaderBar::builder().show_title(false).build());
+        view.set_content(Some(&toasts));
+        view.add_bottom_bar(&stop);
+        SessionView {
+            page: adw::NavigationPage::new(&view, "CrabPlay"),
+            toasts,
+            view,
+            stack,
+            running,
+            over,
+            stop,
+        }
+    }
+
+    pub fn show(&self, session: &Session) {
+        let (shown, title) = match &session.phase {
+            Phase::Over(failure) => (OVER, self.over.show(session, failure)),
+            _ => (RUNNING, self.running.show(session)),
+        };
+        // For screen readers: the header bar does not show it.
+        self.page.set_title(&title);
+        self.view.set_reveal_bottom_bars(shown == RUNNING);
+        // Back would hide what still runs.
+        self.page.set_can_pop(shown == OVER);
+
+        let (label, class) = if session.played {
+            (gettext("_Stop"), "destructive-action")
+        } else {
+            (gettext("_Cancel"), "")
+        };
+        self.stop.set_label(&label);
+        self.stop.set_css_classes(&["pill", class]);
+
+        if self.stack.visible_child_name().as_deref() != Some(shown) {
+            self.stack.set_visible_child_name(shown);
+        }
+    }
+
+    /// Makes room in `short` windows.
+    pub fn adapt(&self, short: &adw::Breakpoint) {
+        set_classes(short, &self.running.icon, &["artwork", "small"]);
+        short.add_setter(&self.running.icon, "pixel-size", Some(&24.to_value()));
+        set_classes(short, &self.running.title, &["title-3"]);
+        set_classes(short, &self.over.status, &["compact"]);
+        short.add_setter(&self.stop, "margin-bottom", Some(&12.to_value()));
+    }
+
+    /// Puts the focus on the one button that matters.
+    pub fn focus(&self, session: &Session) {
+        let button = if session.is_over() {
+            &self.over.try_again
+        } else {
+            &self.stop
+        };
+        button.grab_focus();
+    }
+}
+
+impl Running {
+    fn new() -> (Running, gtk::ScrolledWindow) {
+        let picture = gtk::Picture::builder()
+            // It gets smaller when the details need the room.
+            .height_request(56)
+            .halign(gtk::Align::Center)
+            .overflow(gtk::Overflow::Hidden)
+            .css_classes(["card"])
+            .build();
+        let icon = gtk::Image::builder()
+            .pixel_size(48)
+            .halign(gtk::Align::Center)
+            .css_classes(["artwork"])
+            .build();
+        for image in [picture.upcast_ref::<gtk::Widget>(), icon.upcast_ref()] {
+            image.set_accessible_role(gtk::AccessibleRole::Presentation);
+            image.set_margin_bottom(12);
+        }
+        let title = centred(&["title-1"]);
+        title.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        title.set_lines(3);
+        title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        let receiver = centred(&["dim-label"]);
+        let clock = centred(&["title-3", "numeric"]);
+        clock.set_margin_top(12);
 
         let spinner = gtk::Spinner::new();
         let health_icon = gtk::Image::builder()
             .accessible_role(gtk::AccessibleRole::Presentation)
             .build();
-        let health_text = wrapped();
-        let health = gtk::Box::builder()
+        let health = centred(&[]);
+        let health_line = gtk::Box::builder()
             .spacing(8)
             .halign(gtk::Align::Center)
             .build();
-        health.append(&spinner);
-        health.append(&health_icon);
-        health.append(&health_text);
-        let note = wrapped();
-        let how = gtk::Box::new(gtk::Orientation::Vertical, 6);
-        how.append(&clock);
-        how.append(&health);
-        how.append(&note);
+        health_line.append(&spinner);
+        health_line.append(&health_icon);
+        health_line.append(&health);
+        let note = centred(&["dim-label"]);
 
-        let stop = pill("", "win.stop");
-        let try_again = pill("", "win.try-again");
-        try_again.add_css_class("suggested-action");
+        let frame_rate = number(&gettext("Frame Rate"));
+        let data_rate = number(&gettext("Data Rate"));
+        let lost = number(&gettext("Lost Pictures"));
+        let (details, expander) = details();
+        details.set_margin_top(12);
+        for row in [&frame_rate, &data_rate, &lost] {
+            expander.add_row(row);
+        }
 
-        let expander = adw::ExpanderRow::builder()
-            .title(gettext("Details"))
-            .build();
-        let technical = adw::ActionRow::builder()
-            .use_markup(false)
-            .title_selectable(true)
-            .css_classes(["numeric"])
-            .build();
-        let copy = gtk::Button::builder()
-            .icon_name("edit-copy-symbolic")
-            .tooltip_text(gettext("Copy"))
-            .action_name("win.copy-details")
+        let content = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(6)
             .valign(gtk::Align::Center)
-            .css_classes(["flat"])
             .build();
-        technical.add_suffix(&copy);
-        expander.add_row(&technical);
-        let details = gtk::ListBox::builder()
-            .selection_mode(gtk::SelectionMode::None)
-            .css_classes(["boxed-list"])
+        set_margins(&content, 12);
+        content.append(&picture);
+        content.append(&icon);
+        content.append(&title);
+        content.append(&receiver);
+        content.append(&clock);
+        content.append(&health_line);
+        content.append(&note);
+        content.append(&narrow(&details));
+        let page = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .child(&super::clamp(&content))
             .build();
-        details.append(&expander);
-
-        let body = gtk::Box::new(gtk::Orientation::Vertical, 30);
-        body.append(&how);
-        body.append(&stop);
-        body.append(&try_again);
-        body.append(
-            &adw::Clamp::builder()
-                .maximum_size(360)
-                .child(&details)
-                .build(),
-        );
-        let status = adw::StatusPage::builder()
-            .child(&body)
-            .css_classes(["compact"])
-            .build();
-
-        let header = adw::HeaderBar::builder().show_title(false).build();
-        let view = adw::ToolbarView::new();
-        view.add_top_bar(&header);
-        view.set_content(Some(&status));
-        let page = adw::NavigationPage::new(&view, &gettext("Now Playing"));
-        SessionView {
-            page,
-            status,
-            body,
+        let running = Running {
+            picture,
+            icon,
+            title,
+            receiver,
             clock,
-            health,
             spinner,
             health_icon,
-            health_text,
+            health,
             note,
-            stop,
-            try_again,
             details,
-            expander,
-            technical,
-        }
+            frame_rate,
+            data_rate,
+            lost,
+        };
+        (running, page)
     }
 
-    pub fn show(&self, session: &Session) {
-        match &session.phase {
-            Phase::Over(failure) => self.show_end(session, failure),
-            _ => self.show_running(session),
-        }
-        let over = session.is_over();
-        // Back would hide what still runs.
-        self.page.set_can_pop(over);
-        self.clock.set_visible(!over && session.rates.is_some());
-        self.health.set_visible(!over);
-        self.note
-            .set_visible(!over && !self.note.label().is_empty());
-        self.swap_buttons(over);
-    }
-
-    fn show_running(&self, session: &Session) {
-        self.status.set_icon_name(Some(icon(&session.media)));
-        self.status.set_title(&session.media.title());
-        let receiver = gettext_with("On {}", &session.receiver);
-        let receiver = glib::markup_escape_text(&receiver);
-        self.status.set_description(Some(&receiver));
+    /// Returns the state in a few words.
+    fn show(&self, session: &Session) -> String {
+        self.picture.set_visible(session.artwork.is_some());
+        self.picture.set_filename(session.artwork.as_ref());
+        self.icon.set_visible(session.artwork.is_none());
+        self.icon.set_icon_name(Some(icon(&session.media)));
+        self.title.set_label(&session.media.title());
+        let receiver = &session.receiver.name;
+        self.receiver.set_label(&gettext_with("On {}", receiver));
 
         let (sign, health) = match session.phase {
             Phase::Connecting => (Sign::Busy, gettext("Connecting…")),
+            Phase::Pairing { .. } => (Sign::Busy, gettext("Pairing…")),
             Phase::Reconnecting => (Sign::Busy, gettext("Connection lost, reconnecting…")),
             Phase::Stopping => (Sign::Busy, gettext("Stopping…")),
-            _ if session.is_slow() => (
-                Sign::Bad,
-                gettext("The network is slow, the quality is lowered"),
-            ),
-            _ => (Sign::Good, gettext("Playing smoothly")),
+            _ => match session.health() {
+                Health::Good => (Sign::Good, gettext("Playing smoothly")),
+                Health::Lowered => (Sign::Bad, gettext("Slow network, quality lowered")),
+                Health::Lossy => (
+                    Sign::Bad,
+                    gettext("The network is slow, the picture may stutter"),
+                ),
+            },
         };
         self.show_health(sign, &health);
 
-        let connecting = session.phase == Phase::Connecting;
-        self.note.set_label(&match session.media {
-            Media::Screen if connecting => gettext("If your desktop asks, choose what to share."),
-            Media::Screen if session.silent => {
-                gettext("This computer’s sound could not be captured.")
+        let note = match session.phase {
+            Phase::Connecting if session.media == Media::Screen => {
+                gettext("If your desktop asks, choose what to share.")
             }
+            Phase::Pairing { slow: true } => {
+                gettext("After a wrong PIN, your TV may make you wait a minute.")
+            }
+            _ if session.silent => gettext("This computer’s sound could not be captured."),
             _ => String::new(),
-        });
-
-        let (label, class) = if connecting {
-            (gettext("_Cancel"), "")
-        } else {
-            (gettext("_Stop"), "destructive-action")
         };
-        self.stop.set_label(&label);
-        self.stop.set_css_classes(&["pill", class]);
+        self.say(&self.note, &note);
 
+        reveal(&self.clock, session.played);
+        self.clock
+            .set_label(&session.rates.unwrap_or_default().clock());
+        // A music file only has a still picture, whose numbers say nothing.
+        self.details
+            .set_visible(!matches!(session.media, Media::Music(_)));
+        reveal(&self.details, session.played);
         if let Some(rates) = &session.rates {
-            self.clock.set_label(&rates.clock());
+            self.show_numbers(rates);
         }
-        self.show_details(session);
+
+        if session.played {
+            gettext_with("Playing on {}", receiver)
+        } else {
+            gettext_with("Connecting to {}", receiver)
+        }
     }
 
     fn show_health(&self, sign: Sign, text: &str) {
@@ -192,73 +284,128 @@ impl SessionView {
         };
         self.health_icon.set_icon_name(Some(icon));
         self.health_icon.set_css_classes(&[class]);
-        if self.health_text.label() != text {
-            self.health_text.set_label(text);
-            self.announce(text);
+        self.say(&self.health, text);
+    }
+
+    fn show_numbers(&self, rates: &Rates) {
+        let fps = format!("{:.0} fps", rates.fps);
+        self.frame_rate.set_subtitle(&fps);
+        // With the decimal point of the user's language.
+        let bits =
+            glib::format_size_full((rates.mbit_per_s * 1e6) as u64, glib::FormatSizeFlags::BITS);
+        self.data_rate.set_subtitle(&gettext_with("{}/s", &bits));
+        let lost = rates.dropped.to_string();
+        self.lost
+            .set_subtitle(&gettext_with("{} in the last second", &lost));
+    }
+
+    /// Sets a text, aloud if it is a new one.
+    fn say(&self, label: &gtk::Label, text: &str) {
+        if label.label() != text {
+            label.set_label(text);
+            if !text.is_empty() {
+                label.announce(text, gtk::AccessibleAnnouncementPriority::Medium);
+            }
+        }
+    }
+}
+
+impl Over {
+    fn new() -> Over {
+        let try_again = pill("", "win.try-again");
+        try_again.add_css_class("suggested-action");
+        let message = adw::ActionRow::builder()
+            .use_markup(false)
+            .title_selectable(true)
+            .build();
+        let copy = gtk::Button::builder()
+            .icon_name("edit-copy-symbolic")
+            .tooltip_text(gettext("Copy"))
+            .action_name("win.copy-details")
+            .valign(gtk::Align::Center)
+            .css_classes(["flat"])
+            .build();
+        message.add_suffix(&copy);
+        let (details, expander) = details();
+        expander.add_row(&message);
+        let body = gtk::Box::new(gtk::Orientation::Vertical, 24);
+        body.append(&try_again);
+        body.append(&narrow(&details));
+        let status = adw::StatusPage::builder().child(&body).build();
+        Over {
+            status,
+            try_again,
+            details,
+            expander,
+            message,
         }
     }
 
-    fn show_end(&self, session: &Session, failure: &Failure) {
-        // Without a detail nothing went wrong.
-        let failed = !failure.detail.is_empty();
-        self.status.set_icon_name(Some(if failed {
-            "dialog-warning-symbolic"
-        } else {
+    /// Returns the title.
+    fn show(&self, session: &Session, failure: &Failure) -> String {
+        let (title, hint) = explain(failure.reason, &session.receiver.name);
+        let quiet = failure.reason == Reason::ReceiverLeft;
+        self.status.set_icon_name(Some(if quiet {
             icon(&session.media)
-        }));
-        if self.status.title() != failure.title {
-            self.status.set_title(&failure.title);
-            self.announce(&failure.title);
-        }
-        let hint = glib::markup_escape_text(&failure.hint);
-        self.status.set_description(Some(&hint));
-        self.health_text.set_label("");
-        self.try_again.set_label(&if failed {
-            gettext("_Try Again")
         } else {
+            "dialog-warning-symbolic"
+        }));
+        self.status
+            .set_description(Some(&glib::markup_escape_text(&hint)));
+        self.try_again.set_label(&if quiet {
             gettext("_Start Again")
+        } else {
+            gettext("_Try Again")
         });
-        self.show_details(session);
-    }
-
-    fn show_details(&self, session: &Session) {
-        let details = session.details();
-        self.details.set_visible(details.is_some());
-        self.technical.set_title(&details.unwrap_or_default());
-        if session.is_over() && !self.try_again.get_visible() {
-            // The numbers were open, not the error.
+        self.details.set_visible(!failure.detail.is_empty());
+        self.message.set_title(&failure.detail);
+        if self.status.title() != title {
+            self.status.set_title(&title);
             self.expander.set_expanded(false);
+            self.try_again
+                .announce(&title, gtk::AccessibleAnnouncementPriority::Medium);
         }
-    }
-
-    /// Two buttons, so that a click on Stop never starts anything. The focus
-    /// goes along.
-    fn swap_buttons(&self, over: bool) {
-        self.stop.set_visible(!over);
-        if self.try_again.get_visible() != over {
-            self.try_again.set_visible(over);
-            let button = if over { &self.try_again } else { &self.stop };
-            button.grab_focus();
-        }
-    }
-
-    fn announce(&self, text: &str) {
-        self.body
-            .announce(text, gtk::AccessibleAnnouncementPriority::Medium);
+        title
     }
 }
 
-fn icon(media: &Media) -> &'static str {
-    match media {
-        Media::Screen => "screen-shared-symbolic",
-        Media::Video(_) => "video-x-generic-symbolic",
-        Media::Music(_) => "audio-x-generic-symbolic",
-    }
+fn details() -> (gtk::ListBox, adw::ExpanderRow) {
+    let expander = adw::ExpanderRow::builder()
+        .title(gettext("Details"))
+        .build();
+    let list = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .css_classes(["boxed-list"])
+        .build();
+    list.append(&expander);
+    (list, expander)
 }
 
-fn wrapped() -> gtk::Label {
+fn number(title: &str) -> adw::ActionRow {
+    adw::ActionRow::builder()
+        .title(title)
+        .subtitle("–")
+        .css_classes(["property", "numeric"])
+        .build()
+}
+
+fn narrow(child: &impl IsA<gtk::Widget>) -> adw::Clamp {
+    let clamp = super::clamp(child);
+    clamp.set_maximum_size(360);
+    clamp
+}
+
+fn centred(classes: &[&str]) -> gtk::Label {
     gtk::Label::builder()
         .wrap(true)
         .justify(gtk::Justification::Center)
+        .css_classes(classes.to_vec())
         .build()
+}
+
+/// Shows a widget whose place is kept for it.
+fn reveal(widget: &(impl IsA<gtk::Widget> + IsA<gtk::Accessible>), shown: bool) {
+    widget.set_opacity(if shown { 1.0 } else { 0.0 });
+    widget.set_sensitive(shown);
+    widget.update_state(&[gtk::accessible::State::Hidden(!shown)]);
 }

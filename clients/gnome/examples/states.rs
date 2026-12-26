@@ -13,9 +13,9 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use adw::prelude::*;
-use crabplay_client::{Failure, Msg, Rates};
-use crabplay_gnome::model::{Home, Media, Phase, Receiver, Session};
-use crabplay_gnome::settings::Settings;
+use crabplay_client::{Failure, Msg, Rates, Reason};
+use crabplay_gnome::model::{self, Home, Media, Phase, Receiver, Session};
+use crabplay_gnome::settings::{Added, Settings};
 use crabplay_gnome::ui::{self, dialogs, Window, ACTIONS};
 use gtk::{gdk, gio, glib, gsk};
 
@@ -53,6 +53,11 @@ const NARROW: Look = Look {
 };
 const WIDE: Look = Look {
     size: (1100, 700),
+    ..NORMAL
+};
+/// The least the window can be.
+const SMALLEST: Look = Look {
+    size: (360, 294),
     ..NORMAL
 };
 const LARGE_TEXT: Look = Look {
@@ -145,12 +150,12 @@ fn allow_actions(window: &adw::ApplicationWindow, home: &Home) {
         if window.lookup_action(name).is_none() {
             let action = gio::SimpleAction::new(name, None);
             let plays = name.starts_with("play") || name == "share-screen";
-            action.set_enabled(!plays || home.selected.is_some());
+            action.set_enabled(!plays || home.selected().is_some());
             window.add_action(&action);
         }
     }
     let text = Some(glib::VariantTy::STRING);
-    let selected = home.selected.clone().unwrap_or_default();
+    let selected = home.selected().map(Receiver::id).unwrap_or_default();
     window.add_action(&gio::SimpleAction::new_stateful(
         "receiver",
         text,
@@ -219,7 +224,7 @@ fn shots() -> Vec<Shot> {
     add("home-several-large-text", &several, None, None, LARGE_TEXT);
     add("home-several-rtl", &several, None, None, RTL);
     let unselected = Home {
-        selected: None,
+        chosen: None,
         ..several.clone()
     };
     add(
@@ -229,19 +234,52 @@ fn shots() -> Vec<Shot> {
         None,
         NORMAL,
     );
+    let on_demand = |name: Option<&str>| Added {
+        address: "192.168.1.20".into(),
+        name: name.map(str::to_owned),
+    };
     let mut added = one.clone();
-    added.receivers.push(Receiver {
-        name: "192.168.1.20".into(),
-        needs_pin: false,
-        added: true,
-    });
+    added.help = true;
+    added.receivers = model::receivers(&[], &[on_demand(Some("Living Room"))]);
+    added.chosen = Some("192.168.1.20".into());
     add("home-added-address", &added, None, None, NORMAL);
+    let mut unnamed = one.clone();
+    unnamed
+        .receivers
+        .extend(model::receivers(&[], &[on_demand(None)]));
+    add("home-added-address-unnamed", &unnamed, None, None, NORMAL);
+    let settled = Home {
+        help: true,
+        ..several.clone()
+    };
+    add("home-several-help", &settled, None, None, NORMAL);
+    add("home-one-smallest", &one, None, None, SMALLEST);
+    add("home-several-smallest", &settled, None, None, SMALLEST);
+    let small_large = Look {
+        text: 150,
+        ..SMALLEST
+    };
+    add(
+        "home-several-smallest-large-text",
+        &settled,
+        None,
+        None,
+        small_large,
+    );
+    add(
+        "home-nothing-found-smallest",
+        &nothing,
+        None,
+        None,
+        SMALLEST,
+    );
     let many: Vec<String> = (1..=14).map(|n| format!("Classroom {n}")).collect();
     let many: Vec<_> = many.iter().map(|n| (n.as_str(), false)).collect();
     let many = home(&many, Some("Classroom 2"));
     add("home-many", &many, None, None, NORMAL);
+    let long = "/films/Some.Very.Long.Show.Name.S01E02.The.One.With.the.Long.Title.1080p.mkv";
     let file = Home {
-        file: Some(movie()),
+        file: Some(Media::Video(long.into())),
         ..several.clone()
     };
     add("home-file", &file, None, None, NORMAL);
@@ -252,9 +290,10 @@ fn shots() -> Vec<Shot> {
     add("home-file-searching", &early_file, None, None, NORMAL);
     let hint: Option<fn(&Window)> = Some(|ui| ui.drop_hint.set_reveal_child(true));
     add("home-drop", &one, None, hint, NORMAL);
+    add("home-drop-none-selected", &unselected, None, hint, NORMAL);
 
     let session = |media, msgs: &[Msg]| {
-        let mut session = Session::new(media, "Living Room".into());
+        let mut session = Session::new(media, None, living_room());
         msgs.iter().for_each(|m| session.update(m));
         Some(session)
     };
@@ -264,15 +303,25 @@ fn shots() -> Vec<Shot> {
             fps: 59.8,
             mbit_per_s: 11.6,
             dropped: 0,
+            lowered: false,
         })
     };
-    let bad = || {
+    let bad = |lowered| {
         Msg::Rates(Rates {
             elapsed_ms: 3_754_000,
             fps: 31.2,
             mbit_per_s: 3.4,
             dropped: 27,
+            lowered,
         })
+    };
+    // What the file manager has for a video, or an album.
+    let pictured = |media, name: &str, size: (i32, i32)| {
+        let mut session = session(media, &[Msg::Playing, good()]);
+        if let Some(s) = &mut session {
+            s.artwork = Some(picture(name, size));
+        }
+        session
     };
     let connecting = session(Media::Screen, &[]);
     add(
@@ -329,40 +378,74 @@ fn shots() -> Vec<Shot> {
         details,
         LARGE_TEXT,
     );
-    let music = Media::Music("/music/Nina & Friends - Blue <Live>.flac".into());
+    let video = pictured(movie(), "video", (256, 144));
     add(
-        "session-playing-music",
+        "session-playing-thumbnail",
         &one,
-        session(music, &[Msg::Playing, good()]),
+        video.clone(),
         None,
         NORMAL,
     );
+    add("session-playing-thumbnail-dark", &one, video, details, DARK);
+    let music = || Media::Music("/music/Nina & Friends - Blue <Live>.flac".into());
+    add(
+        "session-playing-music",
+        &one,
+        session(music(), &[Msg::Playing, good()]),
+        None,
+        NORMAL,
+    );
+    let cover = pictured(music(), "cover", (256, 256));
+    add("session-playing-cover", &one, cover, None, NORMAL);
+    add(
+        "session-playing-smallest",
+        &one,
+        session(movie(), &[Msg::Playing, good()]),
+        None,
+        SMALLEST,
+    );
     let silent = session(Media::Screen, &[Msg::Playing, Msg::NoSound, good()]);
     add("session-playing-screen-silent", &one, silent, None, NORMAL);
-    let slow = [Msg::Playing, bad(), bad(), bad(), bad(), bad(), bad()];
+    let slow = [Msg::Playing, bad(true)];
     let slow = session(Media::Screen, &slow);
     add("session-slow", &one, slow.clone(), None, NORMAL);
     add("session-slow-dark", &one, slow.clone(), details, DARK);
+    let lossy: Vec<Msg> = std::iter::once(Msg::Playing)
+        .chain((0..6).map(|_| bad(false)))
+        .collect();
+    add(
+        "session-slow-video",
+        &one,
+        session(movie(), &lossy),
+        None,
+        NORMAL,
+    );
     let lost = session(Media::Screen, &[Msg::Playing, good(), Msg::Reconnecting]);
     add("session-reconnecting", &one, lost, None, NORMAL);
-    let mut stopping = slow;
-    if let Some(s) = &mut stopping {
-        s.phase = Phase::Stopping;
-    }
+    let phase = |mut session: Option<Session>, phase: Phase| {
+        if let Some(s) = &mut session {
+            s.phase = phase;
+        }
+        session
+    };
+    let stopping = phase(slow, Phase::Stopping);
     add("session-stopping", &one, stopping, None, NORMAL);
+    let cancelling = phase(session(movie(), &[]), Phase::Stopping);
+    add("session-cancelling", &one, cancelling, None, NORMAL);
+    let pairing = phase(session(movie(), &[]), Phase::Pairing { slow: true });
+    add("session-pairing-slowly", &one, pairing, None, NORMAL);
 
-    let over = |title: &str, hint: &str, detail: &str| {
-        let mut session = Session::new(movie(), "Living Room".into());
-        session.phase = Phase::Over(Failure {
-            title: title.into(),
-            hint: hint.into(),
+    let over = |reason, detail: &str| {
+        let failure = Failure {
+            reason,
+            title: String::new(),
+            hint: String::new(),
             detail: detail.into(),
-        });
-        Some(session)
+        };
+        phase(session(movie(), &[]), Phase::Over(failure))
     };
     let failed = over(
-        "Living Room does not answer",
-        "Check that it is on and in the same network as this computer.",
+        Reason::NoAnswer,
         "connect to 192.168.1.20:7000: No route to host (os error 113)",
     );
     add("session-failed", &one, failed.clone(), None, NORMAL);
@@ -382,19 +465,20 @@ fn shots() -> Vec<Shot> {
         details,
         LARGE_TEXT,
     );
-    let left = over(
-        "Living Room ended the session",
-        "Someone stopped it there, or something else plays now.",
-        "",
-    );
+    let left = over(Reason::ReceiverLeft, "");
     add("session-ended-by-receiver", &one, left, None, NORMAL);
+    let no_capture = over(Reason::NoCapture, "no ScreenCast portal");
+    add("session-no-capture", &one, no_capture, None, NORMAL);
 
     let connecting = || session(Media::Screen, &[]);
     let pin: Option<fn(&Window)> =
-        Some(|ui| dialogs::pin("Bedroom", drop).present(Some(&ui.window)));
+        Some(|ui| dialogs::pin("Living Room", false, drop).present(Some(&ui.window)));
     add("dialog-pin", &one, connecting(), pin, NORMAL);
+    let again: Option<fn(&Window)> =
+        Some(|ui| dialogs::pin("Living Room", true, drop).present(Some(&ui.window)));
+    add("dialog-pin-again", &one, connecting(), again, NORMAL);
     let typed: Option<fn(&Window)> = Some(|ui| {
-        let dialog = dialogs::pin("Bedroom", drop);
+        let dialog = dialogs::pin("Living Room", false, drop);
         if let Some(entry) = dialog.extra_child().and_downcast::<gtk::Entry>() {
             entry.set_text("482915");
         }
@@ -453,19 +537,42 @@ fn shots() -> Vec<Shot> {
     shots
 }
 
-fn home(receivers: &[(&str, bool)], selected: Option<&str>) -> Home {
+fn receiver(name: &str, needs_pin: bool) -> Receiver {
+    Receiver {
+        name: name.into(),
+        needs_pin,
+        address: None,
+    }
+}
+
+fn living_room() -> Receiver {
+    receiver("Living Room", false)
+}
+
+fn home(receivers: &[(&str, bool)], chosen: Option<&str>) -> Home {
     Home {
-        receivers: receivers
-            .iter()
-            .map(|(name, needs_pin)| Receiver {
-                name: (*name).into(),
-                needs_pin: *needs_pin,
-                added: false,
-            })
-            .collect(),
-        selected: selected.map(str::to_owned),
+        receivers: receivers.iter().map(|(n, pin)| receiver(n, *pin)).collect(),
+        chosen: chosen.map(str::to_owned),
         ..Home::default()
     }
+}
+
+/// A picture to show for a file.
+fn picture(name: &str, (width, height): (i32, i32)) -> PathBuf {
+    let file = std::env::temp_dir().join(format!("crabplay-states-{name}.png"));
+    let mut pixels = Vec::new();
+    for y in 0..height {
+        for x in 0..width {
+            let (x, y) = (x * 255 / width, y * 255 / height);
+            pixels.extend([(40 + y / 2) as u8, (60 + x / 3) as u8, (170 - y / 3) as u8]);
+        }
+    }
+    let format = gdk::MemoryFormat::R8g8b8;
+    let bytes = glib::Bytes::from_owned(pixels);
+    gdk::MemoryTexture::new(width, height, format, &bytes, width as usize * 3)
+        .save_to_png(&file)
+        .expect("save the picture");
+    file
 }
 
 fn movie() -> Media {

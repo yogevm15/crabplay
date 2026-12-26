@@ -9,9 +9,9 @@ use crate::APP_ID;
 
 const REPOSITORY: &str = "https://github.com/yogevm15/crabplay";
 
-/// Asks for the PIN `receiver` shows. `answer` gets it, or is dropped when
-/// the user gives up.
-pub fn pin(receiver: &str, answer: impl FnOnce(String) + 'static) -> adw::AlertDialog {
+/// Asks for the PIN `receiver` shows, `again` after a wrong one. `answer`
+/// gets it, or is dropped when the user gives up.
+pub fn pin(receiver: &str, again: bool, answer: impl FnOnce(String) + 'static) -> adw::AlertDialog {
     let entry = gtk::Entry::builder()
         .input_purpose(gtk::InputPurpose::Digits)
         .activates_default(true)
@@ -24,7 +24,11 @@ pub fn pin(receiver: &str, answer: impl FnOnce(String) + 'static) -> adw::AlertD
     let complete = |pin: &str| !pin.is_empty() && pin.chars().all(|c| c.is_ascii_digit());
     ask(
         &gettext_with("Pair With {}", receiver),
-        &gettext("Enter the PIN shown on the TV."),
+        &if again {
+            gettext("Wrong PIN. Enter the one your TV shows now.")
+        } else {
+            gettext("Enter the PIN your TV shows.")
+        },
         &gettext("_Pair"),
         entry,
         complete,
@@ -41,8 +45,10 @@ pub fn address(answer: impl FnOnce(String) + 'static) -> adw::AlertDialog {
     let label = gettext("IP address");
     entry.update_property(&[gtk::accessible::Property::Label(&label)]);
     ask(
-        &gettext("Connect by Address"),
-        &gettext("Enter the IP address of your TV. You can find it in the TV’s network settings."),
+        &gettext("Add TV by Address"),
+        &gettext(
+            "TVs appear by themselves when they are switched on and on the same network as this computer. Guest networks and VPNs can hide them.\n\nYou can also enter the IP address of your TV. It is in the TV’s network settings.",
+        ),
         &gettext("_Add"),
         entry,
         is_address,
@@ -120,7 +126,7 @@ pub fn shortcuts() -> gtk::ShortcutsWindow {
         (
             gettext("General"),
             vec![
-                (gettext("Connect by address"), "win.add-address"),
+                (gettext("Add a TV by address"), "win.add-address"),
                 (gettext("Preferences"), "win.preferences"),
                 (gettext("Keyboard shortcuts"), "win.show-help-overlay"),
                 (gettext("Quit"), "app.quit"),

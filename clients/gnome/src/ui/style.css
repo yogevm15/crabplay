@@ -1,5 +1,14 @@
-.clock {
-  font-size: 1.5em;
+.artwork {
+  min-width: 112px;
+  min-height: 112px;
+  border-radius: 9999px;
+  color: @accent_color;
+  background: alpha(@accent_bg_color, 0.15);
+}
+
+.artwork.small {
+  min-width: 56px;
+  min-height: 56px;
 }
 
 .pin {
