@@ -45,6 +45,34 @@ The picture is shown 0.1 to 0.75 s after it was captured, depending on the
 receiver: LG TVs, for example, stutter or stay silent with less than 0.75 s
 when there is sound. The apps' "Latency" setting overrides that.
 
+## Development
+
+```sh
+sudo apt install pkg-config clang libgtk-4-dev libadwaita-1-dev libpipewire-0.3-dev ffmpeg
+cargo test --workspace
+```
+
+Tests that need ffmpeg skip themselves without it.
+
+A screen share can pass every short test and still get worse over minutes. In
+its path (`media/portal.rs`, `media/live.rs`, `airplay/sink.rs` in the core):
+
+- nothing queues frames without a limit in time: replace or drop them, encoded
+  ones only up to the next keyframe;
+- timestamps are capture times, never arrival times or counted frames;
+- sound and video never wait for each other.
+
+This measures the whole path against a fake receiver, here on a 40 Mbit/s
+network that drops to 6 for ten seconds. Run it before and after a change:
+
+```sh
+SECS=60 MBIT=40 DIP=6 DIP_FROM=10 DIP_TO=20 LOG=1 \
+  cargo test --release -p crabplay-core --features portal soak -- --ignored --nocapture
+```
+
+To try a real session without a TV, run [UxPlay](https://github.com/FDH2/UxPlay).
+It pairs differently from TVs, so changes to pairing need a TV as well.
+
 ## License
 
 Apache-2.0, except `crates/crabplay-fairplay` (LGPL-3.0-or-later). See
