@@ -835,6 +835,26 @@ fn bench_pan() {
     }
 }
 
+/// Refined until a finer QP would need too many bits, and then left alone.
+#[test]
+fn a_still_picture_settles() {
+    let mut enc = Encoder::new(Config {
+        qp: None,
+        bitrate_kbps: 800,
+        ..cfg(320, 176, 0)
+    })
+    .unwrap();
+    let still = synth(320, 176, 0);
+    let qps: Vec<u8> = (0..60).map(|_| enc.encode_au(&still, false).qp).collect();
+    assert!(qps[30..].iter().all(|&q| q == qps[30]), "{qps:?}");
+    assert!(qps[30] < qps[0], "{qps:?}");
+    // Motion is free to go finer or coarser again.
+    let moving: Vec<u8> = (1..20)
+        .map(|t| enc.encode_au(&synth(320, 176, t), false).qp)
+        .collect();
+    assert!(moving.iter().any(|&q| q != qps[30]), "{moving:?}");
+}
+
 /// Pictures of noise, flat areas and extremes that jump around, at sizes
 /// and QPs of all kinds.
 #[test]

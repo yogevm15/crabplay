@@ -29,7 +29,15 @@ pub struct RateControl {
     prev_luma: Vec<u8>,
     cplx_p: Option<f64>,
     cplx_now: f64,
+    /// The QP at which a still picture was too big, plus one. A still
+    /// picture is refined step by step until there is a residual to code
+    /// everywhere at once; without this it would start over again and
+    /// again, encoding every few frames twice.
+    still_floor: Option<f64>,
 }
+
+/// The temporal complexity of a still picture.
+const STILL: f64 = 0.5;
 
 /// IDR budget, in average frames.
 const I_RATIO: f64 = 2.5;
@@ -57,6 +65,7 @@ impl RateControl {
             prev_luma: Vec::new(),
             cplx_p: None,
             cplx_now: 1.0,
+            still_floor: None,
         }
     }
 
@@ -81,7 +90,7 @@ impl RateControl {
                 .zip(&self.prev_luma)
                 .map(|(a, b)| a.abs_diff(*b) as u64)
                 .sum();
-            (s as f64 / sample.len().max(1) as f64).max(0.5)
+            (s as f64 / sample.len().max(1) as f64).max(STILL)
         } else {
             8.0
         };
@@ -92,6 +101,9 @@ impl RateControl {
     /// QP for the next frame.
     pub fn frame_qp(&mut self, idr: bool, src: &SrcPic) -> u8 {
         self.cplx_now = self.temporal_complexity(src);
+        if idr || self.cplx_now > STILL {
+            self.still_floor = None;
+        }
         let buf = self
             .buffer
             .clamp(-VBV_FRAMES * self.target, VBV_FRAMES * self.target);
@@ -121,16 +133,19 @@ impl RateControl {
                 (None, _) => self.last_qp + 2.0,
             }
         };
-        let q = qp.round().clamp(QP_MIN as f64, QP_MAX as f64);
-        q as u8
+        let min = self.still_floor.unwrap_or(QP_MIN as f64);
+        qp.round().clamp(min, QP_MAX as f64) as u8
     }
 
     /// If a frame of `bits` at `qp` is over its cap, the QP to retry with.
-    pub fn check_overshoot(&self, idr: bool, qp: u8, bits: usize) -> Option<u8> {
+    pub fn check_overshoot(&mut self, idr: bool, qp: u8, bits: usize) -> Option<u8> {
         let cap = if idr { I_CAP } else { P_CAP } * self.target;
         let bits = bits as f64;
         if bits <= cap || qp >= QP_MAX {
             return None;
+        }
+        if !idr && self.cplx_now <= STILL {
+            self.still_floor = Some(qp as f64 + 1.0);
         }
         let delta = (6.0 * (bits / (0.9 * cap)).log2()).ceil().clamp(1.0, 8.0);
         Some((qp as f64 + delta).min(QP_MAX as f64) as u8)
