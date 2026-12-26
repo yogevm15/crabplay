@@ -3,8 +3,8 @@
 //! it and HAP.
 //!
 //! - Raw pair-setup: `POST /pair-setup` with our 32-byte Ed25519 public
-//!   key; the receiver answers with its own. Repeated on each connection. On first use,
-//!   the verified key is stored (`pairing = raw` in the credential store).
+//!   key; the receiver answers with its own. Repeated on each connection.
+//!   The verified key is stored (`pairing = raw` in the credential store).
 //! - Raw pair-verify: V1 `01 00 00 00 ‖ X25519 pub ‖ Ed25519 pub` → V2
 //!   `X25519 pub ‖ enc(signature)`; `S = X25519`, AES-128-CTR key/IV =
 //!   SHA-512 of a label ‖ `S` (`keys::legacy_pair_verify_key_iv`); V3
@@ -22,7 +22,7 @@
 
 use std::net::{SocketAddr, TcpStream};
 
-use crate::airplay::credentials::{Identity, Query, Receiver, Store};
+use crate::airplay::credentials::{Identity, Receiver, Store};
 use crate::airplay::keys::legacy_pair_verify_key_iv;
 use crate::airplay::pair::{self, Control, Target};
 use crate::airplay::policy::has;
@@ -58,18 +58,7 @@ fn post(
     }
     let req = req.body(OCTETS, body);
     let resp = client.send(&req)?;
-    if !resp.is_success() {
-        let msg = format!(
-            "legacy pairing: {path} answered {} {}",
-            resp.status, resp.reason
-        );
-        return Err(match resp.status {
-            401 | 403 | 470 => Error::auth(msg),
-            404 => Error::not_found(msg),
-            _ => Error::protocol(msg),
-        });
-    }
-    Ok(resp.body)
+    Ok(resp.error_for_status("legacy pairing")?.body)
 }
 
 /// Raw pair-setup: returns the receiver's Ed25519 public key.
@@ -128,66 +117,21 @@ pub enum Connected {
     },
 }
 
-fn find_raw<'a>(target: &Target, store: &'a Store) -> Option<&'a Receiver> {
-    let ip = target.addr.ip();
-    store
-        .find(&target.query())
-        .or_else(|| {
-            store.find(&Query {
-                addr: Some(ip),
-                ..Query::default()
-            })
-        })
-        .filter(|r| r.raw)
-}
-
-fn has_hap_pairing(target: &Target, store: &Store) -> bool {
-    let ip = target.addr.ip();
-    store
-        .find(&target.query())
-        .or_else(|| {
-            store.find(&Query {
-                addr: Some(ip),
-                ..Query::default()
-            })
-        })
-        .is_some_and(|r| !r.raw)
-}
-
-fn txt_features(target: &Target) -> Option<u64> {
-    let d = target.device.as_ref()?;
-    d.airplay.as_ref().or(d.raop.as_ref())?.txt.features
-}
-
 /// Connects with the right pairing (see the module docs).
 pub fn connect(target: &Target, store: &mut Store) -> Result<Connected> {
-    if let Some(r) = find_raw(target, store).cloned() {
-        info!("airplay: legacy raw pair-verify with {}", r.name);
-        let mut client = pair::open(target.addr)?;
-        // Receivers keep raw pairing per connection: UxPlay answers a
-        // pair-verify that no pair-setup preceded on the same connection
-        // with an empty body. Like iOS, set up on every connection (it is
-        // one round trip without a PIN) and verify the key it returns.
-        let key = pair_setup(&mut client, &store.identity)?;
-        if key != r.public_key {
-            return Err(Error::auth(format!(
-                "{}: the saved receiver key changed; forget the pairing before connecting again",
-                r.name
-            )));
-        }
-        let secret = pair_verify(&mut client, &store.identity, &key)?;
-        return Ok(Connected::Legacy {
-            client,
-            addr: target.addr,
-            secret,
-        });
-    }
-    let candidate =
-        !has_hap_pairing(target, store) && txt_features(target).is_none_or(is_candidate);
-    if candidate {
+    let raw = match target.pairing(store) {
+        Some(r) => r.raw,
+        None => target
+            .txt()
+            .and_then(|t| t.features)
+            .is_none_or(is_candidate),
+    };
+    if raw {
         match raw_setup_and_verify(target, store) {
             Ok(c) => return Ok(c),
-            Err(e) if e.kind() == ErrorKind::Auth => return Err(e),
+            Err(e) if e.kind() == ErrorKind::Auth || e.code() == Some(pair::UNREACHABLE) => {
+                return Err(e)
+            }
             Err(e) => debug!("airplay: legacy raw pairing failed ({e}); trying HAP"),
         }
     }
@@ -195,21 +139,17 @@ pub fn connect(target: &Target, store: &mut Store) -> Result<Connected> {
 }
 
 fn raw_setup_and_verify(target: &Target, store: &mut Store) -> Result<Connected> {
-    info!(
-        "airplay: trying legacy raw pair-setup with {}",
-        target.label()
-    );
+    info!("airplay: legacy raw pairing with {}", target.label());
     let mut client = pair::open(target.addr)?;
+    // Receivers keep raw pairing per connection: UxPlay answers a
+    // pair-verify that no pair-setup preceded on the same connection with
+    // an empty body. Like iOS, set up every time: one round trip, no PIN.
     // A receiver that refuses raw pair-setup (LG webOS answers 403) does
     // not do raw pairing at all: not an authentication failure, so the
     // caller goes on to HAP pairing.
     let key = pair_setup(&mut client, &store.identity)
         .map_err(|e| Error::protocol(format!("raw pair-setup refused ({e})")))?;
-    let device_id = target
-        .device
-        .as_ref()
-        .and_then(|d| d.airplay.as_ref().or(d.raop.as_ref()))
-        .and_then(|a| a.txt.deviceid.clone());
+    let device_id = target.txt().and_then(|t| t.deviceid.clone());
     let id = format!(
         "raw:{}",
         device_id
@@ -225,7 +165,14 @@ fn raw_setup_and_verify(target: &Target, store: &mut Store) -> Result<Connected>
         raw: true,
     };
     let secret = pair_verify(&mut client, &store.identity, &key)?;
-    store.update(|s| s.upsert(record))?;
+    if target.pairing(store).is_some_and(|r| r.public_key != key) {
+        // Raw pairing proves nothing about a receiver it has not seen, so
+        // there is nobody to ask: a reinstalled UxPlay looks like this.
+        warn!("{}: has a new key since the last time", target.label());
+    }
+    if !store.receivers.contains(&record) {
+        store.update(|s| s.upsert(record))?;
+    }
     Ok(Connected::Legacy {
         client,
         addr: target.addr,
@@ -362,14 +309,17 @@ mod tests {
                 "round {round}: pair-setup on every connection"
             );
         }
-        let mut saved = store.receivers[0].clone();
-        saved.public_key[0] ^= 1;
-        store.upsert(saved.clone());
-        store.save().unwrap();
-        let err = connect(&target, &mut store).err().unwrap();
-        assert_eq!(err.kind(), ErrorKind::Auth);
-        let reloaded = Store::open(&path).unwrap();
-        assert_eq!(reloaded.receivers[0].public_key, saved.public_key);
+        // A receiver that was set up anew has another key, which replaces
+        // the stored one.
+        let current = store.receivers[0].clone();
+        let mut stale = current.clone();
+        stale.public_key[0] ^= 1;
+        store.update(|s| s.upsert(stale)).unwrap();
+        assert!(matches!(
+            connect(&target, &mut store).unwrap(),
+            Connected::Legacy { .. }
+        ));
+        assert_eq!(Store::open(&path).unwrap().receivers, [current]);
     }
 
     #[test]

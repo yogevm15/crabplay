@@ -1,8 +1,6 @@
 //! Deterministic fuzz smoke-test helpers shared by the codec tests: an
 //! xorshift64* PRNG and a byte-string mutator.
 
-#![cfg(test)]
-
 pub struct Rng(u64);
 
 impl Rng {

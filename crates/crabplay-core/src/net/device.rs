@@ -98,6 +98,15 @@ impl Device {
         self.airplay.as_ref().or(self.raop.as_ref())
     }
 
+    /// Whether its AirPlay record and what that advertises are known. The
+    /// RAOP record alone may have another port and lacks the device id, and
+    /// pairing depends on the features and flags.
+    pub fn is_complete(&self) -> bool {
+        self.airplay
+            .as_ref()
+            .is_some_and(|a| a.txt.features.is_some())
+    }
+
     /// What to look for in the stored pairings.
     pub fn query(&self) -> Query<'_> {
         let service = self.service();

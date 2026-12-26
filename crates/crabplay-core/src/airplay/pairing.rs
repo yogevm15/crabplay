@@ -16,8 +16,8 @@
 //!
 //! Each step is a pure function over TLV8 bodies so the transcripts are
 //! testable without a network; the drivers ([`pair_setup_pin`],
-//! [`pair_setup_transient`], [`pair_verify`]) run them over a
-//! [`Transport`].
+//! [`pair_setup_transient_for`], [`pair_verify`]) run them over the
+//! control connection.
 //!
 //! Sources: HomeKit Accessory Protocol specification (pair-setup §5.6,
 //! pair-verify §5.7, TLV types, error codes); pyatv (MIT)
@@ -26,6 +26,7 @@
 //! headers `X-Apple-HKP`, `User-Agent: AirPlay/320.20`, `Content-Type:
 //! application/octet-stream`, transient PIN and flag).
 
+use std::borrow::Cow;
 use std::io::{Read, Write};
 use std::time::Duration;
 
@@ -38,7 +39,7 @@ use crate::crypto::ring::{
 };
 use crate::crypto::srp::{SrpClient, HAP_USERNAME, HASH_LEN};
 use crate::error::{Error, ErrorKind, Result};
-use crate::net::http::{Conn, Request, Response, Version};
+use crate::net::http::Response;
 use crate::net::rtsp::RtspClient;
 
 /// The PIN of transient pair-setup.
@@ -48,6 +49,14 @@ pub const FLAG_TRANSIENT: u8 = 0x10;
 /// The user agent pyatv uses for pairing requests.
 pub const USER_AGENT: &str = "AirPlay/320.20";
 pub const CONTENT_TYPE: &str = "application/octet-stream";
+
+/// The error code when the other side does not accept (or is not) who we
+/// paired with.
+pub const REJECTED: &str = "pairing-rejected";
+
+fn rejected(msg: impl Into<Cow<'static, str>>) -> Error {
+    Error::auth(msg).with_code(REJECTED)
+}
 
 /// `X-Apple-HKP`: which pairing flavour a request belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,18 +86,13 @@ const VERIFY_ENCRYPT_SALT: &[u8] = b"Pair-Verify-Encrypt-Salt";
 const VERIFY_ENCRYPT_INFO: &[u8] = b"Pair-Verify-Encrypt-Info";
 
 // ---------------------------------------------------------------------------
-// Transport
-
-/// Sends one pairing request and returns the response body.
-pub trait Transport {
-    fn post(&mut self, path: &str, hkp: Hkp, body: &[u8]) -> Result<Vec<u8>>;
-}
+// Requests
 
 fn check_status(path: &str, resp: Response) -> Result<Vec<u8>> {
     match resp.status {
         200..=299 => Ok(resp.body),
         // "Connection Authorization Required" / forbidden: pairing refused.
-        401 | 403 | 470 => Err(Error::auth(format!(
+        401 | 403 | 470 => Err(rejected(format!(
             "pairing: {path} refused with {} {}",
             resp.status, resp.reason
         ))),
@@ -99,32 +103,19 @@ fn check_status(path: &str, resp: Response) -> Result<Vec<u8>> {
     }
 }
 
-fn pairing_request(mut req: Request, hkp: Hkp, body: &[u8]) -> Request {
+/// Sends one pairing request and returns the response body.
+fn post<S: Read + Write>(
+    client: &mut RtspClient<S>,
+    path: &str,
+    hkp: Hkp,
+    body: &[u8],
+) -> Result<Vec<u8>> {
+    let mut req = client.prepare("POST", path);
     req.headers.set("User-Agent", USER_AGENT);
     req.headers.set("X-Apple-HKP", hkp.as_str());
     req.headers.set("Content-Length", body.len().to_string());
-    req.body(CONTENT_TYPE, body.to_vec())
-}
-
-/// Pairing requests as RTSP/1.0 (with CSeq), the control connection's
-/// native protocol.
-impl<S: Read + Write> Transport for RtspClient<S> {
-    fn post(&mut self, path: &str, hkp: Hkp, body: &[u8]) -> Result<Vec<u8>> {
-        let req = pairing_request(self.prepare("POST", path), hkp, body);
-        let resp = self.send(&req)?;
-        check_status(path, resp)
-    }
-}
-
-/// Pairing requests as HTTP/1.1 (what pyatv sends).
-impl<S: Read + Write> Transport for Conn<S> {
-    fn post(&mut self, path: &str, hkp: Hkp, body: &[u8]) -> Result<Vec<u8>> {
-        let req = pairing_request(Request::new("POST", path, Version::Http11), hkp, body);
-        trace!("> POST {path} (HTTP/1.1, {} bytes)", body.len());
-        let resp = self.request(&req)?;
-        trace!("< {} {}", resp.status, resp.reason);
-        check_status(path, resp)
-    }
+    let resp = client.send(&req.body(CONTENT_TYPE, body.to_vec()))?;
+    check_status(path, resp)
 }
 
 // ---------------------------------------------------------------------------
@@ -178,7 +169,13 @@ fn parse(body: &[u8], what: &str, expect_state: u8) -> Result<Tlv8> {
             Some(errors::UNAVAILABLE) | Some(errors::MAX_PEERS) => " (receiver not pairable now)",
             _ => "",
         };
-        return Err(Error::auth(format!("pairing: {what}: {e}{hint}")));
+        let msg = format!("pairing: {what}: {e}{hint}");
+        // The others (busy, too many tries) pass; a new PIN does not help.
+        return Err(if tlv.get_u8(tag::ERROR) == Some(errors::AUTHENTICATION) {
+            rejected(msg)
+        } else {
+            Error::auth(msg)
+        });
     }
     match tlv.state() {
         Some(s) if s == expect_state => Ok(tlv),
@@ -340,7 +337,7 @@ pub fn verify_exchange(
     let sub = open(&key, b"PV-Msg02", &m2.encrypted, "pair-verify M2")?;
     let id = sub.require(tag::IDENTIFIER)?;
     if id != receiver_id {
-        return Err(Error::auth(format!(
+        return Err(rejected(format!(
             "pairing: pair-verify M2: receiver id {:?} does not match the paired id {:?} (re-pair?)",
             String::from_utf8_lossy(id),
             String::from_utf8_lossy(receiver_id)
@@ -349,7 +346,7 @@ pub fn verify_exchange(
     let signature = sub.require(tag::SIGNATURE)?;
     let info = [&m2.public_key[..], id, our_ephemeral].concat();
     ed25519_verify(receiver_ltpk, &info, signature)
-        .map_err(|_| Error::auth("pairing: pair-verify M2: bad receiver signature (re-pair?)"))?;
+        .map_err(|_| rejected("pairing: pair-verify M2: bad receiver signature (re-pair?)"))?;
     let our_id = identity.id.as_bytes();
     let ours = [&our_ephemeral[..], our_id, &m2.public_key].concat();
     let sub = Tlv8::new()
@@ -369,8 +366,8 @@ fn verify_m3_body(encrypted: Vec<u8>) -> Vec<u8> {
 // Drivers
 
 /// `POST /pair-pin-start`: asks the receiver to show its PIN.
-pub fn pin_start<T: Transport>(t: &mut T) -> Result<()> {
-    t.post("/pair-pin-start", Hkp::Normal, &[]).map(|_| ())
+pub fn pin_start<S: Read + Write>(client: &mut RtspClient<S>) -> Result<()> {
+    post(client, "/pair-pin-start", Hkp::Normal, &[]).map(|_| ())
 }
 
 /// The longest back-off a receiver asks for (TLV error 3 with a retry
@@ -387,25 +384,25 @@ fn backoff(body: &[u8]) -> Option<Duration> {
 }
 
 /// `/pair-pin-start` (if `show_pin`) and M1; the raw M2 body.
-fn pin_setup_m1<T: Transport>(t: &mut T, show_pin: bool) -> Result<Vec<u8>> {
+fn pin_setup_m1<S: Read + Write>(client: &mut RtspClient<S>, show_pin: bool) -> Result<Vec<u8>> {
     if show_pin {
         debug!("pair-setup: /pair-pin-start");
-        pin_start(t)?;
+        pin_start(client)?;
     }
     debug!("pair-setup: M1");
-    t.post("/pair-setup", Hkp::Normal, &setup_m1(false))
+    post(client, "/pair-setup", Hkp::Normal, &setup_m1(false))
 }
 
 /// Pair-setup with a PIN. Sends `/pair-pin-start` (if `show_pin`) and
 /// M1, then calls `get_pin` (the TV shows it by now), then finishes
 /// M3–M6.
-pub fn pair_setup_pin<T: Transport>(
-    t: &mut T,
+pub fn pair_setup_pin<S: Read + Write>(
+    client: &mut RtspClient<S>,
     identity: &Identity,
     show_pin: bool,
     get_pin: impl FnOnce() -> Result<String>,
 ) -> Result<ReceiverIdentity> {
-    let mut m1 = pin_setup_m1(t, show_pin)?;
+    let mut m1 = pin_setup_m1(client, show_pin)?;
     if let Some(wait) = backoff(&m1).filter(|w| *w <= MAX_BACKOFF) {
         // The LG answers M1 this way right after the transient tries fail.
         debug!(
@@ -413,7 +410,7 @@ pub fn pair_setup_pin<T: Transport>(
             wait.as_secs()
         );
         std::thread::sleep(wait + Duration::from_millis(500));
-        m1 = pin_setup_m1(t, show_pin)?;
+        m1 = pin_setup_m1(client, show_pin)?;
     }
     let m2 = parse_setup_m2(&m1)?;
     debug!(
@@ -428,10 +425,10 @@ pub fn pair_setup_pin<T: Transport>(
     }
     let (m3, srp) = setup_m3(&m2, pin)?;
     debug!("pair-setup: M3");
-    let k = parse_setup_m4(&t.post("/pair-setup", Hkp::Normal, &m3)?, srp)?;
+    let k = parse_setup_m4(&post(client, "/pair-setup", Hkp::Normal, &m3)?, srp)?;
     debug!("pair-setup: M4 ok, M5");
     let m5 = setup_m5_body(setup_m5(&k, identity)?);
-    let receiver = parse_setup_m6(&t.post("/pair-setup", Hkp::Normal, &m5)?, &k)?;
+    let receiver = parse_setup_m6(&post(client, "/pair-setup", Hkp::Normal, &m5)?, &k)?;
     debug!(
         "pair-setup: M6 ok, receiver id {:?}",
         String::from_utf8_lossy(&receiver.id)
@@ -461,8 +458,8 @@ fn transport_failure(e: &Error) -> bool {
 ///   with the empty password.
 ///
 /// A receiver that accepts the first try sees exactly the old exchange.
-pub fn pair_setup_transient_for<T: Transport>(
-    t: &mut T,
+pub fn pair_setup_transient_for<S: Read + Write>(
+    client: &mut RtspClient<S>,
     legacy_preferring: bool,
 ) -> Result<Shared> {
     let hkps = if legacy_preferring {
@@ -475,8 +472,7 @@ pub fn pair_setup_transient_for<T: Transport>(
     loop {
         let hkp = hkps[hkp_i];
         debug!("transient pair-setup: M1 (HKP {})", hkp.as_str());
-        let m2 = match t
-            .post("/pair-setup", hkp, &setup_m1(true))
+        let m2 = match post(client, "/pair-setup", hkp, &setup_m1(true))
             .and_then(|b| parse_setup_m2(&b))
         {
             Ok(m2) => m2,
@@ -492,10 +488,7 @@ pub fn pair_setup_transient_for<T: Transport>(
         };
         let (m3, srp) = setup_m3(&m2, pins[pin_i])?;
         debug!("transient pair-setup: M3");
-        match t
-            .post("/pair-setup", hkp, &m3)
-            .and_then(|b| parse_setup_m4(&b, srp))
-        {
+        match post(client, "/pair-setup", hkp, &m3).and_then(|b| parse_setup_m4(&b, srp)) {
             Ok(k) => {
                 debug!("transient pair-setup: M4 ok");
                 return Ok(Shared(k.to_vec()));
@@ -511,8 +504,8 @@ pub fn pair_setup_transient_for<T: Transport>(
 
 /// Pair-verify against a paired receiver. The caller enables the
 /// encrypted channel with the result right after.
-pub fn pair_verify<T: Transport>(
-    t: &mut T,
+pub fn pair_verify<S: Read + Write>(
+    client: &mut RtspClient<S>,
     identity: &Identity,
     receiver_id: &[u8],
     receiver_ltpk: &[u8; 32],
@@ -520,7 +513,12 @@ pub fn pair_verify<T: Transport>(
     let eph = X25519Ephemeral::generate()?;
     let our_public = eph.public_key();
     debug!("pair-verify: M1");
-    let m2 = parse_verify_m2(&t.post("/pair-verify", Hkp::Normal, &verify_m1(&our_public))?)?;
+    let m2 = parse_verify_m2(&post(
+        client,
+        "/pair-verify",
+        Hkp::Normal,
+        &verify_m1(&our_public),
+    )?)?;
     let shared = eph.agree(&m2.public_key)?;
     let m3 = verify_exchange(
         identity,
@@ -531,10 +529,10 @@ pub fn pair_verify<T: Transport>(
         &shared,
     )?;
     debug!("pair-verify: M2 ok, M3");
-    let m4 = t.post("/pair-verify", Hkp::Normal, &verify_m3_body(m3))?;
+    let m4 = post(client, "/pair-verify", Hkp::Normal, &verify_m3_body(m3))?;
     parse(&m4, "pair-verify M4", 4).map_err(|e| {
-        if e.kind() == ErrorKind::Auth {
-            Error::auth(format!(
+        if e.code() == Some(REJECTED) {
+            rejected(format!(
                 "{} (receiver forgot this pairing? re-pair)",
                 e.message()
             ))
@@ -644,6 +642,18 @@ mod tests {
         let err = parse_setup_m2(&[6, 1, 2, 7, 1, 6]).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Auth);
         assert!(err.message().contains("not pairable"), "{err}");
+        // Only a refused identity asks for a new pairing, not a busy
+        // receiver or a back-off.
+        for (code, want) in [
+            (errors::AUTHENTICATION, Some(REJECTED)),
+            (errors::BACKOFF, None),
+            (errors::MAX_TRIES, None),
+            (errors::UNAVAILABLE, None),
+            (errors::BUSY, None),
+        ] {
+            let err = parse(&[6, 1, 4, 7, 1, code], "pair-verify M4", 4).unwrap_err();
+            assert_eq!(err.code(), want, "{err}");
+        }
         // Wrong state, garbage, empty.
         assert_eq!(
             parse_setup_m2(&[6, 1, 4]).unwrap_err().kind(),
@@ -662,44 +672,8 @@ mod fuzz {
     use super::*;
     use crate::airplay::info::Info;
     use crate::airplay::secure::SecureStream;
+    use crate::codec::fuzz::Rng;
     use crate::net::http::tests::Duplex;
-
-    struct Rng(u64);
-
-    impl Rng {
-        fn next(&mut self) -> u64 {
-            self.0 ^= self.0 << 13;
-            self.0 ^= self.0 >> 7;
-            self.0 ^= self.0 << 17;
-            self.0
-        }
-
-        fn below(&mut self, n: usize) -> usize {
-            (self.next() % n as u64) as usize
-        }
-
-        fn mutate(&mut self, seed: &[u8]) -> Vec<u8> {
-            let mut v = seed.to_vec();
-            for _ in 0..1 + self.below(6) {
-                match self.below(4) {
-                    0 if !v.is_empty() => {
-                        let i = self.below(v.len());
-                        v[i] ^= 1 << self.below(8);
-                    }
-                    1 if !v.is_empty() => {
-                        let i = self.below(v.len());
-                        v[i] = [0, 1, 0xff, 0x7f, 2][self.below(5)];
-                    }
-                    2 => v.truncate(self.below(v.len() + 1)),
-                    _ => {
-                        let i = self.below(v.len() + 1);
-                        v.insert(i, self.next() as u8);
-                    }
-                }
-            }
-            v
-        }
-    }
 
     #[test]
     fn parsers_never_panic() {
@@ -725,7 +699,7 @@ mod fuzz {
         let info_body = info[info.windows(8).position(|w| w == b"bplist00").unwrap()..].to_vec();
         let identity = Identity::generate().unwrap();
         let k = [7u8; 64];
-        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let mut rng = Rng::new(0x9e37_79b9_7f4a_7c15);
         for _ in 0..3000 {
             let _ = parse_setup_m2(&rng.mutate(&m2));
             let _ = parse_setup_m6(&rng.mutate(&m6), &k);
@@ -758,7 +732,7 @@ mod fuzz {
         w.write_all(b"RTSP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n")
             .unwrap();
         let wire = w.into_inner().output;
-        let mut rng = Rng(42);
+        let mut rng = Rng::new(42);
         for _ in 0..2000 {
             let input = rng.mutate(&wire);
             let mut d = Duplex::new(&input);

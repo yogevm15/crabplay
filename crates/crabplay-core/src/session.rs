@@ -28,7 +28,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::airplay::pair::Target;
+use crate::airplay::pair::{self, Target, Wanted};
 use crate::airplay::MirrorOptions;
 use crate::ctx::Ctx;
 use crate::error::{Error, Result};
@@ -443,22 +443,22 @@ fn keep_working<T>(what: &str, results: Vec<(String, Result<T>)>) -> Result<Vec<
     }
 }
 
-/// Whether finding `query` browses the network (a name, not an address).
-fn by_name(query: &str) -> bool {
-    crate::airplay::pair::parse_addr(query).is_none()
+/// Whether finding a receiver browses the network (a name, not an address
+/// or a device that discovery found).
+fn by_name(wanted: &Wanted) -> bool {
+    matches!(wanted, Wanted::Name(n) if pair::parse_addr(n).is_none())
 }
 
 /// Resolves every receiver in parallel (discovery browses for names).
-fn resolve_all(queries: &[String], rejoin: &Rejoin, events: &Events) -> Result<Vec<Target>> {
-    let resolve = &*rejoin.resolve;
+fn resolve_all(queries: &[Wanted], events: &Events) -> Result<Vec<Target>> {
     let results = std::thread::scope(|s| {
         let handles: Vec<_> = queries
             .iter()
             .map(|q| {
                 if by_name(q) {
-                    events.progress(Progress::Begin(Step::Find(q.clone())));
+                    events.progress(Progress::Begin(Step::Find(q.to_string())));
                 }
-                s.spawn(move || resolve(q))
+                s.spawn(move || pair::resolve(q))
             })
             .collect();
         queries
@@ -469,13 +469,13 @@ fn resolve_all(queries: &[String], rejoin: &Rejoin, events: &Events) -> Result<V
                     .join()
                     .unwrap_or_else(|_| Err(Error::process("resolve thread panicked")));
                 match &r {
-                    Err(e) => events.receiver(q, ReceiverState::Failed, Some(e)),
+                    Err(e) => events.receiver(&q.to_string(), ReceiverState::Failed, Some(e)),
                     Ok(_) if by_name(q) => {
-                        events.progress(Progress::Done(Step::Find(q.clone()), None))
+                        events.progress(Progress::Done(Step::Find(q.to_string()), None))
                     }
                     Ok(_) => {}
                 }
-                (q.clone(), r)
+                (q.to_string(), r)
             })
             .collect()
     });
@@ -680,7 +680,7 @@ impl Frames {
 /// `opts.reconnect`.
 pub fn play(opts: PlayOptions, frames: Frames, ctx: &Ctx) -> Result<()> {
     let rejoin = Rejoin::system(opts.reconnect, ctx);
-    let connect = |t: &Target, m: &MirrorOptions| connect_one(t, m, ctx);
+    let connect = |t: &Target, m: &MirrorOptions| pair::reach(t, |t| connect_one(t, m, ctx));
     play_with(opts, frames, &connect, ctx, &rejoin)
 }
 
@@ -742,7 +742,7 @@ fn play_with(
     let d = desired(&opts, &input, leads.video_ms);
 
     // 2. Receivers, before ffmpeg.
-    let targets = resolve_all(&opts.to, rejoin, &ctx.events)?;
+    let targets = resolve_all(&opts.to, &ctx.events)?;
     let mirror = MirrorOptions {
         latency_ms: opts.latency_ms,
         audio,

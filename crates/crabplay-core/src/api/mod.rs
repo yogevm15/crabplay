@@ -15,6 +15,7 @@ pub use options::{Input, Options, PixelFormat};
 pub use session::{ReceiverInfo, Session, SessionState, Stopper};
 pub use stream::{AudioWriter, ConfigFormat, Frame, FrameBuffer, Stream, Written, H264};
 
+use crate::airplay::pair::Wanted;
 use crate::error::{Error, Result};
 use crate::events::{Event, Paired, PinRequest, Unpaired};
 use crate::net::discover::DeviceInfo;
@@ -42,6 +43,14 @@ pub fn pair(target: &str, on_pin: impl FnMut(&PinRequest) -> Option<String>) -> 
 /// [`pair`] with the storage (and events) of `options`.
 pub fn pair_with(
     target: &str,
+    options: &Options,
+    on_pin: impl FnMut(&PinRequest) -> Option<String>,
+) -> Result<Paired> {
+    pair_wanted(&Wanted::Name(target.to_owned()), options, on_pin)
+}
+
+fn pair_wanted(
+    target: &Wanted,
     options: &Options,
     mut on_pin: impl FnMut(&PinRequest) -> Option<String>,
 ) -> Result<Paired> {
@@ -234,7 +243,9 @@ fn pair_on_demand(options: &Options, e: Error) -> Result<()> {
         (e.code(), e.device(), options.on_pin.clone())
     {
         info!("{device} needs pairing");
-        pair_with(device, options, |req| {
+        let wanted = options.to.iter().find(|w| w.to_string() == device);
+        let named = Wanted::Name(device.to_owned());
+        pair_wanted(wanted.unwrap_or(&named), options, |req| {
             (f.lock().unwrap_or_else(|e| e.into_inner()))(req)
         })?;
         return Ok(());

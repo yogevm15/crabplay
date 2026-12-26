@@ -6,10 +6,12 @@
 //! it), and switches the connection to the encrypted channel. The
 //! returned [`Control`] carries the RTSP client and the shared secret.
 
+use std::fmt;
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::time::Duration;
 
 use crate::airplay::credentials::{Identity, Query, Receiver, Store};
+use crate::airplay::discovery::AirPlayTxt;
 use crate::airplay::info::get_info;
 use crate::airplay::pairing::{self, Shared};
 use crate::airplay::secure::SecureStream;
@@ -26,6 +28,9 @@ pub const DEFAULT_PORT: u16 = 7000;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
 const DISCOVER_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// The error code when the TCP connection to a receiver fails.
+pub const UNREACHABLE: &str = "unreachable";
 
 /// The encrypted control connection.
 pub type SecureClient = RtspClient<SecureStream<TcpStream>>;
@@ -57,7 +62,25 @@ impl std::fmt::Debug for Control {
     }
 }
 
-/// A resolved `NAME|ADDR`.
+/// A receiver as the program names it.
+#[derive(Debug, Clone)]
+pub enum Wanted {
+    /// A name, a part of one, or an address.
+    Name(String),
+    /// One that discovery found.
+    Device(Box<Device>),
+}
+
+impl fmt::Display for Wanted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Wanted::Name(name) => name,
+            Wanted::Device(d) => &d.name,
+        })
+    }
+}
+
+/// A receiver and the address of its control port.
 #[derive(Debug, Clone)]
 pub struct Target {
     pub addr: SocketAddr,
@@ -66,6 +89,17 @@ pub struct Target {
 }
 
 impl Target {
+    fn of(device: Device) -> Result<Target> {
+        let ep = device
+            .service()
+            .map(|s| &s.endpoint)
+            .ok_or_else(|| Error::unsupported(format!("{} does not speak AirPlay", device.name)))?;
+        Ok(Target {
+            addr: SocketAddr::new(ep.addr(), ep.port),
+            device: Some(device),
+        })
+    }
+
     /// The device's display name, else the address.
     pub fn label(&self) -> String {
         self.device
@@ -74,16 +108,22 @@ impl Target {
             .unwrap_or_else(|| self.addr.to_string())
     }
 
-    /// A credentials query from what discovery knows.
+    /// What to look for in the stored pairings.
     pub fn query(&self) -> Query<'_> {
-        let mut q = Query::default();
-        if let Some(d) = &self.device {
-            let txt = d.airplay.as_ref().or(d.raop.as_ref()).map(|a| &a.txt);
-            q.public_key = txt.and_then(|t| t.pk.as_deref());
-            q.device_id = txt.and_then(|t| t.deviceid.as_deref());
-            q.names = d.names();
+        Query {
+            addr: Some(self.addr.ip()),
+            ..self.device.as_ref().map(Device::query).unwrap_or_default()
         }
-        q
+    }
+
+    /// The stored pairing with this receiver.
+    pub fn pairing<'a>(&self, store: &'a Store) -> Option<&'a Receiver> {
+        store.find(&self.query())
+    }
+
+    /// What it advertises, if discovery found it.
+    pub fn txt(&self) -> Option<&AirPlayTxt> {
+        self.device.as_ref()?.service().map(|s| &s.txt)
     }
 }
 
@@ -95,24 +135,66 @@ pub fn parse_addr(s: &str) -> Option<SocketAddr> {
     s.parse::<SocketAddr>().ok()
 }
 
-/// Resolves `NAME|ADDR` to the AirPlay control address.
-pub fn resolve(target: &str) -> Result<Target> {
-    if let Some(addr) = parse_addr(target) {
+/// Finds the address to connect to. Browses for a name, but not for a
+/// device that discovery already knows all about (see [`reach`]).
+pub fn resolve(wanted: &Wanted) -> Result<Target> {
+    let name = match wanted {
+        Wanted::Device(d) => {
+            let known = Target::of((**d).clone())?;
+            return Ok(if d.is_complete() {
+                known
+            } else {
+                look_up(&known)
+            });
+        }
+        Wanted::Name(name) => name,
+    };
+    if let Some(addr) = parse_addr(name) {
         return Ok(Target { addr, device: None });
     }
-    let device = discover::resolve(target, DISCOVER_TIMEOUT)?;
-    let ep = device
-        .airplay
-        .as_ref()
-        .or(device.raop.as_ref())
-        .map(|a| &a.endpoint)
-        .ok_or_else(|| Error::unsupported(format!("{} does not speak AirPlay", device.name)))?;
-    let addr = SocketAddr::new(ep.addr(), ep.port);
-    debug!("resolved {target:?} to {} at {addr}", device.name);
-    Ok(Target {
-        addr,
-        device: Some(device),
+    let target = Target::of(discover::resolve(name, DISCOVER_TIMEOUT)?)?;
+    debug!("resolved {name:?} to {} at {}", target.label(), target.addr);
+    Ok(target)
+}
+
+/// Looks a receiver up again, which may have a new address by now; the
+/// known one if browsing does not find it.
+pub fn look_up(target: &Target) -> Target {
+    find_again(target).unwrap_or_else(|e| {
+        debug!("{}: {e}", target.label());
+        target.clone()
     })
+}
+
+fn find_again(target: &Target) -> Result<Target> {
+    match &target.device {
+        Some(d) => Target::of(discover::find_again(d, DISCOVER_TIMEOUT)?),
+        None => Ok(target.clone()),
+    }
+}
+
+/// Runs `connect` with `target`, and once more with the receiver's new
+/// address when nothing answers at the known one.
+pub fn reach<T>(target: &Target, connect: impl FnMut(&Target) -> Result<T>) -> Result<T> {
+    reach_with(target, connect, look_up)
+}
+
+fn reach_with<T>(
+    target: &Target,
+    mut connect: impl FnMut(&Target) -> Result<T>,
+    look_up: impl FnOnce(&Target) -> Target,
+) -> Result<T> {
+    match connect(target) {
+        Err(e) if e.code() == Some(UNREACHABLE) && target.device.is_some() => {
+            let again = look_up(target);
+            if again.addr == target.addr {
+                return Err(e);
+            }
+            info!("{} moved to {}", again.label(), again.addr);
+            connect(&again)
+        }
+        result => result,
+    }
 }
 
 /// Opens a plain control connection with timeouts set.
@@ -123,7 +205,7 @@ pub fn open(addr: SocketAddr) -> Result<RtspClient<TcpStream>> {
 /// [`open`] with `io` as the read and write timeout.
 fn open_within(addr: SocketAddr, io: Duration) -> Result<RtspClient<TcpStream>> {
     let stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT.min(io))
-        .map_err(|e| Error::io(format!("airplay: connect to {addr}"), e))?;
+        .map_err(|e| Error::io(format!("airplay: connect to {addr}"), e).with_code(UNREACHABLE))?;
     stream
         .set_read_timeout(Some(io))
         .and_then(|()| stream.set_write_timeout(Some(io)))
@@ -159,10 +241,8 @@ pub fn connect_with(addr: SocketAddr, identity: &Identity, auth: Auth) -> Result
 /// with `X-Apple-HKP: 3` (W7, spec `airplay-mirroring.md` Appendix A).
 fn legacy_preferring(target: &Target) -> bool {
     target
-        .device
-        .as_ref()
-        .and_then(|d| d.airplay.as_ref().or(d.raop.as_ref()))
-        .and_then(|a| a.txt.features)
+        .txt()
+        .and_then(|t| t.features)
         .is_some_and(crate::airplay::legacy_pair::is_candidate)
 }
 
@@ -201,22 +281,20 @@ pub fn connect(target: &Target, store: &Store) -> Result<Control> {
 
 /// [`connect`] that has to authenticate within `io` (per read).
 pub fn connect_within(target: &Target, store: &Store, io: Duration) -> Result<Control> {
-    let found = store.find(&target.query()).or_else(|| {
-        let ip = target.addr.ip();
-        store.find(&Query {
-            addr: Some(ip),
-            ..Query::default()
-        })
-    });
     // Legacy raw pairings are verified by `airplay::legacy_pair` (W7).
-    match found.filter(|r| !r.raw) {
+    match target.pairing(store).filter(|r| !r.raw) {
         Some(r) => connect_auth(
             target.addr,
             &store.identity,
             Auth::Verified(r.clone()),
             false,
             io,
-        ),
+        )
+        // The receiver was reset or forgot us: pair again.
+        .map_err(|e| match e.code() {
+            Some(pairing::REJECTED) => pairing_required(target, e.message()),
+            _ => e,
+        }),
         // A transient try is a failed authentication to such a receiver,
         // and the LG doubles its pairing back-off on each one.
         None if pin_required(target) => Err(pairing_required(
@@ -243,11 +321,7 @@ pub fn connect_within(target: &Target, store: &Store, io: Duration) -> Result<Co
 /// Whether discovery says the receiver takes only PIN pairing (status
 /// flag 0x8 or 0x200), so transient pair-setup cannot succeed.
 fn pin_required(target: &Target) -> bool {
-    target
-        .device
-        .as_ref()
-        .and_then(|d| d.airplay.as_ref().or(d.raop.as_ref()))
-        .is_some_and(|a| a.txt.pin_required())
+    target.txt().is_some_and(AirPlayTxt::pin_required)
 }
 
 fn pairing_required(target: &Target, why: &str) -> Error {
@@ -294,10 +368,8 @@ pub fn pair_with(
         .or_else(|| plain_info.as_ref().and_then(|i| i.name.clone()))
         .unwrap_or_else(|| target.addr.ip().to_string());
     let device_id = target
-        .device
-        .as_ref()
-        .and_then(|d| d.airplay.as_ref().or(d.raop.as_ref()))
-        .and_then(|a| a.txt.deviceid.clone())
+        .txt()
+        .and_then(|t| t.deviceid.clone())
         .or_else(|| plain_info.as_ref().and_then(|i| i.device_id.clone()));
     let record = Receiver {
         id: receiver.id,
@@ -314,29 +386,32 @@ pub fn pair_with(
 /// The `pair` command body. `get_pin` is asked for the PIN the TV shows,
 /// after a `pin-required` event.
 pub fn pair(
-    target: &str,
+    target: &Wanted,
     pin: Option<&str>,
     ctx: &Ctx,
     get_pin: &mut dyn FnMut(&PinRequest) -> Result<String>,
 ) -> Result<Paired> {
     ctx.events
-        .progress(Progress::Begin(Step::Find(target.to_owned())));
+        .progress(Progress::Begin(Step::Find(target.to_string())));
     let found = resolve(target);
     ctx.events.progress(match &found {
-        Ok(_) => Progress::Done(Step::Find(target.to_owned()), None),
-        Err(e) => Progress::Failed(Step::Find(target.to_owned()), e.to_string()),
+        Ok(_) => Progress::Done(Step::Find(target.to_string()), None),
+        Err(e) => Progress::Failed(Step::Find(target.to_string()), e.to_string()),
     });
     let target = found?;
     let mut store = Store::open(&ctx.storage)?;
     let label = target.label();
-    info!("pairing with {label} at {}", target.addr);
-    let record = pair_with(&target, &mut store, pin, || {
-        let req = PinRequest {
-            name: label.clone(),
-            address: target.addr.to_string(),
-        };
-        ctx.events.emit(Event::PinRequired(req.clone()));
-        get_pin(&req)
+    let (record, addr) = reach(&target, |target| {
+        info!("pairing with {label} at {}", target.addr);
+        let record = pair_with(target, &mut store, pin, || {
+            let req = PinRequest {
+                name: label.clone(),
+                address: target.addr.to_string(),
+            };
+            ctx.events.emit(Event::PinRequired(req.clone()));
+            get_pin(&req)
+        })?;
+        Ok((record, target.addr))
     })?;
     info!(
         "paired with {} (receiver id {}); credentials in {}",
@@ -346,7 +421,7 @@ pub fn pair(
     );
     // Prove the pairing works: verify on a fresh connection and fetch the
     // full /info over the encrypted channel.
-    let mut control = connect_with(target.addr, &store.identity, Auth::Verified(record))?;
+    let mut control = connect_with(addr, &store.identity, Auth::Verified(record))?;
     let info = get_info(&mut control.client)?;
     let paired = Paired {
         name: label,
@@ -360,7 +435,9 @@ pub fn pair(
 /// The `unpair` command body: forgets the stored pairing.
 pub fn unpair(target: &str, ctx: &Ctx) -> Result<Vec<Unpaired>> {
     let mut store = Store::open(&ctx.storage)?;
-    let removed = forget(&mut store, target, resolve)?;
+    let removed = forget(&mut store, target, |name| {
+        resolve(&Wanted::Name(name.to_owned()))
+    })?;
     Ok(removed
         .iter()
         .map(|r| Unpaired {
@@ -663,13 +740,96 @@ mod tests {
         pair_with(&target(&fake), &mut store, None, || Ok("1234".into())).unwrap();
         fake.state.lock().unwrap().pairings.clear();
         let err = connect(&target(&fake), &store).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::Auth, "{err}");
+        assert_eq!(err.code(), Some("pairing-required"), "{err}");
         assert!(err.message().contains("re-pair"), "{err}");
 
         // A stored key that does not match the receiver fails in M2.
         store.receivers[0].public_key = [1; 32];
         let err = connect(&target(&fake), &store).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::Auth, "{err}");
+        assert_eq!(err.code(), Some("pairing-required"), "{err}");
+    }
+
+    /// The receiver has a new identity: its old pairing asks for a new
+    /// one, which replaces it.
+    #[test]
+    fn pairs_again_after_a_receiver_reset() {
+        let device = |fake: &FakeReceiver| {
+            let mut t = target(fake);
+            t.device = crate::net::device::tests::lan_devices()
+                .into_iter()
+                .find(|d| d.name == "Livingroom (2)");
+            t
+        };
+        let mut store = Store::open(&Storage::memory()).unwrap();
+        let old = FakeReceiver::start(Config {
+            id: b"old".to_vec(),
+            ..Config::default()
+        });
+        pair_with(&device(&old), &mut store, Some("1234"), || panic!()).unwrap();
+        let reset = FakeReceiver::start(Config {
+            id: b"new".to_vec(),
+            seed: [8; 32],
+            ..Config::default()
+        });
+        let t = device(&reset);
+        let err = connect(&t, &store).unwrap_err();
+        assert_eq!(err.code(), Some("pairing-required"), "{err}");
+        pair_with(&t, &mut store, Some("1234"), || panic!()).unwrap();
+        assert_eq!(store.receivers.len(), 1);
+        assert!(matches!(
+            connect(&t, &store).unwrap().auth,
+            Auth::Verified(_)
+        ));
+    }
+
+    /// The address of a paired receiver now belongs to another one.
+    #[test]
+    fn another_receivers_pairing_is_not_used() {
+        let fake = FakeReceiver::start(Config::default());
+        let mut dev = crate::net::device::tests::lan_devices().remove(0);
+        dev.airplay.as_mut().unwrap().txt.flags = None;
+        let mut store = Store::open(&Storage::memory()).unwrap();
+        store.upsert(Receiver {
+            id: b"other".to_vec(),
+            public_key: [1; 32],
+            name: "Bedroom TV".into(),
+            device_id: Some("11:22:33:44:55:66".into()),
+            addr: Some(fake.addr.to_string()),
+            raw: false,
+        });
+        let t = Target {
+            addr: fake.addr,
+            device: Some(dev),
+        };
+        assert_eq!(connect(&t, &store).unwrap().auth, Auth::Transient);
+    }
+
+    #[test]
+    fn a_moved_receiver_is_looked_up_once() {
+        let device = crate::net::device::tests::lan_devices().remove(0);
+        // At first it is taken where discovery found it.
+        let wanted = Wanted::Device(Box::new(device.clone()));
+        let found = resolve(&wanted).unwrap();
+        assert_eq!(found.addr.ip(), device.addrs()[0]);
+        assert_eq!(found.label(), wanted.to_string());
+
+        let at = |port| Target {
+            addr: ([127, 0, 0, 1], port).into(),
+            device: Some(device.clone()),
+        };
+        let connect = |t: &Target| match t.addr.port() {
+            2 => Ok(()),
+            _ => Err(Error::not_found("x").with_code(UNREACHABLE)),
+        };
+        assert!(reach_with(&at(1), connect, |_| at(2)).is_ok());
+        assert!(reach_with(&at(1), connect, |_| at(1)).is_err());
+        assert!(reach_with(&at(1), connect, |_| at(3)).is_err());
+        // Not for other errors, and not for a plain address.
+        let refuse = |_: &Target| Err::<(), _>(Error::auth("x"));
+        assert!(reach_with(&at(1), refuse, |_| panic!()).is_err());
+        let mut plain = at(1);
+        plain.device = None;
+        assert!(reach_with(&plain, connect, |_| panic!()).is_err());
     }
 }
 

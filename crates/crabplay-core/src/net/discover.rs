@@ -50,10 +50,7 @@ fn enough(cache: &Cache, wanted: impl Fn(&Device) -> bool) -> Option<Duration> {
     if found.is_empty() {
         return None;
     }
-    // The RAOP record alone may have another port and lacks the device id,
-    // and pairing depends on the TXT record.
-    let complete = |d: &Device| d.airplay.as_ref().is_some_and(|a| a.txt.features.is_some());
-    Some(if found.iter().any(complete) {
+    Some(if found.iter().any(Device::is_complete) {
         Duration::ZERO
     } else {
         GRACE

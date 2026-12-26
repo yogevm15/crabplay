@@ -5,6 +5,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::airplay::pair::Wanted;
 #[cfg(feature = "ffmpeg")]
 use crate::error::{Error, Result};
 use crate::types::Encoder;
@@ -67,8 +68,7 @@ pub struct RawAudioSpec {
 /// One session: the input, where it goes, and how it is encoded.
 #[derive(Debug, Clone)]
 pub struct PlayOptions {
-    /// Receivers by name (or part of it) or address.
-    pub to: Vec<String>,
+    pub to: Vec<Wanted>,
     /// How long a lost receiver is reconnected (zero: never).
     pub reconnect: Duration,
     pub latency_ms: Option<u32>,
