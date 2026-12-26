@@ -288,8 +288,8 @@ pub fn install_ffmpeg() -> std::result::Result<(), String> {
         .creation_flags(CREATE_NO_WINDOW);
     let out = winget.output().map_err(|e| format!("winget: {e}"))?;
     refresh_path();
-    // It also fails when ffmpeg is there already.
-    if out.status.success() || crabplay_core::find_ffmpeg().is_some() {
+    // It says that it failed when ffmpeg is there already.
+    if crabplay_core::find_ffmpeg().is_some() {
         return Ok(());
     }
     // Lines that show progress are overwritten again and again.

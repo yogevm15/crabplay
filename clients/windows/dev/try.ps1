@@ -4,6 +4,9 @@
 param([string]$Package, [string]$Listen)
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms
+Add-Type -Namespace Win -Name Input -MemberDefinition @"
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool SetForegroundWindow(System.IntPtr w);
+"@
 $ui = [System.Windows.Automation.AutomationElement]
 trap { Get-Content "$config/log.txt", "$config/said.txt" -ErrorAction Ignore; break }
 
@@ -27,7 +30,7 @@ function Start-App([string]$Address) {
         $app.Refresh()
     }
     $script:window = $ui::FromHandle($app.MainWindowHandle)
-    $window.SetFocus()
+    [void][Win.Input]::SetForegroundWindow($app.MainWindowHandle)
 }
 
 # The control called $Name that can be used, with what $Pattern does.
@@ -77,6 +80,7 @@ $app.Modules | Where-Object ModuleName -in "Microsoft.ui.xaml.dll", "Microsoft.W
     if (-not $_.FileName.StartsWith((Resolve-Path $Package))) { throw "That is not the app's own" }
 }
 # The keyboard is at the first thing to do from the start.
+Start-Sleep 1
 [System.Windows.Forms.SendKeys]::SendWait("{ENTER}")
 Press "Share to $off"
 [void](Find "Try again")

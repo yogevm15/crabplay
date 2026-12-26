@@ -45,7 +45,7 @@ impl Lister {
             let over = over.clone();
             move || over.load(Ordering::Relaxed)
         };
-        let (to_draw, drawn) = mpsc::sync_channel(0);
+        let (to_draw, drawn) = mpsc::sync_channel(1);
         let news = tell.clone();
         // A thread of its own: a program that hangs could hold up its picture.
         std::thread::spawn(move || {

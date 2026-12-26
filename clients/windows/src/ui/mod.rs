@@ -119,19 +119,30 @@ struct Scroll {
     view: ElementRef<ScrollView>,
     /// What it shows; nothing until that is known.
     shown: Rc<Cell<Option<ScrollViewMetrics>>>,
-    /// What it was last scrolled to.
-    revealed: Rc<Cell<Option<f64>>>,
+    /// The end of what should be in sight.
+    wanted: Rc<Cell<Option<f64>>>,
+    /// It was there already: the user may have scrolled away again.
+    done: Rc<Cell<bool>>,
 }
 
 impl Scroll {
-    /// Scrolls down as far as needed to show what ends at `bottom`, once: the
-    /// user may scroll away again.
+    fn new_page(&self) {
+        self.shown.take();
+        self.done.take();
+    }
+
     fn reveal(&self, bottom: Option<f64>) {
-        let (Some(end), Some(now)) = (bottom, self.shown.get()) else {
+        self.wanted.set(bottom);
+        self.done.set(false);
+        self.scroll();
+    }
+
+    fn scroll(&self) {
+        let (Some(end), Some(now)) = (self.wanted.get(), self.shown.get()) else {
             return;
         };
         let offset = end - now.viewport_height;
-        if self.revealed.replace(bottom) != bottom && offset > now.vertical_offset {
+        if !self.done.replace(true) && offset > now.vertical_offset {
             let _ = self.view.request_scroll_to(0.0, offset, false, |_| ());
         }
     }
@@ -140,14 +151,16 @@ impl Scroll {
 impl Links {
     pub fn new(send: &Send) -> Links {
         let (start, list) = (Start::default(), Scroll::default());
-        let (send, shown, last) = (send.clone(), list.shown.clone(), Cell::new(false));
-        let laid_out = start.clone();
-        let watching = list.view.observe_view(move |m: ScrollViewMetrics| {
-            shown.set(Some(m));
-            laid_out.laid_out();
+        let (send, was_below) = (send.clone(), Cell::new(false));
+        let links = (start.clone(), list.clone());
+        let watching = list.view.observe_view(move |now: ScrollViewMetrics| {
+            let (start, list) = &links;
+            list.shown.set(Some(now));
+            list.scroll();
+            start.laid_out();
             // Not for a pixel.
-            let below = m.extent_height - m.viewport_height - m.vertical_offset > 1.0;
-            if last.replace(below) != below {
+            let below = now.extent_height - now.viewport_height - now.vertical_offset > 1.0;
+            if was_below.replace(below) != below {
                 let _ = send.send(Message::MoreBelow(below));
             }
         });
@@ -203,15 +216,15 @@ where
         start.focus(quietly);
         None
     });
-    let bottom = home::chosen_ends(state);
     let list = links.list.clone();
-    cx.use_effect("reveal", (key, bottom, state.more_below), move || {
-        if key == "home" {
-            list.reveal(bottom);
-        } else {
-            list.shown.take();
-            list.revealed.take();
-        }
+    cx.use_effect("page", key, move || {
+        list.new_page();
+        None
+    });
+    let bottom = home::chosen_ends(state).filter(|_| key == "home");
+    let list = links.list.clone();
+    cx.use_effect("reveal", bottom, move || {
+        list.reveal(bottom);
         None
     });
     let announcement = state.announcement();
