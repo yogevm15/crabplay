@@ -120,10 +120,13 @@ pub fn start(
             Job::Audio(p) => crabplay_core::play_audio(p, options),
             Job::Screen(s) => crabplay_core::screen(s, options),
         };
-        let error = session.and_then(Session::wait).err();
-        // What fails because the user stopped it is not news.
-        let error = error.filter(|_| !asked.stopped());
-        send(Msg::Ended(error.as_ref().and_then(Failure::new)));
+        let failure = match session.and_then(Session::wait) {
+            // What fails because the user stopped it is not news.
+            _ if asked.stopped() => None,
+            Ok(end) => Failure::of_end(&end),
+            Err(e) => Failure::new(&e),
+        };
+        send(Msg::Ended(failure));
     });
     stopper
 }

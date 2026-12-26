@@ -344,6 +344,74 @@ pub enum ScreenSource {
     Pick,
 }
 
+/// Something to share, for a program's own picker ([`screen_sources`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Shareable {
+    /// A screen and its place on the desktop, in pixels.
+    Screen {
+        /// What to give to [`screen`].
+        source: ScreenSource,
+        /// The left edge.
+        x: i32,
+        /// The top edge.
+        y: i32,
+        /// The width.
+        width: u32,
+        /// The height.
+        height: u32,
+    },
+    /// An open window.
+    Window {
+        /// What to give to [`screen`].
+        source: ScreenSource,
+        /// Its title.
+        title: String,
+    },
+}
+
+impl Shareable {
+    /// What to give to [`screen`] to share it.
+    pub fn source(&self) -> &ScreenSource {
+        match self {
+            Shareable::Screen { source, .. } | Shareable::Window { source, .. } => source,
+        }
+    }
+}
+
+/// The screens and the open windows, topmost first. Empty where the desktop
+/// has a picker of its own ([`ScreenSource::Pick`]) or ffmpeg's capture has
+/// none to offer: this lists them on Windows only.
+pub fn screen_sources() -> Vec<Shareable> {
+    #[cfg(all(windows, feature = "ffmpeg"))]
+    {
+        use crate::media::windows;
+        let screens = windows::monitors().into_iter().zip(1..);
+        let screens = screens.map(|(m, n)| Shareable::Screen {
+            source: ScreenSource::Display(n),
+            x: m.x,
+            y: m.y,
+            width: m.width,
+            height: m.height,
+        });
+        let titles = windows::titles().into_iter();
+        let windows = titles.map(|title| Shareable::Window {
+            source: ScreenSource::Window(title.clone()),
+            title,
+        });
+        screens.chain(windows).collect()
+    }
+    #[cfg(not(all(windows, feature = "ffmpeg")))]
+    Vec::new()
+}
+
+/// The ffmpeg that sessions use without [`Options::ffmpeg_path`], if there
+/// is one: `$CRABPLAY_FFMPEG`, next to the program, or on `PATH`.
+#[cfg(feature = "ffmpeg")]
+pub fn find_ffmpeg() -> Option<std::path::PathBuf> {
+    crate::media::ffmpeg::locate(None).ok()
+}
+
 /// Mirrors a screen or a window natively: the desktop's ScreenCast portal
 /// and PipeWire on Wayland (feature `portal`), ffmpeg's screen capture
 /// elsewhere (x11grab, ddagrab/gdigrab, avfoundation). Blocks until the

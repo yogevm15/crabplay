@@ -119,9 +119,11 @@ fn windows(env: &Env, target: &ScreenTarget, fps: &str, audio: bool) -> Result<S
         ],
         // gdigrab wants the window's whole title.
         ScreenTarget::Window(text) => {
-            let title = (env.windows)()
-                .into_iter()
-                .find(|title| title_matches(title, text))
+            let titles = (env.windows)();
+            let title = titles
+                .iter()
+                .find(|title| *title == text)
+                .or_else(|| titles.iter().find(|title| title_matches(title, text)))
                 .ok_or_else(|| no_window(text))?;
             let mut a = strings(&["-f", "gdigrab", "-framerate", fps, "-draw_mouse", "1", "-i"]);
             a.push(format!("title={title}"));
@@ -148,7 +150,7 @@ fn windows(env: &Env, target: &ScreenTarget, fps: &str, audio: bool) -> Result<S
     })
 }
 
-/// A monitor from `xrandr --listmonitors`.
+/// A monitor, where it is on the desktop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Monitor {
     pub name: String,
@@ -344,7 +346,7 @@ mod tests {
             os,
             var,
             run,
-            windows: &|| vec!["Mail".into(), "Untitled - Notepad".into()],
+            windows: &|| vec!["Gmail".into(), "Mail".into(), "Untitled - Notepad".into()],
         }
     }
 
@@ -401,6 +403,9 @@ mod tests {
             "-f lavfi -i ddagrab=output_idx=1:framerate=30:draw_mouse=1,hwdownload,format=bgra"
         );
         assert!(!i.audio && i.notes.len() == 1);
+        // A whole title is that window's, wherever else it occurs.
+        let i = ffmpeg_input(&e, &ScreenTarget::Window("Mail".into()), 30, false).unwrap();
+        assert!(joined(&i).ends_with("-i title=Mail"));
         // gdigrab gets the whole title of the window with that part.
         let i = ffmpeg_input(&e, &ScreenTarget::Window("notepad".into()), 30, false).unwrap();
         assert_eq!(
