@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use crabplay_core::events::ReceiverState;
+use crabplay_core::events::{EndReason, ReceiverState};
 use crabplay_core::{Event, Options, ScreenSource, Session, Stopper};
 
 pub use failure::Failure;
@@ -67,7 +67,8 @@ pub enum Msg {
     Rates(Rates),
     /// The screen is shared, but there is no sound to go with it.
     NoSound,
-    /// The job is over, with what went wrong. Always the last message.
+    /// The job is over, with what went wrong or who else ended it. Always the
+    /// last message.
     Ended(Option<Failure>),
 }
 
@@ -123,8 +124,12 @@ pub fn start(
         let failure = match session.and_then(Session::wait) {
             // What fails because the user stopped it is not news.
             _ if asked.stopped() => None,
-            Ok(end) => Failure::of_end(&end),
             Err(e) => Failure::new(&e),
+            Ok(end) if end.reason == EndReason::ReceiversGone => {
+                let device = end.receivers.first().map(|r| r.stats.name.as_str());
+                Some(Failure::ended_by(device))
+            }
+            Ok(_) => None,
         };
         send(Msg::Ended(failure));
     });

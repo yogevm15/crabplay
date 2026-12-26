@@ -1,5 +1,4 @@
-use crabplay_core::events::EndReason;
-use crabplay_core::{EndInfo, Error, ErrorKind};
+use crabplay_core::{Error, ErrorKind};
 
 /// Why a session ended, for people.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14,18 +13,14 @@ pub struct Failure {
 }
 
 impl Failure {
-    /// How a session ended that did not fail: `None` when what was sent is
-    /// over or the user ended it here, but not when that came from the TV.
-    pub(crate) fn of_end(end: &EndInfo) -> Option<Failure> {
-        if end.reason != EndReason::ReceiversGone {
-            return None;
-        }
-        let device = end.receivers.first().map(|r| r.stats.name.as_str());
-        Some(Failure {
+    /// The session ended well, but not because of the user or what was sent:
+    /// `device` ended it.
+    pub(crate) fn ended_by(device: Option<&str>) -> Failure {
+        Failure {
             title: format!("{} ended the session", device.unwrap_or("The receiver")),
             hint: "It was stopped there, or something else is playing on it now.".to_owned(),
             detail: String::new(),
-        })
+        }
     }
 
     /// `None` when there is nothing to tell: the user ended it.

@@ -414,7 +414,7 @@ pub fn find_ffmpeg() -> Option<std::path::PathBuf> {
 
 /// Mirrors a screen or a window natively: the desktop's ScreenCast portal
 /// and PipeWire on Wayland (feature `portal`), ffmpeg's screen capture
-/// elsewhere (x11grab, ddagrab/gdigrab, avfoundation). Blocks until the
+/// elsewhere (x11grab, ddagrab/gfxcapture, avfoundation). Blocks until the
 /// receivers are connected, which on Wayland includes the user answering
 /// the desktop's share dialog.
 pub fn screen(source: ScreenSource, options: Options) -> Result<Session> {

@@ -5,7 +5,7 @@
 //!   encodes the frames with ffmpeg (`media::live`) or, without one, the
 //!   built-in encoder.
 //! - **ffmpeg** (elsewhere): [`play`] with ffmpeg input arguments for this
-//!   OS (`media::screencap`: x11grab, ddagrab/gdigrab, avfoundation).
+//!   OS (`media::screencap`: x11grab, ddagrab/gfxcapture, avfoundation).
 
 use super::*;
 #[cfg(all(target_os = "linux", feature = "portal"))]
