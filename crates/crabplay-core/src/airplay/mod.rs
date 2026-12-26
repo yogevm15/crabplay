@@ -5,7 +5,6 @@
 
 pub mod audio;
 pub mod credentials;
-pub mod discovery;
 pub mod events;
 #[cfg(test)]
 pub mod fake_mirror;
@@ -23,5 +22,6 @@ pub mod session;
 pub mod setup;
 pub mod sink;
 pub mod timing;
+pub mod txt;
 
 pub use options::MirrorOptions;

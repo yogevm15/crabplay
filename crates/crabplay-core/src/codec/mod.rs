@@ -6,5 +6,6 @@
 //! Every decoder works on untrusted bytes: errors, never panics.
 
 pub mod bplist;
-mod fuzz;
+#[cfg(test)]
+pub(crate) mod fuzz;
 pub mod tlv8;

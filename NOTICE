@@ -10,6 +10,7 @@ h264enc/tables.rs) are derived in part from openh264
 (https://github.com/cisco/openh264), Copyright Cisco Systems, licensed under
 the BSD 2-Clause License (crates/crabplay-core/LICENSES).
 
-The optional FairPlay support (crates/crabplay-fairplay) is a port of
-doubletake (https://github.com/omarroth/doubletake), licensed under the
-LGPL-3.0-or-later. The clients in this repository include it.
+crates/crabplay-fairplay is derived from doubletake
+(https://github.com/omarroth/doubletake), Copyright the doubletake authors,
+and licensed under the GNU Lesser General Public License, version 3 or later
+(see its README.md), not under the Apache License.

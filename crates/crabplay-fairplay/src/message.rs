@@ -3,7 +3,7 @@
 // @ be27776beb05beaa149a7096e4722f5cba60eb37 (LGPL-3.0-or-later).
 //! The FairPlay message cipher for the 128-byte SAP values in m2 and m3:
 //! CBC over an AES-shaped block transform whose middle round keys are
-//! fixed per mode (no AES key schedule), so `crypto::aes` cannot do it.
+//! fixed per mode (no AES key schedule), so the `aes` crate cannot do it.
 
 /// Number of modes the receiver may pick in m2.
 pub(super) const MODES: usize = 4;

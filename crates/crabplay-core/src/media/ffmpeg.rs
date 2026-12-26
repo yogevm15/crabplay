@@ -741,7 +741,7 @@ fn pump_stderr(stderr: std::process::ChildStderr, tail: &Mutex<VecDeque<String>>
             if line.is_empty() {
                 continue;
             }
-            crate::log_at!(level, "ffmpeg: {line}");
+            log_at!(level, "ffmpeg: {line}");
             if let Ok(mut t) = tail.lock() {
                 if t.len() == STDERR_TAIL {
                     t.pop_front();

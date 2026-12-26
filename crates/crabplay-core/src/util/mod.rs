@@ -1,4 +1,4 @@
-//! Small shared helpers: bytes, hex, deflate, inflate and zip (reading and writing), QR codes, ratios, time, threads, timer resolution, test vectors.
+//! Small shared helpers.
 
 pub mod bytes;
 pub mod hex;

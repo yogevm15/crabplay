@@ -41,12 +41,7 @@ pub struct AirPlayTxt {
     pub pk: Option<Vec<u8>>,
     /// `pw`: a password is required.
     pub pw: bool,
-    /// `pi`: pairing identity (a UUID).
-    pub pi: Option<String>,
-    /// `act`: access control type ("2" seems to mean "current user").
-    pub act: Option<String>,
     pub osvers: Option<String>,
-    pub manufacturer: Option<String>,
 }
 
 impl AirPlayTxt {
@@ -66,10 +61,7 @@ impl AirPlayTxt {
             model: get(model_key).filter(|s| !s.is_empty()),
             srcvers: get(vers_key).filter(|s| !s.is_empty()),
             deviceid: get("deviceid").filter(|s| !s.is_empty()),
-            pi: get("pi").filter(|s| !s.is_empty()),
-            act: get("act"),
             osvers: get("osvers").filter(|s| !s.is_empty()),
-            manufacturer: get("manufacturer").filter(|s| !s.is_empty()),
             pw: get("pw").is_some_and(|v| parse_bool(&v)),
             ..AirPlayTxt::default()
         };

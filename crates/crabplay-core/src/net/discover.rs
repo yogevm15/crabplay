@@ -1,52 +1,70 @@
 //! Discovery for programs ([`DeviceInfo`]) and finding a receiver by name.
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 use std::time::Duration;
 
 use super::device::{self, Device};
 use super::iface;
 use super::mdns::{self, BrowseOptions, Cache};
 use crate::airplay::credentials::Store;
-use crate::airplay::discovery::format_features;
-use crate::error::Result;
+use crate::airplay::txt::format_features;
+use crate::error::{Error, Result};
 use crate::util::hex;
 
 /// Browses for `timeout` and returns the merged devices.
-pub fn discover(timeout: Duration, interfaces: &[Ipv4Addr]) -> Result<Vec<Device>> {
-    let cache = browse(timeout, interfaces, |_| false)?;
+pub fn discover(timeout: Duration) -> Result<Vec<Device>> {
+    let cache = browse(timeout, |_| None)?;
     Ok(device::devices(&cache))
 }
 
-/// Resolves a receiver by name. An address is returned without browsing
-/// as a bare device-less hint (`Ok(None)`); otherwise browses until a
-/// device with exactly that name shows up (or the timeout passes), then
-/// applies [`device::select`].
-pub fn resolve(query: &str, timeout: Duration, interfaces: &[Ipv4Addr]) -> Result<Option<Device>> {
-    if query.parse::<IpAddr>().is_ok() {
-        return Ok(None);
-    }
+/// Finds a receiver by name, or a part of it (see [`device::select`]).
+/// Stops early once one has exactly that name.
+pub fn resolve(query: &str, timeout: Duration) -> Result<Device> {
     let q = query.to_lowercase();
-    let cache = browse(timeout, interfaces, |cache| {
-        device::devices(cache)
-            .iter()
-            .any(|d| d.names().iter().any(|n| n.to_lowercase() == q))
-    })?;
-    let devices = device::devices(&cache);
-    device::select(&devices, query).cloned().map(Some)
+    let exact = |d: &Device| d.names().iter().any(|n| n.to_lowercase() == q);
+    let cache = browse(timeout, |cache| enough(cache, exact))?;
+    device::select(&device::devices(&cache), query).cloned()
 }
 
-fn browse(
-    timeout: Duration,
-    interfaces: &[Ipv4Addr],
-    done: impl FnMut(&Cache) -> bool,
-) -> Result<Cache> {
+/// Finds a receiver again that may have a new address or name.
+pub fn find_again(known: &Device, timeout: Duration) -> Result<Device> {
+    let same = |d: &Device| d.same_receiver(known);
+    let cache = browse(timeout, |cache| enough(cache, same))?;
+    device::devices(&cache)
+        .into_iter()
+        .find(same)
+        .ok_or_else(|| {
+            Error::not_found(format!("{:?} does not answer on the network", known.name))
+                .with_code("no-receiver")
+                .with_device(&known.name)
+        })
+}
+
+/// How long to wait for the rest of a receiver of which some records are
+/// there: long enough for the answers to the second query.
+const GRACE: Duration = Duration::from_millis(1500);
+
+/// How much longer to browse for the receiver `wanted` accepts.
+fn enough(cache: &Cache, wanted: impl Fn(&Device) -> bool) -> Option<Duration> {
+    let found: Vec<Device> = device::devices(cache).into_iter().filter(wanted).collect();
+    if found.is_empty() {
+        return None;
+    }
+    Some(if found.iter().any(Device::is_complete) {
+        Duration::ZERO
+    } else {
+        GRACE
+    })
+}
+
+fn browse(timeout: Duration, remaining: impl FnMut(&Cache) -> Option<Duration>) -> Result<Cache> {
     let opts = BrowseOptions {
         services: device::services(),
-        interfaces: iface::browse_addrs(interfaces),
+        interfaces: iface::browse_addrs(),
         timeout,
         target: BrowseOptions::MDNS,
     };
-    mdns::browse(&opts, done)
+    mdns::browse(&opts, remaining)
 }
 
 /// The AirPlay pairings, if there are any (discovery never creates the
@@ -56,18 +74,6 @@ pub(crate) fn stored_pairings(storage: &crate::storage::Storage) -> Option<Store
         .map_err(|e| debug!("discover: {e}"))
         .ok()
         .flatten()
-}
-
-/// Whether `store` has a pairing for `d` (by key, device id or name).
-fn is_paired(d: &Device, store: &Store) -> bool {
-    let txt = d.airplay.as_ref().or(d.raop.as_ref()).map(|a| &a.txt);
-    let q = crate::airplay::credentials::Query {
-        public_key: txt.and_then(|t| t.pk.as_deref()),
-        device_id: txt.and_then(|t| t.deviceid.as_deref()),
-        names: d.names(),
-        addr: None,
-    };
-    store.find(&q).is_some()
 }
 
 /// A discovered receiver as programs see it: its name, addresses, and
@@ -85,6 +91,8 @@ pub struct DeviceInfo {
     pub airplay: Option<AirPlayService>,
     /// The `_raop._tcp` service (AirPlay audio; older receivers).
     pub raop: Option<AirPlayService>,
+    /// What [`Options::to_device`](crate::Options::to_device) connects to.
+    pub(crate) device: Device,
 }
 
 /// Where a service is reached.
@@ -149,7 +157,7 @@ impl DeviceInfo {
                     mirroring: t.supports_mirroring(),
                     password: t.password_required(),
                     pin: t.pin_required(),
-                    paired: store.map(|s| is_paired(d, s)),
+                    paired: store.map(|s| s.find(&d.query()).is_some()),
                 }
             })
         };
@@ -159,6 +167,7 @@ impl DeviceInfo {
             model: d.model().map(str::to_owned),
             airplay: airplay(&d.airplay),
             raop: airplay(&d.raop),
+            device: d.clone(),
         }
     }
 
@@ -190,6 +199,49 @@ impl Endpoint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a complete AirPlay record ends a browse at once.
+    #[test]
+    fn partial_answers_wait_for_the_rest() {
+        use crate::net::dns::{Message, Name, RData, Record, FLAG_QR};
+        let n = |s: &str| Name::parse(s).unwrap();
+        let host = n("tv.local");
+        let answer = |service: &str, instance: &str, txt: Option<&str>| {
+            let srv = RData::Srv {
+                priority: 0,
+                weight: 0,
+                port: 7000,
+                target: host.clone(),
+            };
+            let mut answers = vec![
+                Record::new(n(service), 10, RData::Ptr(n(instance))),
+                Record::new(n(instance), 10, srv),
+            ];
+            answers.extend(
+                txt.map(|t| Record::new(n(instance), 10, RData::Txt(vec![t.as_bytes().to_vec()]))),
+            );
+            Message {
+                flags: FLAG_QR,
+                answers,
+                ..Message::default()
+            }
+        };
+        let from = "192.168.1.9".parse().unwrap();
+        let mut cache = Cache::new();
+        let is_tv = |d: &Device| d.names().contains(&"TV");
+        assert_eq!(enough(&cache, is_tv), None);
+        let raop = "AABBCC000001@TV._raop._tcp.local";
+        cache.insert(from, &answer(device::RAOP_SERVICE, raop, Some("ft=0x1")));
+        assert_eq!(enough(&cache, is_tv), Some(GRACE));
+        let airplay = "TV._airplay._tcp.local";
+        cache.insert(from, &answer(device::AIRPLAY_SERVICE, airplay, None));
+        assert_eq!(enough(&cache, is_tv), Some(GRACE));
+        cache.insert(
+            from,
+            &answer(device::AIRPLAY_SERVICE, airplay, Some("features=0x1")),
+        );
+        assert_eq!(enough(&cache, is_tv), Some(Duration::ZERO));
+    }
 
     #[test]
     fn lan_capture_info() {

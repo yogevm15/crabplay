@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::airplay::pair::Wanted;
 use crate::ctx::Ctx;
 use crate::events::{Event, PinRequest};
 use crate::net::discover::DeviceInfo;
@@ -151,7 +152,7 @@ type EventFn = dyn FnMut(&Event) + Send;
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct Options {
-    pub(crate) to: Vec<String>,
+    pub(crate) to: Vec<Wanted>,
     pub(crate) video: Option<VideoSpec>,
     pub(crate) audio: Option<(u32, u8)>,
     pub(crate) size: Option<(u32, u32)>,
@@ -173,7 +174,10 @@ pub struct Options {
 impl std::fmt::Debug for Options {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Options")
-            .field("to", &self.to)
+            .field(
+                "to",
+                &self.to.iter().map(Wanted::to_string).collect::<Vec<_>>(),
+            )
             .field("video", &self.video)
             .field("audio", &self.audio)
             .field("size", &self.size)
@@ -220,13 +224,17 @@ impl Options {
     /// (`"Living Room"`, `"living"`), or an address (`"192.168.1.20"`,
     /// `"192.168.1.20:7000"`).
     pub fn to(mut self, target: impl Into<String>) -> Self {
-        self.to.push(target.into());
+        self.to.push(Wanted::Name(target.into()));
         self
     }
 
-    /// A receiver from [`discover`](crate::discover).
-    pub fn to_device(self, device: &DeviceInfo) -> Self {
-        self.to(device.name.clone())
+    /// A receiver from [`discover`](crate::discover) (repeatable). It is
+    /// reached where discovery found it, and only looked up again if it
+    /// does not answer there.
+    pub fn to_device(mut self, device: &DeviceInfo) -> Self {
+        self.to
+            .push(Wanted::Device(Box::new(device.device.clone())));
+        self
     }
 
     /// Raw frames of this size, rate and layout

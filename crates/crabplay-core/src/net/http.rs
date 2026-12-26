@@ -1,10 +1,10 @@
-//! Minimal HTTP/1.1 message framing, shared with RTSP (RFC 9112, RFC 2326).
+//! RTSP message framing (RFC 2326), which is HTTP/1.1's without transfer
+//! codings; receivers may answer with an HTTP version.
 //!
 //! [`Conn`] wraps any `Read + Write` stream (a `TcpStream`, or the
 //! encrypted AirPlay control channel) with a read buffer, and reads and
-//! writes whole messages: start line, headers, and a body delimited by
-//! `Content-Length`, chunked transfer coding (HTTP only), or connection
-//! close (HTTP responses only). Every read is bounded by [`Limits`].
+//! writes whole messages: start line, headers, and a body of
+//! `Content-Length` bytes. Every read is bounded by [`Limits`].
 //!
 //! Messages are written in a single `write_all`, which keeps the
 //! encrypted channel's framing to one frame per small message.
@@ -31,7 +31,8 @@ impl Default for Limits {
             max_line: 8 * 1024,
             max_head: 64 * 1024,
             max_headers: 128,
-            max_body: 16 * 1024 * 1024,
+            // Read before pairing, from anyone; the largest `/info` is a few KB.
+            max_body: 1024 * 1024,
         }
     }
 }
@@ -59,10 +60,6 @@ impl Version {
             "RTSP/1.0" => Ok(Version::Rtsp10),
             _ => Err(Error::malformed(format!("http: unsupported version {s:?}"))),
         }
-    }
-
-    pub fn is_rtsp(self) -> bool {
-        self == Version::Rtsp10
     }
 }
 
@@ -166,24 +163,6 @@ impl Headers {
             }
         }
         Ok(out)
-    }
-
-    /// Whether the last transfer coding is `chunked`, and whether any
-    /// transfer coding is present.
-    fn transfer_coding(&self) -> (bool, bool) {
-        let mut any = false;
-        let mut last_chunked = false;
-        for v in self.get_all("transfer-encoding") {
-            for coding in v.split(',') {
-                let coding = coding.trim();
-                if coding.is_empty() {
-                    continue;
-                }
-                any = true;
-                last_chunked = coding.eq_ignore_ascii_case("chunked");
-            }
-        }
-        (any, last_chunked)
     }
 }
 
@@ -325,7 +304,7 @@ fn write_head(out: &mut Vec<u8>, headers: &Headers, body: &[u8], add_length: boo
         out.extend_from_slice(v.as_bytes());
         out.extend_from_slice(b"\r\n");
     }
-    if add_length && !headers.contains("content-length") && !headers.contains("transfer-encoding") {
+    if add_length && !headers.contains("content-length") {
         out.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
     }
     out.extend_from_slice(b"\r\n");
@@ -400,9 +379,8 @@ impl<S: Read + Write> Conn<S> {
     /// Sends `req` and reads its final response (skipping 1xx).
     pub fn request(&mut self, req: &Request) -> Result<Response> {
         self.send_request(req)?;
-        let head = req.method.eq_ignore_ascii_case("HEAD");
         loop {
-            let resp = self.read_response(head)?;
+            let resp = self.read_response()?;
             if resp.status >= 200 {
                 return Ok(resp);
             }
@@ -410,9 +388,8 @@ impl<S: Read + Write> Conn<S> {
         }
     }
 
-    /// Reads one response. `head_request` suppresses the body (RFC 9112
-    /// §6.3 rule 1).
-    pub fn read_response(&mut self, head_request: bool) -> Result<Response> {
+    /// Reads one response.
+    pub fn read_response(&mut self) -> Result<Response> {
         let (start, headers) = self.read_head()?;
         let mut parts = start.splitn(3, ' ');
         let version = Version::parse(parts.next().unwrap_or(""))?;
@@ -424,11 +401,11 @@ impl<S: Read + Write> Conn<S> {
             .parse()
             .map_err(|_| Error::malformed(format!("http: bad status line {start:?}")))?;
         let reason = parts.next().unwrap_or("").to_owned();
-        let bodyless = head_request || status < 200 || status == 204 || status == 304;
+        let bodyless = status < 200 || status == 204 || status == 304;
         let body = if bodyless {
             Vec::new()
         } else {
-            self.read_body(&headers, version, true)?
+            self.read_body(&headers)?
         };
         Ok(Response {
             version,
@@ -453,7 +430,7 @@ impl<S: Read + Write> Conn<S> {
             return Err(Error::malformed("http: empty request target"));
         }
         let version = Version::parse(version)?;
-        let body = self.read_body(&headers, version, false)?;
+        let body = self.read_body(&headers)?;
         Ok(Request {
             method: method.to_owned(),
             target: target.to_owned(),
@@ -502,109 +479,22 @@ impl<S: Read + Write> Conn<S> {
         Ok((start, headers))
     }
 
-    fn read_body(
-        &mut self,
-        headers: &Headers,
-        version: Version,
-        response: bool,
-    ) -> Result<Vec<u8>> {
-        let mut body = Vec::new();
-        self.read_body_with(headers, version, response, &mut |d| {
-            body.extend_from_slice(d);
-            Ok(())
-        })?;
+    fn read_body(&mut self, headers: &Headers) -> Result<Vec<u8>> {
+        let n = headers.content_length()?.unwrap_or(0);
+        if n > self.limits.max_body {
+            return Err(Error::malformed(format!(
+                "http: body of {n} bytes exceeds the limit of {}",
+                self.limits.max_body
+            )));
+        }
+        while self.end - self.start < n {
+            if self.fill()? == 0 {
+                return Err(Error::closed("http: connection closed mid-body"));
+            }
+        }
+        let body = self.buf[self.start..self.start + n].to_vec();
+        self.start += n;
         Ok(body)
-    }
-
-    fn read_body_with(
-        &mut self,
-        headers: &Headers,
-        version: Version,
-        response: bool,
-        sink: &mut dyn FnMut(&[u8]) -> Result<()>,
-    ) -> Result<()> {
-        let (coded, chunked) = headers.transfer_coding();
-        if coded && !version.is_rtsp() {
-            if chunked {
-                return self.read_chunked(sink);
-            }
-            if response {
-                return self.read_to_close(sink);
-            }
-            return Err(Error::malformed(
-                "http: request with unknown transfer coding",
-            ));
-        }
-        match headers.content_length()? {
-            Some(n) => {
-                if n > self.limits.max_body {
-                    return Err(Error::malformed(format!(
-                        "http: body of {n} bytes exceeds the limit of {}",
-                        self.limits.max_body
-                    )));
-                }
-                self.read_exact_into(n, sink)
-            }
-            None if response && !version.is_rtsp() => self.read_to_close(sink),
-            None => Ok(()),
-        }
-    }
-
-    fn read_chunked(&mut self, sink: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
-        let mut len = 0usize;
-        let mut total = 0;
-        loop {
-            // Chunk-size lines do not count towards the header section's
-            // size (a long body has many); each is bounded by `max_line`.
-            let mut t = 0;
-            let line = self.read_line(&mut t, false)?;
-            let size = line.split(';').next().unwrap_or("").trim();
-            if size.is_empty() || size.len() > 16 || !size.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err(Error::malformed(format!("http: bad chunk size {line:?}")));
-            }
-            let n = usize::from_str_radix(size, 16)
-                .map_err(|_| Error::malformed("http: chunk size too big"))?;
-            if n == 0 {
-                break;
-            }
-            len = len.saturating_add(n);
-            if len > self.limits.max_body {
-                return Err(Error::malformed("http: chunked body exceeds the limit"));
-            }
-            self.read_exact_into(n, sink)?;
-            // The chunk's CRLF is not part of the header section's size.
-            let mut crlf = 0;
-            if !self.read_line(&mut crlf, false)?.is_empty() {
-                return Err(Error::malformed("http: missing CRLF after chunk"));
-            }
-        }
-        // Trailer fields are read and dropped.
-        while !self.read_line(&mut total, false)?.is_empty() {}
-        Ok(())
-    }
-
-    fn read_to_close(&mut self, sink: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
-        let mut len = self.end - self.start;
-        if len > self.limits.max_body {
-            return Err(Error::malformed("http: body exceeds the limit"));
-        }
-        sink(&self.buf[self.start..self.end])?;
-        self.start = self.end;
-        let mut chunk = [0u8; READ_CHUNK];
-        loop {
-            match self.stream.read(&mut chunk) {
-                Ok(0) => return Ok(()),
-                Ok(n) => {
-                    len += n;
-                    if len > self.limits.max_body {
-                        return Err(Error::malformed("http: body exceeds the limit"));
-                    }
-                    sink(&chunk[..n])?;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(Error::io("http: read body", e)),
-            }
-        }
     }
 
     /// Reads one line without its terminator (CRLF, or bare LF). The
@@ -642,31 +532,6 @@ impl<S: Read + Write> Conn<S> {
                 });
             }
         }
-    }
-
-    fn read_exact_into(
-        &mut self,
-        n: usize,
-        sink: &mut dyn FnMut(&[u8]) -> Result<()>,
-    ) -> Result<()> {
-        let take = n.min(self.end - self.start);
-        sink(&self.buf[self.start..self.start + take])?;
-        self.start += take;
-        let mut left = n - take;
-        let mut chunk = [0u8; READ_CHUNK];
-        while left > 0 {
-            let want = left.min(chunk.len());
-            match self.stream.read(&mut chunk[..want]) {
-                Ok(0) => return Err(Error::closed("http: connection closed mid-body")),
-                Ok(k) => {
-                    sink(&chunk[..k])?;
-                    left -= k;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(Error::io("http: read body", e)),
-            }
-        }
-        Ok(())
     }
 
     /// Reads more bytes into the buffer; returns how many (0 at EOF).
@@ -807,8 +672,7 @@ pub(crate) mod tests {
                 let mut d = Duplex::new(&raw);
                 d.piece = piece;
                 let mut conn = Conn::new(d);
-                let head = b.get("head").is_some();
-                let got = conn.read_response(head);
+                let got = conn.read_response();
                 match b.get("error") {
                     Some(kind) => {
                         let err = got.expect_err(&b.name());
@@ -848,15 +712,15 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!((resp.status, resp.body.as_slice()), (200, &b"hi"[..]));
         assert_eq!(conn.get_ref().output, b"POST /x HTTP/1.1\r\n\r\n");
-        let second = conn.read_response(false).unwrap();
+        let second = conn.read_response().unwrap();
         assert_eq!(second.headers.get("cseq"), Some("2"));
-        let err = conn.read_response(false).unwrap_err();
+        let err = conn.read_response().unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Closed);
     }
 
     #[test]
     fn reads_requests() {
-        let raw = b"\r\nPOST /command RTSP/1.0\r\nCSeq: 7\r\nContent-Length: 4\r\n\r\nbodyGET /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n";
+        let raw = b"\r\nPOST /command RTSP/1.0\r\nCSeq: 7\r\nContent-Length: 4\r\n\r\nbodyGET /x HTTP/1.1\r\nContent-Length: 3\r\n\r\nabc";
         let mut conn = Conn::new(Duplex::new(raw));
         let req = conn.read_request().unwrap();
         assert_eq!(
@@ -874,7 +738,7 @@ pub(crate) mod tests {
         ] {
             assert!(Conn::new(Duplex::new(bad)).read_request().is_err());
         }
-        // Requests never read to close.
+        // Without a length there is no body.
         let mut conn = Conn::new(Duplex::new(b"GET / HTTP/1.1\r\n\r\nrest"));
         assert!(conn.read_request().unwrap().body.is_empty());
         assert_eq!(conn.buffered(), b"rest");
@@ -888,17 +752,15 @@ pub(crate) mod tests {
             max_headers: 2,
             max_body: 8,
         };
-        let cases: [&[u8]; 6] = [
+        let cases: [&[u8]; 4] = [
             b"HTTP/1.1 200 OK\r\nX-Long: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n\r\n",
             b"HTTP/1.1 200 OK\r\nA: 1\r\nB: 2\r\nC: 3\r\n\r\n",
             b"HTTP/1.1 200 OK\r\nA: 1111111111111111111111\r\nB: 2222222222222222222222\r\n\r\n",
             b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n123456789",
-            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n12345\r\n5\r\n12345\r\n0\r\n\r\n",
-            b"HTTP/1.1 200 OK\r\n\r\n123456789",
         ];
         for raw in cases {
             let mut conn = Conn::with_limits(Duplex::new(raw), limits);
-            let err = conn.read_response(false).unwrap_err();
+            let err = conn.read_response().unwrap_err();
             assert_eq!(
                 err.kind(),
                 ErrorKind::Malformed,
@@ -910,20 +772,20 @@ pub(crate) mod tests {
         let endless = vec![b'a'; 1000];
         let mut conn = Conn::with_limits(Duplex::new(&endless), limits);
         assert_eq!(
-            conn.read_response(false).unwrap_err().kind(),
+            conn.read_response().unwrap_err().kind(),
             ErrorKind::Malformed
         );
     }
 
     #[test]
     fn garbage_never_panics() {
-        let base = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX: y\r\n\r\n4;ext=1\r\nwxyz\r\n0\r\nT: 1\r\n\r\n";
+        let base = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nX: y\r\n\r\nwxyz";
         for i in 0..base.len() {
             for v in [0u8, b'\n', b' ', b':', b'0', 0xff] {
                 let mut m = base.to_vec();
                 m[i] = v;
-                let _ = Conn::new(Duplex::new(&m)).read_response(false);
-                let _ = Conn::new(Duplex::new(&m[..i])).read_response(false);
+                let _ = Conn::new(Duplex::new(&m)).read_response();
+                let _ = Conn::new(Duplex::new(&m[..i])).read_response();
             }
         }
     }
@@ -931,7 +793,7 @@ pub(crate) mod tests {
     #[test]
     fn into_parts_returns_leftover() {
         let mut conn = Conn::new(Duplex::new(b"RTSP/1.0 200 OK\r\n\r\nEXTRA"));
-        conn.read_response(false).unwrap();
+        conn.read_response().unwrap();
         let (_, rest) = conn.into_parts();
         assert_eq!(rest, b"EXTRA");
     }

@@ -1,14 +1,12 @@
-//! Local address selection without OS interface APIs.
-//!
-//! The trick: `connect` on a UDP socket sends nothing, but makes the OS pick
-//! the route and the source address it would use for that peer, which
-//! `local_addr` then reports. This works the same on every platform.
+//! Local addresses: the one that reaches a peer, and all to browse from.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 
 use crate::error::{Error, Result};
 
-/// The local address the OS would use to reach `peer`.
+/// The local address the OS would use to reach `peer`. Connecting a UDP
+/// socket sends nothing, but makes the OS pick the route and the source
+/// address.
 pub fn local_addr_for(peer: IpAddr) -> Result<IpAddr> {
     let bind: SocketAddr = match peer {
         IpAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
@@ -47,18 +45,34 @@ pub fn default_ipv4() -> Result<Ipv4Addr> {
     Err(last.unwrap_or_else(|| Error::not_found("iface: no non-loopback IPv4 address")))
 }
 
-/// Addresses to browse from: the default interface plus `extra`, without
-/// duplicates. Falls back to the unspecified address (OS choice) if there
-/// is no default route and nothing was given.
-pub fn browse_addrs(extra: &[Ipv4Addr]) -> Vec<Ipv4Addr> {
-    let mut out = Vec::new();
-    match default_ipv4() {
-        Ok(a) => out.push(a),
-        Err(e) => debug!("no default IPv4 interface: {e}"),
-    }
-    for &a in extra {
-        if !out.contains(&a) {
-            out.push(a);
+/// Interfaces to browse from at most (virtual machines and containers add
+/// many).
+const MAX_INTERFACES: usize = 8;
+
+/// The local addresses to browse from: the default interface first, then
+/// every other one that is up. A VPN often takes the default route while
+/// the TVs are on the network next to it. Falls back to the unspecified
+/// address (the OS chooses) when there is none.
+pub fn browse_addrs() -> Vec<Ipv4Addr> {
+    let default = default_ipv4()
+        .map_err(|e| debug!("no default IPv4 interface: {e}"))
+        .ok();
+    let interfaces = if_addrs::get_if_addrs().unwrap_or_else(|e| {
+        debug!("cannot list the network interfaces: {e}");
+        Vec::new()
+    });
+    pick(default, &interfaces)
+}
+
+fn pick(default: Option<Ipv4Addr>, interfaces: &[if_addrs::Interface]) -> Vec<Ipv4Addr> {
+    let mut out: Vec<Ipv4Addr> = default.into_iter().collect();
+    // Tunnels (point to point) have no TV at the other end.
+    let usable = |i: &&if_addrs::Interface| i.is_oper_up() && !i.is_loopback() && !i.is_p2p();
+    for i in interfaces.iter().filter(usable) {
+        if let IpAddr::V4(a) = i.ip() {
+            if !out.contains(&a) && out.len() < MAX_INTERFACES {
+                out.push(a);
+            }
         }
     }
     if out.is_empty() {
@@ -77,11 +91,47 @@ mod tests {
         assert!(a.is_loopback());
     }
 
+    fn interface(ip: [u8; 4], up: bool, is_p2p: bool) -> if_addrs::Interface {
+        if_addrs::Interface {
+            name: "test".into(),
+            addr: if_addrs::IfAddr::V4(if_addrs::Ifv4Addr {
+                ip: ip.into(),
+                netmask: [255, 255, 255, 0].into(),
+                prefixlen: 24,
+                broadcast: None,
+            }),
+            index: None,
+            oper_status: if up {
+                if_addrs::IfOperStatus::Up
+            } else {
+                if_addrs::IfOperStatus::Down
+            },
+            is_p2p,
+            mac_addr: None,
+            #[cfg(windows)]
+            adapter_name: String::new(),
+        }
+    }
+
     #[test]
-    fn browse_addrs_dedups_and_never_empty() {
-        let extra = [Ipv4Addr::new(10, 9, 8, 7), Ipv4Addr::new(10, 9, 8, 7)];
-        let addrs = browse_addrs(&extra);
-        assert_eq!(addrs.iter().filter(|a| **a == extra[0]).count(), 1);
-        assert!(!addrs.is_empty());
+    fn browses_every_lan_interface() {
+        let interfaces = [
+            interface([127, 0, 0, 1], true, false),
+            interface([10, 8, 0, 2], true, true),
+            interface([192, 168, 1, 5], true, false),
+            interface([192, 168, 2, 5], false, false),
+            interface([192, 168, 3, 5], true, false),
+        ];
+        let lan = [Ipv4Addr::new(192, 168, 1, 5), Ipv4Addr::new(192, 168, 3, 5)];
+        // A VPN has the default route.
+        let vpn = Ipv4Addr::new(10, 8, 0, 2);
+        assert_eq!(pick(Some(vpn), &interfaces), [vpn, lan[0], lan[1]]);
+        assert_eq!(pick(Some(lan[1]), &interfaces), [lan[1], lan[0]]);
+        assert_eq!(pick(None, &[]), [Ipv4Addr::UNSPECIFIED]);
+        let many: Vec<_> = (0..50)
+            .map(|i| interface([10, 0, i, 1], true, false))
+            .collect();
+        assert_eq!(pick(None, &many).len(), MAX_INTERFACES);
+        assert!(!browse_addrs().is_empty());
     }
 }

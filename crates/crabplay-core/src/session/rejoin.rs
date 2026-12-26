@@ -7,8 +7,8 @@
 //! thread connects again with backoff ([`Backoff`]) for at most
 //! [`Rejoin::window`]:
 //!
-//! - a receiver given by name is looked up again (mDNS; it may have a new
-//!   address); one given as an address is retried at that address;
+//! - a receiver found by discovery is looked up again (mDNS; it may have
+//!   a new address); one given as an address is retried at that address;
 //! - the connection uses the session's options (pair-verify with the
 //!   stored credentials, FairPlay, SETUP);
 //! - the new sink must take the running stream ([`compatible`]: codec,
@@ -44,8 +44,8 @@ use crate::types::{
     VideoProgress,
 };
 
-/// Looks a receiver up by name or address.
-pub(super) type Resolve = Arc<dyn Fn(&str) -> Result<Target> + Send + Sync>;
+/// Looks a receiver up again.
+pub(super) type LookUp = Arc<dyn Fn(&Target) -> Target + Send + Sync>;
 /// Connects a target (like [`super::connect_one`]).
 pub(super) type Connect =
     Arc<dyn Fn(&Target, &MirrorOptions) -> Result<Box<dyn Sink>> + Send + Sync>;
@@ -74,7 +74,7 @@ pub(super) struct Rejoin {
     /// How long to keep trying after a loss; zero: never.
     pub window: Duration,
     pub backoff: Backoff,
-    pub resolve: Resolve,
+    pub look_up: LookUp,
     pub connect: Connect,
     /// Where `lost`, `reconnected` and `gave-up` go.
     pub events: Events,
@@ -87,7 +87,7 @@ impl Rejoin {
         Rejoin {
             window,
             backoff: Backoff::DEFAULT,
-            resolve: Arc::new(crate::airplay::pair::resolve),
+            look_up: Arc::new(crate::airplay::pair::look_up),
             events: ctx.events.clone(),
             connect: Arc::new(move |t, m| super::connect_one(t, m, &ctx)),
         }
@@ -168,8 +168,6 @@ fn compatible(caps: &Capabilities, first: &Capabilities, video: &VideoInfo) -> R
 struct Job {
     /// For logs.
     name: String,
-    /// A discovered receiver is looked up again by name (it may have a
-    /// new address); one given as an address is retried there.
     target: Target,
     rejoin: Rejoin,
     mirror: MirrorOptions,
@@ -518,13 +516,7 @@ impl Worker {
 
     fn attempt(&self) -> Attempt {
         let job = &self.job;
-        let target = match &job.target.device {
-            Some(d) => match (job.rejoin.resolve)(&d.name) {
-                Ok(t) => t,
-                Err(e) => return Attempt::Failed(e),
-            },
-            None => job.target.clone(),
-        };
+        let target = (job.rejoin.look_up)(&job.target);
         if target.addr != job.target.addr {
             debug!(
                 "{}: now at {} (was {})",

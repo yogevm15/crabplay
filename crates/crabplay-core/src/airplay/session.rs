@@ -1133,7 +1133,7 @@ mod fairplay_tests {
             eprintln!("CRABPLAY_ATV not set; skipping");
             return;
         };
-        let target = pair::resolve(&target).unwrap();
+        let target = pair::resolve(&pair::Wanted::Name(target)).unwrap();
         let store = Store::open(&crate::storage::Storage::cli()).unwrap();
         let control = pair::connect(&target, &store).unwrap();
         let secret = control.shared.secret().to_vec();

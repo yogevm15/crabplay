@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 // Ported from doubletake internal/airplay/{fpsap.go,fairplay_crypto.go,fairplay.go,mirror.go}
 // @ be27776beb05beaa149a7096e4722f5cba60eb37 (LGPL-3.0-or-later).
-// Copyright of the original: the doubletake authors. See LICENSES/.
+// Copyright of the original: the doubletake authors. See LICENSE-LGPL-3.0.
 //! FairPlay SAP for AirPlay mirroring, for the `crabplay` crate's optional
 //! `fairplay` feature.
 //!
@@ -29,14 +29,14 @@
 
 #![forbid(unsafe_code)]
 
-mod aes;
 mod md5;
 mod message;
 mod sap;
 mod tables;
 mod whitebox;
 
-use crate::aes::Aes;
+use aes::cipher::{BlockEncrypt, KeyInit};
+use aes::Aes128;
 
 /// What went wrong.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,11 +105,6 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 
 fn hex_encode(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
-#[cfg(test)]
-fn hex_decode(s: &str) -> Vec<u8> {
-    test_util::hex::decode(s).unwrap()
 }
 
 /// Helpers for the tests: hex, SHA-256, the `key = value` vector files.
@@ -350,8 +345,8 @@ impl FpSession {
         for (i, b) in block.iter_mut().enumerate() {
             *b = key[i] ^ mask[i];
         }
-        Aes::new(&whitebox::wrapping_key(&self.local_sap, &ex.remote_sap))?
-            .encrypt_block(&mut block);
+        let wrapping_key = whitebox::wrapping_key(&self.local_sap, &ex.remote_sap);
+        Aes128::new(&wrapping_key.into()).encrypt_block((&mut block).into());
         ekey[56..].copy_from_slice(&block);
 
         let mut mac_input = [0u8; 52];

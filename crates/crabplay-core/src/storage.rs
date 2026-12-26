@@ -1,291 +1,111 @@
-//! Storage for AirPlay controller identity, receiver pairings and timing preferences.
+//! Where the AirPlay pairings are kept: one text item, written by
+//! `airplay::credentials`.
 //!
-//! Directory stores write a temporary file and rename it (mode 0600 on
-//! unix). `cfg(target_os)` here only picks the platform's config
-//! directory (ARCHITECTURE.md, "Platform-Specific Code").
+//! `cfg(target_os)` here only picks the platform's config directory.
 
-use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::error::{Error, Result};
 
-/// The item holding the AirPlay pairings.
-pub const CREDENTIALS: &str = "credentials";
+/// The file in a directory storage.
+const FILE_NAME: &str = "credentials.txt";
 
-/// Overrides the CLI's config directory ([`Storage::cli`]).
+/// Overrides the config directory ([`Storage::cli`]).
 pub const CONFIG_DIR_ENV: &str = "CRABPLAY_CONFIG_DIR";
 
-/// A program's own storage for [`Storage::custom`]: text items by name
-/// (currently `"credentials"`).
-pub trait StorageBackend: Send + Sync + 'static {
-    /// The item's text, or `None` if it was never saved.
-    fn load(&self, item: &str) -> io::Result<Option<String>>;
-    /// Replaces the item's text.
-    fn save(&self, item: &str, text: &str) -> io::Result<()>;
-}
-
-/// A [`StorageBackend`] from two closures (see [`storage_fn`]).
-pub struct StorageFn<L, S> {
-    load: L,
-    save: S,
-}
-
-/// A backend from a load and a save function:
-/// `Storage::custom(storage_fn(|item| load(item), |item, text| save(item, text)))`.
-pub fn storage_fn<L, S>(load: L, save: S) -> StorageFn<L, S>
-where
-    L: Fn(&str) -> io::Result<Option<String>> + Send + Sync + 'static,
-    S: Fn(&str, &str) -> io::Result<()> + Send + Sync + 'static,
-{
-    StorageFn { load, save }
-}
-
-impl<L, S> StorageBackend for StorageFn<L, S>
-where
-    L: Fn(&str) -> io::Result<Option<String>> + Send + Sync + 'static,
-    S: Fn(&str, &str) -> io::Result<()> + Send + Sync + 'static,
-{
-    fn load(&self, item: &str) -> io::Result<Option<String>> {
-        (self.load)(item)
-    }
-
-    fn save(&self, item: &str, text: &str) -> io::Result<()> {
-        (self.save)(item, text)
-    }
-}
-
-/// How a storage keeps its items.
 enum Kind {
-    /// One file per item in a directory; `Err` when the directory could
-    /// not be determined (the message says why).
+    /// `Err` when the directory could not be determined (the message says
+    /// why).
     Dir(std::result::Result<PathBuf, String>),
-    Memory(Mutex<BTreeMap<String, String>>),
-    Custom(Box<dyn StorageBackend>),
+    Memory(Mutex<Option<String>>),
 }
-
-type OnChange = dyn Fn(&Storage) + Send + Sync;
 
 /// Where pairings are kept. Cloning shares it.
 #[derive(Clone)]
-pub struct Storage {
-    kind: Arc<Kind>,
-    on_change: Option<Arc<OnChange>>,
-}
+pub struct Storage(Arc<Kind>);
 
 impl Storage {
-    fn new(kind: Kind) -> Storage {
-        Storage {
-            kind: Arc::new(kind),
-            on_change: None,
-        }
-    }
-
-    /// The program's own directory, named by `id` (e.g.
-    /// `"com.example.mygame"`): `~/Library/Application Support/<id>/crabplay`
-    /// on macOS, `%APPDATA%\<id>\crabplay` on Windows,
-    /// `$XDG_CONFIG_HOME/<id>/crabplay` (or `~/.config/<id>/crabplay`)
-    /// elsewhere.
-    pub fn app(id: &str) -> Storage {
-        let dir = match platform_config_dir() {
-            Some(base) if valid_id(id) => Ok(base.join(id).join("crabplay")),
-            Some(_) => Err(format!("storage: {id:?} is not a usable directory name")),
-            None => Err("storage: cannot determine the config directory".to_owned()),
-        };
-        Storage::new(Kind::Dir(dir))
-    }
-
-    /// The default when a program names none: [`Storage::app`] with the
-    /// executable's file name.
-    pub fn default_app() -> Storage {
-        let id = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
-            .filter(|s| valid_id(s))
-            .unwrap_or_else(|| "crabplay-app".to_owned());
-        Storage::app(&id)
-    }
-
-    /// The program's directory (`$CRABPLAY_CONFIG_DIR` if set): pair
-    /// once with `crabplay pair` and use the pairing here, and the other way
-    /// round.
+    /// The config directory every crabplay client shares, so a receiver is
+    /// paired once for all of them: `$CRABPLAY_CONFIG_DIR` if set, else
+    /// `crabplay` in the platform's config directory. The default.
     pub fn cli() -> Storage {
-        Storage::new(Kind::Dir(cli_dir().map_err(|e| e.to_string())))
+        Storage(Arc::new(Kind::Dir(cli_dir().map_err(|e| e.to_string()))))
     }
 
     /// A directory of the program's choosing.
     pub fn dir(path: impl Into<PathBuf>) -> Storage {
-        Storage::new(Kind::Dir(Ok(path.into())))
+        Storage(Arc::new(Kind::Dir(Ok(path.into()))))
     }
 
-    /// Nothing on disk: [`export`](Storage::export) gives the text to
-    /// keep, [`memory_from`](Storage::memory_from) restores it.
+    /// Nothing on disk: pairings last as long as the storage.
     pub fn memory() -> Storage {
-        Storage::new(Kind::Memory(Mutex::new(BTreeMap::new())))
+        Storage(Arc::new(Kind::Memory(Mutex::new(None))))
     }
 
-    /// A memory storage with what [`export`](Storage::export) gave.
-    pub fn memory_from(text: &str) -> Result<Storage> {
-        Ok(Storage::new(Kind::Memory(Mutex::new(parse_export(text)?))))
-    }
-
-    /// The program's own storage.
-    pub fn custom(backend: impl StorageBackend) -> Storage {
-        Storage::new(Kind::Custom(Box::new(backend)))
-    }
-
-    /// Calls `f` after every change (pairing, unpairing, a new identity), e.g. to persist [`export`](Storage::export) of a
-    /// memory storage.
-    pub fn on_change(mut self, f: impl Fn(&Storage) + Send + Sync + 'static) -> Storage {
-        self.on_change = Some(Arc::new(f));
-        self
-    }
-
-    /// Every item as one text (`[item]` lines, then the item's text),
-    /// for [`memory_from`](Storage::memory_from). Items that cannot be
-    /// read are left out.
-    pub fn export(&self) -> String {
-        let mut out = String::from("# crabplay storage: private, do not share\n");
-        if let Ok(Some(text)) = self.load(CREDENTIALS) {
-            out.push_str(&format!("[{CREDENTIALS}]\n"));
-            out.push_str(&text);
-            if !text.ends_with('\n') {
-                out.push('\n');
-            }
-        }
-        out
-    }
-
-    /// The directory, for directory storages.
-    pub fn path(&self) -> Option<&Path> {
-        match &*self.kind {
-            Kind::Dir(Ok(d)) => Some(d),
+    /// The file, for directory storages.
+    pub(crate) fn file(&self) -> Option<PathBuf> {
+        match &*self.0 {
+            Kind::Dir(Ok(d)) => Some(d.join(FILE_NAME)),
             _ => None,
         }
     }
 
-    /// The file an item is kept in, for directory storages.
-    pub(crate) fn file(&self, item: &str) -> Option<PathBuf> {
-        self.path().map(|d| d.join(file_name(item)))
-    }
-
-    /// Where an item is, for messages.
-    pub(crate) fn describe(&self, item: &str) -> String {
-        match &*self.kind {
-            Kind::Dir(Ok(d)) => d.join(file_name(item)).display().to_string(),
-            Kind::Dir(Err(_)) => format!("{item} (no directory)"),
-            Kind::Memory(_) => format!("{item} (in memory)"),
-            Kind::Custom(_) => format!("{item} (the program's storage)"),
+    /// Where it is, for messages.
+    pub(crate) fn describe(&self) -> String {
+        match (&*self.0, self.file()) {
+            (_, Some(f)) => f.display().to_string(),
+            (Kind::Dir(_), None) => format!("{FILE_NAME} (no directory)"),
+            (Kind::Memory(_), None) => format!("{FILE_NAME} (in memory)"),
         }
     }
 
-    pub(crate) fn load(&self, item: &str) -> Result<Option<String>> {
-        let ctx = || format!("storage: read {}", self.describe(item));
-        match &*self.kind {
+    /// The text, or `None` if nothing was saved yet.
+    pub(crate) fn load(&self) -> Result<Option<String>> {
+        match &*self.0 {
             Kind::Dir(dir) => {
-                let path = dir.as_ref().map_err(|e| Error::not_found(e.clone()))?;
-                match std::fs::read_to_string(path.join(file_name(item))) {
+                let dir = dir.as_ref().map_err(|e| Error::not_found(e.clone()))?;
+                match std::fs::read_to_string(dir.join(FILE_NAME)) {
                     Ok(t) => Ok(Some(t)),
                     Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-                    Err(e) => Err(Error::io(ctx(), e)),
+                    Err(e) => Err(Error::io(format!("storage: read {}", self.describe()), e)),
                 }
             }
-            Kind::Memory(m) => Ok(m
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(item)
-                .cloned()),
-            Kind::Custom(b) => b.load(item).map_err(|e| Error::io(ctx(), e)),
+            Kind::Memory(m) => Ok(m.lock().unwrap_or_else(|e| e.into_inner()).clone()),
         }
     }
 
-    pub(crate) fn save(&self, item: &str, text: &str) -> Result<()> {
-        match &*self.kind {
+    pub(crate) fn save(&self, text: &str) -> Result<()> {
+        match &*self.0 {
             Kind::Dir(dir) => {
-                let path = dir.as_ref().map_err(|e| Error::not_found(e.clone()))?;
-                write_private(&path.join(file_name(item)), text.as_bytes())?;
+                let dir = dir.as_ref().map_err(|e| Error::not_found(e.clone()))?;
+                write_private(dir, FILE_NAME, text.as_bytes())
             }
             Kind::Memory(m) => {
-                m.lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(item.to_owned(), text.to_owned());
+                *m.lock().unwrap_or_else(|e| e.into_inner()) = Some(text.to_owned());
+                Ok(())
             }
-            Kind::Custom(b) => b
-                .save(item, text)
-                .map_err(|e| Error::io(format!("storage: write {}", self.describe(item)), e))?,
         }
-        if let Some(f) = &self.on_change {
-            f(self);
-        }
-        Ok(())
     }
 }
 
 impl std::fmt::Debug for Storage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match &*self.kind {
+        match &*self.0 {
             Kind::Dir(Ok(d)) => f.debug_tuple("Storage::dir").field(d).finish(),
             Kind::Dir(Err(e)) => f.debug_tuple("Storage::dir").field(e).finish(),
             Kind::Memory(_) => f.write_str("Storage::memory"),
-            Kind::Custom(_) => f.write_str("Storage::custom"),
         }
     }
 }
 
 impl Default for Storage {
-    /// [`Storage::cli`]: every crabplay client shares one pairing
-    /// store (pair once, from any of them).
+    /// [`Storage::cli`].
     fn default() -> Storage {
         Storage::cli()
     }
-}
-
-fn file_name(item: &str) -> String {
-    match item {
-        CREDENTIALS => "credentials.txt".to_owned(),
-        other => other.to_owned(),
-    }
-}
-
-/// A directory name: no separators, no `..`.
-fn valid_id(id: &str) -> bool {
-    !id.is_empty()
-        && id != "."
-        && id != ".."
-        && !id.contains(['/', '\\', ':', '\0'])
-        && !id.starts_with('.')
-}
-
-fn parse_export(text: &str) -> Result<BTreeMap<String, String>> {
-    let mut items = BTreeMap::new();
-    let mut cur: Option<(String, String)> = None;
-    for line in text.lines() {
-        let t = line.trim();
-        if t.starts_with('[') && t.ends_with(']') && t.len() > 2 {
-            if let Some((k, v)) = cur.take() {
-                items.insert(k, v);
-            }
-            cur = Some((t[1..t.len() - 1].to_owned(), String::new()));
-            continue;
-        }
-        match &mut cur {
-            Some((_, v)) => {
-                v.push_str(line);
-                v.push('\n');
-            }
-            None if t.is_empty() || t.starts_with('#') => {}
-            None => {
-                return Err(Error::malformed(
-                    "storage: the text does not start with an [item] line",
-                ))
-            }
-        }
-    }
-    if let Some((k, v)) = cur {
-        items.insert(k, v);
-    }
-    Ok(items)
 }
 
 // ---------------------------------------------------------------------------
@@ -297,11 +117,9 @@ fn env_path(name: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// The CLI's config directory: `$CRABPLAY_CONFIG_DIR`, else
-/// `$XDG_CONFIG_HOME/crabplay` (or `~/.config/crabplay`) on unix,
-/// `~/Library/Application Support/crabplay` on macOS, and
-/// `%APPDATA%\crabplay` on Windows. Computed from environment variables
-/// only.
+/// `$CRABPLAY_CONFIG_DIR`, else `crabplay` in `$XDG_CONFIG_HOME` (or
+/// `~/.config`) on unix, `~/Library/Application Support` on macOS and
+/// `%APPDATA%` on Windows.
 pub(crate) fn cli_dir() -> Result<PathBuf> {
     if let Some(dir) = env_path(CONFIG_DIR_ENV) {
         return Ok(dir);
@@ -337,62 +155,20 @@ fn platform_config_dir() -> Option<PathBuf> {
         .or_else(|| env_path("HOME").map(|h| h.join(".config")))
 }
 
-/// Overrides the CLI's cache directory ([`cache_dir`]).
-pub const CACHE_DIR_ENV: &str = "CRABPLAY_CACHE_DIR";
-
-/// The CLI's cache directory (games fetched from the internet):
-/// `$CRABPLAY_CACHE_DIR`, else `~/Library/Caches/crabplay` on macOS,
-/// `%LOCALAPPDATA%\crabplay\cache` on Windows and `$XDG_CACHE_HOME/crabplay`
-/// (or `~/.cache/crabplay`) elsewhere. Computed from environment variables
-/// only. Unit tests get a scratch directory, as with [`cli_dir`].
-#[allow(dead_code)]
-pub(crate) fn cache_dir() -> Result<PathBuf> {
-    if let Some(dir) = env_path(CACHE_DIR_ENV) {
-        return Ok(dir);
-    }
-    #[cfg(test)]
-    return Ok(PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
-        .join("test-tmp")
-        .join(format!("cache-{}", std::process::id())));
-    #[cfg(not(test))]
-    platform_cache_dir()
-        .ok_or_else(|| Error::not_found("storage: cannot determine the cache directory"))
-}
-
-#[cfg(all(target_os = "macos", not(test)))]
-fn platform_cache_dir() -> Option<PathBuf> {
-    env_path("HOME").map(|h| h.join("Library").join("Caches").join("crabplay"))
-}
-
-#[cfg(all(target_os = "windows", not(test)))]
-fn platform_cache_dir() -> Option<PathBuf> {
-    env_path("LOCALAPPDATA").map(|d| d.join("crabplay").join("cache"))
-}
-
-#[cfg(all(not(any(target_os = "macos", target_os = "windows")), not(test)))]
-fn platform_cache_dir() -> Option<PathBuf> {
-    env_path("XDG_CACHE_HOME")
-        .filter(|p| p.is_absolute())
-        .or_else(|| env_path("HOME").map(|h| h.join(".cache")))
-        .map(|d| d.join("crabplay"))
-}
-
-/// Writes `data` to `path` via a temporary file in the same directory and
-/// a rename. The file is created with mode 0600 on unix.
-pub(crate) fn write_private(path: &Path, data: &[u8]) -> Result<()> {
+/// Writes `dir/name` through a temporary file and a rename, with mode 0600
+/// on unix.
+fn write_private(dir: &Path, name: &str, data: &[u8]) -> Result<()> {
     use std::io::Write;
-    let dir = path
-        .parent()
-        .filter(|d| !d.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
+    // Unique per write: two threads must not share a temporary file.
+    static WRITES: AtomicU64 = AtomicU64::new(0);
     std::fs::create_dir_all(dir)
         .map_err(|e| Error::io(format!("storage: create {}", dir.display()), e))?;
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "item".to_owned());
-    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    let path = dir.join(name);
+    let tmp = dir.join(format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        WRITES.fetch_add(1, Ordering::Relaxed)
+    ));
     let ctx = |what: &str| format!("storage: {what} {}", tmp.display());
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
@@ -406,7 +182,7 @@ pub(crate) fn write_private(path: &Path, data: &[u8]) -> Result<()> {
         f.write_all(data).map_err(|e| Error::io(ctx("write"), e))?;
         f.sync_all().map_err(|e| Error::io(ctx("sync"), e))?;
         drop(f);
-        std::fs::rename(&tmp, path)
+        std::fs::rename(&tmp, &path)
             .map_err(|e| Error::io(format!("storage: rename to {}", path.display()), e))
     })();
     if result.is_err() {
@@ -431,63 +207,40 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn memory_export_round_trip() {
-        let changes = Arc::new(Mutex::new(0));
-        let c = changes.clone();
-        let s = Storage::memory().on_change(move |_| *c.lock().unwrap() += 1);
-        assert_eq!(s.load(CREDENTIALS).unwrap(), None);
-        s.save(CREDENTIALS, "# c\ncontroller = X\nseed = 00\n")
-            .unwrap();
-        assert_eq!(*changes.lock().unwrap(), 1);
-        let text = s.export();
-        let t = Storage::memory_from(&text).unwrap();
-        assert_eq!(
-            t.load(CREDENTIALS).unwrap().as_deref(),
-            Some("# c\ncontroller = X\nseed = 00\n")
-        );
-        assert!(Storage::memory_from("controller = X\n").is_err());
-        assert!(Storage::memory_from("").is_ok());
-    }
-
-    #[test]
-    fn dir_and_custom() {
+    fn dir_and_memory() {
         let dir = temp_dir("storage-dir");
-        let s = Storage::dir(&dir);
-        s.save(CREDENTIALS, "x").unwrap();
+        for s in [Storage::dir(&dir), Storage::memory()] {
+            assert_eq!(s.load().unwrap(), None);
+            s.save("x").unwrap();
+            assert_eq!(s.clone().load().unwrap().as_deref(), Some("x"));
+        }
         assert_eq!(
             std::fs::read_to_string(dir.join("credentials.txt")).unwrap(),
             "x"
         );
-        assert_eq!(s.file("other-item"), Some(dir.join("other-item")));
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let w = seen.clone();
-        let c = Storage::custom(storage_fn(
-            |item| Ok((item == CREDENTIALS).then(|| "c".to_owned())),
-            move |item, text| {
-                w.lock().unwrap().push((item.to_owned(), text.to_owned()));
-                Ok(())
-            },
-        ));
-        assert_eq!(c.load(CREDENTIALS).unwrap().as_deref(), Some("c"));
-        assert_eq!(c.load("other-item").unwrap(), None);
-        c.save("other-item", "t").unwrap();
-        assert_eq!(seen.lock().unwrap()[0], ("other-item".into(), "t".into()));
     }
 
     #[test]
-    fn app_ids_are_directory_names() {
-        assert!(valid_id("com.example.game"));
-        for bad in ["", ".", "..", "a/b", "a\\b", ".hidden"] {
-            assert!(!valid_id(bad), "{bad:?}");
-            assert!(Storage::app(bad).load(CREDENTIALS).is_err());
-        }
+    fn concurrent_saves_do_not_collide() {
+        let s = Storage::dir(temp_dir("storage-concurrent"));
+        std::thread::scope(|scope| {
+            for t in 0..8 {
+                let s = &s;
+                scope.spawn(move || {
+                    for _ in 0..10 {
+                        s.save(&t.to_string().repeat(100)).unwrap();
+                    }
+                });
+            }
+        });
+        // Whole, and written by one of them.
+        let text = s.load().unwrap().unwrap();
+        assert_eq!(text, text[..1].repeat(100));
     }
 
     #[test]
     fn tests_use_a_scratch_cli_dir() {
         let dir = cli_dir().unwrap();
-        assert!(dir.starts_with(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target")));
-        let dir = cache_dir().unwrap();
         assert!(dir.starts_with(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target")));
     }
 }

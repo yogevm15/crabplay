@@ -27,5 +27,5 @@ pub use api::{display_limits, pair, pair_with, unpair, DisplayLimits, Pairing};
 pub use error::{Error, ErrorKind, Result};
 pub use events::{EndInfo, Event, Paired, PinRequest, Started, Stats};
 pub use net::discover::{AirPlayService, DeviceInfo as Device, Endpoint};
-pub use storage::{storage_fn, Storage, StorageBackend, StorageFn};
+pub use storage::Storage;
 pub use types::Encoder;
