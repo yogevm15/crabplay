@@ -13,7 +13,7 @@ use crate::error::{Error, Result};
 /// The file in a directory storage.
 const FILE_NAME: &str = "credentials.txt";
 
-/// Overrides the config directory ([`Storage::cli`]).
+/// Overrides the config directory ([`Storage::default`]).
 pub const CONFIG_DIR_ENV: &str = "CRABPLAY_CONFIG_DIR";
 
 enum Kind {
@@ -28,13 +28,6 @@ enum Kind {
 pub struct Storage(Arc<Kind>);
 
 impl Storage {
-    /// The config directory every crabplay client shares, so a receiver is
-    /// paired once for all of them: `$CRABPLAY_CONFIG_DIR` if set, else
-    /// `crabplay` in the platform's config directory. The default.
-    pub fn cli() -> Storage {
-        Storage(Arc::new(Kind::Dir(cli_dir().map_err(|e| e.to_string()))))
-    }
-
     /// A directory of the program's choosing.
     pub fn dir(path: impl Into<PathBuf>) -> Storage {
         Storage(Arc::new(Kind::Dir(Ok(path.into()))))
@@ -102,9 +95,11 @@ impl std::fmt::Debug for Storage {
 }
 
 impl Default for Storage {
-    /// [`Storage::cli`].
+    /// The config directory all programs built on crabplay share, so a
+    /// receiver is paired once for all of them: `$CRABPLAY_CONFIG_DIR` if
+    /// set, else `crabplay` in the platform's config directory.
     fn default() -> Storage {
-        Storage::cli()
+        Storage(Arc::new(Kind::Dir(config_dir().map_err(|e| e.to_string()))))
     }
 }
 
@@ -120,14 +115,14 @@ fn env_path(name: &str) -> Option<PathBuf> {
 /// `$CRABPLAY_CONFIG_DIR`, else `crabplay` in `$XDG_CONFIG_HOME` (or
 /// `~/.config`) on unix, `~/Library/Application Support` on macOS and
 /// `%APPDATA%` on Windows.
-pub(crate) fn cli_dir() -> Result<PathBuf> {
+pub(crate) fn config_dir() -> Result<PathBuf> {
     if let Some(dir) = env_path(CONFIG_DIR_ENV) {
         return Ok(dir);
     }
     // Unit tests never touch the user's real credentials; the hardware
-    // tests (which set CRABPLAY_ATV) do on purpose.
+    // tests (which set CRABPLAY_TEST_RECEIVER) do on purpose.
     #[cfg(test)]
-    if std::env::var_os("CRABPLAY_ATV").is_none() {
+    if std::env::var_os("CRABPLAY_TEST_RECEIVER").is_none() {
         return Ok(PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("target")
             .join("test-tmp")
@@ -239,8 +234,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn tests_use_a_scratch_cli_dir() {
-        let dir = cli_dir().unwrap();
+    fn tests_use_a_scratch_config_dir() {
+        let dir = config_dir().unwrap();
         assert!(dir.starts_with(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target")));
     }
 }

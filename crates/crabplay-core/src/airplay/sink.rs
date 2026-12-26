@@ -112,7 +112,7 @@ pub fn connect_mirror(
             addr,
             secret,
         } => {
-            info!("airplay: {name}: legacy profile (FairPlay keys; checked with UxPlay 1.73)");
+            info!("airplay: {name}: legacy profile (FairPlay keys)");
             let mut first = Some((client, addr, secret));
             let sink = connect_with(name, opts, |_| match first.take() {
                 Some((client, addr, secret)) => Ok((client, addr, secret, false)),

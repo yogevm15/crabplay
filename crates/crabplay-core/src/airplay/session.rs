@@ -1116,10 +1116,10 @@ mod fairplay_tests {
     use super::*;
 
     /// The whole `/fp-setup` exchange against a real receiver over the
-    /// verified control channel (the CLI's pairings):
+    /// verified control channel (the shared pairings):
     ///
     /// ```text
-    /// CRABPLAY_ATV=192.168.1.34 cargo test hardware_fp_setup -- --ignored --nocapture
+    /// CRABPLAY_TEST_RECEIVER=192.168.1.34 cargo test hardware_fp_setup -- --ignored --nocapture
     /// ```
     #[test]
     #[ignore]
@@ -1127,12 +1127,12 @@ mod fairplay_tests {
         use crate::airplay::credentials::Store;
         use crate::airplay::pair;
 
-        let Ok(target) = std::env::var("CRABPLAY_ATV") else {
-            eprintln!("CRABPLAY_ATV not set; skipping");
+        let Ok(target) = std::env::var("CRABPLAY_TEST_RECEIVER") else {
+            eprintln!("CRABPLAY_TEST_RECEIVER not set; skipping");
             return;
         };
         let target = pair::resolve(&pair::Wanted::Name(target)).unwrap();
-        let store = Store::open(&crate::storage::Storage::cli()).unwrap();
+        let store = Store::open(&crate::storage::Storage::default()).unwrap();
         let control = pair::connect(&target, &store).unwrap();
         let secret = control.shared.secret().to_vec();
         let mut c = Control::new(control.client);

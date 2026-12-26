@@ -356,14 +356,14 @@ pub fn browse(
     result.map(|()| cache)
 }
 
-/// Lets tests browse the real network: the hardware tests (`CRABPLAY_ATV`
+/// Lets tests browse the real network: the hardware tests (`CRABPLAY_TEST_RECEIVER`
 /// may be a name) or [`LIVE_MDNS_ENV`].
 #[cfg(test)]
 const LIVE_MDNS_ENV: &str = "CRABPLAY_LIVE_MDNS";
 
 #[cfg(test)]
 fn live_network_allowed() -> bool {
-    [LIVE_MDNS_ENV, "CRABPLAY_ATV"]
+    [LIVE_MDNS_ENV, "CRABPLAY_TEST_RECEIVER"]
         .iter()
         .any(|v| std::env::var_os(v).is_some_and(|v| !v.is_empty()))
 }

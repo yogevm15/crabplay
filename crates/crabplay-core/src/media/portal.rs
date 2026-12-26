@@ -314,7 +314,9 @@ fn runtime() -> Result<&'static tokio::runtime::Runtime> {
 
 /// `$CRABPLAY_CONFIG_DIR` (or the platform's)/screencast-restore-token.
 fn token_path() -> Option<PathBuf> {
-    crate::storage::cli_dir().ok().map(|d| d.join(TOKEN_FILE))
+    crate::storage::config_dir()
+        .ok()
+        .map(|d| d.join(TOKEN_FILE))
 }
 
 struct Opened {

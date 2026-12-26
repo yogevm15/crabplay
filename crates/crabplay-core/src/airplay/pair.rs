@@ -338,9 +338,8 @@ fn pin_pairing_required(target: &Target) -> Error {
 
 fn pairing_required(target: &Target, why: &str) -> Error {
     Error::auth(format!(
-        "{} requires pairing: run `crabplay pair {:?}` ({why})",
-        target.label(),
-        target.label(),
+        "{} has to be paired with first ({why})",
+        target.label()
     ))
     .with_code("pairing-required")
     .with_device(target.label())
@@ -767,7 +766,7 @@ mod tests {
         let store = Store::open(&path).unwrap();
         let err = connect(&target(&fake), &store).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Auth);
-        assert!(err.message().contains("crabplay pair"), "{err}");
+        assert_eq!(err.code(), Some("pairing-required"), "{err}");
     }
 
     #[test]
@@ -934,18 +933,18 @@ mod tests {
 }
 
 /// Hardware checks against a real receiver, run by hand (they use the
-/// real credential store, like the CLI):
+/// real credential store):
 ///
 /// ```text
-/// CRABPLAY_ATV=192.168.1.34 cargo test hardware_pair -- --ignored --nocapture
-/// CRABPLAY_ATV=192.168.1.34 cargo test hardware_verify -- --ignored --nocapture
+/// CRABPLAY_TEST_RECEIVER=192.168.1.34 cargo test hardware_pair -- --ignored --nocapture
+/// CRABPLAY_TEST_RECEIVER=192.168.1.34 cargo test hardware_verify -- --ignored --nocapture
 /// ```
 #[cfg(test)]
 mod hardware {
     use super::*;
 
     fn atv() -> Option<Target> {
-        let addr = parse_addr(&std::env::var("CRABPLAY_ATV").ok()?)?;
+        let addr = parse_addr(&std::env::var("CRABPLAY_TEST_RECEIVER").ok()?)?;
         crate::log::to_stderr(crate::log::Level::Trace);
         Some(Target { addr, device: None })
     }
@@ -964,7 +963,7 @@ mod hardware {
     #[ignore]
     fn hardware_pair() {
         let Some(t) = atv() else { return };
-        let mut store = Store::open(&crate::storage::Storage::cli()).unwrap();
+        let mut store = Store::open(&crate::storage::Storage::default()).unwrap();
         let r = pair_with(&t, &mut store, &Stop::new(), None, || {
             eprint!("PIN: ");
             let mut line = String::new();
@@ -982,7 +981,7 @@ mod hardware {
     #[ignore]
     fn hardware_verify() {
         let Some(t) = atv() else { return };
-        let store = Store::open(&crate::storage::Storage::cli()).unwrap();
+        let store = Store::open(&crate::storage::Storage::default()).unwrap();
         let mut control = connect(&t, &store).unwrap();
         eprintln!(
             "verified with {} at {}",

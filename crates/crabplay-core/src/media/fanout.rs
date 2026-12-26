@@ -301,7 +301,7 @@ impl Fanout {
     /// A *hint* polled by the session, not an event: it stays true until
     /// a keyframe went through, and the sink's own [`Sink::keyframe_need`]
     /// is only sampled when a video frame is about to be pushed to it. A
-    /// source that can make keyframes on demand (an encoding game) is
+    /// source that can make keyframes on demand is
     /// asked for one while this is true, rate-limited by the source.
     pub fn keyframe_wanted(&self) -> bool {
         self.sinks.iter().any(|h| {

@@ -1,4 +1,4 @@
-//! Reconnecting receivers that drop out mid-session (`--reconnect`).
+//! Reconnecting receivers that drop out mid-session.
 //!
 //! Every sink of a session is wrapped in a [`Rejoining`] sink. When the
 //! inner sink fails with a connection error (the control channel broke,
