@@ -394,10 +394,10 @@ pub fn screen_sources() -> Vec<Shareable> {
             width: m.width,
             height: m.height,
         });
-        let titles = windows::titles().into_iter();
-        let windows = titles.map(|title| Shareable::Window {
-            source: ScreenSource::Window(title.clone()),
-            title,
+        let windows = windows::open_windows().into_iter();
+        let windows = windows.map(|w| Shareable::Window {
+            source: ScreenSource::Window(w.title.clone()),
+            title: w.title,
         });
         screens.chain(windows).collect()
     }

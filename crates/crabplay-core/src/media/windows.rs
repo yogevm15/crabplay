@@ -10,7 +10,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, WS_EX_TOOLWINDOW,
 };
 
-use crate::media::screencap::Monitor;
+use crate::media::screencap::{Monitor, Window};
 
 /// The screens in the order of ddagrab's `output_idx`: the outputs of the
 /// first graphics adapter.
@@ -41,27 +41,29 @@ pub fn monitors() -> Vec<Monitor> {
     monitors
 }
 
-/// The titles of the windows a user would call open, topmost first.
-pub fn titles() -> Vec<String> {
-    let mut titles: Vec<String> = Vec::new();
+/// The windows a user would call open, topmost first.
+pub fn open_windows() -> Vec<Window> {
+    let mut windows: Vec<Window> = Vec::new();
     // SAFETY: `collect` is only called during this call, with the pointer to
-    // `titles`, which nothing else uses then.
+    // `windows`, which nothing else uses then.
     unsafe {
-        let _ = EnumWindows(Some(collect), LPARAM(&raw mut titles as isize));
+        let _ = EnumWindows(Some(collect), LPARAM(&raw mut windows as isize));
     }
-    titles
+    windows
 }
 
-unsafe extern "system" fn collect(window: HWND, titles: LPARAM) -> BOOL {
-    // SAFETY: `window` comes from EnumWindows and `titles` is the pointer
-    // `titles()` passed.
+unsafe extern "system" fn collect(window: HWND, windows: LPARAM) -> BOOL {
+    // SAFETY: `window` comes from EnumWindows and `windows` is the pointer
+    // `open_windows()` passed.
     unsafe {
         if is_open(window) {
             let mut text = [0u16; 512];
             let n = GetWindowTextW(window, &mut text);
             if n > 0 {
-                (*(titles.0 as *mut Vec<String>))
-                    .push(String::from_utf16_lossy(&text[..n as usize]));
+                (*(windows.0 as *mut Vec<Window>)).push(Window {
+                    handle: window.0 as usize,
+                    title: String::from_utf16_lossy(&text[..n as usize]),
+                });
             }
         }
     }
