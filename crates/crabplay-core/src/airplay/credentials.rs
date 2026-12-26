@@ -1,4 +1,4 @@
-//! Persisted AirPlay pairing state (PLAN §4, §7.1): our controller identity
+//! Persisted AirPlay pairing state: our controller identity
 //! (an Ed25519 key pair plus a pairing identifier, generated once) and the
 //! receivers we paired with (their identifier and long-term public key).
 //!
@@ -17,12 +17,10 @@
 //! addr = 192.168.1.34:7000
 //! ```
 //!
-//! A receiver paired with the legacy raw (non-TLV) pair-setup (W7, spec
-//! `airplay-mirroring.md` Appendix A) additionally has `pairing = raw`;
-//! without that line a receiver is a HAP pairing, so older files load
-//! unchanged.
+//! A receiver paired with the legacy raw (non-TLV) pair-setup
+//! additionally has `pairing = raw`; without that line it is a HAP pairing.
 //!
-//! A receiver whose PTP setup failed (spec §2.5) gets a block of its own,
+//! A receiver whose PTP setup failed gets a block of its own,
 //! keyed by its `/info` `deviceID` and `sourceVersion`, so later sessions
 //! use NTP with it at once (a software update makes it try PTP again):
 //!
@@ -178,7 +176,7 @@ fn ip_of(addr: &str) -> Option<IpAddr> {
         .ok()
 }
 
-/// A receiver PTP failed with (spec §2.5).
+/// A receiver PTP failed with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PtpFailed {
     pub key: ReceiverKey,

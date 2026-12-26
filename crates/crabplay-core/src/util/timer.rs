@@ -5,9 +5,8 @@
 //! system timer tick, 15.6 ms by default: measured on Windows 11 ARM64 a
 //! 1 ms condvar or socket timeout took ~25 ms on average (up to ~75 ms),
 //! a 10 ms `sleep` ~16-20 ms. With `timeBeginPeriod(1)` the same waits
-//! take ~1-2 ms and ~10.7 ms. std has no API for it, so this is the second
-//! platform FFI exception (ARCHITECTURE.md, docs/measurements.md),
-//! against winmm, a system DLL; no crate. Elsewhere it does nothing:
+//! take ~1-2 ms and ~10.7 ms. std has no API for it, so this calls winmm.
+//! Elsewhere it does nothing:
 //! Linux and macOS timers are already fine-grained.
 //!
 //! Since Windows 10 2004 the setting applies to the calling process only.

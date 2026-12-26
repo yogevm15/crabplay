@@ -1148,7 +1148,10 @@ mod tests {
             Engine::candidates(Encoder::Auto, &all, &gpus),
             [vaapi(false), vaapi(true), x264.clone()]
         );
-        assert_eq!(Engine::candidates(Encoder::Auto, &all, &[]), std::slice::from_ref(&x264));
+        assert_eq!(
+            Engine::candidates(Encoder::Auto, &all, &[]),
+            std::slice::from_ref(&x264)
+        );
         assert_eq!(
             Engine::candidates(Encoder::X264, &all, &gpus),
             std::slice::from_ref(&x264)

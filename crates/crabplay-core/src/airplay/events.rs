@@ -1,11 +1,10 @@
-//! The mirroring event channel (spec §9): the receiver sends RTSP
+//! The mirroring event channel: the receiver sends RTSP
 //! `POST /command` requests with a bplist `{type, value}` body over a TCP
 //! connection we open to its `eventPort`; we answer every one with
 //! `200 OK`. HAP profile: encrypted like the control channel, with the
 //! Events keys (`airplay::keys::event_keys`).
 //!
-//! Sources: docs/airplay-mirroring.md §4.2, §5.1, §9; vectors
-//! tests/vectors/airplay-mirror/channels.txt ("event channel"),
+//! Test vectors: tests/vectors/airplay-mirror/channels.txt ("event channel"),
 //! appletv-session.txt ("event channel command").
 
 use std::io::{Read, Write};

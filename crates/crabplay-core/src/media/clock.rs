@@ -1,5 +1,5 @@
 //! The sender's media clock: maps stream timestamps to monotonic
-//! [`Instant`]s (PLAN §5.3).
+//! [`Instant`]s.
 //!
 //! The first frame anchors the clock: its media time corresponds to its
 //! arrival. A frame that comes much later than the clock says (the source
@@ -14,14 +14,12 @@
 //! their sample rate both start near zero on one timeline, see
 //! `media::source`), so one clock serves video and audio.
 //!
-//! One clock serves the whole session (ARCHITECTURE.md, "Several Receivers"): the fanout
+//! One clock serves the whole session: the fanout
 //! schedules every frame on it as the frame leaves the input
 //! ([`MediaClock::schedule`]), and every sink reads the same instants
 //! through a [`SinkClock`], so all receivers present a frame at the same
 //! instant plus the same playout budget. A sink used on its own (unit
 //! tests) anchors a private clock with the same rule.
-//!
-//! Sources: PLAN §5.3.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -169,7 +167,7 @@ impl MediaClock {
     }
 }
 
-/// The session's clock as one sink sees it (ARCHITECTURE.md), handed over
+/// The session's clock as one sink sees it, handed over
 /// by the fanout with [`Sink::set_clock`](crate::types::Sink::set_clock).
 ///
 /// The fanout schedules each frame when it leaves the input and *pins*

@@ -1,4 +1,4 @@
-//! Mirroring time bases (spec §7): 32.32 fixed-point seconds, the PTP
+//! Mirroring time bases: 32.32 fixed-point seconds, the PTP
 //! mapping anchored on the receiver's response headers, the NTP-mode
 //! monotonic clock, and the NTP timing responder.
 //!
@@ -8,8 +8,7 @@
 //! `t0` anchors `R(t) = R0 + (t − t0)`. The `/feedback` responses keep it
 //! right while the two clocks drift apart ([`PtpClock::reanchor`]).
 //!
-//! Sources: docs/airplay-mirroring.md §3, §7.1–§7.4; vectors
-//! tests/vectors/airplay-mirror/audio.txt (sync packet inputs),
+//! Test vectors: tests/vectors/airplay-mirror/audio.txt (sync packet inputs),
 //! appletv-session.txt.
 
 use std::collections::VecDeque;
@@ -84,7 +83,7 @@ impl Mapping {
     }
 }
 
-/// The receiver's PTP timeline seen through response headers (§7.2).
+/// The receiver's PTP timeline seen through response headers.
 #[derive(Debug)]
 pub struct PtpClock {
     mapping: Mutex<Mapping>,
@@ -161,7 +160,7 @@ impl PtpClock {
     }
 }
 
-/// The NTP-mode sender clock `C` (§7.3): monotonic, origin at the first
+/// The NTP-mode sender clock `C`: monotonic, origin at the first
 /// use in this process.
 pub fn ntp_clock(t: Instant) -> u64 {
     static ORIGIN: OnceLock<Instant> = OnceLock::new();
@@ -211,7 +210,7 @@ const NTP_REQUEST: u8 = 0xd2;
 const NTP_REPLY: u8 = 0xd3;
 
 /// The reply to a receiver's timing request, or `None` for anything that
-/// is not a request (§7.3). `recv` and `xmit` are `C + epoch`.
+/// is not a request. `recv` and `xmit` are `C + epoch`.
 pub fn ntp_reply(req: &[u8], recv: u64, xmit: u64) -> Option<[u8; NTP_PACKET_LEN]> {
     if req.len() < NTP_PACKET_LEN || req[0] != 0x80 || req[1] != NTP_REQUEST {
         return None;
@@ -225,7 +224,7 @@ pub fn ntp_reply(req: &[u8], recv: u64, xmit: u64) -> Option<[u8; NTP_PACKET_LEN
     Some(out)
 }
 
-/// A sender-initiated timing request (§7.3, AirServer-style receivers).
+/// A sender-initiated timing request (AirServer-style receivers).
 pub fn ntp_request(seq: u16, xmit: u64) -> [u8; NTP_PACKET_LEN] {
     let mut out = [0u8; NTP_PACKET_LEN];
     out[0] = 0x80;
@@ -279,7 +278,7 @@ impl NtpResponder {
         })
     }
 
-    /// Sends three timing requests to `to`, 100 ms apart (§7.3).
+    /// Sends three timing requests to `to`, 100 ms apart.
     pub fn initiate(sock: &UdpSocket, to: SocketAddr) {
         for seq in 1..=3u16 {
             let _ = sock.send_to(&ntp_request(seq, ntp_now()), to);
@@ -303,7 +302,7 @@ mod tests {
 
     #[test]
     fn fixed_point() {
-        // §7.2 worked example: 1201707321 + 127 ms.
+        // A real one: 1201707321 + 127 ms.
         assert_eq!(fp_from_ms(1_201_707_448), 0x0012_562b_72b0_20c4);
         assert_eq!(fp_to_ns(0x0012_562b_72b0_20c4), 1_201_707_447_999_999);
         assert_eq!(fp_to_ns(0x0012_562c_72b0_20c4), 1_201_708_447_999_999);

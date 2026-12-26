@@ -1,10 +1,10 @@
-//! Realtime mirroring audio (spec §8): verbatim ALAC frames, RTP packets,
+//! Realtime mirroring audio: verbatim ALAC frames, RTP packets,
 //! the two payload ciphers, RFC 2198 redundancy, sync (TimeAnnounce)
 //! packets and retransmission.
 //!
 //! Byte layouts only; the sending loop is in `airplay::sink`.
 //!
-//! Sources: docs/airplay-mirroring.md §8.1–§8.7; RFC 3550 §5.1 (RTP
+//! Sources: RFC 3550 §5.1 (RTP
 //! header); RFC 2198 §3 (redundant block headers); vectors
 //! tests/vectors/airplay-mirror/audio.txt, appletv-session.txt.
 
@@ -67,7 +67,7 @@ impl Bits {
 }
 
 /// Wraps interleaved s16le PCM as one verbatim (uncompressed) ALAC frame
-/// (§8.7). `channels` is 1 or 2; a short input is padded with silence to
+///. `channels` is 1 or 2; a short input is padded with silence to
 /// [`ALAC_FRAME_SAMPLES`].
 pub fn alac_verbatim(pcm_s16le: &[u8], channels: u8) -> Result<Vec<u8>> {
     let ch = channels as usize;
@@ -106,7 +106,7 @@ pub fn alac_verbatim(pcm_s16le: &[u8], channels: u8) -> Result<Vec<u8>> {
 // ---------------------------------------------------------------------------
 // RTP
 
-/// A 12-byte RTP header with SSRC 0 and no marker (§8.2).
+/// A 12-byte RTP header with SSRC 0 and no marker.
 pub fn rtp_header(pt: u8, seq: u16, ts: u32) -> [u8; RTP_HEADER_LEN] {
     let mut h = [0u8; RTP_HEADER_LEN];
     h[0] = 0x80;
@@ -116,7 +116,7 @@ pub fn rtp_header(pt: u8, seq: u16, ts: u32) -> [u8; RTP_HEADER_LEN] {
     h
 }
 
-/// The audio payload cipher (§8.3). One per session, so the size of the
+/// The audio payload cipher. One per session, so the size of the
 /// ChaCha variant does not matter.
 #[allow(clippy::large_enum_variant)]
 pub enum AudioCipher {
@@ -205,7 +205,7 @@ struct Sent {
     payload: Vec<u8>,
 }
 
-/// How frames go out (§8.4).
+/// How frames go out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Redundancy {
     /// Every frame once as PT 96 (the tests, for simple packets).
@@ -335,7 +335,7 @@ impl Packetizer {
             .map(|(_, p)| p.as_slice())
     }
 
-    /// Answers a retransmit request (§8.6); empty for anything else.
+    /// Answers a retransmit request; empty for anything else.
     pub fn retransmit(&self, req: &[u8]) -> Vec<Vec<u8>> {
         let Some(r) = RetransmitRequest::parse(req) else {
             return Vec::new();
@@ -362,7 +362,7 @@ impl Packetizer {
     }
 }
 
-/// A receiver's retransmit request (§8.6).
+/// A receiver's retransmit request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetransmitRequest {
     pub id: u16,
@@ -387,7 +387,7 @@ impl RetransmitRequest {
 // ---------------------------------------------------------------------------
 // Sync packets
 
-/// PTP TimeAnnounce (§8.5): `T` in ns on the receiver timeline.
+/// PTP TimeAnnounce: `T` in ns on the receiver timeline.
 pub fn sync_ptp(first: bool, rtp_play: u32, t_ns: u64, timeline: u64) -> [u8; 28] {
     let mut p = [0u8; 28];
     p[0] = if first { 0x90 } else { 0x80 };
@@ -400,7 +400,7 @@ pub fn sync_ptp(first: bool, rtp_play: u32, t_ns: u64, timeline: u64) -> [u8; 28
     p
 }
 
-/// NTP sync (§8.5): `T` is `C + epoch` in 32.32.
+/// NTP sync: `T` is `C + epoch` in 32.32.
 pub fn sync_ntp(first: bool, rtp_play: u32, t_ntp: u64, rtp_now: u32) -> [u8; 20] {
     let mut p = [0u8; 20];
     p[0] = if first { 0x90 } else { 0x80 };

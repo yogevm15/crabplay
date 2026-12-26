@@ -1,6 +1,5 @@
-//! Legacy raw (non-TLV) pairing for third-party receivers (spec
-//! `airplay-mirroring.md` Appendix A), and the connection choice between
-//! it and HAP.
+//! Legacy raw (non-TLV) pairing for third-party receivers, and the
+//! connection choice between it and HAP.
 //!
 //! - Raw pair-setup: `POST /pair-setup` with our 32-byte Ed25519 public
 //!   key; the receiver answers with its own. Repeated on each connection.
@@ -17,8 +16,7 @@
 //! discovery data, no HAP pairing feature bit, or a third-party bit) try raw pair-setup
 //! first, falling back to the HAP flow when that fails.
 //!
-//! Sources: docs/airplay-mirroring.md Appendix A, §2.1, §2.2, §10;
-//! vectors tests/vectors/airplay-mirror/channels.txt.
+//! Test vectors: tests/vectors/airplay-mirror/channels.txt.
 
 use std::net::{SocketAddr, TcpStream};
 

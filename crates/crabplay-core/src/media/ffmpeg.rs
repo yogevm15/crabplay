@@ -4,7 +4,7 @@
 //!
 //! Sources: ffmpeg documentation (ffmpeg(1), ffmpeg-formats(1) matroska
 //! muxer options, ffmpeg-codecs(1) encoder options, ffmpeg-filters(1)) and
-//! black-box behaviour of ffmpeg 8; PLAN §5.1, §5.2.
+//! black-box behaviour of ffmpeg 8.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::ffi::{OsStr, OsString};

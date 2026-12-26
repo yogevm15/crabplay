@@ -1,13 +1,12 @@
-//! SETUP request bodies and responses of a mirroring session (spec §4).
+//! SETUP request bodies and responses of a mirroring session.
 //!
-//! - SETUP #1 (control-first): the session dict, no streams (§4.1).
+//! - SETUP #1 (control-first): the session dict, no streams.
 //! - SETUP #2: `{streams: [audio descriptor]}`, layout S
-//!   (`streamConnections`) or P (`controlPort`) (§4.6).
-//! - SETUP #3: `{streams: [video descriptor]}` (§4.7).
-//! - Media-first ordering: SETUP #2 carries the session dict too (§4.12).
+//!   (`streamConnections`) or P (`controlPort`).
+//! - SETUP #3: `{streams: [video descriptor]}`.
+//! - Media-first ordering: SETUP #2 carries the session dict too.
 //!
-//! Sources: docs/airplay-mirroring.md §4.1, §4.6, §4.7, §4.12;
-//! vectors tests/vectors/airplay-mirror/setup.txt, appletv-session.txt.
+//! Test vectors: tests/vectors/airplay-mirror/setup.txt, appletv-session.txt.
 
 use super::audio::{ALAC_FRAME_SAMPLES, SAMPLE_RATE};
 use super::info::bits64;
@@ -92,7 +91,7 @@ impl SessionRequest {
     }
 }
 
-/// Which audio descriptor layout (§4.6).
+/// Which audio descriptor layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioLayout {
     /// `streamConnections` (feature 59).
@@ -120,7 +119,7 @@ pub struct AudioRequest {
     pub shk: Option<[u8; 32]>,
     /// Our audio control (RTCP) port.
     pub control_port: u16,
-    /// Layout S only: the MediaDataControl seed (§8.10).
+    /// Layout S only: the MediaDataControl seed.
     pub mdc_seed: Option<u64>,
 }
 
@@ -225,7 +224,7 @@ fn port(p: Option<&Plist>) -> Option<u16> {
         .filter(|&p| p > 0)
 }
 
-/// The session keys of a SETUP response (§4.1, §4.12).
+/// The session keys of a SETUP response.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SessionResponse {
     pub event_port: Option<u16>,
@@ -257,7 +256,7 @@ fn first_stream(p: &Plist) -> Option<&Dict> {
     p.get("streams")?.as_array()?.first()?.as_dict()
 }
 
-/// Receiver ports for audio (§4.6).
+/// Receiver ports for audio.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AudioPorts {
     pub rtp: u16,

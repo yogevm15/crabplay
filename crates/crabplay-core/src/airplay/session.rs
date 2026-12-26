@@ -1,7 +1,7 @@
-//! The control-connection side of a mirroring session (spec §3, §4):
+//! The control-connection side of a mirroring session:
 //! FairPlay, SETUP #1 (or the media-first SETUP), the event channel, the
 //! `/info` refresh, RECORD, the audio and video SETUPs, the initial
-//! volume, `/feedback` and TEARDOWN, with the spec's timeouts and failure
+//! volume, `/feedback` and TEARDOWN, with their timeouts and failure
 //! rules.
 //!
 //! [`Session::establish`] runs everything up to the audio SETUP (so the
@@ -9,8 +9,7 @@
 //! [`Session::start_video`] runs the video SETUP and the rest when the
 //! encoder's stream info is ready.
 //!
-//! Sources: docs/airplay-mirroring.md §2, §3, §4, §5.3, §7.2, §7.3,
-//! §8.9; vectors tests/vectors/airplay-mirror/setup.txt,
+//! Test vectors: tests/vectors/airplay-mirror/setup.txt,
 //! appletv-session.txt.
 
 use std::io::{Read, Write};
@@ -40,17 +39,17 @@ pub const USER_AGENT: &str = "AirPlay/935.7.1";
 pub const BPLIST: &str = "application/x-apple-binary-plist";
 const TEXT_PARAMETERS: &str = "text/parameters";
 
-/// Response timeouts (§3).
+/// Response timeouts.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const INFO_TIMEOUT: Duration = Duration::from_secs(3);
 pub const VOLUME_TIMEOUT: Duration = Duration::from_secs(3);
 pub const CLEANUP_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 /// TEARDOWN when the user stops (Ctrl-C, EOF): the Apple TV answers in
 /// ~0.7 s or closes the connection; a receiver that takes longer is not
-/// waited for (the spec's general 30 s would make Ctrl-C hang).
+/// waited for (the general 30 s would make Ctrl-C hang).
 pub const STOP_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(4);
 pub const DATA_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long to wait for an asynchronous PTP clock id (§4.1).
+/// How long to wait for an asynchronous PTP clock id.
 const ASYNC_CLOCK_WAIT: Duration = Duration::from_secs(2);
 /// Statuses that mean "use the other ordering" of the SETUPs.
 const SETUP1_REFUSED: [u16; 6] = [400, 405, 406, 415, 455, 501];
@@ -76,7 +75,7 @@ impl ControlStream for SecureStream<TcpStream> {
     }
 }
 
-/// The control connection with the spec's request conventions (§3).
+/// The control connection with AirPlay's request conventions.
 pub struct Control<S> {
     client: RtspClient<S>,
     broken: bool,
@@ -167,7 +166,7 @@ fn receiver_key(info: &Info, version: Option<&str>) -> Option<ReceiverKey> {
     })
 }
 
-/// Receivers whose PTP setup failed (§2.5): later sessions use NTP from
+/// Receivers whose PTP setup failed: later sessions use NTP from
 /// the start, without the reconnect that some receivers do not survive.
 pub trait PtpMemory {
     /// Whether PTP failed with this receiver before.
@@ -220,7 +219,7 @@ impl SetupError {
     }
 }
 
-/// What FairPlay contributed (§2.2).
+/// What FairPlay contributed.
 #[derive(Clone)]
 pub struct FairPlayKeys {
     /// `K`, the stream master key.
@@ -253,7 +252,7 @@ fn bind_sockets(ipv6: bool) -> Result<AudioSockets> {
         }
     };
     let bind = |port| UdpSocket::bind(any(port)).map_err(|e| Error::io("airplay: bind UDP", e));
-    // Consecutive ports, as Apple senders use them (§8.2).
+    // Consecutive ports, as Apple senders use them.
     for _ in 0..16 {
         let timing = bind(0)?;
         let n = timing
@@ -357,7 +356,7 @@ pub struct Session<S: ControlStream> {
     pub video_shk: Option<[u8; 16]>,
     /// A handle on the control socket, to unblock a stuck request.
     control_sock: Option<TcpStream>,
-    /// The MediaDataControl seed, when the receiver qualifies (§8.10).
+    /// The MediaDataControl seed, when the receiver qualifies.
     mdc_seed: Option<u64>,
     mdc: Option<MediaDataControl>,
     events: Option<EventChannel>,
@@ -422,8 +421,7 @@ impl<S: ControlStream> Session<S> {
         lock_control(&self.control).request(method, uri, headers, body, timeout)
     }
 
-    /// Runs the setup up to and including the audio SETUP (§4.1–§4.6,
-    /// §4.12) on an authenticated control connection. `secret` is the
+    /// Runs the setup up to and including the audio SETUP on an authenticated control connection. `secret` is the
     /// pair-verify shared secret; `hap` selects the crypto profile.
     /// `memory` says which receivers get NTP at once and learns about
     /// PTP failures.
@@ -458,8 +456,8 @@ impl<S: ControlStream> Session<S> {
             warn!("airplay: receiver does not advertise screen mirroring (feature 7)");
         }
 
-        // FairPlay (§2.2). Without the `fairplay` feature, HAP sessions go
-        // on with the §5.3 placeholders (what the Apple TV accepts); a
+        // FairPlay. Without the `fairplay` feature, HAP sessions go
+        // on with placeholder keys (what the Apple TV accepts); a
         // legacy session needs it.
         let mut fairplay_skipped = false;
         let fairplay = if !policy::has(features, bit::FAIRPLAY_SAP) {
@@ -478,10 +476,10 @@ impl<S: ControlStream> Session<S> {
             )));
         };
 
-        // PTP anchors on the `X-Apple-*` timing headers (§7.2), which a
+        // PTP anchors on the `X-Apple-*` timing headers, which a
         // receiver that has them puts on every response. Without them on
         // `/info` the PTP SETUP would fail and need a new connection, which
-        // some receivers do not answer after the abandoned session (§2.5).
+        // some receivers do not answer after the abandoned session.
         let anchors = anchor_from_headers(&resp.headers).is_some();
         let key = receiver_key(&info, version.as_deref());
         let mut ptp = opts.ptp && policy::use_ptp(hap, features, version.as_deref());
@@ -588,7 +586,7 @@ impl<S: ControlStream> Session<S> {
         if self.hap {
             self.audio.key = Some(random_array()?);
         }
-        // §8.10: MediaDataControl (receiver audio reports) only with HAP,
+        // MediaDataControl (receiver audio reports) only with HAP,
         // features 59 + 60, sourceVersion >= 450.1.0 and automatic leads.
         if self.hap
             && opts.audio
@@ -625,7 +623,7 @@ impl<S: ControlStream> Session<S> {
             AudioLayout::P
         };
 
-        // SETUP #1 (§4.1); refused → media-first (§4.12).
+        // SETUP #1; refused → media-first.
         let uri = self.audio_uri();
         let body = req.to_plist(true).to_bytes();
         let resp = self.request("SETUP", &uri, &[], Some((BPLIST, body)), DEFAULT_TIMEOUT)?;
@@ -662,7 +660,7 @@ impl<S: ControlStream> Session<S> {
             self.audio.ports = parse_audio_response(&body);
         }
 
-        // Timing (§7.2, §7.3).
+        // Timing.
         let clock = if ptp {
             let anchor = anchor_from_headers(&resp.headers).ok_or_else(|| {
                 SetupError::PtpFailed(Error::protocol(
@@ -678,7 +676,7 @@ impl<S: ControlStream> Session<S> {
             None
         };
 
-        // Event channel (§4.2).
+        // Event channel.
         self.connect_events(sr.event_port, clock.clone());
 
         if let Some(c) = &clock {
@@ -707,7 +705,7 @@ impl<S: ControlStream> Session<S> {
             }
         }
 
-        // `/info` with displays (§4.3).
+        // `/info` with displays.
         match sr.info.as_ref().filter(|i| i.get("displays").is_some()) {
             Some(i) => {
                 if let Ok(info) = Info::from_plist(i.clone()) {
@@ -728,7 +726,7 @@ impl<S: ControlStream> Session<S> {
         );
 
         if !media_first {
-            // Early RECORD (§4.4).
+            // Early RECORD.
             if !self.skip_record && self.has_audio {
                 let resp = self.record()?;
                 if resp.status == 455 {
@@ -738,7 +736,7 @@ impl<S: ControlStream> Session<S> {
                     self.record_pending = false;
                 }
             }
-            // SETUP #2 (§4.6).
+            // SETUP #2.
             let resp = self.audio_setup(layout, None)?;
             let resp = if STREAM_REFUSED.contains(&resp.status) {
                 debug!(
@@ -862,11 +860,11 @@ impl<S: ControlStream> Session<S> {
     }
 
     /// SETUP #3, the data connection, the initial volume and a pending
-    /// RECORD (§4.7–§4.11). Returns the connected data socket.
+    /// RECORD. Returns the connected data socket.
     pub fn start_video(&mut self) -> Result<TcpStream> {
         let (shk, shiv) = match &self.fairplay {
             Some(fp) => (fp.master, fp.eiv),
-            // §5.3: placeholders without FairPlay.
+            // Placeholders without FairPlay.
             None if self.hap => {
                 let k = crate::airplay::secure::Keys::control(&self.secret.0)?;
                 let mut shk = [0u8; 16];
@@ -876,7 +874,7 @@ impl<S: ControlStream> Session<S> {
                 (shk, shiv)
             }
             // Legacy without FairPlay: random values that also key the
-            // video (§5.2; untested on any receiver).
+            // video (untested on any receiver).
             None => (random_array()?, random_array()?),
         };
         self.video_shk = Some(shk);
@@ -923,7 +921,7 @@ impl<S: ControlStream> Session<S> {
             }
         }
 
-        // Initial volume (§4.9, §8.9).
+        // Initial volume.
         let mut initial = policy::info_volume(&self.info);
         if initial.is_none()
             && policy::should_query_volume(&self.info, self.version.as_deref(), self.has_audio)
@@ -940,7 +938,7 @@ impl<S: ControlStream> Session<S> {
                 debug!("airplay: receiver volume {initial:?}");
             }
         }
-        // Late RECORD (§4.10).
+        // Late RECORD.
         if self.record_pending && !self.skip_record {
             check(self.record()?, "RECORD")?;
             self.record_pending = false;
@@ -969,7 +967,7 @@ impl<S: ControlStream> Session<S> {
         }
     }
 
-    /// `TEARDOWN` for the whole session (§4.14), then closes the side
+    /// `TEARDOWN` for the whole session, then closes the side
     /// channels. Safe to call more than once.
     pub fn teardown(&mut self, timeout: Duration) -> Result<()> {
         let deadline = Instant::now() + timeout;
@@ -1000,7 +998,7 @@ impl<S: ControlStream> Session<S> {
                         ))),
                         // The Apple TV often closes the control connection
                         // instead of answering; that ends the session too
-                        // (§4.14, §13).
+                        //.
                         Err(e) if e.kind() == crate::error::ErrorKind::Closed => {
                             debug!("airplay: receiver closed the connection on TEARDOWN ({e})");
                             Ok(())
@@ -1025,7 +1023,7 @@ impl<S: ControlStream> Session<S> {
         r
     }
 
-    /// After a failed setup: TEARDOWN within 2 s, else close (§4.14).
+    /// After a failed setup: TEARDOWN within 2 s, else close.
     fn cleanup(&mut self) {
         if let Err(e) = self.teardown(CLEANUP_TEARDOWN_TIMEOUT) {
             debug!("airplay: cleanup: {e}");
@@ -1036,10 +1034,10 @@ impl<S: ControlStream> Session<S> {
 /// Whether this build includes FairPlay (the `fairplay` feature).
 pub const FAIRPLAY_BUILT: bool = cfg!(feature = "fairplay");
 
-/// The `X-Apple-ET` header both `/fp-setup` requests carry (§2.2).
+/// The `X-Apple-ET` header both `/fp-setup` requests carry.
 #[cfg(feature = "fairplay")]
 const FP_ENCRYPTION_TYPE: &str = "32";
-/// Their `Content-Type` (§2.2).
+/// Their `Content-Type`.
 #[cfg(feature = "fairplay")]
 const FP_CONTENT_TYPE: &str = "application/octet-stream";
 
@@ -1061,7 +1059,7 @@ fn fair_play<S: ControlStream>(
     Err(fairplay_required("the receiver", "built without it"))
 }
 
-/// `POST /fp-setup` ×2 (§2.2). `None`: the receiver does not do
+/// `POST /fp-setup` ×2. `None`: the receiver does not do
 /// FairPlay (404). Any other failure aborts.
 #[cfg(feature = "fairplay")]
 fn fair_play<S: ControlStream>(
@@ -1095,7 +1093,7 @@ fn fair_play<S: ControlStream>(
     let k_fp: [u8; 16] = random_array()?;
     let eiv: [u8; 16] = random_array()?;
     let ekey = fp.wrap_key(&k_fp).map_err(fp_error)?;
-    // §2.2: HAP mixes the pair-verify secret in (as does a raw verify
+    // HAP mixes the pair-verify secret in (as does a raw verify
     // with X-Apple-PD: 1, which we would always send).
     let master = keys::stream_master_key(&k_fp, secret);
     debug!("airplay: FairPlay done");

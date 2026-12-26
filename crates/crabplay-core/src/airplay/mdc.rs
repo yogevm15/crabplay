@@ -1,4 +1,4 @@
-//! The MediaDataControl channel (spec §8.10): a TCP connection to the
+//! The MediaDataControl channel: a TCP connection to the
 //! receiver's audio `streamConnectionTypeMediaDataControl` port, framed
 //! like the control channel with keys from a 64-bit seed sent in the
 //! audio SETUP. The receiver sends audio statistics (`raup`, `rrmt`); we
@@ -10,8 +10,7 @@
 //! `rply`, 8 opaque bytes, 4-byte command, u64be token, u32be status)
 //! plus a bplist payload.
 //!
-//! Sources: docs/airplay-mirroring.md §4.6, §5.1, §8.10; vectors
-//! tests/vectors/airplay-mirror/channels.txt ("MediaDataControl"),
+//! Test vectors: tests/vectors/airplay-mirror/channels.txt ("MediaDataControl"),
 //! appletv-session.txt (raup/rrmt bodies).
 
 use std::io::{Read, Write};

@@ -1,4 +1,4 @@
-//! The mirroring video data channel (spec §6): 128-byte packet headers,
+//! The mirroring video data channel: 128-byte packet headers,
 //! the codec (avcC) packet, AVCC frame payloads, the two video ciphers
 //! and heartbeats.
 //!
@@ -9,8 +9,7 @@
 //! 16.. type-specific (codec: f32le sizes; frame: timeline id at 40)
 //! ```
 //!
-//! Sources: docs/airplay-mirroring.md §5.1, §5.2, §6.1–§6.4; vectors
-//! tests/vectors/airplay-mirror/video.txt, appletv-session.txt.
+//! Test vectors: tests/vectors/airplay-mirror/video.txt, appletv-session.txt.
 
 use crate::crypto::modes::Ctr;
 use crate::crypto::ring::{nonce_counter, ChaCha20Poly1305, CHACHA_KEY_LEN, CHACHA_TAG_LEN};
@@ -37,7 +36,7 @@ fn base(payload_len: usize, kind: u8, ts: u64) -> Result<Header> {
     Ok(h)
 }
 
-/// The header of an H.264 codec packet (§6.1 type 1): encoded size in all
+/// The header of an H.264 codec packet (type 1): encoded size in all
 /// three size pairs, zero origin.
 pub fn codec_header(payload_len: usize, ts: u64, width: u32, height: u32) -> Result<Header> {
     let mut h = base(payload_len, TYPE_CODEC, ts)?;
@@ -51,7 +50,7 @@ pub fn codec_header(payload_len: usize, ts: u64, width: u32, height: u32) -> Res
     Ok(h)
 }
 
-/// The header of a video frame (§6.1 type 0). `payload_len` is what
+/// The header of a video frame (type 0). `payload_len` is what
 /// follows on the wire (ChaCha: ciphertext + tag).
 pub fn frame_header(payload_len: usize, ts: u64, idr: bool, timeline: u64) -> Result<Header> {
     let mut h = base(payload_len, TYPE_FRAME, ts)?;
@@ -62,7 +61,7 @@ pub fn frame_header(payload_len: usize, ts: u64, idr: bool, timeline: u64) -> Re
     Ok(h)
 }
 
-/// A heartbeat packet (§6.4).
+/// A heartbeat packet.
 pub fn heartbeat() -> Header {
     let mut h = [0u8; HEADER_LEN];
     h[4] = TYPE_HEARTBEAT;
@@ -70,7 +69,7 @@ pub fn heartbeat() -> Header {
     h
 }
 
-/// The codec packet payload (§6.2): avcC with one SPS and one PPS,
+/// The codec packet payload: avcC with one SPS and one PPS,
 /// 4-byte NAL lengths, plus the `02 00 00 00` trailer.
 pub fn avcc_record(sps: &[u8], pps: &[u8]) -> Result<Vec<u8>> {
     if sps.len() < 4 || pps.is_empty() {
@@ -104,7 +103,7 @@ pub struct FramePayload {
 }
 
 /// Converts an AVCC access unit (`length_size`-byte lengths) to the
-/// frame payload of §6.3.
+/// payload of a frame packet.
 pub fn frame_payload(au: &[u8], length_size: usize) -> Result<FramePayload> {
     let mut out = FramePayload {
         data: Vec::with_capacity(au.len() + 16),
@@ -134,7 +133,7 @@ pub fn frame_payload(au: &[u8], length_size: usize) -> Result<FramePayload> {
     Ok(out)
 }
 
-/// The video payload cipher (§6.3). One per session, so the size of the
+/// The video payload cipher. One per session, so the size of the
 /// ChaCha variant does not matter.
 #[allow(clippy::large_enum_variant)]
 pub enum VideoCipher {

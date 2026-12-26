@@ -40,7 +40,7 @@ impl Default for MirrorOptions {
 }
 
 /// A receiver as its `/info` names it (`deviceID`, `sourceVersion`): what
-/// the PTP memory keeps (docs/airplay-mirroring.md §2.5). A software
+/// the PTP memory keeps. A software
 /// update gives it a new key, so it gets PTP again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReceiverKey {

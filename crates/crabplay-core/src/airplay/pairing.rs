@@ -1,4 +1,4 @@
-//! HAP pairing over AirPlay's control connection (PLAN §7.1).
+//! HAP pairing over AirPlay's control connection.
 //!
 //! - **Pair-setup with a PIN** (`POST /pair-setup`, `X-Apple-HKP: 3`),
 //!   TLV8 M1–M6: SRP-6a (3072-bit, SHA-512, user `Pair-Setup`), then the
@@ -436,8 +436,7 @@ pub fn pair_setup_pin<S: Read + Write>(
     Ok(receiver)
 }
 
-/// The empty SRP password some senders use for transient pairing (W7,
-/// spec `airplay-mirroring.md` Appendix A).
+/// The empty SRP password some senders use for transient pairing.
 pub const TRANSIENT_PIN_EMPTY: &str = "";
 
 fn transport_failure(e: &Error) -> bool {
@@ -447,8 +446,7 @@ fn transport_failure(e: &Error) -> bool {
     )
 }
 
-/// Transient pair-setup with the receiver-family rules of the spec
-/// (`airplay-mirroring.md` Appendix A, added by W7):
+/// Transient pair-setup with rules that depend on the receiver:
 ///
 /// - `X-Apple-HKP`: 4 for Apple receivers, 3 for legacy-preferring ones
 ///   (`legacy_preferring`: no CoreUtils pairing bit, or bit 26/51); if

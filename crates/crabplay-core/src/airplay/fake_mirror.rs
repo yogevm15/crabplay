@@ -2,14 +2,12 @@
 //! control (the tests skip pairing and hand the session a fixed shared
 //! secret), the HAP-profile media ciphers, an encrypted event channel,
 //! a video data port that decrypts what it gets, and audio RTP/RTCP
-//! sockets. Behaviour follows the Apple TV as the spec describes it.
+//! sockets. It behaves like a real Apple TV.
 //!
 //! [`FakeMirror::vanish`] makes the sessions so far go dark, like a
 //! receiver that left the network (the control connections break, the
 //! data connection stays open but is no longer read); new connections
 //! are new sessions.
-//!
-//! Sources: docs/airplay-mirroring.md §4, §6, §8, §9, §11.
 
 #![cfg(test)]
 
@@ -82,11 +80,11 @@ pub struct Behaviour {
     /// reported Samsung Frame).
     pub no_timing_headers: bool,
     /// Omit them only on SETUP responses: PTP fails although `/info`
-    /// promised anchors (exercises the §2.5 reconnect).
+    /// promised anchors (exercises the reconnect with NTP).
     pub no_setup_timing_headers: bool,
     /// After answering a PTP session SETUP, answer nothing for this long,
     /// on any connection (the reported Samsung Frame: TEARDOWN and the
-    /// next pair-verify go unanswered, §10).
+    /// next pair-verify go unanswered).
     pub deaf_after_ptp: Option<Duration>,
     /// Accept the data connection but never read from it.
     pub stall_data: bool,

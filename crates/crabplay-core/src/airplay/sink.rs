@@ -1,4 +1,4 @@
-//! `MirrorSink`: the AirPlay screen-mirroring [`Sink`] (PLAN §3, §7.4).
+//! `MirrorSink`: the AirPlay screen-mirroring [`Sink`].
 //!
 //! [`connect_mirror`] pair-verifies, runs FairPlay and the session setup
 //! up to the audio SETUP ([`Session::establish`]), so the canvas and
@@ -23,9 +23,6 @@
 //! clock is anchored on the first frame and re-anchored when frames are far
 //! off. The session timeline (PTP via response headers, or NTP) maps those
 //! to receiver time.
-//!
-//! Sources: docs/airplay-mirroring.md §4.8, §4.11, §4.13, §6, §7.4,
-//! §8.2–§8.8; PLAN §3, §5.3.
 
 use std::io::Read;
 use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
@@ -74,12 +71,12 @@ const STOP_JOIN: Duration = Duration::from_secs(1);
 const SEND_BUFFER: usize = 64 << 10;
 /// Highest frame rate offered to a receiver whatever its maxFPS says.
 const MAX_FPS: u32 = 240;
-/// Bitrate ceiling the reference uses (§6.6).
+/// Bitrate ceiling the reference uses.
 const MAX_BITRATE_KBPS: u32 = 12_000;
 
 /// Connects to an AirPlay receiver for mirroring: pair-verify (stored
 /// credentials, else transient), FairPlay, session setup. Falls back from
-/// PTP to NTP on a fresh connection when PTP fails (§2.5), and remembers
+/// PTP to NTP on a fresh connection when PTP fails, and remembers
 /// that in the credential store so the next session uses NTP at once.
 pub fn connect_mirror(
     target: &pair::Target,
@@ -146,7 +143,7 @@ impl PtpMemory for StoreMemory<'_> {
 /// secret, HAP profile.
 pub type Fresh<S> = (crate::net::rtsp::RtspClient<S>, SocketAddr, Vec<u8>, bool);
 
-/// How [`connect_full`] reconnects after a PTP failure (§2.5).
+/// How [`connect_full`] reconnects after a PTP failure.
 #[derive(Debug, Clone, Copy)]
 pub struct Reconnect {
     /// The pause before each attempt.
@@ -157,7 +154,7 @@ pub struct Reconnect {
 
 /// Up to three attempts, 5 s each, over about 22 s: a receiver may ignore
 /// a new connection while it is still busy with the abandoned session
-/// (the Samsung Frame, §10), and one that answers at all answers pairing
+/// (the Samsung Frame), and one that answers at all answers pairing
 /// in well under a second.
 pub const RECONNECT: Reconnect = Reconnect {
     pauses: &[
@@ -179,7 +176,7 @@ pub fn connect_with<S: ControlStream>(
 
 /// [`connect_mirror`] over any connector: establishes the session, and
 /// when PTP fails tears it down and retries with NTP on a new connection
-/// (§2.5). `connect(None)` gives the first connection, `connect(Some(t))`
+///. `connect(None)` gives the first connection, `connect(Some(t))`
 /// a new one that has to authenticate within `t`.
 pub fn connect_full<S: ControlStream>(
     name: String,
@@ -407,7 +404,7 @@ impl<S: ControlStream> MirrorSink<S> {
             Vec::new()
         };
         // An explicit resolution may go up to the decoder's maximum (a
-        // stream larger than the canvas was accepted, §2.6; whether it is
+        // stream larger than the canvas was accepted; whether it is
         // shown at full resolution is not verified).
         let (max_width, max_height) = if opts.decoder_max {
             (c.max_width.max(c.width), c.max_height.max(c.height))
@@ -532,7 +529,7 @@ impl<S: ControlStream> MirrorSink<S> {
                 self.session.video_id,
             )?)
         } else {
-            // §5.2: K with FairPlay; without it the random `shk` we sent
+            // K with FairPlay; without it the random `shk` we sent
             // (audio then goes in the clear). Untested on hardware.
             let shk = match (&self.session.fairplay, self.session.video_shk) {
                 (Some(fp), _) => fp.master,
@@ -596,7 +593,7 @@ impl<S: ControlStream> MirrorSink<S> {
         }
         // Data connection reader: the receiver closing it (EOF, or a
         // reset when our frames were still unread) means it ended
-        // mirroring (§4.14); a receiver that is gone (another address,
+        // mirroring; a receiver that is gone (another address,
         // off the network) cannot close anything. Other errors (the
         // kernel giving up on retransmissions) mean it is lost.
         {
@@ -634,7 +631,7 @@ impl<S: ControlStream> MirrorSink<S> {
                 }
             })?);
         }
-        // Feedback (§4.13), first one immediately.
+        // Feedback, first one immediately.
         {
             let shared = self.shared.clone();
             let control = self.session.control.clone();

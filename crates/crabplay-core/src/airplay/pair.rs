@@ -1,5 +1,5 @@
-//! `crabplay pair` / `unpair` (PLAN §4) and [`connect`], the
-//! authenticated control connection the mirroring sink (W7) starts from.
+//! Pairing, unpairing and [`connect`], the
+//! authenticated control connection the mirroring sink starts from.
 //!
 //! `connect` opens the control port, pair-verifies with stored
 //! credentials (or does transient pair-setup when the receiver allows
@@ -238,7 +238,7 @@ pub fn connect_with(addr: SocketAddr, identity: &Identity, auth: Auth) -> Result
 
 /// Whether discovery says the receiver prefers legacy pairing (no
 /// CoreUtils pairing bit, or bit 26/51): its transient pair-setup starts
-/// with `X-Apple-HKP: 3` (W7, spec `airplay-mirroring.md` Appendix A).
+/// with `X-Apple-HKP: 3`.
 fn legacy_preferring(target: &Target) -> bool {
     target
         .txt()
@@ -281,7 +281,7 @@ pub fn connect(target: &Target, store: &Store) -> Result<Control> {
 
 /// [`connect`] that has to authenticate within `io` (per read).
 pub fn connect_within(target: &Target, store: &Store, io: Duration) -> Result<Control> {
-    // Legacy raw pairings are verified by `airplay::legacy_pair` (W7).
+    // Legacy raw pairings are verified by `airplay::legacy_pair`.
     match target.pairing(store).filter(|r| !r.raw) {
         Some(r) => connect_auth(
             target.addr,
@@ -647,8 +647,8 @@ mod tests {
             .count()
     }
 
-    /// W7: transient HKP by receiver family, with one retry each for the
-    /// HKP value and the SRP password (spec airplay-mirroring Appendix A).
+    /// Transient HKP by receiver family, with one retry each for the
+    /// HKP value and the SRP password.
     #[test]
     fn transient_hkp_and_password_retries() {
         let lg = || {

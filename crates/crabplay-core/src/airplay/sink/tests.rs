@@ -755,7 +755,7 @@ fn legacy_profile_media() {
     );
 }
 
-/// Legacy without FairPlay (§5.2, untested on any receiver): random
+/// Legacy without FairPlay (untested on any receiver): random
 /// `shk` keys the AES-CTR video, audio goes in the clear, no ekey.
 #[test]
 fn legacy_without_fairplay() {
@@ -795,7 +795,7 @@ fn legacy_without_fairplay() {
 }
 
 /// A receiver offering FairPlay with the HAP profile: a build without
-/// FairPlay skips it (the §5.3 placeholders), a build with it tries
+/// FairPlay skips it (placeholder keys), a build with it tries
 /// `/fp-setup` (404 from the fake) and goes on without. Both stream.
 #[test]
 fn hap_receiver_offering_fairplay_streams_either_way() {

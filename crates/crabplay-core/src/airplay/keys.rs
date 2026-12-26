@@ -1,6 +1,6 @@
-//! Mirroring stream keys (spec `docs/airplay-mirroring.md` §5).
+//! Mirroring stream keys.
 //!
-//! Two crypto profiles exist (§5.0). The **HAP profile** (every
+//! Two crypto profiles exist. The **HAP profile** (every
 //! connection made by [`pair::connect`](crate::airplay::pair::connect))
 //! keys video with ChaCha20-Poly1305 from the pair-verify shared secret
 //! `S`, audio with a random key sent in SETUP, and the event channel with
@@ -10,10 +10,9 @@
 //!
 //! FairPlay itself (the SAP exchange and the key wrap) is the optional
 //! `crabplay-fairplay` crate; the derivations here only take its random
-//! input key `K_fp` and are written from the spec.
+//! input key `K_fp` and are written from documentation.
 //!
-//! Sources: docs/airplay-mirroring.md §2.2, §5, Appendix A; vectors
-//! tests/vectors/airplay-mirror/keys.txt, channels.txt.
+//! Test vectors: tests/vectors/airplay-mirror/keys.txt, channels.txt.
 
 use crate::airplay::secure::Keys;
 use crate::crypto::ring::{hkdf_sha512_array, Sha512, CHACHA_KEY_LEN};
@@ -41,7 +40,7 @@ fn sha512_16(parts: &[&[u8]]) -> [u8; 16] {
 }
 
 /// The stream master key `K = SHA-512(K_fp ‖ S)[0..16]`, or `K_fp` itself
-/// for an empty pair-verify secret (§2.2).
+/// for an empty pair-verify secret.
 #[cfg(any(test, feature = "fairplay"))]
 pub fn stream_master_key(fairplay_key: &[u8; 16], pair_secret: &[u8]) -> [u8; 16] {
     if pair_secret.is_empty() {
@@ -51,7 +50,7 @@ pub fn stream_master_key(fairplay_key: &[u8; 16], pair_secret: &[u8]) -> [u8; 16
 }
 
 /// Legacy profile: the video AES-128-CTR key and initial counter block
-/// for a video `streamConnectionID`, from the `shk` sent in SETUP (§5.2):
+/// for a video `streamConnectionID`, from the `shk` sent in SETUP:
 /// `SHA-512("AirPlayStreamKey" ‖ dec(id) ‖ shk)[0..16]` and the same with
 /// `"AirPlayStreamIV"`.
 pub fn legacy_video_key_iv(shk: &[u8; 16], stream_connection_id: u64) -> ([u8; 16], [u8; 16]) {
@@ -66,7 +65,7 @@ fn datastream_salt(n: u64) -> Vec<u8> {
     format!("{DATASTREAM_SALT_PREFIX}{n}").into_bytes()
 }
 
-/// HAP profile: the ChaCha20-Poly1305 video key (§5.1).
+/// HAP profile: the ChaCha20-Poly1305 video key.
 pub fn video_key(pair_secret: &[u8], stream_connection_id: u64) -> Result<[u8; CHACHA_KEY_LEN]> {
     hkdf_sha512_array(
         &datastream_salt(stream_connection_id),
@@ -75,7 +74,7 @@ pub fn video_key(pair_secret: &[u8], stream_connection_id: u64) -> Result<[u8; C
     )
 }
 
-/// HAP profile: the event channel keys, from the sender's side (§5.1).
+/// HAP profile: the event channel keys, from the sender's side.
 pub fn event_keys(pair_secret: &[u8]) -> Result<Keys> {
     Keys::derive(
         pair_secret,
@@ -85,7 +84,7 @@ pub fn event_keys(pair_secret: &[u8]) -> Result<Keys> {
     )
 }
 
-/// HAP profile: the MediaDataControl keys for a 64-bit seed (§5.1).
+/// HAP profile: the MediaDataControl keys for a 64-bit seed.
 pub fn media_data_control_keys(pair_secret: &[u8], seed: u64) -> Result<Keys> {
     Keys::derive(
         pair_secret,
@@ -127,7 +126,7 @@ mod tests {
             assert_eq!(k.to_vec(), b.hex("stream_key"), "{}", b.name());
             assert_eq!(iv.to_vec(), b.hex("stream_iv"), "{}", b.name());
         }
-        // §2.2: without a pair-verify secret the key is K_fp itself.
+        // Without a pair-verify secret the key is K_fp itself.
         assert_eq!(stream_master_key(&[7; 16], &[]), [7; 16]);
     }
 

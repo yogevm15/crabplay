@@ -1,15 +1,14 @@
 //! Receiver-dependent choices of a mirroring session: feature bits,
 //! timing protocol, audio format, canvas, latency leads and the initial
-//! volume (spec §2.3–§2.7, §4.9, §8.9).
+//! volume.
 //!
-//! Sources: docs/airplay-mirroring.md §2.3–§2.7, §4.9, §8.9; vectors
-//! tests/vectors/airplay-mirror/appletv-session.txt (`/info` bodies).
+//! Test vectors: tests/vectors/airplay-mirror/appletv-session.txt (`/info` bodies).
 
 use crate::airplay::info::Info;
 use crate::codec::bplist::{Dict, Plist};
 use crate::error::{Error, Result};
 
-/// `/info` feature bit indices (§2.3).
+/// `/info` feature bit indices.
 pub mod bit {
     pub const SCREEN_MIRRORING: u32 = 7;
     pub const FAIRPLAY_SAP: u32 = 14;
@@ -27,7 +26,7 @@ pub mod bit {
     pub const RFC2198: u32 = 61;
 }
 
-/// `supportedFormats.screenStream` bits (§2.4).
+/// `supportedFormats.screenStream` bits.
 pub mod format {
     pub const PCM: u64 = 0x800;
     pub const ALAC: u64 = 0x4_0000;
@@ -75,12 +74,12 @@ pub fn source_version(info: &Info, server: Option<&str>) -> Option<String> {
     })
 }
 
-/// PTP iff HAP profile, feature 41 and sourceVersion ≥ 354.54.6 (§2.5).
+/// PTP iff HAP profile, feature 41 and sourceVersion ≥ 354.54.6.
 pub fn use_ptp(hap: bool, features: u64, version: Option<&str>) -> bool {
     hap && has(features, bit::PTP) && version_at_least(version, PTP_MIN_VERSION)
 }
 
-/// The screen audio format mask (§2.4).
+/// The screen audio format mask.
 pub fn audio_mask(info: &Info) -> u64 {
     if let Some(mask) = info.screen_formats {
         return mask;
@@ -108,7 +107,7 @@ pub fn require_alac(mask: u64) -> Result<()> {
     }
 }
 
-/// The receiver's canvas (§2.6).
+/// The receiver's canvas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Canvas {
     pub width: u32,
@@ -117,7 +116,7 @@ pub struct Canvas {
     pub max_fps: Option<u32>,
     /// The decoder's maximum (`widthPixelsMax`×`heightPixelsMax`, at
     /// least the canvas): what an explicitly chosen resolution may use
-    /// (§2.6).
+    ///.
     pub max_width: u32,
     pub max_height: u32,
     /// Whether `displays` was present.
@@ -134,7 +133,7 @@ fn dim(d: &Dict, w: &str, h: &str) -> Option<(u32, u32)> {
     Some((v(w)?, v(h)?))
 }
 
-/// The H.264 canvas from an `/info` dict (§2.6).
+/// The H.264 canvas from an `/info` dict.
 pub fn canvas(info: &Plist, features: u64) -> Canvas {
     let display = info
         .get("displays")
@@ -181,7 +180,7 @@ pub fn canvas(info: &Plist, features: u64) -> Canvas {
     }
 }
 
-/// The playout leads of a session (§2.7).
+/// The playout leads of a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Leads {
     pub video_ms: u32,
@@ -226,7 +225,7 @@ pub fn ms_to_samples(ms: u32) -> u32 {
 }
 
 // ---------------------------------------------------------------------------
-// Volume (§8.9)
+// Volume
 
 pub const VOLUME_DEFAULT: f64 = -20.0;
 pub const VOLUME_MUTE: f64 = -144.0;
@@ -236,7 +235,7 @@ pub fn info_volume(info: &Info) -> Option<f64> {
     info.raw.get("initialVolume").and_then(Plist::as_f64)
 }
 
-/// Whether to ask `GET_PARAMETER volume` (§4.9).
+/// Whether to ask `GET_PARAMETER volume`.
 pub fn should_query_volume(info: &Info, version: Option<&str>, has_audio: bool) -> bool {
     has_audio
         && info_volume(info).is_none()
@@ -256,7 +255,7 @@ pub fn parse_volume(body: &[u8]) -> Option<f64> {
     })
 }
 
-/// The `SET_PARAMETER` value to send at start, if any (§8.9). `initial`
+/// The `SET_PARAMETER` value to send at start, if any. `initial`
 /// is `/info`'s `initialVolume` (with `isMuted`) or the queried value.
 pub fn initial_volume(info: &Info, initial: Option<f64>) -> Option<f64> {
     if info.raw.get("isMuted").and_then(Plist::as_bool) == Some(true)
