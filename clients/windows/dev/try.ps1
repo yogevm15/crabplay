@@ -27,6 +27,7 @@ function Start-App([string]$Address) {
         $app.Refresh()
     }
     $script:window = $ui::FromHandle($app.MainWindowHandle)
+    $window.SetFocus()
 }
 
 # The control called $Name that can be used, with what $Pattern does.
@@ -75,8 +76,8 @@ $app.Modules | Where-Object ModuleName -in "Microsoft.ui.xaml.dll", "Microsoft.W
     $_.FileName
     if (-not $_.FileName.StartsWith((Resolve-Path $Package))) { throw "That is not the app's own" }
 }
-Test-Focus "Share screen"
-Press "Share screen"
+# The keyboard is at the first thing to do from the start.
+[System.Windows.Forms.SendKeys]::SendWait("{ENTER}")
 Press "Share to $off"
 [void](Find "Try again")
 Test-Focus "Try again"

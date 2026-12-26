@@ -281,6 +281,7 @@ impl Component for App {
             Message::Go(page) => self.go(page, cx),
             Message::Select(index) => state.choose(index),
             Message::AskAddress => {
+                state.touched = true;
                 state.prompt = Some(Prompt::Address {
                     text: String::new(),
                 });
@@ -296,6 +297,7 @@ impl Component for App {
                 state.settings.save();
             }
             Message::InstallFfmpeg => {
+                state.touched = true;
                 state.ffmpeg = Ffmpeg::Installing;
                 state.notice = None;
                 cx.spawn_background(|_| Message::Installed(system::install_ffmpeg()));

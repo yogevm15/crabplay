@@ -42,6 +42,10 @@ pub struct Links {
 #[derive(Clone, Default)]
 struct Start {
     control: ElementRef,
+    /// The page around it, which shows no frame when it has the keyboard.
+    page: ElementRef,
+    /// The keyboard goes to the page.
+    quietly: Rc<Cell<bool>>,
     /// It does not have the keyboard yet: what is on a new page takes it, and
     /// is heard, only after the page was laid out.
     waits: Rc<Cell<bool>>,
@@ -50,7 +54,8 @@ struct Start {
 }
 
 impl Start {
-    fn focus(&self) {
+    fn focus(&self, quietly: bool) {
+        self.quietly.set(quietly);
         self.waits.set(true);
         self.laid_out();
     }
@@ -61,7 +66,11 @@ impl Start {
             return;
         }
         let this = self.clone();
-        let asked = self.control.request_focus_result(move |done| {
+        let target = match self.quietly.get() {
+            true => &self.page,
+            false => &self.control,
+        };
+        let asked = target.request_focus_result(move |done| {
             if done == Ok(true) {
                 this.arrived();
             }
@@ -91,14 +100,16 @@ impl Start {
         } else {
             CurrentThenMostRecent
         };
-        let notification = AutomationNotification::new(&what.text).processing(how);
+        let notification = AutomationNotification::new(&what.text)
+            .processing(how)
+            // Windows refuses one without.
+            .activity_id(TITLE);
         let text = what.text.clone();
-        let asked = self
+        let _ = self
             .control
             .request_notification_result(notification, move |r| {
                 eprintln!("DIAG said {text:?}: {r:?}")
             });
-        eprintln!("DIAG asked {asked}");
     }
 }
 
@@ -180,15 +191,16 @@ where
         (None, Page::Settings) => ("settings", options::view(state, links, send)),
     };
     let start = links.start.clone();
+    // At first there would be a frame around a control nobody chose.
+    let quietly = !state.touched;
     let stage = (
         key,
         state.tiles.is_some(),
         state.notice.is_some(),
         std::mem::discriminant(&state.ffmpeg),
-        state.invites,
     );
     cx.use_effect("focus", stage, move || {
-        start.focus();
+        start.focus(quietly);
         None
     });
     let bottom = home::chosen_ends(state);
@@ -220,6 +232,8 @@ where
                 key,
                 Border::new()
                     .grid_row(1)
+                    .is_tab_stop(quietly)
+                    .element_ref(&links.start.page)
                     .transitions([ThemeTransition::Entrance])
                     .content(page),
             ),
@@ -230,10 +244,16 @@ where
         .background(Color::transparent())
         .content(content);
     if back || !state.touched {
-        let send = send.clone();
+        let (send, ready) = (send.clone(), quietly && state.ready().is_some());
         root = root.on_preview_key_down(RoutedCallback::new(move |key: KeyEventInfo| {
             let _ = send.send(Message::Touched);
-            back && key.key == VirtualKey::ESCAPE && send.send(Message::Go(Page::Home))
+            let page = match key.key {
+                VirtualKey::ESCAPE if back => Page::Home,
+                // What the accent button does has the keyboard from the start.
+                VirtualKey::ENTER if ready => Page::Share,
+                _ => return false,
+            };
+            send.send(Message::Go(page))
         }));
     }
     if let Some(to) = state.ready() {

@@ -48,10 +48,7 @@ pub struct State {
     searching: u32,
     /// Seconds without a chosen one.
     undecided: u32,
-    /// Something could be sent before the user did anything: the keyboard
-    /// starts there.
-    pub invites: bool,
-    /// The user did something: nothing may pull the keyboard away.
+    /// The user did something.
     pub touched: bool,
     /// Why there is no discovery.
     pub search_error: Option<String>,
@@ -488,7 +485,6 @@ impl State {
             chosen: None,
             searching: 0,
             undecided: 0,
-            invites: false,
             touched: false,
             search_error: None,
             ffmpeg,
@@ -635,7 +631,6 @@ impl State {
         if self.chosen.is_none() {
             self.chosen = self.obvious().cloned();
         }
-        self.invites |= !self.touched && self.ready().is_some();
     }
 
     /// The one to choose for the user: the one used last or, when that does
@@ -713,6 +708,7 @@ impl State {
 
     /// Opens the page, with nothing on it yet.
     pub fn open(&mut self, page: Page) {
+        self.touched = true;
         self.page = page;
         self.tiles = None;
         self.chosen_tile = None;
@@ -756,7 +752,6 @@ impl State {
         use std::time::Duration;
 
         self.open(Page::Home);
-        self.touched = true;
         self.notice = None;
         self.chosen = Some(to.clone());
         self.settings.receiver = Some(to.id.clone());
@@ -898,7 +893,6 @@ mod tests {
         assert_eq!(chosen(&state(&["Attic"], None)), Some("Attic"));
         let s = state(&["Attic", "Bedroom"], Some("Bedroom"));
         assert_eq!(chosen(&s), Some("Bedroom"));
-        assert!(s.invites);
 
         // The one used last gets some time to turn up.
         let mut s = state(&["Bedroom"], Some("Living Room"));
@@ -1016,14 +1010,6 @@ mod tests {
         s.show(vec![receiver("TV")]);
         s.tick();
         assert!(!s.needs_help());
-    }
-
-    #[test]
-    fn the_keyboard_is_not_pulled_away_from_the_user() {
-        let mut s = State::new(Settings::default(), Ffmpeg::Ready);
-        s.touched = true;
-        s.show(vec![receiver("TV")]);
-        assert!(s.ready().is_some() && !s.invites);
     }
 
     fn failure(reason: Reason) -> Msg {
