@@ -66,17 +66,22 @@ Press "Share screen"
 Press "Share to $off"
 [void](Find "Try again")
 Press "Details"
-[void](Find "Copy")
+Press "Copy"
+Start-Sleep 1
+if ((Get-Clipboard -Raw) -notmatch $off) { throw "It copied: $(Get-Clipboard -Raw)" }
 Press "Settings"
 (Find "Send the sound of videos" ([System.Windows.Automation.TogglePattern])).Toggle()
 Stop-App
 if (-not (Select-String -Quiet "sound=false" "$config/windows.txt")) { throw "It forgot a setting" }
 
-# Closing the window ends a session that is still connecting.
+# A file. Closing the window ends the session, which is still connecting.
+$file = "$config/video.mp4"
+"Not a video" | Set-Content $file
 $address = "$($silent.LocalEndpoint)"
 Start-App $address
-Press "Share screen"
-Press "Share to $address"
+Press "Play a video"
+(Find "File name:" ([System.Windows.Automation.ValuePattern])).SetValue($file)
+Press "Open"
 [void](Find "Connecting to $address")
 Stop-App
 "It works."

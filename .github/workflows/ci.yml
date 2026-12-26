@@ -56,26 +56,12 @@ jobs:
       - run: cargo build --release -p crabplay-windows --all-features
       - run: clients/windows/package.ps1 package
       - run: clients/windows/dev/try.ps1 package
-      - name: TEMP repeat
-        if: always()
-        run: 1..6 | % { clients/windows/dev/try.ps1 package }
-      - name: TEMP names
+      - name: TEMP
         if: always()
         run: |
-          Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
-          foreach ($s in "several", "added", "share", "settings", "pin", "playing", "error-details") {
-            $p = Start-Process target/release/crabplay-windows-states.exe $s -PassThru; Start-Sleep 3; $p.Refresh()
-            "== $s"
-            $w = [System.Windows.Automation.AutomationElement]::FromHandle($p.MainWindowHandle)
-            function Walk($e, $d) {
-              $c = $e.Current
-              "$('  ' * $d)$($c.ControlType.ProgrammaticName -replace 'ControlType.') '$($c.Name)' $(if ($c.IsKeyboardFocusable) {'focusable'}) $(if ($c.HasKeyboardFocus) {'FOCUS'}) $($c.HelpText)"
-              $n = [System.Windows.Automation.TreeWalker]::ControlViewWalker.GetFirstChild($e)
-              while ($n) { Walk $n ($d + 1); $n = [System.Windows.Automation.TreeWalker]::ControlViewWalker.GetNextSibling($n) }
-            }
-            Walk $w 0
-            Stop-Process $p
-          }
+          1..3 | % { clients/windows/dev/try.ps1 package }
+          Get-ChildItem package | Format-Table Name, Length
+          Compress-Archive package p.zip; (Get-Item p.zip).Length
       - name: Pictures of every state
         if: always()
         run: clients/windows/dev/shots.ps1 target/release/crabplay-windows-states.exe shots
