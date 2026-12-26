@@ -391,13 +391,16 @@ impl Component for App {
 impl Drop for App {
     /// The window was closed.
     fn drop(&mut self) {
-        eprintln!("DIAG drop");
         self.state.settings.save();
         // The receiver has to hear that it is over, or it would keep showing
         // the last picture.
         if let Some(running) = &self.running {
             running.stopper.stop();
             let _ = running.ended.recv_timeout(CLOSE_WAIT);
+        }
+        // WinUI crashes when it goes away with a dialog open.
+        if self.state.prompt.is_some() {
+            std::process::exit(0);
         }
     }
 }

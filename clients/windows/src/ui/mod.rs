@@ -92,7 +92,13 @@ impl Start {
             CurrentThenMostRecent
         };
         let notification = AutomationNotification::new(&what.text).processing(how);
-        let _ = self.control.request_notification(notification);
+        let text = what.text.clone();
+        let asked = self
+            .control
+            .request_notification_result(notification, move |r| {
+                eprintln!("DIAG said {text:?}: {r:?}")
+            });
+        eprintln!("DIAG asked {asked}");
     }
 }
 
