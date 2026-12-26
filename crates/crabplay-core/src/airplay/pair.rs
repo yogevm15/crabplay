@@ -47,7 +47,7 @@ pub enum Auth {
 /// An authenticated, encrypted control connection.
 pub struct Control {
     pub client: SecureClient,
-    /// The pairing's shared secret (W7 derives stream keys from it).
+    /// The pairing's shared secret (the stream keys come from it).
     pub shared: Shared,
     pub addr: SocketAddr,
     pub auth: Auth,

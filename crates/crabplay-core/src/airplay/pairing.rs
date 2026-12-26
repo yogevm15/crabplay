@@ -12,7 +12,7 @@
 //!   long-term keys; the X25519 result is the shared secret.
 //!
 //! The shared secret keys the control channel ([`secure::Keys::control`])
-//! and, for W7, the stream keys ([`Shared::secret`]).
+//! and the stream keys ([`Shared::secret`]).
 //!
 //! Each step is a pure function over TLV8 bodies so the transcripts are
 //! testable without a network; the drivers ([`pair_setup_pin`],
@@ -138,7 +138,7 @@ impl Shared {
         Shared(secret)
     }
 
-    /// The raw secret (W7 derives the stream keys from it).
+    /// The raw secret (the stream keys come from it).
     pub fn secret(&self) -> &[u8] {
         &self.0
     }
