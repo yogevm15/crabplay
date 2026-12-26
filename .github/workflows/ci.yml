@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config clang libgtk-4-dev libadwaita-1-dev libpipewire-0.3-dev ffmpeg
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Fewer features
+        run: |
+          for features in "" h264 ffmpeg h264,ffmpeg; do
+            cargo clippy -p crabplay-core --no-default-features --features "$features" -- -D warnings
+          done
+      - run: cargo test --workspace
+      - run: cargo doc -p crabplay-core --no-deps --features portal,fairplay
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build -p crabplay-windows -p crabplay-cli

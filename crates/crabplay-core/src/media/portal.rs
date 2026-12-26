@@ -33,7 +33,7 @@ use ashpd::desktop::{PersistMode, Session};
 use pipewire as pw;
 use pw::spa;
 
-use crate::error::{Error, Result};
+use crate::error::{Error, ErrorKind, Result};
 use crate::media::ffmpeg::{self, Process};
 use crate::media::packet::{Buffer, Kind, Packet, PacketSource, Pool};
 use crate::opts::ScreenTarget;
@@ -207,12 +207,13 @@ impl PortalCapture {
             warn!("screen: the desktop's picker chooses the screen or window (the portal cannot be told which)");
         }
         info!("screen: asking the desktop's screen-sharing portal (answer its dialog)");
-        let opened = runtime.block_on(open_portal(sources, restore.as_deref()));
-        let opened = match opened {
-            Err(e) if restore.is_some() => {
-                // A stale token (another monitor layout): ask again.
+        let open = |restore| runtime.block_on(open_portal(sources, restore, stop));
+        let opened = match open(restore.as_deref()) {
+            // A stale token (another monitor layout): ask again, unless the
+            // user already said no.
+            Err(e) if restore.is_some() && e.kind() != ErrorKind::Closed => {
                 debug!("portal: restoring failed ({e}); asking again");
-                runtime.block_on(open_portal(sources, None))?
+                open(None)?
             }
             r => r?,
         };
@@ -321,22 +322,66 @@ struct Opened {
     restore_token: Option<String>,
 }
 
-async fn open_portal(sources: SourceType, restore: Option<&str>) -> Result<Opened> {
-    let err = |what: &str, e: ashpd::Error| Error::protocol(format!("portal: {what}: {e}"));
+/// Opens a screencast session; the user may take their time with its
+/// dialog, so `stop` ends the wait (and closes the dialog).
+async fn open_portal(sources: SourceType, restore: Option<&str>, stop: &Stop) -> Result<Opened> {
     let proxy = Screencast::new()
         .await
-        .map_err(|e| err("no ScreenCast portal (is xdg-desktop-portal running?)", e))?;
+        .map_err(|e| portal_error("no ScreenCast portal (is xdg-desktop-portal running?)", e))?;
+    let session = proxy
+        .create_session(Default::default())
+        .await
+        .map_err(|e| portal_error("CreateSession", e))?;
+    let chosen = {
+        let mut choice = std::pin::pin!(choose(&proxy, &session, sources, restore));
+        loop {
+            match tokio::time::timeout(Duration::from_millis(50), choice.as_mut()).await {
+                Ok(r) => break r,
+                Err(_) if stop.requested() => break Err(Error::closed("screen: stopped")),
+                Err(_) => {}
+            }
+        }
+    };
+    match chosen {
+        Ok(c) => Ok(Opened {
+            session,
+            node_id: c.node_id,
+            size: c.size,
+            fd: c.fd,
+            restore_token: c.restore_token,
+        }),
+        Err(e) => {
+            // It lives as long as the process otherwise.
+            let _ = session.close().await;
+            Err(e)
+        }
+    }
+}
+
+fn portal_error(what: &str, e: ashpd::Error) -> Error {
+    Error::protocol(format!("portal: {what}: {e}"))
+}
+
+struct Choice {
+    node_id: u32,
+    size: Option<(i32, i32)>,
+    fd: OwnedFd,
+    restore_token: Option<String>,
+}
+
+async fn choose(
+    proxy: &Screencast,
+    session: &Session<Screencast>,
+    sources: SourceType,
+    restore: Option<&str>,
+) -> Result<Choice> {
     let cursor = match proxy.available_cursor_modes().await {
         Ok(m) if m.contains(CursorMode::EMBEDDED) => CursorMode::EMBEDDED,
         _ => CursorMode::HIDDEN,
     };
-    let session = proxy
-        .create_session(Default::default())
-        .await
-        .map_err(|e| err("CreateSession", e))?;
     proxy
         .select_sources(
-            &session,
+            session,
             SelectSourcesOptions::default()
                 .set_cursor_mode(cursor)
                 .set_sources(sources)
@@ -345,17 +390,17 @@ async fn open_portal(sources: SourceType, restore: Option<&str>) -> Result<Opene
                 .set_persist_mode(PersistMode::ExplicitlyRevoked),
         )
         .await
-        .map_err(|e| err("SelectSources", e))?;
+        .map_err(|e| portal_error("SelectSources", e))?;
     let response = proxy
-        .start(&session, None, Default::default())
+        .start(session, None, Default::default())
         .await
-        .map_err(|e| err("Start", e))?
+        .map_err(|e| portal_error("Start", e))?
         .response()
         .map_err(|e| match e {
-            ashpd::Error::Response(_) => {
+            ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled) => {
                 Error::closed("screen: the screen-sharing dialog was cancelled")
             }
-            e => err("Start", e),
+            e => portal_error("Start", e),
         })?;
     let stream = response
         .streams()
@@ -364,13 +409,12 @@ async fn open_portal(sources: SourceType, restore: Option<&str>) -> Result<Opene
         .ok_or_else(|| Error::closed("screen: nothing was chosen to share"))?;
     let restore_token = response.restore_token().map(str::to_owned);
     let fd = proxy
-        .open_pipe_wire_remote(&session, Default::default())
+        .open_pipe_wire_remote(session, Default::default())
         .await
-        .map_err(|e| err("OpenPipeWireRemote", e))?;
-    Ok(Opened {
+        .map_err(|e| portal_error("OpenPipeWireRemote", e))?;
+    Ok(Choice {
         node_id: stream.pipe_wire_node_id(),
         size: stream.size(),
-        session,
         fd,
         restore_token,
     })
@@ -519,23 +563,22 @@ fn pipewire_loop(
             }
         })
         .process(|stream, d| {
-            let Some(mut buffer) = stream.dequeue_buffer() else {
-                return;
-            };
+            // Several may wait after a hiccup: only the newest counts, the
+            // others go back at once. (An empty one is a cursor update.)
+            let mut newest = None;
+            while let Some(mut buffer) = stream.dequeue_buffer() {
+                let plane = buffer.datas_mut().first_mut();
+                if plane.is_some_and(|p| p.chunk().size() > 0) {
+                    newest = Some(buffer);
+                }
+            }
+            let Some(mut buffer) = newest else { return };
             let datas = buffer.datas_mut();
             let Some(plane) = datas.first_mut() else {
                 return;
             };
             let chunk = plane.chunk();
-            let (offset, size, stride) = (
-                chunk.offset() as usize,
-                chunk.size() as usize,
-                chunk.stride(),
-            );
-            if size == 0 {
-                // A cursor-only or empty update.
-                return;
-            }
+            let (offset, stride) = (chunk.offset() as usize, chunk.stride());
             if !d.logged_kind {
                 debug!("pipewire: frames arrive as {:?}", plane.type_());
                 d.logged_kind = true;

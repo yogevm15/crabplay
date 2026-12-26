@@ -43,10 +43,21 @@ fn capture_fps(fps: Ratio) -> u32 {
 fn screen_portal(target: ScreenTarget, opts: PlayOptions, ctx: &Ctx) -> Result<()> {
     use crate::media::portal::{self, PortalCapture, PortalSource};
     use crate::opts::RawVideoSpec;
-    /// The compositor sends frames at the display's rate: 60 by default.
-    const PORTAL_FPS: Ratio = Ratio::integer(60);
+    /// What the built-in encoder manages.
+    const BUILTIN_SIZE: Size = Size {
+        width: 1280,
+        height: 720,
+    };
 
-    let fps = opts.fps.unwrap_or(PORTAL_FPS);
+    let (default_size, default_fps) =
+        match live_encoder(opts.encoder, &mut Tools::new(opts.ffmpeg.as_deref())) {
+            Ok(()) => (DEFAULT_SIZE, Ratio::integer(60)),
+            Err(e) => {
+                warn!("screen: {e}; the built-in encoder is slower: 720p at 30 fps by default");
+                (BUILTIN_SIZE, Ratio::integer(30))
+            }
+        };
+    let fps = opts.fps.unwrap_or(default_fps);
     let fps_int = capture_fps(fps);
     let cap = PortalCapture::start(&target, fps_int, &ctx.stop)?;
     let audio = if opts.no_audio {
@@ -76,7 +87,7 @@ fn screen_portal(target: ScreenTarget, opts: PlayOptions, ctx: &Ctx) -> Result<(
     let source = PortalSource::new(cap, fps_int, audio, keyframe.clone(), ctx.stop.clone());
     play(
         PlayOptions {
-            size: Some(opts.size.unwrap_or(DEFAULT_SIZE)),
+            size: Some(opts.size.unwrap_or(default_size)),
             fps: Some(fps),
             no_audio: raw_audio.is_none(),
             looped: false,

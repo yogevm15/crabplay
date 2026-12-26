@@ -88,6 +88,13 @@ pub trait Input: Send {
         None
     }
 
+    /// Whether frames are made before anyone takes them: what comes while
+    /// the receivers are still setting up is old by the time they are
+    /// ready, and has to be read and dropped.
+    fn runs_ahead(&self) -> bool {
+        false
+    }
+
     /// For logs: `"ffmpeg (X264)"`, ...
     fn describe(&self) -> String;
 
@@ -155,6 +162,8 @@ pub struct FfmpegInput {
     reader: MediaReader<ChildStdout>,
     info: StreamInfo,
     encoder: crate::types::Encoder,
+    /// ffmpeg captures a device.
+    capture: bool,
     stop: Stop,
 }
 
@@ -191,6 +200,7 @@ impl FfmpegInput {
             reader,
             info,
             encoder: inv.encoder,
+            capture: matches!(source, Source::Args(_)),
             stop,
         })
     }
@@ -211,6 +221,10 @@ impl Input for FfmpegInput {
             }
             Err(e) => Err(lock(&self.proc).failure().unwrap_or(e)),
         }
+    }
+
+    fn runs_ahead(&self) -> bool {
+        self.capture
     }
 
     fn describe(&self) -> String {

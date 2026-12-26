@@ -281,14 +281,19 @@ fn ratio_min(a: Ratio, b: Ratio) -> Ratio {
 
 fn desired(opts: &PlayOptions, input: &InputInfo, latency_ms: u32) -> Desired {
     let raw = opts.raw_video.as_ref();
-    let size = opts.size.unwrap_or_else(|| {
-        let (w, h) = match (raw, input.width, input.height) {
-            (Some(r), _, _) => (r.size.width, r.size.height),
-            (None, Some(w), Some(h)) => (w, h),
-            _ => (FALLBACK_SIZE.width, FALLBACK_SIZE.height),
-        };
-        fit(w, h, DEFAULT_MAX_SIZE.width, DEFAULT_MAX_SIZE.height)
-    });
+    let known = match (raw, input.width, input.height) {
+        (Some(r), _, _) => Some((r.size.width, r.size.height)),
+        (None, Some(w), Some(h)) => Some((w, h)),
+        _ => None,
+    };
+    // A size is a box to fit the picture in, keeping its shape.
+    let size = match (known, opts.size) {
+        (Some((w, h)), max) => {
+            let max = max.unwrap_or(DEFAULT_MAX_SIZE);
+            fit(w, h, max.width, max.height)
+        }
+        (None, size) => size.unwrap_or(FALLBACK_SIZE),
+    };
     let fps = opts.fps.unwrap_or_else(|| {
         let f = raw.map(|r| r.fps).or(input.fps).unwrap_or(FALLBACK_FPS);
         ratio_min(f, Ratio::integer(MAX_DEFAULT_FPS))
@@ -998,10 +1003,16 @@ fn stream(
         }
     };
 
-    // Pull the first frame only once every sink is set up: live inputs
-    // (the built-in encoder, programs) start their clock with it, so
-    // nothing piles up in the queues of sinks still in start().
+    // The first frame that counts comes once every sink is set up: frames
+    // that waited for that would be late from then on.
     let ready = Instant::now();
+    if input.runs_ahead() {
+        while !fanout.started() && !stop.requested() && ready.elapsed() < SINK_START_WAIT {
+            if !matches!(input.next_frame(), Ok(Some(_))) {
+                break; // The loop below meets the end or the error again.
+            }
+        }
+    }
     if !fanout.wait_started(SINK_START_WAIT, stop) && !stop.requested() {
         warn!("a receiver is slow to start; streaming anyway");
     }

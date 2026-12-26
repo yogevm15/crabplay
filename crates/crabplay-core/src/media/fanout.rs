@@ -253,6 +253,11 @@ impl Fanout {
         }
     }
 
+    /// Whether every sink's `start()` returned.
+    pub fn started(&self) -> bool {
+        self.sinks.iter().all(|h| h.shared.lock().started)
+    }
+
     /// Waits until every sink's `start()` returned, at most `timeout`
     /// (polling `stop`). A live source pulled before that piles up frames
     /// in the queues of sinks that are still setting up, and they anchor
