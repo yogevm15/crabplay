@@ -100,6 +100,17 @@ pub fn display_limits(device: &DeviceInfo) -> Result<Option<DisplayLimits>> {
     }))
 }
 
+/// The name of the receiver at `address` (`ip` or `ip:port`), for one that
+/// discovery does not find; `Ok(None)` when it does not say. Blocks for up to
+/// a few seconds.
+pub fn receiver_name(address: &str) -> Result<Option<String>> {
+    use crate::airplay::{info, pair};
+    let addr = pair::parse_addr(address)
+        .ok_or_else(|| Error::usage(format!("{address:?} is not an IP address")))?;
+    let name = info::get_info(&mut pair::open(addr)?)?.name;
+    Ok(name.filter(|name| !name.trim().is_empty()))
+}
+
 /// Forgets the pairing with `target` (a name or an address) in the
 /// storage of `options`.
 pub fn unpair(target: &str, options: &Options) -> Result<Vec<Unpaired>> {
@@ -331,7 +342,8 @@ pub fn play_audio(path: impl AsRef<std::path::Path>, options: Options) -> Result
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum ScreenSource {
-    /// The main screen.
+    /// The main screen. On Wayland, the screen or window the user chose in
+    /// the desktop's dialog, which is asked only once.
     #[default]
     Main,
     /// Screen N (1 is the main one).
@@ -370,6 +382,17 @@ pub fn screen(source: ScreenSource, options: Options) -> Result<Session> {
     })
 }
 
+impl ScreenSource {
+    /// Whether [`ScreenSource::Pick`] works: the desktop has a dialog to
+    /// choose what to share.
+    pub fn can_pick() -> bool {
+        #[cfg(all(target_os = "linux", feature = "portal"))]
+        return crate::media::portal::wayland_session();
+        #[cfg(not(all(target_os = "linux", feature = "portal")))]
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -399,6 +422,14 @@ mod tests {
         });
         let limits = display_limits(&device_at(&fake)).unwrap().unwrap();
         assert_eq!((limits.width, limits.height, limits.fps), (3840, 2160, 60));
+    }
+
+    #[test]
+    fn the_name_of_the_receiver_at_an_address() {
+        let fake = FakeMirror::start(Behaviour::default());
+        let name = receiver_name(&fake.addr.to_string()).unwrap();
+        assert_eq!(name.as_deref(), Some("Fake TV"));
+        assert!(receiver_name("Living Room").is_err());
     }
 
     #[test]

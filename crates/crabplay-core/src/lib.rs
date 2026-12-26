@@ -23,7 +23,7 @@ pub use api::{
     ConfigFormat, Discovery, Frame, FrameBuffer, Input, Options, PairingState, PixelFormat,
     ReceiverInfo, ScreenSource, Session, SessionState, Stopper, Stream, Written, H264,
 };
-pub use api::{display_limits, pair, pair_with, unpair, DisplayLimits, Pairing};
+pub use api::{display_limits, pair, pair_with, receiver_name, unpair, DisplayLimits, Pairing};
 pub use error::{Error, ErrorKind, Result};
 pub use events::{EndInfo, Event, Paired, PinRequest, Started, Stats};
 pub use net::discover::{AirPlayService, DeviceInfo as Device, Endpoint};
