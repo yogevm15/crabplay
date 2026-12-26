@@ -2,6 +2,7 @@ use super::Texts;
 
 pub const ENGLISH: Texts = Texts {
     play_on: "Play on",
+    drop_here: "Play on {}",
     choose_where: "Choose where to play",
     receivers: "Receivers",
     searching: "Looking for receivers",

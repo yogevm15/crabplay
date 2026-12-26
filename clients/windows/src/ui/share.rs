@@ -35,7 +35,7 @@ pub fn view(state: &State, links: &Links, send: &Send) -> View {
     let to = state.chosen.as_ref();
     let label = to.map_or(t().share.to_owned(), |to| with(t().share_to, &to.name));
     let share = action(SCREEN, &label)
-        .element_ref(&links.start)
+        .element_ref(&links.start.control)
         .style(ButtonStyle::Accent)
         .is_enabled(state.chosen_tile.is_some() && state.ready().is_some())
         .horizontal_alignment(HorizontalAlignment::Stretch)

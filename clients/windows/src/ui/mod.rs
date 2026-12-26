@@ -7,7 +7,7 @@ mod parts;
 mod session;
 mod share;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -32,11 +32,66 @@ pub type Send = LocalSender<Message>;
 /// The controls that the app does something to by itself. They stay the same
 /// between views, whatever they point at.
 pub struct Links {
-    /// Where the keyboard starts. Announcements come from there, too: every
-    /// page that has any has one.
-    start: ElementRef,
+    start: Start,
     list: Scroll,
     _watching: ElementObservation,
+}
+
+/// The control where the keyboard starts. Announcements come from there, too:
+/// every page that has any has one.
+#[derive(Clone, Default)]
+struct Start {
+    control: ElementRef,
+    /// It is on its way to the keyboard.
+    moving: Rc<Cell<bool>>,
+    /// What to say once it is there.
+    unsaid: Rc<RefCell<Option<Announcement>>>,
+}
+
+impl Start {
+    fn focus(&self) {
+        self.moving.set(true);
+        self.try_to_focus(100);
+    }
+
+    /// A new control takes the keyboard, and is heard, only after WinUI has
+    /// laid it out. Nothing tells when.
+    fn try_to_focus(&self, tries: u32) {
+        let this = self.clone();
+        let asked = self.control.request_focus_result(move |done| {
+            if done == Ok(true) || tries == 0 {
+                eprintln!("DIAG focus {done:?} left {tries}"); this.arrived();
+            } else {
+                this.try_to_focus(tries - 1);
+            }
+        });
+        if !asked {
+            self.arrived();
+        }
+    }
+
+    fn arrived(&self) {
+        self.moving.set(false);
+        if let Some(what) = self.unsaid.take() {
+            self.announce(what);
+        }
+    }
+
+    /// Lets a screen reader say it.
+    fn announce(&self, what: Announcement) {
+        use AutomationNotificationProcessing::{CurrentThenMostRecent, ImportantAll};
+        if self.moving.get() {
+            self.unsaid.replace(Some(what));
+            return;
+        }
+        let how = if what.important {
+            ImportantAll
+        } else {
+            CurrentThenMostRecent
+        };
+        let notification = AutomationNotification::new(&what.text).processing(how);
+        let _ = self.control.request_notification(notification);
+    }
 }
 
 /// The scrolling part of the page.
@@ -76,22 +131,11 @@ impl Links {
             }
         });
         Links {
-            start: ElementRef::new(),
+            start: Start::default(),
             list,
             _watching: watching,
         }
     }
-}
-
-/// Lets a screen reader say it.
-fn announce(voice: &ElementRef, what: &Announcement) {
-    use AutomationNotificationProcessing::{CurrentThenMostRecent, ImportantAll};
-    let how = if what.important {
-        ImportantAll
-    } else {
-        CurrentThenMostRecent
-    };
-    let _ = voice.request_notification(AutomationNotification::new(&what.text).processing(how));
 }
 
 /// The whole window.
@@ -133,7 +177,7 @@ where
         state.invites,
     );
     cx.use_effect("focus", stage, move || {
-        let _ = start.request_focus();
+        start.focus();
         None
     });
     let bottom = home::chosen_ends(state);
@@ -148,10 +192,10 @@ where
         None
     });
     let announcement = state.announcement();
-    let voice = links.start.clone();
+    let start = links.start.clone();
     cx.use_effect("announce", announcement.clone(), move || {
-        if let Some(a) = &announcement {
-            announce(&voice, a);
+        if let Some(what) = announcement {
+            start.announce(what);
         }
         None
     });
@@ -183,7 +227,7 @@ where
     }
     if let Some(to) = state.ready() {
         let play =
-            DragDropAction::new(DragDropOperation::Copy).caption(with(t().playing, &to.name));
+            DragDropAction::new(DragDropOperation::Copy).caption(with(t().drop_here, &to.name));
         root = root
             .drop_policy(DragDropPolicy::new().storage_items(play))
             // Only with this one does the window accept what is dragged.

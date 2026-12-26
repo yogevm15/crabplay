@@ -92,7 +92,9 @@ macro_rules! texts {
 texts! {
     // Where to play.
     play_on
-    /// The same while none is chosen.
+    /// The same for a file over the window. `{}`: the name of a receiver.
+    drop_here
+    /// The heading while none is chosen.
     choose_where
     receivers
     searching

@@ -84,6 +84,7 @@ if ($Listen) {
     Start-Sleep 1
     Stop-Process $listener
     $said = Get-Content -Raw "$config/said.txt"
+    $said
     foreach ($text in "Listening", "Connecting to $off", "isn't responding. Make sure") {
         if (-not $said.Contains($text)) { throw "Screen readers were not told '$text', but: $said" }
     }

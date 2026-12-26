@@ -122,7 +122,7 @@ fn stop(session: &Session, links: &Links, send: &Send) -> Button {
         _ => action(STOP, t().stop).style(ButtonStyle::Accent),
     };
     button
-        .element_ref(&links.start)
+        .element_ref(&links.start.control)
         .is_enabled(session.phase != Phase::Stopping)
         .min_height(48.0)
         .horizontal_alignment(HorizontalAlignment::Stretch)

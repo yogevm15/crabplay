@@ -85,7 +85,7 @@ fn top(state: &State, links: &Links, send: &Send) -> Grid {
         .on_click(send.callback(|()| Message::AskAddress))
         .content(body(t().connect_by_address).text_alignment(TextAlignment::Right));
     if start(state) == Start::Address {
-        address = address.element_ref(&links.start);
+        address = address.element_ref(&links.start.control);
     }
     let title = if undecided {
         t().choose_where
@@ -237,7 +237,7 @@ fn actions(state: &State, links: &Links, send: &Send) -> Grid {
         .style(ButtonStyle::Accent)
         .on_click(send.callback(|()| Message::Go(Page::Share)));
     if start(state) == Start::Share {
-        share = share.element_ref(&links.start);
+        share = share.element_ref(&links.start.control);
     }
     Grid::new()
         .columns([GridLength::STAR, GridLength::STAR])
@@ -263,7 +263,7 @@ fn no_ffmpeg(state: &State, links: &Links, send: &Send) -> Option<View> {
             .on_click(send.callback(|()| Message::InstallFfmpeg))
             .content(label);
         if start(state) == Start::Ffmpeg {
-            button.element_ref(&links.start)
+            button.element_ref(&links.start.control)
         } else {
             button
         }
@@ -309,7 +309,7 @@ fn failed(notice: &Notice, look: Look, links: &Links, send: &Send) -> View {
         t().start_again
     };
     let again = Button::new()
-        .element_ref(&links.start)
+        .element_ref(&links.start.control)
         .on_click(send.callback(|()| Message::Retry))
         .content(again);
     let mut buttons: Vec<View> = vec![again.into()];
