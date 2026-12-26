@@ -24,7 +24,6 @@ pub const TYPE_PTR: u16 = 12;
 pub const TYPE_TXT: u16 = 16;
 pub const TYPE_AAAA: u16 = 28;
 pub const TYPE_SRV: u16 = 33;
-pub const TYPE_NSEC: u16 = 47;
 
 pub const CLASS_IN: u16 = 1;
 
@@ -277,13 +276,8 @@ pub enum RData {
     },
     /// TXT character-strings, each at most 255 bytes.
     Txt(Vec<Vec<u8>>),
-    Nsec {
-        next: Name,
-        /// Types present in the type bitmap, ascending.
-        types: Vec<u16>,
-    },
-    /// Any other type, kept verbatim. (Names inside it are not
-    /// decompressed, so it is only meaningful for types without names.)
+    /// Any other type, or data that does not parse, kept verbatim. (Names
+    /// inside it are not decompressed.)
     Other(Vec<u8>),
 }
 
@@ -310,7 +304,6 @@ impl Record {
             RData::Ptr(_) => TYPE_PTR,
             RData::Srv { .. } => TYPE_SRV,
             RData::Txt(_) => TYPE_TXT,
-            RData::Nsec { .. } => TYPE_NSEC,
             RData::Other(_) => 0,
         };
         Record {
@@ -488,9 +481,28 @@ fn read_record(r: &mut Reader<'_>) -> Result<Record> {
     if end > r.len() {
         return Err(r.error("record data runs past end"));
     }
-    let data = match rtype {
-        TYPE_A => RData::A(Ipv4Addr::from(fixed_rdata::<4>(r, rdlen)?)),
-        TYPE_AAAA => RData::Aaaa(Ipv6Addr::from(fixed_rdata::<16>(r, rdlen)?)),
+    // One bad record must not cost the good ones next to it.
+    let data = match read_rdata(r, rtype, rdlen) {
+        Ok(data) if r.position() == end => data,
+        _ => {
+            r.seek(start)?;
+            RData::Other(r.bytes(rdlen)?.to_vec())
+        }
+    };
+    Ok(Record {
+        name,
+        rtype,
+        class: class & !CLASS_FLAG,
+        cache_flush: class & CLASS_FLAG != 0,
+        ttl,
+        data,
+    })
+}
+
+fn read_rdata(r: &mut Reader<'_>, rtype: u16, rdlen: usize) -> Result<RData> {
+    Ok(match rtype {
+        TYPE_A => RData::A(Ipv4Addr::from(r.array()?)),
+        TYPE_AAAA => RData::Aaaa(Ipv6Addr::from(r.array()?)),
         TYPE_PTR => RData::Ptr(read_name(r)?),
         TYPE_SRV => RData::Srv {
             priority: r.u16_be()?,
@@ -507,53 +519,8 @@ fn read_record(r: &mut Reader<'_>) -> Result<Record> {
             }
             RData::Txt(strings)
         }
-        TYPE_NSEC => {
-            let next = read_name(r)?;
-            if r.position() > end {
-                return Err(r.error("NSEC name overruns record"));
-            }
-            let mut sub = r.sub(end - r.position())?;
-            let mut types = Vec::new();
-            let mut last_window = None;
-            while !sub.is_at_end() {
-                let window = sub.u8()?;
-                let len = sub.u8()? as usize;
-                if len == 0 || len > 32 || last_window.is_some_and(|w| w >= window) {
-                    return Err(sub.error("bad NSEC type bitmap"));
-                }
-                last_window = Some(window);
-                for (i, byte) in sub.bytes(len)?.iter().enumerate() {
-                    for bit in 0..8 {
-                        if byte & (0x80 >> bit) != 0 {
-                            types.push((window as u16) << 8 | (i * 8 + bit) as u16);
-                        }
-                    }
-                }
-            }
-            RData::Nsec { next, types }
-        }
         _ => RData::Other(r.bytes(rdlen)?.to_vec()),
-    };
-    if r.position() != end {
-        return Err(Error::malformed(format!(
-            "dns: record data length mismatch for type {rtype} at offset {start}"
-        )));
-    }
-    Ok(Record {
-        name,
-        rtype,
-        class: class & !CLASS_FLAG,
-        cache_flush: class & CLASS_FLAG != 0,
-        ttl,
-        data,
     })
-}
-
-fn fixed_rdata<const N: usize>(r: &mut Reader<'_>, rdlen: usize) -> Result<[u8; N]> {
-    if rdlen != N {
-        return Err(r.error("address record has wrong length"));
-    }
-    r.array()
 }
 
 struct Encoder {
@@ -620,28 +587,6 @@ impl Encoder {
                 if strings.is_empty() {
                     // RFC 6763 §6.1: an empty TXT record is a single zero byte.
                     self.w.u8(0);
-                }
-            }
-            RData::Nsec { next, types } => {
-                self.name(next);
-                let mut types = types.clone();
-                types.sort_unstable();
-                types.dedup();
-                let mut i = 0;
-                while i < types.len() {
-                    let window = types[i] >> 8;
-                    let mut bitmap = [0u8; 32];
-                    let mut used = 0;
-                    while i < types.len() && types[i] >> 8 == window {
-                        let low = (types[i] & 0xff) as usize;
-                        bitmap[low / 8] |= 0x80 >> (low % 8);
-                        used = low / 8 + 1;
-                        i += 1;
-                    }
-                    self.w
-                        .u8(window as u8)
-                        .u8(used as u8)
-                        .bytes(&bitmap[..used]);
                 }
             }
             RData::Other(b) => {
@@ -819,15 +764,7 @@ mod tests {
                     ]),
                 ),
                 Record::new(host.clone(), 120, RData::A(Ipv4Addr::new(192, 168, 1, 34))),
-                Record::new(host.clone(), 120, RData::Aaaa("fe80::1".parse().unwrap())),
-                Record::new(
-                    host,
-                    120,
-                    RData::Nsec {
-                        next: n("Living-Room.local"),
-                        types: vec![TYPE_A, TYPE_AAAA, TYPE_NSEC, 0x0101],
-                    },
-                ),
+                Record::new(host, 120, RData::Aaaa("fe80::1".parse().unwrap())),
                 {
                     let mut r = Record::new(inst, 10, RData::Other(vec![1, 2, 3]));
                     r.rtype = 99;
@@ -883,26 +820,36 @@ mod tests {
         }
     }
 
+    /// Bad record data is kept as bytes; the records around it still count.
     #[test]
-    fn bad_rdata_lengths() {
-        let mut msg = Message {
-            id: 0,
-            flags: FLAG_QR,
+    fn bad_rdata_does_not_cost_the_message() {
+        let ptr = RData::Ptr(n("y.local"));
+        for (rtype, data) in [
+            (TYPE_A, vec![1, 2, 3]),
+            (TYPE_AAAA, vec![0; 17]),
+            // Longer than the name in it.
+            (TYPE_PTR, vec![1, b'a', 0, 0]),
+            // A string that runs past the end, a pointer forwards.
+            (TYPE_TXT, vec![9, b'a']),
+            (TYPE_SRV, vec![0, 0, 0, 0, 0, 1, 0xc0, 0xff]),
+        ] {
+            let mut bad = Record::new(n("x.local"), 1, RData::Other(data));
+            bad.rtype = rtype;
+            let msg = Message {
+                flags: FLAG_QR,
+                answers: vec![bad, Record::new(n("x.local"), 1, ptr.clone())],
+                ..Message::default()
+            };
+            let bytes = msg.to_bytes(false).unwrap();
+            assert_eq!(Message::parse(&bytes).unwrap(), msg);
+        }
+        // Data past the end of the message is still an error.
+        let msg = Message {
             answers: vec![Record::new(n("x.local"), 1, RData::A(Ipv4Addr::LOCALHOST))],
             ..Message::default()
         };
-        let mut bytes = msg.to_bytes(false).unwrap();
-        // rdlength 4 -> 3
-        let at = bytes.len() - 6;
-        bytes[at + 1] = 3;
+        let bytes = msg.to_bytes(false).unwrap();
         assert!(Message::parse(&bytes[..bytes.len() - 1]).is_err());
-        // PTR whose name is shorter than rdlength.
-        msg.answers = vec![Record::new(n("x.local"), 1, RData::Ptr(n("y.local")))];
-        let mut bytes = msg.to_bytes(false).unwrap();
-        bytes.push(0);
-        let at = bytes.len() - 1 - 9 - 2;
-        bytes[at + 1] += 1;
-        assert!(Message::parse(&bytes).is_err());
     }
 
     #[test]
@@ -991,7 +938,6 @@ mod tests {
                     .collect::<Vec<_>>()
                     .join(",")
             ),
-            RData::Nsec { next, types } => format!("NSEC {next} {types:?}"),
             RData::Other(b) => format!("TYPE{} {}", rec.rtype, hex::encode(b)),
         };
         format!(
