@@ -26,3 +26,5 @@ pub mod portal;
 pub mod screencap;
 #[cfg(feature = "ffmpeg")]
 pub mod source;
+#[cfg(all(windows, feature = "ffmpeg"))]
+pub mod windows;

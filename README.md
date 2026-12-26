@@ -9,6 +9,7 @@ Rust.
 | `clients/gnome` | GNOME app for Wayland (GTK 4, libadwaita): screen, video and audio files. |
 | `clients/windows` | Windows app (egui): the same. |
 | `clients/android` | Android app (Kotlin UI, Rust core through JNI): the same. |
+| `clients/common` | What the desktop apps share: running a job, the statistics line. |
 | `clients/cli` | Command line for files and URLs, on Linux and Windows. |
 | `crates/crabplay-core` | The library the clients are built on: discovery, pairing, the mirroring session, and the inputs that feed it. |
 | `crates/crabplay-ffi` | JNI bindings of the core for the Android app. |

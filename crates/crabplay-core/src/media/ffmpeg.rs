@@ -72,6 +72,20 @@ fn find_in_path(name: &str, path: &OsStr) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+/// A command for ffmpeg or ffprobe. On Windows these are console programs:
+/// started from a windowed one, each would open a console window of its own.
+pub fn command(program: &Path) -> Command {
+    #[allow(unused_mut)]
+    let mut c = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        c.creation_flags(CREATE_NO_WINDOW);
+    }
+    c
+}
+
 /// What a given ffmpeg binary can do.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Probe {
@@ -86,7 +100,7 @@ impl Probe {
     /// Runs `ffmpeg -encoders` and `ffmpeg -filters`.
     pub fn run(ffmpeg: &Path) -> Result<Probe> {
         let run = |what: &str| -> Result<String> {
-            let out = Command::new(ffmpeg)
+            let out = command(ffmpeg)
                 .args(["-hide_banner", "-nostdin", what])
                 .stdin(Stdio::null())
                 .stderr(Stdio::null())
@@ -617,7 +631,7 @@ impl Process {
                 .collect::<Vec<_>>()
                 .join(" ")
         );
-        let mut child = Command::new(ffmpeg)
+        let mut child = command(ffmpeg)
             .args(args)
             .stdin(stdin)
             .stdout(Stdio::piped())

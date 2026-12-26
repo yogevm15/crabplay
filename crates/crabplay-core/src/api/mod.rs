@@ -217,23 +217,39 @@ impl Drop for Pairing {
 // ---------------------------------------------------------------------------
 // Sessions
 
-/// Starts a session and waits until its receivers are connected; pairs an
-/// AirPlay receiver that needs it first when `options` has `on_pin`.
+/// Starts a [`Session`] or a [`Stream`] and waits until its receivers are
+/// connected; pairs an AirPlay receiver that needs it first when `options`
+/// has `on_pin`.
+fn connected<S>(
+    options: &Options,
+    start: impl Fn() -> Result<S>,
+    wait_connected: impl Fn(&mut S) -> Result<()>,
+) -> Result<S> {
+    options.check()?;
+    let stopped = || options.stopper.as_ref().is_some_and(Stopper::stopped);
+    if stopped() {
+        return Err(session::stopped_error());
+    }
+    let mut s = start()?;
+    let Err(e) = wait_connected(&mut s) else {
+        return Ok(s);
+    };
+    drop(s);
+    let paired = pair_on_demand(options, e);
+    if stopped() {
+        return Err(session::stopped_error());
+    }
+    paired?;
+    let mut s = start()?;
+    wait_connected(&mut s)?;
+    Ok(s)
+}
+
 fn start_session(
     options: &Options,
     start: impl Fn(&Options) -> Result<Session>,
 ) -> Result<Session> {
-    let s = start(options)?;
-    match s.wait_connected() {
-        Ok(()) => Ok(s),
-        Err(e) => {
-            drop(s);
-            pair_on_demand(options, e)?;
-            let s = start(options)?;
-            s.wait_connected()?;
-            Ok(s)
-        }
-    }
+    connected(options, || start(options), Session::wait_connected)
 }
 
 /// When `e` says a receiver needs pairing and `options` can ask for the
@@ -257,17 +273,11 @@ fn pair_on_demand(options: &Options, e: Error) -> Result<()> {
 /// the receivers are connected (seconds). See [`Stream::start`] to keep
 /// rendering meanwhile.
 pub fn stream(options: Options) -> Result<Stream> {
-    let s = Stream::start(options.clone())?;
-    match s.wait_connected() {
-        Ok(()) => Ok(s),
-        Err(e) => {
-            drop(s);
-            pair_on_demand(&options, e)?;
-            let s = Stream::start(options)?;
-            s.wait_connected()?;
-            Ok(s)
-        }
-    }
+    connected(
+        &options,
+        || Stream::start(options.clone()),
+        Stream::wait_connected,
+    )
 }
 
 /// Starts a session that plays `opts` (its frames from `frames`).
@@ -326,8 +336,8 @@ pub enum ScreenSource {
     Main,
     /// Screen N (1 is the main one).
     Display(u32),
-    /// The window whose title contains this text (X11 and Windows; on
-    /// Wayland the desktop's dialog chooses).
+    /// The first window whose title contains this text, in any case (X11
+    /// and Windows; on Wayland the desktop's dialog chooses).
     Window(String),
     /// Ask the user (the desktop's picker; Wayland asks again even when a
     /// choice was remembered).
@@ -364,6 +374,10 @@ pub fn screen(source: ScreenSource, options: Options) -> Result<Session> {
 mod tests {
     use super::*;
     use crate::airplay::fake_mirror::{Behaviour, FakeMirror};
+    use crate::airplay::pairing::fake::{Config, FakeReceiver};
+    use crate::events::{ConnectedEvent, EndReason};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     fn device_at(fake: &FakeMirror) -> DeviceInfo {
         let mut dev = crate::net::device::tests::lan_devices()
@@ -391,5 +405,109 @@ mod tests {
     fn display_limits_unknown_before_a_session() {
         let fake = FakeMirror::start(Behaviour::default());
         assert_eq!(display_limits(&device_at(&fake)).unwrap(), None);
+    }
+
+    /// A receiver that accepts connections and never answers.
+    fn silent_receiver() -> (std::net::TcpListener, String) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        (l, addr)
+    }
+
+    #[test]
+    fn a_stopper_cancels_connecting() {
+        let (_listener, addr) = silent_receiver();
+        let stopper = Stopper::new();
+        let options = Options::new()
+            .to(addr)
+            .storage(crate::Storage::memory())
+            .h264(640, 480, 30)
+            .stopper(stopper.clone());
+        let start = std::thread::spawn(move || stream(options).map(drop));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!start.is_finished());
+        let t0 = std::time::Instant::now();
+        stopper.stop();
+        let e = start.join().unwrap().unwrap_err();
+        assert_eq!(e.code(), Some("stopped"));
+        // Not the 15 s the connection would wait for its answer.
+        assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn a_used_stopper_starts_nothing() {
+        let stopper = Stopper::new();
+        stopper.stop();
+        let r = connected(
+            &Options::new().stopper(stopper.clone()),
+            || -> Result<Session> { panic!("started") },
+            Session::wait_connected,
+        );
+        assert_eq!(r.unwrap_err().code(), Some("stopped"));
+    }
+
+    /// A session that needs a pairing first, then runs until stopped.
+    fn unpaired_session(options: &Options, addr: &str, attempts: &AtomicUsize) -> Result<Session> {
+        let paired = attempts.fetch_add(1, Ordering::SeqCst) > 0;
+        let addr = addr.to_owned();
+        let job = move |ctx: &crate::ctx::Ctx| {
+            if !paired {
+                return Err(Error::auth("not paired")
+                    .with_code("pairing-required")
+                    .with_device(addr));
+            }
+            ctx.events.emit(Event::Connected(ConnectedEvent {
+                receivers: vec!["TV".into()],
+            }));
+            while !ctx.stop.requested() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(())
+        };
+        Session::spawn(job, options.ctx(), None)
+    }
+
+    #[test]
+    fn the_stopper_outlives_the_retry_after_pairing() {
+        let tv = FakeReceiver::start(Config::default());
+        let addr = tv.addr.to_string();
+        let stopper = Stopper::new();
+        let options = Options::new()
+            .storage(crate::Storage::memory())
+            .stopper(stopper.clone())
+            .on_pin(|_| Some("1234".into()));
+        let attempts = AtomicUsize::new(0);
+        let session = start_session(&options, |o| unpaired_session(o, &addr, &attempts)).unwrap();
+        assert!(!stopper.stopped());
+        assert!(!session.wait_timeout(Duration::from_millis(50)));
+        stopper.stop();
+        assert_eq!(session.wait().unwrap().reason, EndReason::Stopped);
+    }
+
+    #[test]
+    fn stopping_at_the_pin_prompt_is_a_stop() {
+        let tv = FakeReceiver::start(Config::default());
+        let addr = tv.addr.to_string();
+        let stopper = Stopper::new();
+        let stop = stopper.clone();
+        let options = Options::new()
+            .storage(crate::Storage::memory())
+            .stopper(stopper.clone())
+            .on_pin(move |_| {
+                stop.stop();
+                None
+            });
+        let attempts = AtomicUsize::new(0);
+        let r = start_session(&options, |o| unpaired_session(o, &addr, &attempts));
+        assert_eq!(r.unwrap_err().code(), Some("stopped"));
+        assert_eq!(attempts.into_inner(), 1);
+    }
+
+    #[test]
+    fn impossible_settings_are_refused() {
+        for options in [Options::new().fps(0), Options::new().size(1280, 0)] {
+            let e = test_pattern(options).unwrap_err();
+            assert_eq!(e.kind(), crate::ErrorKind::Usage);
+        }
     }
 }

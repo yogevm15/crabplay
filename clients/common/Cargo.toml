@@ -1,0 +1,10 @@
+[package]
+name = "crabplay-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "What the CrabPlay desktop and command-line clients share"
+
+[dependencies]
+crabplay-core = { path = "../../crates/crabplay-core", default-features = false, features = ["ffmpeg"] }

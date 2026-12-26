@@ -11,4 +11,5 @@ name = "crabplay"
 path = "src/main.rs"
 
 [dependencies]
+crabplay-client = { path = "../common" }
 crabplay-core = { path = "../../crates/crabplay-core", default-features = false, features = ["ffmpeg", "fairplay"] }

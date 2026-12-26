@@ -11,6 +11,7 @@ name = "crabplay-windows"
 path = "src/main.rs"
 
 [dependencies]
+crabplay-client = { path = "../common" }
 crabplay-core = { path = "../../crates/crabplay-core", features = ["fairplay"] }
 eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 rfd = "0.18"

@@ -4,7 +4,7 @@
 //! | OS | Screen N | Window by title | Sound |
 //! |---|---|---|---|
 //! | macOS | `avfoundation` "Capture screen N-1" | — | — (needs a virtual device) |
-//! | Windows | `ddagrab` (Desktop Duplication) output N-1 | `gdigrab` `title=` (the whole title) | — (no WASAPI loopback in ffmpeg) |
+//! | Windows | `ddagrab` (Desktop Duplication) output N-1 | `gdigrab` `title=`, the whole title of a window from `EnumWindows` | — (no WASAPI loopback in ffmpeg) |
 //! | Linux (X11) | `x11grab`, the monitor's area from `xrandr --listmonitors` | `x11grab -window_id` from `xwininfo -root -tree` | PulseAudio/PipeWire `@DEFAULT_MONITOR@` |
 //!
 //! Wayland sessions are refused (`x11grab` sees only X11 clients; the
@@ -38,6 +38,8 @@ pub struct Env<'a> {
     /// Runs a helper program (`xrandr`, `xwininfo`): its stdout, `None`
     /// if it cannot run.
     pub run: &'a dyn Fn(&str, &[&str]) -> Option<String>,
+    /// The titles of the visible windows (asked for on Windows only).
+    pub windows: &'a dyn Fn() -> Vec<String>,
 }
 
 /// ffmpeg input arguments that capture `target` at `fps`, with the
@@ -51,7 +53,7 @@ pub fn ffmpeg_input(
     let fps = fps.clamp(1, 120).to_string();
     match env.os {
         "macos" => macos(target, &fps, audio),
-        "windows" => windows(target, &fps, audio),
+        "windows" => windows(env, target, &fps, audio),
         "linux" | "freebsd" | "openbsd" | "netbsd" | "dragonfly" => x11(env, target, &fps, audio),
         os => Err(Error::unsupported(format!(
             "no ffmpeg screen capture for {os}"
@@ -102,7 +104,7 @@ fn macos(target: &ScreenTarget, fps: &str, audio: bool) -> Result<ScreenInput> {
     })
 }
 
-fn windows(target: &ScreenTarget, fps: &str, audio: bool) -> Result<ScreenInput> {
+fn windows(env: &Env, target: &ScreenTarget, fps: &str, audio: bool) -> Result<ScreenInput> {
     let args = match target {
         // Desktop Duplication (Windows 8+, D3D11), copied to system memory
         // for the encoders.
@@ -116,7 +118,11 @@ fn windows(target: &ScreenTarget, fps: &str, audio: bool) -> Result<ScreenInput>
             ),
         ],
         // gdigrab wants the window's whole title.
-        ScreenTarget::Window(title) => {
+        ScreenTarget::Window(text) => {
+            let title = (env.windows)()
+                .into_iter()
+                .find(|title| title_matches(title, text))
+                .ok_or_else(|| no_window(text))?;
             let mut a = strings(&["-f", "gdigrab", "-framerate", fps, "-draw_mouse", "1", "-i"]);
             a.push(format!("title={title}"));
             a
@@ -205,13 +211,22 @@ fn parse_geometry(g: &str) -> Option<(u32, u32, i32, i32)> {
     Some((w, h, x, y))
 }
 
-/// The window id of the first window whose title contains `title`, from
+/// Whether a window titled `title` is meant by `text`, a part of it.
+fn title_matches(title: &str, text: &str) -> bool {
+    title.to_lowercase().contains(&text.to_lowercase())
+}
+
+fn no_window(text: &str) -> Error {
+    Error::not_found(format!("no window whose title contains \"{text}\""))
+}
+
+/// The window id of the first window whose title contains `text`, from
 /// `xwininfo -root -tree`:
 ///
 /// ```text
 ///      0x3a00003 "Slides - Impress": ("libreoffice" "libreoffice")  1920x1080+0+0  +0+0
 /// ```
-pub fn find_window(tree: &str, title: &str) -> Option<String> {
+pub fn find_window(tree: &str, text: &str) -> Option<String> {
     tree.lines().find_map(|line| {
         let line = line.trim_start();
         let (id, rest) = line.split_once(' ')?;
@@ -220,7 +235,7 @@ pub fn find_window(tree: &str, title: &str) -> Option<String> {
         }
         let name = rest.strip_prefix('"')?;
         let end = name.find("\":")?;
-        name[..end].contains(title).then(|| id.to_owned())
+        title_matches(&name[..end], text).then(|| id.to_owned())
     })
 }
 
@@ -239,12 +254,10 @@ fn x11(env: &Env, target: &ScreenTarget, fps: &str, audio: bool) -> Result<Scree
     };
     let mut args = strings(&["-f", "x11grab", "-framerate", fps, "-draw_mouse", "1"]);
     match target {
-        ScreenTarget::Window(title) => {
+        ScreenTarget::Window(text) => {
             let tree = (env.run)("xwininfo", &["-root", "-tree"])
                 .ok_or_else(|| Error::not_found("capturing a window needs xwininfo (x11-utils)"))?;
-            let id = find_window(&tree, title).ok_or_else(|| {
-                Error::not_found(format!("no window whose title contains \"{title}\""))
-            })?;
+            let id = find_window(&tree, text).ok_or_else(|| no_window(text))?;
             args.extend(["-window_id".into(), id, "-i".into(), display]);
         }
         ScreenTarget::Display(_) => {
@@ -327,7 +340,12 @@ mod tests {
         run: &'a dyn Fn(&str, &[&str]) -> Option<String>,
         var: &'a dyn Fn(&str) -> Option<String>,
     ) -> Env<'a> {
-        Env { os, var, run }
+        Env {
+            os,
+            var,
+            run,
+            windows: &|| vec!["Mail".into(), "Untitled - Notepad".into()],
+        }
     }
 
     fn x11_env(prog: &str, args: &[&str]) -> Option<String> {
@@ -383,13 +401,8 @@ mod tests {
             "-f lavfi -i ddagrab=output_idx=1:framerate=30:draw_mouse=1,hwdownload,format=bgra"
         );
         assert!(!i.audio && i.notes.len() == 1);
-        let i = ffmpeg_input(
-            &e,
-            &ScreenTarget::Window("Untitled - Notepad".into()),
-            30,
-            false,
-        )
-        .unwrap();
+        // gdigrab gets the whole title of the window with that part.
+        let i = ffmpeg_input(&e, &ScreenTarget::Window("notepad".into()), 30, false).unwrap();
         assert_eq!(
             i.args,
             [
@@ -403,6 +416,7 @@ mod tests {
                 "title=Untitled - Notepad"
             ]
         );
+        assert!(ffmpeg_input(&e, &ScreenTarget::Window("Paint".into()), 30, false).is_err());
     }
 
     #[test]

@@ -16,6 +16,10 @@ use crate::util::stop::Stop;
 /// Events kept for [`Session::poll_events`]; older ones are dropped.
 const EVENT_QUEUE: usize = 256;
 
+/// How long a session stopped while connecting may take to end (it may sit
+/// in a network timeout) before nobody waits for it any more.
+const CANCEL_WAIT: Duration = Duration::from_secs(2);
+
 /// Where a session is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -138,11 +142,20 @@ impl std::fmt::Debug for Session {
 }
 
 /// Requests a session's stop from anywhere (another thread, a signal
-/// handler's thread). Cloneable; see [`Session::stopper`].
-#[derive(Clone, Debug)]
-pub struct Stopper(Stop);
+/// handler's thread). Cloning shares the request.
+///
+/// [`Session::stopper`] stops a running session. One made up front and given
+/// to [`Options::stopper`](crate::Options::stopper) also stops a session that
+/// still connects or pairs.
+#[derive(Clone, Debug, Default)]
+pub struct Stopper(pub(super) Stop);
 
 impl Stopper {
+    /// A stopper for one session to come; a stop cannot be taken back.
+    pub fn new() -> Stopper {
+        Stopper::default()
+    }
+
     /// Stops the session now (no playout of what is queued); the
     /// receivers get their TEARDOWN.
     pub fn stop(&self) {
@@ -153,6 +166,11 @@ impl Stopper {
     pub fn stopped(&self) -> bool {
         self.0.requested()
     }
+}
+
+/// What starting a session returns when its [`Stopper`] was used.
+pub(super) fn stopped_error() -> Error {
+    Error::closed("stopped before the receivers were connected").with_code("stopped")
 }
 
 impl Session {
@@ -169,13 +187,15 @@ impl Session {
             state: Mutex::new(State::default()),
             cv: Condvar::new(),
         });
-        let (tx, rx) = mpsc::channel::<Event>();
+        // `None` ends the dispatcher: the sender lives on in clones of the
+        // events handle, e.g. that of a reconnect attempt still under way.
+        let (tx, rx) = mpsc::channel::<Option<Event>>();
         let dispatcher = match callback.take() {
             Some(mut f) => Some(
                 std::thread::Builder::new()
                     .name("crabplay-events".into())
                     .spawn(move || {
-                        while let Ok(e) = rx.recv() {
+                        while let Ok(Some(e)) = rx.recv() {
                             f(&e);
                         }
                     })
@@ -185,12 +205,12 @@ impl Session {
         };
         let outer = ctx.events.clone();
         let s = shared.clone();
-        let send = dispatcher.is_some().then_some(tx);
-        let send = send.map(Mutex::new);
+        let send = tx.clone();
+        let dispatches = dispatcher.is_some();
         ctx.events = Events::to(move |e| {
             s.record(&e);
-            if let Some(tx) = &send {
-                let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).send(e.clone());
+            if dispatches {
+                let _ = send.send(Some(e.clone()));
             }
             outer.emit(e);
         });
@@ -200,9 +220,7 @@ impl Session {
             .name("crabplay-session".into())
             .spawn(move || {
                 let rv = job(&ctx);
-                // The events handle (and with it the dispatcher's sender)
-                // goes before the result is published.
-                drop(ctx);
+                let _ = tx.send(None);
                 let mut st = s.lock();
                 st.done = Some(rv);
                 st.finished = true;
@@ -219,12 +237,24 @@ impl Session {
     }
 
     /// Blocks until the receivers are connected (the input opens next),
-    /// or the session ended (then its error).
-    pub(crate) fn wait_connected(&self) -> Result<()> {
+    /// or the session ended (then its error, `stopped` if it was stopped).
+    pub(crate) fn wait_connected(&mut self) -> Result<()> {
+        let mut stopped = None;
         let mut st = self.shared.lock();
         loop {
             if st.connected {
                 return Ok(());
+            }
+            if self.stop.requested() {
+                let since = *stopped.get_or_insert_with(Instant::now);
+                if !st.finished && since.elapsed() >= CANCEL_WAIT {
+                    // It ends by itself, with the teardown if one is due.
+                    self.thread = None;
+                    self.dispatcher = None;
+                }
+                if st.finished || self.thread.is_none() {
+                    return Err(stopped_error());
+                }
             }
             if st.finished {
                 return match st.done.take() {
@@ -235,7 +265,13 @@ impl Session {
                     _ => Err(Error::closed("the session ended before it connected")),
                 };
             }
-            st = self.shared.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            // Nothing signals the stop: look again soon.
+            st = self
+                .shared
+                .cv
+                .wait_timeout(st, Duration::from_millis(50))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
         }
     }
 
@@ -365,8 +401,43 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         if self.thread.is_some() {
-            self.stop.request();
+            // Not once it is over: the program may start another session
+            // with the same stopper (as the retry after pairing does).
+            if !self.shared.lock().finished {
+                self.stop.request();
+            }
             let _ = self.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::Storage;
+
+    #[test]
+    fn stop_does_not_wait_for_a_reconnect_attempt() {
+        // A reconnect attempt keeps a clone of the context (and with it the
+        // events handle) past the end of the session.
+        let (release, attempt) = mpsc::channel::<()>();
+        let (seen, events) = mpsc::channel();
+        let job = move |ctx: &Ctx| {
+            let held = ctx.clone();
+            std::thread::spawn(move || {
+                let _ = attempt.recv();
+                drop(held);
+            });
+            ctx.events.emit(Event::Stats(Stats::default()));
+            Ok(())
+        };
+        let callback: Callback = Box::new(move |e| seen.send(e.clone()).unwrap());
+        let session = Session::spawn(job, Ctx::new(Storage::memory()), Some(callback)).unwrap();
+        let (done, stopped) = mpsc::channel();
+        std::thread::spawn(move || done.send(session.stop().is_ok()));
+        assert_eq!(stopped.recv_timeout(Duration::from_secs(10)), Ok(true));
+        // Every event was delivered before the end.
+        assert_eq!(events.try_recv(), Ok(Event::Stats(Stats::default())));
+        drop(release);
     }
 }

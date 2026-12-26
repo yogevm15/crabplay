@@ -172,7 +172,7 @@ fn probe_input(ffmpeg: &Path, url: &OsString) -> InputInfo {
         debug!("ffprobe not found; not probing the input");
         return InputInfo::default();
     };
-    let child = StdCommand::new(&ffprobe)
+    let child = ffmpeg::command(&ffprobe)
         .args(["-v", "error", "-show_entries"])
         .arg("stream=codec_type,width,height,avg_frame_rate:format=duration")
         .args(["-of", "compact"])
@@ -743,7 +743,11 @@ fn play_with(
     let d = desired(&opts, &input, leads.video_ms);
 
     // 2. Receivers, before ffmpeg.
-    let targets = resolve_all(&opts.to, &ctx.events)?;
+    let targets = resolve_all(&opts.to, &ctx.events);
+    if stop.requested() {
+        return Ok(());
+    }
+    let targets = targets?;
     let mirror = MirrorOptions {
         latency_ms: opts.latency_ms,
         audio,

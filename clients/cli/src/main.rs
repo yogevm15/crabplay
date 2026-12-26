@@ -8,7 +8,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use crabplay_core::{Device, Event, Options, Session};
+use crabplay_client::StatsLine;
+use crabplay_core::events::ReceiverState;
+use crabplay_core::{Device, Event, Options, Session, Stopper};
 
 const USAGE: &str = "\
 Usage: crabplay <command> [options]
@@ -65,6 +67,8 @@ fn main() -> ExitCode {
     match run(args) {
         Ok(()) if signals::requested() => ExitCode::from(130),
         Ok(()) => ExitCode::SUCCESS,
+        // Ctrl-C while it connected.
+        Err(e) if e.code() == Some("stopped") => ExitCode::from(130),
         Err(e) => {
             eprintln!("crabplay: {e}");
             ExitCode::FAILURE
@@ -192,14 +196,13 @@ fn run(args: Args) -> crabplay_core::Result<()> {
         }
         Command::Video(ref path) => {
             let options = session_options(&args)?;
-            watch(crabplay_core::play(
-                crabplay_core::Input::path(path),
-                options,
-            )?)
+            stream(options, |o| {
+                crabplay_core::play(crabplay_core::Input::path(path), o)
+            })
         }
         Command::Audio(ref path) => {
             let options = session_options(&args)?;
-            watch(crabplay_core::play_audio(path, options)?)
+            stream(options, |o| crabplay_core::play_audio(path, o))
         }
     }
 }
@@ -274,47 +277,54 @@ fn session_options(args: &Args) -> crabplay_core::Result<Options> {
         options = options.no_audio();
     }
     let pin = args.pin.clone();
-    let mut previous = (0, 0, 0);
+    let mut stats = StatsLine::default();
     Ok(options
-        .on_pin(move |req| pin.clone().or_else(|| ask_pin(&req.name)))
-        .on_event(move |e| {
-            if let Event::Stats(s) = e {
-                let (ms, frames, bytes) = previous;
-                previous = (s.elapsed_ms, s.video_frames, s.video_bytes);
-                let secs = (s.elapsed_ms - ms) as f64 / 1000.0;
-                let (fps, mbps) = if secs > 0.0 {
-                    (
-                        (s.video_frames - frames) as f64 / secs,
-                        (s.video_bytes - bytes) as f64 * 8.0 / secs / 1e6,
-                    )
-                } else {
-                    (0.0, 0.0)
-                };
-                let t = s.elapsed_ms / 1000;
-                eprint!(
-                    "\r{}:{:02} · {fps:.0} fps · {mbps:.1} Mbit/s ",
-                    t / 60,
-                    t % 60
-                );
-                let _ = std::io::stderr().flush();
+        .on_pin(move |req| pin.clone().or_else(|| ask_pin_in_session(&req.name)))
+        .on_event(move |e| match e {
+            Event::Stats(s) => status(&stats.next(s)),
+            Event::Receiver(r) if r.state == ReceiverState::Lost => {
+                status(&format!("Reconnecting to {}…", r.name));
             }
+            _ => {}
         }))
 }
 
-/// Runs a session until it ends or Ctrl-C stops it.
-fn watch(session: Session) -> crabplay_core::Result<()> {
-    eprintln!("Streaming; Ctrl-C to stop");
-    if signals::install() {
-        while !session.wait_timeout(Duration::from_millis(50)) {
-            if signals::requested() {
-                session.stopper().stop();
-                break;
-            }
+/// Replaces the status line.
+fn status(text: &str) {
+    // Padded over what a longer line left.
+    eprint!("\r{text:<60}");
+    let _ = std::io::stderr().flush();
+}
+
+/// Runs the session `start` makes until it ends or Ctrl-C stops it, which
+/// works while it connects too.
+fn stream(
+    options: Options,
+    start: impl FnOnce(Options) -> crabplay_core::Result<Session>,
+) -> crabplay_core::Result<()> {
+    let stopper = Stopper::new();
+    let options = options.stopper(stopper.clone());
+    signals::install();
+    std::thread::spawn(move || {
+        while !signals::requested() {
+            std::thread::sleep(Duration::from_millis(50));
         }
-    }
+        stopper.stop();
+    });
+    let session = start(options)?;
+    eprintln!("Streaming; Ctrl-C to stop");
     let end = session.wait();
     eprintln!();
     end.map(|_| ())
+}
+
+/// [`ask_pin`], with Ctrl-C ending the program at once: a stop request
+/// would not interrupt the reading.
+fn ask_pin_in_session(receiver: &str) -> Option<String> {
+    signals::uninstall();
+    let pin = ask_pin(receiver);
+    signals::install();
+    pin
 }
 
 fn ask_pin(receiver: &str) -> Option<String> {

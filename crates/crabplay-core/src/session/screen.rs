@@ -8,6 +8,8 @@
 //!   OS (`media::screencap`: x11grab, ddagrab/gdigrab, avfoundation).
 
 use super::*;
+#[cfg(all(target_os = "linux", feature = "portal"))]
+use crate::airplay::pair;
 use crate::opts::ScreenTarget;
 
 /// Highest capture rate asked of the desktop.
@@ -37,6 +39,20 @@ fn capture_fps(fps: Ratio) -> u32 {
     fps.as_f64().round().clamp(1.0, MAX_CAPTURE_FPS) as u32
 }
 
+/// Fails when none of the receivers can take a session. The desktop asks
+/// the user what to share before the session connects: that would be for
+/// nothing when the receiver is off, and once more after pairing with it.
+#[cfg(all(target_os = "linux", feature = "portal"))]
+fn check_receivers(to: &[pair::Wanted], ctx: &Ctx) -> Result<()> {
+    use crate::airplay::credentials::Store;
+    let store = Store::open(&ctx.storage)?;
+    let check = |to: &pair::Wanted| {
+        let r = pair::resolve(to).and_then(|t| pair::reach(&t, |t| pair::check(t, &store)));
+        (to.to_string(), r)
+    };
+    keep_working("reachable", to.iter().map(check).collect()).map(drop)
+}
+
 /// The portal engine: frames from the desktop's ScreenCast portal over
 /// PipeWire, and the output's sound.
 #[cfg(all(target_os = "linux", feature = "portal"))]
@@ -49,6 +65,7 @@ fn screen_portal(target: ScreenTarget, opts: PlayOptions, ctx: &Ctx) -> Result<(
         height: 720,
     };
 
+    check_receivers(&opts.to, ctx)?;
     let (default_size, default_fps) =
         match live_encoder(opts.encoder, &mut Tools::new(opts.ffmpeg.as_deref())) {
             Ok(()) => (DEFAULT_SIZE, Ratio::integer(60)),
@@ -134,6 +151,10 @@ fn screen_ffmpeg(target: ScreenTarget, opts: PlayOptions, ctx: &Ctx) -> Result<(
         os: std::env::consts::OS,
         var: &var,
         run: &run,
+        #[cfg(windows)]
+        windows: &crate::media::windows::titles,
+        #[cfg(not(windows))]
+        windows: &Vec::new,
     };
     let input = screencap::ffmpeg_input(&env, &target, capture_fps(fps), !opts.no_audio)?;
     for n in &input.notes {
