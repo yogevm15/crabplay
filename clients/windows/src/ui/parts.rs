@@ -45,6 +45,11 @@ pub fn heading(s: impl AsRef<str>, size: f64) -> TextBlock {
         .automation_heading_level(AutomationHeadingLevel::Level1)
 }
 
+/// A margin above only.
+pub fn above(space: f64) -> Thickness {
+    Thickness::new(0.0, space, 0.0, 0.0)
+}
+
 pub fn glyph(code: &str, size: f64) -> FontIcon {
     FontIcon::new().glyph(code).font_size(size)
 }
@@ -57,18 +62,15 @@ pub fn row(spacing: f64, children: impl IntoViews) -> StackPanel {
     column(spacing, children).orientation(Orientation::Horizontal)
 }
 
-/// What a button says, with an icon.
-pub fn labelled(icon: &str, label: &str) -> View {
-    row(
-        8.0,
-        (
-            glyph(icon, 16.0),
-            TextBlock::new()
-                .text(label)
-                .text_trimming(TextTrimming::CharacterEllipsis),
-        ),
-    )
-    .into()
+/// A button with an icon and a label.
+pub fn action(icon: &str, label: &str) -> Button {
+    let label_text = TextBlock::new()
+        .text(label)
+        .text_trimming(TextTrimming::CharacterEllipsis);
+    Button::new()
+        // Screen readers do not find the text by themselves.
+        .automation_name(label)
+        .content(row(8.0, (glyph(icon, 16.0), label_text)))
 }
 
 pub fn card(content: impl Into<View>) -> Border {
@@ -80,12 +82,17 @@ pub fn card(content: impl Into<View>) -> Border {
         .content(content)
 }
 
-/// A page that scrolls, its content in a column in the middle.
+/// Content in a column in the middle.
+pub fn centered(content: impl Into<View>) -> Border {
+    Border::new()
+        .max_width(COLUMN)
+        .padding(Thickness::new(MARGIN, 8.0, MARGIN, MARGIN))
+        .content(content)
+}
+
+/// A page that scrolls.
 pub fn page(content: impl Into<View>) -> ScrollViewer {
-    ScrollViewer::new().content(
-        Border::new()
-            .max_width(COLUMN)
-            .padding(Thickness::new(MARGIN, 8.0, MARGIN, MARGIN))
-            .content(content),
-    )
+    // The grid, because a scroll viewer does not center what has a maximum
+    // width.
+    ScrollViewer::new().content(Grid::new().children((centered(content),)))
 }

@@ -58,7 +58,24 @@ jobs:
       - run: clients/windows/dev/try.ps1 package
       - name: TEMP repeat
         if: always()
-        run: 1..8 | % { clients/windows/dev/try.ps1 package }
+        run: 1..6 | % { clients/windows/dev/try.ps1 package }
+      - name: TEMP names
+        if: always()
+        run: |
+          Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+          foreach ($s in "several", "added", "share", "settings", "pin", "playing", "error-details") {
+            $p = Start-Process target/release/crabplay-windows-states.exe $s -PassThru; Start-Sleep 3; $p.Refresh()
+            "== $s"
+            $w = [System.Windows.Automation.AutomationElement]::FromHandle($p.MainWindowHandle)
+            function Walk($e, $d) {
+              $c = $e.Current
+              "$('  ' * $d)$($c.ControlType.ProgrammaticName -replace 'ControlType.') '$($c.Name)' $(if ($c.IsKeyboardFocusable) {'focusable'}) $(if ($c.HasKeyboardFocus) {'FOCUS'}) $($c.HelpText)"
+              $n = [System.Windows.Automation.TreeWalker]::ControlViewWalker.GetFirstChild($e)
+              while ($n) { Walk $n ($d + 1); $n = [System.Windows.Automation.TreeWalker]::ControlViewWalker.GetNextSibling($n) }
+            }
+            Walk $w 0
+            Stop-Process $p
+          }
       - name: Pictures of every state
         if: always()
         run: clients/windows/dev/shots.ps1 target/release/crabplay-windows-states.exe shots

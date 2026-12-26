@@ -25,39 +25,29 @@ pub fn view(state: &State, start: &ElementRef, send: &Send) -> View {
                 tiles.iter().partition(|t| t.is_screen());
             for (name, tiles) in [("Screens", screens), ("Windows", windows)] {
                 if !tiles.is_empty() {
-                    parts.push(
-                        strong(name)
-                            .margin(Thickness::new(0.0, 8.0, 0.0, 0.0))
-                            .into(),
-                    );
+                    parts.push(strong(name).margin(above(8.0)).into());
                     parts.push(group(name, &tiles, state, send));
                 }
             }
         }
     }
     let to = state.ready().map(|r| r.name.as_str()).unwrap_or_default();
-    let share = Border::new()
-        .grid_row(1)
-        .max_width(COLUMN)
-        .padding(Thickness::new(MARGIN, 8.0, MARGIN, MARGIN))
-        .content(column(
-            12.0,
-            (
-                quiet("The sound stays on this computer.", 12.0)
-                    .text_alignment(TextAlignment::Center),
-                Button::new()
-                    .element_ref(start)
-                    .style(ButtonStyle::Accent)
-                    .is_enabled(state.chosen_tile().is_some() && state.ready().is_some())
-                    .horizontal_alignment(HorizontalAlignment::Stretch)
-                    .min_height(48.0)
-                    .on_click(send.callback(|()| Message::Share))
-                    .content(labelled(SCREEN, &format!("Share to {to}"))),
-            ),
-        ));
+    let share = action(SCREEN, &format!("Share to {to}"))
+        .element_ref(start)
+        .style(ButtonStyle::Accent)
+        .is_enabled(state.chosen_tile().is_some() && state.ready().is_some())
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .min_height(48.0)
+        .on_click(send.callback(|()| Message::Share));
+    let sound = quiet("The sound stays on this computer.", 12.0);
+    let below = centered(column(
+        12.0,
+        (sound.text_alignment(TextAlignment::Center), share),
+    ))
+    .grid_row(1);
     Grid::new()
         .rows([GridLength::STAR, GridLength::Auto])
-        .children((page(column(8.0, parts)), share))
+        .children((page(column(8.0, parts)), below))
         .into()
 }
 

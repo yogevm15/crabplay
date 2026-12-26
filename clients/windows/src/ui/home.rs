@@ -10,33 +10,33 @@ use crate::model::{Notice, Page, Receiver, State};
 const FFMPEG: &str = "https://www.gyan.dev/ffmpeg/builds/";
 
 pub fn view(state: &State, start: &ElementRef, send: &Send) -> View {
-    let mut above: Vec<View> = Vec::new();
-    above.extend(state.notice.as_ref().map(|n| failed(n, send)));
-    if !state.ffmpeg {
-        above.push(no_ffmpeg());
+    // Keyed: the list stays the same one when something appears above it.
+    let mut parts = Vec::new();
+    if let Some(notice) = &state.notice {
+        parts.push(keyed("failed", failed(notice, send)));
     }
-    let space = if above.is_empty() { 0.0 } else { 12.0 };
-    above.push(
-        heading("Play on", 20.0)
-            .margin(Thickness::new(0.0, space, 0.0, 0.0))
-            .into(),
-    );
+    if !state.ffmpeg {
+        parts.push(keyed("ffmpeg", no_ffmpeg()));
+    }
+    let space = if parts.is_empty() { 0.0 } else { 12.0 };
+    parts.push(keyed(
+        "heading",
+        heading("Play on", 20.0).margin(above(space)),
+    ));
     if let Some(error) = &state.search_error {
-        above.push(cannot_search(error, send));
+        parts.push(keyed("no search", cannot_search(error, send)));
     } else if state.receivers.is_empty() {
-        above.push(nothing_yet(state.needs_help(), send));
+        parts.push(keyed("searching", nothing_yet(state.needs_help(), send)));
     }
     if !state.receivers.is_empty() {
-        above.push(receivers(state, send));
-        above.push(by_address(send));
+        parts.push(keyed("receivers", receivers(state, send)));
+        parts.push(keyed("address", by_address(send)));
     }
+    let parts = StackPanel::new().spacing(12.0).keyed_children(parts);
 
     Grid::new()
         .rows([GridLength::STAR, GridLength::Auto])
-        .children((
-            page(column(12.0, above)),
-            actions(state, start, send).grid_row(1),
-        ))
+        .children((page(parts), actions(state, start, send).grid_row(1)))
         .into()
 }
 
@@ -170,42 +170,33 @@ fn cannot_search(error: &str, send: &Send) -> View {
 
 /// What to send. Always in the same place, whatever is above.
 fn actions(state: &State, start: &ElementRef, send: &Send) -> Border {
-    let ready = state.ready().is_some();
-    let small = |icon, label| {
-        Button::new()
-            .is_enabled(ready)
+    let button = |icon, label, height| {
+        action(icon, label)
+            .is_enabled(state.ready().is_some())
             .horizontal_alignment(HorizontalAlignment::Stretch)
-            .min_height(40.0)
-            .content(labelled(icon, label))
+            .min_height(height)
     };
-    Border::new()
-        .max_width(COLUMN)
-        .padding(Thickness::new(MARGIN, 8.0, MARGIN, MARGIN))
-        .content(
-            Grid::new()
-                .columns([GridLength::STAR, GridLength::STAR])
-                .rows([GridLength::Auto, GridLength::Auto])
-                .column_spacing(8.0)
-                .row_spacing(8.0)
-                .children((
-                    Button::new()
-                        .grid_column_span(2)
-                        .element_ref(start)
-                        .style(ButtonStyle::Accent)
-                        .is_enabled(ready)
-                        .horizontal_alignment(HorizontalAlignment::Stretch)
-                        .min_height(48.0)
-                        .on_click(send.callback(|()| Message::Go(Page::Share)))
-                        .content(labelled(SCREEN, "Share screen")),
-                    small(VIDEO, "Play a video")
-                        .grid_row(1)
-                        .on_click(send.callback(|()| Message::PlayVideo)),
-                    small(MUSIC, "Play music")
-                        .grid_row(1)
-                        .grid_column(1)
-                        .on_click(send.callback(|()| Message::PlayMusic)),
-                )),
-        )
+    centered(
+        Grid::new()
+            .columns([GridLength::STAR, GridLength::STAR])
+            .rows([GridLength::Auto, GridLength::Auto])
+            .column_spacing(8.0)
+            .row_spacing(8.0)
+            .children((
+                button(SCREEN, "Share screen", 48.0)
+                    .grid_column_span(2)
+                    .style(ButtonStyle::Accent)
+                    .element_ref(start)
+                    .on_click(send.callback(|()| Message::Go(Page::Share))),
+                button(VIDEO, "Play a video", 40.0)
+                    .grid_row(1)
+                    .on_click(send.callback(|()| Message::PlayVideo)),
+                button(MUSIC, "Play music", 40.0)
+                    .grid_row(1)
+                    .grid_column(1)
+                    .on_click(send.callback(|()| Message::PlayMusic)),
+            )),
+    )
 }
 
 fn no_ffmpeg() -> View {
@@ -291,7 +282,7 @@ fn message(
         background = ThemeBrush::SystemCriticalBackground;
     }
     let mut parts: Vec<View> = vec![
-        icon.margin(Thickness::new(0.0, 2.0, 0.0, 0.0))
+        icon.margin(above(2.0))
             .vertical_alignment(VerticalAlignment::Top)
             .into(),
         column(
@@ -299,7 +290,7 @@ fn message(
             (
                 strong(title).automation_live_setting(AutomationLiveSetting::Assertive),
                 body(sentence),
-                row(8.0, buttons).margin(Thickness::new(0.0, 8.0, 0.0, 0.0)),
+                row(8.0, buttons).margin(above(8.0)),
             ),
         )
         .grid_column(1)
