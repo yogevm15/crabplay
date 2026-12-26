@@ -482,12 +482,13 @@ impl App {
 
     fn handle(&self, msg: Msg) {
         match msg {
-            Msg::Status(title) if !self.stopping() => self.set_status(&title, ""),
-            Msg::Status(_) => {}
-            Msg::Stats(line) => self.status_row.set_subtitle(&line),
+            Msg::Playing if self.stopping() => {}
+            Msg::Playing => self.set_status("Playing", ""),
+            Msg::Reconnecting => self.set_status("Reconnecting…", ""),
+            Msg::Rates(rates) => self.status_row.set_subtitle(&rates.to_string()),
             Msg::NoSound => self.toast("Sharing the screen without sound"),
             Msg::Pin(receiver, answer) => self.ask_pin(&receiver, answer),
-            Msg::Ended(error) => self.ended(error),
+            Msg::Ended(error) => self.ended(error.map(|f| f.detail)),
         }
     }
 

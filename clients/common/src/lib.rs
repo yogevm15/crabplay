@@ -1,6 +1,7 @@
 //! What the desktop clients share: a [`Job`] runs on a worker thread and
-//! reports to the UI as [`Msg`]s. The [`StatsLine`] is the command line's too.
+//! reports to the UI as [`Msg`]s. The [`RateMeter`] is the command line's too.
 
+mod failure;
 mod stats;
 
 use std::path::PathBuf;
@@ -10,7 +11,8 @@ use std::time::Duration;
 use crabplay_core::events::ReceiverState;
 use crabplay_core::{Event, Options, ScreenSource, Session, Stopper};
 
-pub use stats::StatsLine;
+pub use failure::Failure;
+pub use stats::{RateMeter, Rates};
 
 /// Logs to stderr: warnings, or what `$CRABPLAY_LOG` says (`error` to
 /// `trace`).
@@ -40,7 +42,7 @@ pub enum Job {
 
 impl Job {
     /// What the UI says while it runs.
-    fn title(&self) -> String {
+    pub fn title(&self) -> String {
         match self {
             Job::Video(p) | Job::Audio(p) => {
                 let name = p.file_name().unwrap_or(p.as_os_str());
@@ -57,14 +59,16 @@ pub enum Msg {
     /// The receiver of this name shows a PIN. Answer on the sender; dropping
     /// it gives up.
     Pin(String, mpsc::Sender<String>),
-    /// What the job does now.
-    Status(String),
-    /// The time and the rates of the last second.
-    Stats(String),
+    /// The receiver plays it now (again, after [`Msg::Reconnecting`]).
+    Playing,
+    /// The connection was lost and is being restored.
+    Reconnecting,
+    /// About every second while it plays.
+    Rates(Rates),
     /// The screen is shared, but there is no sound to go with it.
     NoSound,
     /// The job is over, with what went wrong. Always the last message.
-    Ended(Option<String>),
+    Ended(Option<Failure>),
 }
 
 /// Starts `job` with `options` (which name the receiver) on a thread of its
@@ -82,8 +86,7 @@ pub fn start(
         options = options.no_audio();
     }
     let stopper = Stopper::new();
-    let title = job.title();
-    let mut stats = StatsLine::default();
+    let mut meter = RateMeter::default();
     let (events, pins) = (send.clone(), send.clone());
     let options = options
         .stopper(stopper.clone())
@@ -94,18 +97,18 @@ pub fn start(
         })
         .on_event(move |e| match e {
             Event::Started(s) => {
-                events(Msg::Status(title.clone()));
+                events(Msg::Playing);
                 if screen && sound && s.audio.is_none() {
                     events(Msg::NoSound);
                 }
             }
             Event::Receiver(r) if r.state == ReceiverState::Lost => {
-                events(Msg::Status(format!("Reconnecting to {}…", r.name)));
+                events(Msg::Reconnecting);
             }
             Event::Receiver(r) if r.state == ReceiverState::Reconnected => {
-                events(Msg::Status(title.clone()));
+                events(Msg::Playing);
             }
-            Event::Stats(s) => events(Msg::Stats(stats.next(s))),
+            Event::Stats(s) => events(Msg::Rates(meter.next(s))),
             _ => {}
         });
     let asked = stopper.clone();
@@ -118,9 +121,9 @@ pub fn start(
             Job::Screen(s) => crabplay_core::screen(s, options),
         };
         let error = session.and_then(Session::wait).err();
-        // What fails because the user stopped it, or gave no PIN, is not news.
-        let error = error.filter(|e| !asked.stopped() && e.code() != Some("pin-missing"));
-        send(Msg::Ended(error.map(|e| e.to_string())));
+        // What fails because the user stopped it is not news.
+        let error = error.filter(|_| !asked.stopped());
+        send(Msg::Ended(error.as_ref().and_then(Failure::new)));
     });
     stopper
 }
@@ -172,7 +175,7 @@ mod tests {
         (stopper, rx)
     }
 
-    fn end(rx: &mpsc::Receiver<Msg>) -> Option<String> {
+    fn end(rx: &mpsc::Receiver<Msg>) -> Option<Failure> {
         match rx.recv_timeout(Duration::from_secs(20)) {
             Ok(Msg::Ended(e)) => e,
             m => panic!("{m:?}"),
@@ -183,14 +186,14 @@ mod tests {
     fn a_failure_is_reported() {
         let job = Job::Video("/does/not/exist.mp4".into());
         let (_, rx) = run(job, Options::new().to("127.0.0.1:9"), true);
-        assert!(end(&rx).unwrap().contains("no such file"));
+        assert!(end(&rx).unwrap().detail.contains("no such file"));
     }
 
     #[test]
     fn audio_files_ignore_the_sound_switch() {
         let job = Job::Audio("/does/not/exist.mp3".into());
         let (_, rx) = run(job, Options::new().to("127.0.0.1:9"), false);
-        assert!(end(&rx).unwrap().contains("no such file"));
+        assert!(end(&rx).unwrap().detail.contains("no such file"));
     }
 
     #[test]

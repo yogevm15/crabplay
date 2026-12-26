@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use crabplay_client::StatsLine;
+use crabplay_client::RateMeter;
 use crabplay_core::events::ReceiverState;
 use crabplay_core::{Device, Event, Options, Session, Stopper};
 
@@ -277,13 +277,13 @@ fn session_options(args: &Args) -> crabplay_core::Result<Options> {
         options = options.no_audio();
     }
     let pin = args.pin.clone();
-    let mut stats = StatsLine::default();
+    let mut meter = RateMeter::default();
     let mut lost: Option<String> = None;
     Ok(options
         .on_pin(move |req| pin.clone().or_else(|| ask_pin_in_session(&req.name)))
         .on_event(move |e| match e {
             Event::Stats(s) => {
-                let line = stats.next(s);
+                let line = meter.next(s).to_string();
                 status(lost.as_deref().unwrap_or(&line));
             }
             Event::Receiver(r) => {

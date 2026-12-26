@@ -404,6 +404,7 @@ async fn choose(
         .map_err(|e| match e {
             ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled) => {
                 Error::closed("screen: the screen-sharing dialog was cancelled")
+                    .with_code("cancelled")
             }
             e => portal_error("Start", e),
         })?;

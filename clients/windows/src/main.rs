@@ -164,9 +164,10 @@ impl App {
 
     fn handle(&mut self, msg: Msg) {
         match msg {
-            Msg::Status(_) | Msg::Stats(_) | Msg::Pin(..) if self.stopping() => {}
-            Msg::Status(title) => self.status = title,
-            Msg::Stats(line) => self.stats = line,
+            Msg::Playing | Msg::Reconnecting | Msg::Rates(_) | Msg::Pin(..) if self.stopping() => {}
+            Msg::Playing => self.status = "Playing".into(),
+            Msg::Reconnecting => self.status = "Reconnecting…".into(),
+            Msg::Rates(rates) => self.stats = rates.to_string(),
             Msg::NoSound => self.notice = Some("Sharing the screen without sound".into()),
             Msg::Pin(receiver, answer) => {
                 self.pin = Some(PinPrompt {
@@ -185,7 +186,7 @@ impl App {
                 self.status = "Idle".into();
                 self.stats.clear();
                 if error.is_some() {
-                    self.notice = error;
+                    self.notice = error.map(|f| f.detail);
                 }
             }
         }
