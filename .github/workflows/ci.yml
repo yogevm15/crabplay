@@ -64,7 +64,7 @@ jobs:
             [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern void mouse_event(uint f, int x, int y, uint d, System.IntPtr e);
             [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
             [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool MoveWindow(System.IntPtr w, int x, int y, int a, int b, bool r);'
-          function Snap($n) { $b = [Drawing.Bitmap]::new(1024, 768); $g = [Drawing.Graphics]::FromImage($b); $g.CopyFromScreen(0, 0, 0, 0, $b.Size, [Drawing.CopyPixelOperation]'SourceCopy, CaptureBlt'); New-Item -ItemType Directory -Force shots | Out-Null; $b.Save("$pwd/shots/$n.png") }
+          function Snap($n) { $b = [Drawing.Bitmap]::new(1024, 768); $g = [Drawing.Graphics]::FromImage($b); $g.CopyFromScreen(0, 0, 0, 0, $b.Size); New-Item -ItemType Directory -Force shots | Out-Null; $b.Save("$pwd/shots/$n.png") }
           $l = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0); $l.Start()
           $d = (New-Item -ItemType Directory -Force target/drop).FullName
           "x" | Set-Content $d/film.mp4
