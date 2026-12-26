@@ -85,12 +85,12 @@ jobs:
           $r = $f.Current.BoundingRectangle; "$r"
           Snap drop-1
           $x = [int]($r.X + 30); $y = [int]($r.Y + $r.Height / 2)
-          function Move($x, $y) { [W.A]::mouse_event(0x8001, [int]($x * 65536 / 1024 + 32), [int]($y * 65536 / 768 + 42), 0, 0); Start-Sleep -Milliseconds 60 }
-          Move $x $y; Start-Sleep -Milliseconds 500
+          function Mouse($x, $y) { [W.A]::mouse_event(0x8001, [int]($x * 65536 / 1024 + 32), [int]($y * 65536 / 768 + 42), 0, 0); Start-Sleep -Milliseconds 60 }
+          Mouse $x $y; Start-Sleep -Milliseconds 500
           [W.A]::mouse_event(2, 0, 0, 0, 0); Start-Sleep -Milliseconds 500
-          for ($i = 1; $i -le 12; $i++) { Move ($x + $i * 2) ($y + $i) }
-          for ($i = 1; $i -le 40; $i++) { Move ($x + (760 - $x) * $i / 40) ($y + (400 - $y) * $i / 40) }
-          for ($i = 1; $i -le 10; $i++) { Move (760 + $i) 400 }
+          for ($i = 1; $i -le 12; $i++) { Mouse ($x + $i * 2) ($y + $i) }
+          for ($i = 1; $i -le 40; $i++) { Mouse ($x + (760 - $x) * $i / 40) ($y + (400 - $y) * $i / 40) }
+          for ($i = 1; $i -le 10; $i++) { Mouse (760 + $i) 400 }
           Start-Sleep 1; Snap drop-2
           [W.A]::mouse_event(4, 0, 0, 0, 0); Start-Sleep 2; Snap drop-3
           Stop-Process $p
