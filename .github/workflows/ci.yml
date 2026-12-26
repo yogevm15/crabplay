@@ -56,16 +56,38 @@ jobs:
       - run: cargo build --release -p crabplay-windows --all-features
       - run: clients/windows/package.ps1 package
       - run: clients/windows/dev/try.ps1 package
-      - name: TEMP
+      - name: TEMP drop
         if: always()
         run: |
-          1..3 | % { clients/windows/dev/try.ps1 package }
-          Add-Type -Namespace W -Name A -MemberDefinition '[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern System.IntPtr SendMessageW(System.IntPtr w, uint m, System.IntPtr a, System.IntPtr b);'
+          Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing
+          Add-Type -Namespace W -Name A -MemberDefinition '
+            [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern void mouse_event(uint f, int x, int y, uint d, System.IntPtr e);
+            [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+            [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool MoveWindow(System.IntPtr w, int x, int y, int a, int b, bool r);'
+          function Snap($n) { $b = [Drawing.Bitmap]::new(1024, 768); $g = [Drawing.Graphics]::FromImage($b); $g.CopyFromScreen(0, 0, 0, 0, $b.Size); New-Item -ItemType Directory -Force shots | Out-Null; $b.Save("$pwd/shots/$n.png") }
+          $l = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0); $l.Start()
+          $d = (New-Item -ItemType Directory -Force target/drop).FullName
+          "x" | Set-Content $d/film.mp4
+          $c = (New-Item -ItemType Directory -Force target/dropconf).FullName
+          "address=$($l.LocalEndpoint)" | Set-Content $c/windows.txt
+          $env:CRABPLAY_CONFIG_DIR = $c; $env:CRABPLAY_FFMPEG = "C:\Windows\System32\where.exe"
           $p = Start-Process package/crabplay-windows.exe -PassThru; Start-Sleep 4; $p.Refresh()
-          "icons: $([W.A]::SendMessageW($p.MainWindowHandle, 0x7f, 1, 0)) $([W.A]::SendMessageW($p.MainWindowHandle, 0x7f, 0, 0)) version: $($p.MainModule.FileVersionInfo.FileVersion) $($p.MainModule.FileVersionInfo.FileDescription)"
+          [void][W.A]::MoveWindow($p.MainWindowHandle, 520, 0, 480, 600, $true)
+          explorer.exe $d; Start-Sleep 6
+          $root = [System.Windows.Automation.AutomationElement]::RootElement
+          $cond = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ClassNameProperty, "CabinetWClass")
+          $w = $root.FindFirst("Children", $cond)
+          [void][W.A]::MoveWindow([IntPtr]$w.Current.NativeWindowHandle, 0, 0, 510, 600, $true); Start-Sleep 2
+          $f = $w.FindAll("Descendants", [System.Windows.Automation.Condition]::TrueCondition) | ? { $_.Current.Name -like "film*" } | Select-Object -First 1
+          $r = $f.Current.BoundingRectangle; "$r"
+          Snap drop-1
+          $x = [int]($r.X + 30); $y = [int]($r.Y + $r.Height / 2)
+          [void][W.A]::SetCursorPos($x, $y); Start-Sleep -Milliseconds 300
+          [W.A]::mouse_event(2, 0, 0, 0, 0); Start-Sleep -Milliseconds 300
+          for ($i = 1; $i -le 20; $i++) { [void][W.A]::SetCursorPos($x + ($(760 - $x) * $i / 20), $y + ((400 - $y) * $i / 20)); [W.A]::mouse_event(1, 1, 0, 0, 0); Start-Sleep -Milliseconds 60 }
+          Start-Sleep 1; Snap drop-2
+          [W.A]::mouse_event(4, 0, 0, 0, 0); Start-Sleep 2; Snap drop-3
           Stop-Process $p
-          Get-ChildItem package | Format-Table Name, Length
-          Compress-Archive package p.zip; (Get-Item p.zip).Length
       - name: Pictures of every state
         if: always()
         run: clients/windows/dev/shots.ps1 target/release/crabplay-windows-states.exe shots

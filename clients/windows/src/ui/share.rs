@@ -31,8 +31,10 @@ pub fn view(state: &State, start: &ElementRef, send: &Send) -> View {
             }
         }
     }
-    let to = state.ready().map(|r| r.name.as_str()).unwrap_or_default();
-    let share = action(SCREEN, &format!("Share to {to}"))
+    let label = state
+        .ready()
+        .map_or("Share".to_owned(), |to| format!("Share to {}", to.name));
+    let share = action(SCREEN, &label)
         .element_ref(start)
         .style(ButtonStyle::Accent)
         .is_enabled(state.chosen_tile().is_some() && state.ready().is_some())

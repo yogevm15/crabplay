@@ -57,7 +57,8 @@ where
         (None, Page::Settings) => ("settings", options::view(state, send)),
     };
     let first = start.clone();
-    cx.use_effect("focus", key, move || {
+    // Nothing can be shared before the list is there.
+    cx.use_effect("focus", (key, state.tiles.is_some()), move || {
         let _ = first.request_focus();
         None
     });
@@ -75,7 +76,11 @@ where
                     .content(page),
             ),
         ]);
-    let mut root = Border::new().content(content);
+    // With a background, if only a transparent one, files can be dropped
+    // everywhere.
+    let mut root = Border::new()
+        .background(Color::transparent())
+        .content(content);
     if back {
         let escape = send.clone();
         root = root.on_preview_key_down(RoutedCallback::new(move |key: KeyEventInfo| {
