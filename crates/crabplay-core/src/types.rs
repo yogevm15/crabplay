@@ -18,8 +18,6 @@ pub enum TrackKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum VideoCodec {
     H264,
-    #[cfg_attr(not(feature = "ffmpeg"), allow(dead_code))]
-    Hevc,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

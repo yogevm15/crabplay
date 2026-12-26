@@ -582,11 +582,11 @@ mod tests {
             ..video.clone()
         };
         assert!(compatible(&caps, &fast).is_err());
-        let hevc = Capabilities {
-            video_codecs: vec![VideoCodec::Hevc],
+        let no_h264 = Capabilities {
+            video_codecs: Vec::new(),
             ..caps.clone()
         };
-        assert!(compatible(&hevc, &video).is_err());
+        assert!(compatible(&no_h264, &video).is_err());
     }
     #[test]
     fn record_eof_restarts_setup_once() {

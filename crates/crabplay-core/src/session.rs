@@ -1123,7 +1123,6 @@ fn started_event(route: events::Route, info: &StreamInfo, latency_ms: u32) -> St
         video: VideoStarted {
             codec: match v.codec {
                 VideoCodec::H264 => "h264",
-                VideoCodec::Hevc => "hevc",
             }
             .to_owned(),
             width: v.width,

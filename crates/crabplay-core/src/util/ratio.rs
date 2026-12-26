@@ -15,6 +15,16 @@ impl Ratio {
         Ratio { num, den }
     }
 
+    /// `num / den` in lowest terms; `None` when that does not fit.
+    pub fn reduced(num: u64, den: u64) -> Option<Ratio> {
+        let (mut a, mut b) = (num, den);
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        let part = |n: u64| n.checked_div(a)?.try_into().ok();
+        Some(Ratio::new(part(num)?, part(den)?))
+    }
+
     pub const fn integer(n: u32) -> Ratio {
         Ratio { num: n, den: 1 }
     }
@@ -71,6 +81,17 @@ impl FromStr for Ratio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reduces() {
+        assert_eq!(
+            Ratio::reduced(120_000, 2_002),
+            Some(Ratio::new(60_000, 1001))
+        );
+        assert_eq!(Ratio::reduced(1 << 40, 1 << 38), Some(Ratio::integer(4)));
+        assert_eq!(Ratio::reduced(1 << 40, 1), None);
+        assert_eq!(Ratio::reduced(0, 0), None);
+    }
 
     #[test]
     fn parse_and_display() {

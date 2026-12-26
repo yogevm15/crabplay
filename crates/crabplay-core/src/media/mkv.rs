@@ -554,12 +554,6 @@ impl<R: Read> Demuxer<R> {
         self.timestamp_scale
     }
 
-    /// Bytes consumed so far.
-    #[cfg(test)]
-    pub fn position(&self) -> u64 {
-        self.input.pos
-    }
-
     fn parse_info(&mut self, body: &[u8]) -> Result<()> {
         for child in children(body) {
             let (id, data) = child?;
@@ -696,17 +690,6 @@ impl<R: Read> Demuxer<R> {
             });
         }
         Ok(())
-    }
-
-    /// The timestamp `ffprobe -show_packets` reports as `pts` for this
-    /// frame (Matroska ticks with CodecDelay subtracted, rounded to the
-    /// nearest tick, halves away from zero).
-    #[cfg(test)]
-    pub fn ffprobe_pts(&self, f: &Frame) -> i64 {
-        let delay = self.track(f.track).map_or(0, |t| t.codec_delay_ns);
-        let scale = self.timestamp_scale;
-        let delay_ticks = (delay + scale / 2) / scale;
-        f.timestamp.saturating_sub(delay_ticks as i64)
     }
 
     fn ticks_to_ns(&self, ticks: i64, track_scale: f64) -> Result<i64> {
@@ -883,11 +866,14 @@ mod tests {
         assert!(o.codec_private.starts_with(b"OpusHead"));
         let mut got = Vec::new();
         while let Some(f) = d.next_frame().unwrap() {
-            // ffprobe packet strings with spaces removed: stream pts flag size
+            // ffprobe packet strings with spaces removed: stream pts flag
+            // size. Its pts is in ticks, without the codec delay.
+            let scale = d.timestamp_scale;
+            let delay = d.track(f.track).unwrap().codec_delay_ns;
             got.push(format!(
                 "{}{}{}{}",
                 f.track - 1,
-                d.ffprobe_pts(&f),
+                f.timestamp - ((delay + scale / 2) / scale) as i64,
                 if f.keyframe { "K" } else { "_" },
                 f.data.len()
             ));
@@ -896,7 +882,7 @@ mod tests {
         for (i, (g, e)) in got.iter().zip(&expected).enumerate() {
             assert_eq!(g, e, "{name}: packet {i}");
         }
-        assert_eq!(d.position(), data.len() as u64);
+        assert_eq!(d.input.pos, data.len() as u64);
     }
 
     #[test]

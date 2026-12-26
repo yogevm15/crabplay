@@ -257,27 +257,6 @@ pub struct Sps {
     pub bits_before_vui: usize,
 }
 
-impl Sps {
-    /// Whether output order equals decode order, as far as the SPS says:
-    /// `max_num_reorder_frames == 0`, or a profile without B-slices
-    /// (Baseline / Constrained Baseline), or the inference of H.264
-    /// E.2.1 for intra-only profiles (constraint_set3_flag). `None` when
-    /// the SPS does not tell.
-    #[cfg(test)]
-    pub fn no_reordering(&self) -> Option<bool> {
-        if let Some(n) = self.max_num_reorder_frames {
-            return Some(n == 0);
-        }
-        let set3 = self.constraint_flags & 0x10 != 0;
-        if self.profile_idc == 66
-            || (set3 && matches!(self.profile_idc, 44 | 86 | 100 | 110 | 122 | 244))
-        {
-            return Some(true);
-        }
-        None
-    }
-}
-
 /// Profiles whose SPS carries chroma format / bit depth / scaling lists
 /// (H.264 §7.3.2.1.1).
 fn has_chroma_info(profile_idc: u8) -> bool {
@@ -303,13 +282,6 @@ fn skip_scaling_list(br: &mut BitReader<'_>, size: usize) -> Result<()> {
         }
     }
     Ok(())
-}
-
-fn gcd(mut a: u64, mut b: u64) -> u64 {
-    while b != 0 {
-        (a, b) = (b, a % b);
-    }
-    a
 }
 
 /// Parses an SPS NAL unit (including its one-byte NAL header, with
@@ -542,16 +514,7 @@ fn parse_vui_fps(
     if num_units_in_tick == 0 || time_scale == 0 {
         return Ok((None, at_tail));
     }
-    let den = 2 * num_units_in_tick;
-    let g = gcd(time_scale, den);
-    let (num, den) = (time_scale / g, den / g);
-    Ok((
-        match (u32::try_from(num), u32::try_from(den)) {
-            (Ok(num), Ok(den)) => Some(Ratio::new(num, den)),
-            _ => None,
-        },
-        at_tail,
-    ))
+    Ok((Ratio::reduced(time_scale, 2 * num_units_in_tick), at_tail))
 }
 
 /// Skips hrd_parameters() (H.264 E.1.2).
@@ -819,11 +782,7 @@ mod tests {
             assert_eq!(sps.frame_mbs_only, b.str("interlaced") == "0", "{name}");
             let fps = match (b.str("num_units_in_tick"), b.str("time_scale")) {
                 ("-", _) | (_, "-") => None,
-                (n, t) => {
-                    let (n, t): (u64, u64) = (n.parse().unwrap(), t.parse().unwrap());
-                    let g = gcd(t, 2 * n);
-                    Some(Ratio::new((t / g) as u32, (2 * n / g) as u32))
-                }
+                (n, t) => Ratio::reduced(t.parse().unwrap(), 2 * n.parse::<u64>().unwrap()),
             };
             assert_eq!(sps.fps, fps, "{name}");
             // x264 signals the encoder's rate in the VUI.
@@ -854,17 +813,6 @@ mod tests {
                 want("max_dec_frame_buffering"),
                 "{name}"
             );
-            if let Some(n) = sps.max_num_reorder_frames {
-                assert_eq!(sps.no_reordering(), Some(n == 0), "{name}");
-            }
-        }
-        // Older vectors: all x264 without B-frame options but High
-        // profiles reorder; baseline never does.
-        for b in vectors::load("h264/sps.txt") {
-            let sps = parse_sps(&b.hex("sps")).unwrap();
-            if sps.profile_idc == 66 {
-                assert_eq!(sps.no_reordering(), Some(true));
-            }
         }
     }
 
