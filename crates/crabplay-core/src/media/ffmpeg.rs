@@ -160,12 +160,6 @@ pub fn encoder_name(encoder: Encoder, codec: VideoCodec) -> Option<&'static str>
         (VideoCodec::H264, Qsv) => "h264_qsv",
         (VideoCodec::H264, Vaapi) => "h264_vaapi",
         (VideoCodec::H264, MediaFoundation) => "h264_mf",
-        (VideoCodec::Hevc, X264) => "libx265",
-        (VideoCodec::Hevc, VideoToolbox) => "hevc_videotoolbox",
-        (VideoCodec::Hevc, Nvenc) => "hevc_nvenc",
-        (VideoCodec::Hevc, Qsv) => "hevc_qsv",
-        (VideoCodec::Hevc, Vaapi) => "hevc_vaapi",
-        (VideoCodec::Hevc, MediaFoundation) => "hevc_mf",
     })
 }
 
@@ -441,9 +435,8 @@ fn push_video(
         .push(format!("{kbps}k"))
         .push("-bufsize")
         .push(format!("{bufsize}k"));
-    let h264 = v.codec == VideoCodec::H264;
     match encoder {
-        Encoder::X264 if h264 => {
+        Encoder::X264 => {
             a.extend([
                 "-preset",
                 "veryfast",
@@ -454,18 +447,9 @@ fn push_video(
             ])
             .extend(["-keyint_min", &gop, "-sc_threshold", "0"]);
         }
-        Encoder::X264 => {
-            a.extend(["-preset", "veryfast", "-tune", "zerolatency"])
-                .push("-x265-params")
-                .push(format!(
-                    "bframes=0:keyint={gop}:min-keyint={gop}:scenecut=0"
-                ));
-        }
         Encoder::VideoToolbox => {
-            a.extend(["-realtime", "1", "-prio_speed", "1"]);
-            if h264 {
-                a.extend(["-profile:v", "high"]);
-            }
+            a.extend(["-realtime", "1", "-prio_speed", "1"])
+                .extend(["-profile:v", "high"]);
         }
         Encoder::Nvenc => {
             a.extend(["-preset", "p1", "-tune", "ull", "-zerolatency", "1"])
@@ -877,7 +861,6 @@ pub(crate) mod tests {
             Encoder::VideoToolbox
         );
         assert!(resolve_encoder(Encoder::Nvenc, VideoCodec::H264, &p).is_err());
-        assert!(resolve_encoder(Encoder::Auto, VideoCodec::Hevc, &p).is_err());
         let mut hw = p.clone();
         hw.encoders.remove("libx264");
         assert_eq!(

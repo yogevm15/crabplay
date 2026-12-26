@@ -35,17 +35,14 @@ struct Mapped {
     kind: TrackKind,
     /// Ticks per second of `EncodedFrame::pts`.
     rate: u32,
-    /// Audio: samples per frame when fixed (0 = derive per packet).
-    frame_samples: u32,
     codec: Codec,
     next_pts: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Codec {
-    Video { length_size: usize, h264: bool },
+    H264 { length_size: usize },
     Pcm { bytes_per_frame: usize },
-    Other,
 }
 
 pub struct MediaReader<R> {
@@ -54,14 +51,11 @@ pub struct MediaReader<R> {
     tracks: Vec<Mapped>,
     /// Added to every pts (ns) so codec-delayed tracks start at >= 0.
     origin_ns: i64,
-    dropped_negative: u64,
 }
 
 impl<R: Read> MediaReader<R> {
     /// Reads the Matroska header. `specs` describes the output tracks in
-    /// order (from [`crate::media::ffmpeg::Invocation`]); when empty, the
-    /// first video track becomes `Video` and the first audio track
-    /// `Audio`.
+    /// order (from [`crate::media::ffmpeg::Invocation`]).
     pub fn new(input: R, specs: &[TrackSpec]) -> Result<MediaReader<R>> {
         let demux = Demuxer::new(input)?;
         let assigned = assign(demux.tracks(), specs)?;
@@ -72,31 +66,24 @@ impl<R: Read> MediaReader<R> {
             match spec.kind {
                 TrackKind::Video => {
                     let (info, length_size) = video_info(t)?;
-                    let h264 = info.codec == VideoCodec::H264;
                     video = Some(info);
                     tracks.push(Mapped {
                         number: t.number,
                         kind: spec.kind,
                         rate: VIDEO_CLOCK_RATE,
-                        frame_samples: 0,
-                        codec: Codec::Video { length_size, h264 },
+                        codec: Codec::H264 { length_size },
                         next_pts: None,
                     });
                 }
                 TrackKind::Audio => {
                     let info = audio_info(t, spec.frame_samples)?;
-                    let codec = match info.codec {
-                        AudioCodec::PcmS16le => Codec::Pcm {
-                            bytes_per_frame: 2 * info.channels as usize,
-                        },
-                        _ => Codec::Other,
-                    };
                     tracks.push(Mapped {
                         number: t.number,
                         kind: spec.kind,
                         rate: info.sample_rate,
-                        frame_samples: info.frame_samples,
-                        codec,
+                        codec: Codec::Pcm {
+                            bytes_per_frame: 2 * info.channels as usize,
+                        },
                         next_pts: None,
                     });
                     audio = Some(info);
@@ -118,7 +105,6 @@ impl<R: Read> MediaReader<R> {
             info: StreamInfo { video, audio },
             tracks,
             origin_ns,
-            dropped_negative: 0,
         })
     }
 
@@ -137,7 +123,6 @@ impl<R: Read> MediaReader<R> {
             };
             let ns = f.pts_ns.saturating_add(self.origin_ns);
             if ns < 0 {
-                self.dropped_negative += 1;
                 debug!("dropping frame with negative pts on track {}", f.track);
                 continue;
             }
@@ -145,16 +130,13 @@ impl<R: Read> MediaReader<R> {
             let t = &mut self.tracks[idx];
             let measured = ns_to_ticks(ns as u64, t.rate);
             let (pts, keyframe, data) = match t.codec {
-                Codec::Video { length_size, h264 } => {
+                Codec::H264 { length_size } => {
                     let data = to_avcc4(f.data, length_size)?;
-                    let idr = !h264 || h264::is_idr(&data, 4).unwrap_or(false);
+                    let idr = h264::is_idr(&data, 4).unwrap_or(false);
                     (measured, f.keyframe && idr, data)
                 }
-                codec => {
-                    let samples = match codec {
-                        Codec::Pcm { bytes_per_frame } => (f.data.len() / bytes_per_frame) as u64,
-                        _ => t.frame_samples as u64,
-                    };
+                Codec::Pcm { bytes_per_frame } => {
+                    let samples = (f.data.len() / bytes_per_frame) as u64;
                     // One container tick of jitter is expected; more is a
                     // real gap (or overlap) and we follow the container.
                     let tolerance = ns_to_ticks(scale, t.rate) + 1;
@@ -181,12 +163,6 @@ impl<R: Read> MediaReader<R> {
             }));
         }
     }
-
-    /// Frames dropped because their pts was before the stream start.
-    #[cfg(test)]
-    pub fn dropped_negative(&self) -> u64 {
-        self.dropped_negative
-    }
 }
 
 fn ns_to_ticks(ns: u64, rate: u32) -> u64 {
@@ -195,28 +171,6 @@ fn ns_to_ticks(ns: u64, rate: u32) -> u64 {
 }
 
 fn assign<'a>(tracks: &'a [Track], specs: &[TrackSpec]) -> Result<Vec<(&'a Track, TrackSpec)>> {
-    if specs.is_empty() {
-        let mut out = Vec::new();
-        if let Some(v) = tracks.iter().find(|t| t.track_type == TrackType::Video) {
-            out.push((
-                v,
-                TrackSpec {
-                    kind: TrackKind::Video,
-                    frame_samples: 0,
-                },
-            ));
-        }
-        if let Some(a) = tracks.iter().find(|t| t.track_type == TrackType::Audio) {
-            out.push((
-                a,
-                TrackSpec {
-                    kind: TrackKind::Audio,
-                    frame_samples: 0,
-                },
-            ));
-        }
-        return Ok(out);
-    }
     // `-map 0:a:0?` drops the audio outputs when the input has none.
     let audio_less = tracks.len() == 1
         && tracks[0].track_type == TrackType::Video
@@ -266,17 +220,7 @@ pub fn fps_from_duration(ns: u64) -> Option<Ratio> {
     if ntsc >= 1.0 && (fps - ntsc / 1.001).abs() < 0.01 {
         return Some(Ratio::new(ntsc as u32 * 1000, 1001));
     }
-    u32::try_from(ns).ok().map(|d| {
-        let g = gcd(1_000_000_000, d);
-        Ratio::new(1_000_000_000 / g, d / g)
-    })
-}
-
-fn gcd(mut a: u32, mut b: u32) -> u32 {
-    while b != 0 {
-        (a, b) = (b, a % b);
-    }
-    a
+    Ratio::reduced(1_000_000_000, ns)
 }
 
 fn video_info(t: &Track) -> Result<(VideoInfo, usize)> {
@@ -314,23 +258,6 @@ fn video_info(t: &Track) -> Result<(VideoInfo, usize)> {
                 length_size,
             ))
         }
-        "V_MPEGH/ISO/HEVC" => {
-            // hvcC lengthSizeMinusOne is the low 2 bits of byte 21.
-            let length_size = t.codec_private.get(21).map_or(4, |b| (b & 3) as usize + 1);
-            Ok((
-                VideoInfo {
-                    codec: VideoCodec::Hevc,
-                    width: t.pixel_width.unwrap_or(0),
-                    height: t.pixel_height.unwrap_or(0),
-                    fps: t
-                        .default_duration_ns
-                        .and_then(fps_from_duration)
-                        .unwrap_or(Ratio::integer(30)),
-                    avcc: t.codec_private.clone(),
-                },
-                length_size,
-            ))
-        }
         other => Err(Error::unsupported(format!(
             "media: unsupported video codec {other}"
         ))),
@@ -351,47 +278,23 @@ fn to_avcc4(data: Vec<u8>, length_size: usize) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn audio_info(t: &Track, planned_samples: u32) -> Result<AudioInfo> {
+fn audio_info(t: &Track, frame_samples: u32) -> Result<AudioInfo> {
+    if t.codec_id != "A_PCM/INT/LIT" || t.bit_depth != Some(16) {
+        return Err(Error::unsupported(format!(
+            "media: unsupported audio codec {}",
+            t.codec_id
+        )));
+    }
     let sample_rate = t.sampling_frequency.unwrap_or(8000.0);
     if !(sample_rate.is_finite() && (1.0..=1_000_000.0).contains(&sample_rate)) {
         return Err(Error::malformed("media: invalid audio sampling frequency"));
     }
-    let sample_rate = sample_rate.round() as u32;
-    let channels = t.channels.unwrap_or(1).max(1);
-    let duration_samples = t
-        .default_duration_ns
-        .map(|ns| ns_to_ticks(ns, sample_rate) as u32)
-        .filter(|&n| n > 0);
-    let pick = |default: u32| {
-        if planned_samples > 0 {
-            planned_samples
-        } else {
-            duration_samples.unwrap_or(default)
-        }
-    };
-    let (codec, frame_samples) = match t.codec_id.as_str() {
-        "A_ALAC" => {
-            // ALACSpecificConfig: frameLength is the first u32 (BE).
-            let n = t
-                .codec_private
-                .get(..4)
-                .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
-                .ok_or_else(|| Error::malformed("media: ALAC track without config"))?;
-            (AudioCodec::Alac, n)
-        }
-        "A_PCM/INT/LIT" if t.bit_depth.unwrap_or(16) == 16 => (AudioCodec::PcmS16le, pick(0)),
-        other => {
-            return Err(Error::unsupported(format!(
-                "media: unsupported audio codec {other}"
-            )))
-        }
-    };
     Ok(AudioInfo {
-        codec,
-        sample_rate,
-        channels,
+        codec: AudioCodec::PcmS16le,
+        sample_rate: sample_rate.round() as u32,
+        channels: t.channels.unwrap_or(1).max(1),
         frame_samples,
-        config: t.codec_private.clone(),
+        config: Vec::new(),
     })
 }
 
@@ -400,51 +303,24 @@ mod tests {
     use super::*;
     use crate::util::vectors;
 
+    /// The tracks have to be the ones ffmpeg was asked for.
     #[test]
-    fn fixture_to_encoded_frames() {
+    fn unexpected_tracks_are_an_error() {
+        // H.264, ALAC and Opus.
         let data = vectors::fixture("media/live.mkv");
-        let mut r = MediaReader::new(&data[..], &[]).unwrap();
-        let info = r.info().clone();
-        assert_eq!(info.video.codec, VideoCodec::H264);
-        assert_eq!((info.video.width, info.video.height), (160, 120));
-        assert_eq!(info.video.fps, Ratio::integer(30));
-        // The first audio track (ALAC); the fixture's Opus track is not
-        // read.
-        let alac = info.audio.as_ref().unwrap();
-        assert_eq!(alac.codec, AudioCodec::Alac);
-        assert_eq!(
-            (alac.sample_rate, alac.channels, alac.frame_samples),
-            (44100, 2, 4096)
-        );
-
-        let mut last: std::collections::HashMap<TrackKind, u64> = Default::default();
-        let mut video_keys = 0;
-        let mut first_video = None;
-        let mut audio_pts = Vec::new();
-        while let Some(fr) = r.next_frame().unwrap() {
-            if let Some(&prev) = last.get(&fr.track) {
-                assert!(fr.pts > prev, "{:?} not monotonic", fr.track);
-            }
-            last.insert(fr.track, fr.pts);
-            match fr.track {
-                TrackKind::Video => {
-                    first_video.get_or_insert(fr.pts);
-                    if fr.keyframe {
-                        video_keys += 1;
-                    }
-                    assert!(h264::avcc_nals(&fr.data, 4).all(|n| n.is_ok()));
-                }
-                TrackKind::Audio => audio_pts.push(fr.pts),
-            }
+        let spec = |kind| TrackSpec {
+            kind,
+            frame_samples: 352,
+        };
+        let (v, a) = (spec(TrackKind::Video), spec(TrackKind::Audio));
+        for (specs, why) in [
+            (&[v][..], "3 tracks, expected 1"),
+            (&[v, v, a], "expected Video"),
+            (&[v, a, a], "unsupported audio codec A_ALAC"),
+        ] {
+            let e = MediaReader::new(&data[..], specs).err().unwrap();
+            assert!(e.to_string().contains(why), "{e}");
         }
-        // GOP of 15 at 30 fps for one second.
-        assert_eq!(video_keys, 2);
-        // ALAC: 4096-sample frames from 0; the unread Opus track's 2.5 ms
-        // codec delay does not shift the video.
-        assert_eq!(audio_pts[0], 0);
-        assert!(audio_pts.windows(2).all(|w| w[1] - w[0] == 4096));
-        assert_eq!(first_video, Some(0));
-        assert_eq!(r.dropped_negative(), 0);
     }
 
     /// Runs the real ffmpeg on the fixture with the default test plan.
@@ -495,7 +371,9 @@ mod tests {
         assert!(video
             .windows(2)
             .all(|w| w[1] - w[0] >= 2910 && w[1] - w[0] <= 3090));
+        assert_eq!(video[0], 0);
         let pcm = &counts[&TrackKind::Audio];
+        assert!(pcm[0] < 480, "{}", pcm[0]);
         assert!(pcm.windows(2).all(|w| w[1] - w[0] == 352), "{pcm:?}");
     }
 

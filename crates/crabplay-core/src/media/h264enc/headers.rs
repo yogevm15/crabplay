@@ -149,7 +149,7 @@ impl SeqParams {
         w.flag(true); // timing_info_present_flag
         w.put(32, self.fps_den);
         w.put(32, self.fps_num.saturating_mul(2));
-        w.flag(false); // fixed_frame_rate_flag (game frames are not)
+        w.flag(false); // fixed_frame_rate_flag (a program's frames are not)
         w.flag(false); // nal_hrd_parameters_present_flag
         w.flag(false); // vcl_hrd_parameters_present_flag
         w.flag(false); // pic_struct_present_flag

@@ -1,4 +1,4 @@
-//! Built-in H.264 encoder (Constrained Baseline, CAVLC) for raw game
+//! Built-in H.264 encoder (Constrained Baseline, CAVLC) for raw
 //! frames: no ffmpeg, keyframes on demand, one picture of latency.
 //!
 //! Tools: IDR and P pictures (one reference, no B), Intra_16x16 /
@@ -9,9 +9,9 @@
 //! Output is AVCC (4-byte lengths), parameter sets via [`Encoder::avcc`].
 //!
 //! Sources: ITU-T H.264 (08/2021), see the submodules; I. Richardson, "The
-//! H.264 Advanced Video Compression Standard" (2nd ed.). Clean room: no
-//! x264/ffmpeg encoder source was consulted; tables were
-//! cross-checked with openh264 (BSD-2-Clause).
+//! H.264 Advanced Video Compression Standard" (2nd ed.); the VLC and
+//! coded_block_pattern tables are transcribed from openh264
+//! (BSD-2-Clause, see `tables`).
 
 pub mod bits;
 pub mod cavlc;
@@ -26,13 +26,7 @@ pub mod tables;
 pub mod transform;
 
 #[cfg(test)]
-mod tests;
-
-/// ffmpeg for oracle tests elsewhere in `media`.
-#[cfg(test)]
-pub(crate) fn test_ffmpeg() -> Option<std::path::PathBuf> {
-    tests::ffmpeg()
-}
+pub(crate) mod tests;
 
 use crate::error::{Error, Result};
 use crate::media::convert::Yuv420Frame;
@@ -114,17 +108,6 @@ impl Default for Config {
     }
 }
 
-/// One encoded access unit.
-#[derive(Debug, Clone)]
-pub struct Encoded {
-    /// AVCC: 4-byte big-endian length-prefixed NAL units.
-    pub data: Vec<u8>,
-    pub keyframe: bool,
-    /// QP the picture was coded with (the tests check it).
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub qp: u8,
-}
-
 pub struct Encoder {
     cfg: Config,
     sp: SeqParams,
@@ -137,7 +120,6 @@ pub struct Encoder {
     frame_num: u32,
     idr_pic_id: u32,
     since_idr: u32,
-    want_idr: bool,
     rc: rc::RateControl,
     tools: Tools,
     threads: usize,
@@ -212,7 +194,6 @@ impl Encoder {
             frame_num: 0,
             idr_pic_id: 0,
             since_idr: 0,
-            want_idr: true,
             rc,
             tools: Tools::default(),
             threads,
@@ -230,25 +211,9 @@ impl Encoder {
             .unwrap_or_default()
     }
 
-    /// SPS and PPS NAL units (no start codes / lengths).
-    #[cfg(test)]
-    pub fn parameter_sets(&self) -> (&[u8], &[u8]) {
-        (&self.sps, &self.pps)
-    }
-
-    /// Makes the next encoded frame an IDR picture.
-    #[cfg(test)]
-    pub fn request_keyframe(&mut self) {
-        self.want_idr = true;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_tools(&mut self, tools: Tools) {
-        self.tools = tools;
-    }
-
-    /// Encodes one frame.
-    pub fn encode(&mut self, frame: &Yuv420Frame, force_idr: bool) -> Result<Encoded> {
+    /// Encodes one frame into an access unit of NAL units with 4-byte
+    /// big-endian lengths.
+    pub fn encode(&mut self, frame: &Yuv420Frame, force_idr: bool) -> Result<Vec<u8>> {
         if frame.width != self.cfg.width || frame.height != self.cfg.height {
             return Err(Error::usage(format!(
                 "h264enc: frame is {}x{}, encoder expects {}x{}",
@@ -270,7 +235,7 @@ impl Encoder {
         load_plane(&mut self.src.v, &frame.v, cw, ch);
 
         let gop_due = self.cfg.gop > 0 && self.since_idr >= self.cfg.gop;
-        let idr = force_idr || self.want_idr || self.refp.is_none() || gop_due;
+        let idr = force_idr || self.refp.is_none() || gop_due;
         if idr {
             self.frame_num = 0;
         }
@@ -302,15 +267,10 @@ impl Encoder {
         if idr {
             self.idr_pic_id = (self.idr_pic_id + 1) % 65536;
             self.since_idr = 0;
-            self.want_idr = false;
         }
         self.since_idr += 1;
         self.frame_num = (self.frame_num + 1) % (1 << LOG2_MAX_FRAME_NUM);
-        Ok(Encoded {
-            data,
-            keyframe: idr,
-            qp,
-        })
+        Ok(data)
     }
 
     /// Runs the slices and returns the AVCC access unit.
@@ -378,31 +338,6 @@ impl Encoder {
         r.v.extend_edges();
         build_half_parallel(&mut r, self.threads);
         self.spare = self.refp.replace(r);
-    }
-
-    /// The last reconstructed picture, cropped (for tests and PSNR).
-    #[cfg(test)]
-    pub fn recon(&self) -> Option<Yuv420Frame> {
-        let r = self.refp.as_ref()?;
-        let (w, h) = (self.cfg.width as usize, self.cfg.height as usize);
-        let mut out = Yuv420Frame::new(self.cfg.width, self.cfg.height);
-        for y in 0..h {
-            out.y[y * w..(y + 1) * w].copy_from_slice(&r.y.row(y)[..w]);
-        }
-        let (cw, ch) = (w / 2, h / 2);
-        for y in 0..ch {
-            out.u[y * cw..(y + 1) * cw].copy_from_slice(&r.u.row(y)[..cw]);
-            out.v[y * cw..(y + 1) * cw].copy_from_slice(&r.v.row(y)[..cw]);
-        }
-        Some(out)
-    }
-
-    /// Macroblock statistics of the last frame: (intra, inter, skip).
-    #[cfg(test)]
-    pub fn last_stats(&self) -> (u32, u32, u32) {
-        self.slices.iter().fold((0, 0, 0), |a, s| {
-            (a.0 + s.stats.intra, a.1 + s.stats.inter, a.2 + s.stats.skip)
-        })
     }
 }
 

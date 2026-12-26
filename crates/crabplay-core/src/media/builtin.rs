@@ -21,14 +21,15 @@
 
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::error::{Error, Result};
-use crate::media::convert::{self, ColorSpec, PixelFormat, Yuv420Frame};
+use crate::media::convert::{self, PixelFormat, Yuv420Frame};
 use crate::media::h264enc;
-use crate::media::input::{EncodedState, Input, KeyframeRequests, Stop, STOP_POLL};
+use crate::media::input::{EncodedState, Input, KeyframeRequests, PacketEvent, Stop, STOP_POLL};
+use crate::media::pacer::FramePacer;
 use crate::media::packet::{Buffer, Kind, Packet, PacketSource};
 use crate::opts::{RawAudioSpec, RawVideoSpec, Size};
 use crate::types::{EncodedFrame, StreamInfo};
@@ -107,19 +108,13 @@ impl Counters {
     }
 }
 
-#[cfg(test)]
-thread_local! {
-    static FINISHED: std::cell::Cell<Option<Counts>> = const { std::cell::Cell::new(None) };
-}
-
 /// Raw frames encoded in-process.
 pub struct BuiltinInput {
-    rx: Receiver<io::Result<Option<Packet>>>,
+    rx: Receiver<PacketEvent>,
     st: EncodedState,
     info: StreamInfo,
     keyframe: KeyframeRequests,
-    /// Set by the first `next_frame`: media time 0 starts then.
-    go: Arc<AtomicBool>,
+    gate: Arc<Gate>,
     counters: Arc<Counters>,
     what: &'static str,
     stop: Stop,
@@ -201,7 +196,7 @@ impl BuiltinInput {
         let (job_tx, job_rx) = mpsc::sync_channel::<Job>(VIDEO_QUEUE);
         let keyframe = Arc::new(AtomicBool::new(false));
         let counters = Arc::new(Counters::default());
-        let go = Arc::new(AtomicBool::new(false));
+        let gate = Arc::new(Gate::default());
         let in_spec = opts.video_in.clone();
         {
             let (tx, keyframe, counters) = (tx.clone(), keyframe.clone(), counters.clone());
@@ -211,23 +206,15 @@ impl BuiltinInput {
                 .map_err(|e| Error::io("spawn encoder thread", e))?;
         }
         {
-            let (counters, go, stop2) = (counters.clone(), go.clone(), stop.clone());
+            let (counters, gate, stop) = (counters.clone(), gate.clone(), stop.clone());
             let frame_bytes = fmt.frame_size(opts.video_in.size.width, opts.video_in.size.height);
-            let in_fps = opts.video_in.fps;
+            let pacer = FramePacer::cutting(opts.video_in.fps, out.fps);
             std::thread::Builder::new()
                 .name("builtin-reader".into())
                 .spawn(move || {
-                    let gate = Gate { go, stop: stop2 };
-                    read_loop(
-                        src,
-                        frame_bytes,
-                        in_fps,
-                        out.fps,
-                        job_tx,
-                        tx,
-                        counters,
-                        gate,
-                    )
+                    if !src.waits() || gate.wait(&stop) {
+                        read_loop(src, frame_bytes, pacer, &job_tx, &tx, &counters, &gate)
+                    }
                 })
                 .map_err(|e| Error::io("spawn the packet reader", e))?;
         }
@@ -240,7 +227,7 @@ impl BuiltinInput {
             info: st.stream_info()?,
             st,
             keyframe: KeyframeRequests::new(keyframe),
-            go,
+            gate,
             counters,
             what,
             stop,
@@ -251,47 +238,33 @@ impl BuiltinInput {
     pub(crate) fn counts(&self) -> Counts {
         self.counters.snapshot()
     }
+}
 
-    /// Handles one event; `false` on a stop request.
-    fn pump(&mut self) -> Result<bool> {
-        loop {
-            if self.stop.requested() {
-                return Ok(false);
-            }
-            match self.rx.recv_timeout(STOP_POLL) {
-                Ok(Ok(Some(p))) => {
-                    self.st.handle(p)?;
-                    return Ok(true);
-                }
-                Ok(Ok(None)) | Err(RecvTimeoutError::Disconnected) => {
-                    self.st.end();
-                    return Ok(true);
-                }
-                Ok(Err(e)) if e.kind() == io::ErrorKind::InvalidData => {
-                    return Err(Error::malformed(e.to_string()))
-                }
-                Ok(Err(e)) => return Err(Error::io("read the program's frames", e)),
-                Err(RecvTimeoutError::Timeout) => {}
-            }
-        }
+/// Without this a generator would wait for ever for an input that failed
+/// before its first frame.
+impl Drop for BuiltinInput {
+    fn drop(&mut self) {
+        self.gate.closed.store(true, Ordering::Release);
     }
 }
 
 /// Holds media time 0 back until the session pulls the first frame.
+#[derive(Default)]
 struct Gate {
-    go: Arc<AtomicBool>,
-    stop: Stop,
+    open: AtomicBool,
+    /// The input is gone.
+    closed: AtomicBool,
 }
 
 impl Gate {
-    fn open(&self) -> bool {
-        self.go.load(Ordering::Acquire)
+    fn is_open(&self) -> bool {
+        self.open.load(Ordering::Acquire)
     }
 
-    /// Waits until open; `false` on a stop request.
-    fn wait(&self) -> bool {
-        while !self.open() {
-            if self.stop.requested() {
+    /// Waits until open; `false` when that will not happen.
+    fn wait(&self, stop: &Stop) -> bool {
+        while !self.is_open() {
+            if stop.requested() || self.closed.load(Ordering::Acquire) {
                 return false;
             }
             std::thread::sleep(Duration::from_millis(2));
@@ -302,29 +275,16 @@ impl Gate {
 
 /// Reader thread: packets → (rate-limited) encoder jobs and audio events.
 /// Media time starts with the first packet after the gate opened.
-#[allow(clippy::too_many_arguments)]
 fn read_loop(
     mut src: impl PacketSource,
     frame_bytes: usize,
-    in_fps: Ratio,
-    out_fps: Ratio,
-    jobs: SyncSender<Job>,
-    events: SyncSender<io::Result<Option<Packet>>>,
-    counters: Arc<Counters>,
-    gate: Gate,
+    mut pacer: FramePacer,
+    jobs: &SyncSender<Job>,
+    events: &SyncSender<PacketEvent>,
+    counters: &Counters,
+    gate: &Gate,
 ) {
-    if src.waits() && !gate.wait() {
-        return;
-    }
     let mut origin: Option<u64> = None;
-    let mut last_kept: Option<u64> = None;
-    // Frames closer than this to the last kept one are skipped when the
-    // program renders faster than the plan's rate (15% slack for jitter).
-    let min_gap_us = if out_fps.as_f64() + 0.01 < in_fps.as_f64() && out_fps.num > 0 {
-        (850_000.0 / out_fps.as_f64()) as u64
-    } else {
-        0
-    };
     loop {
         let p = match src.next_packet() {
             Ok(Some(p)) => p,
@@ -345,12 +305,12 @@ fn read_loop(
                     break;
                 }
                 counters.frames.fetch_add(1, Ordering::Relaxed);
-                if !gate.open() {
+                if !gate.is_open() {
                     counters.dropped_early.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
                 let pts_us = rel(&mut origin);
-                if last_kept.is_some_and(|l| pts_us < l + min_gap_us) {
+                if pts_us < pacer.next() {
                     counters.dropped_rate.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
@@ -358,7 +318,7 @@ fn read_loop(
                     pts_us,
                     data: p.payload,
                 }) {
-                    Ok(()) => last_kept = Some(pts_us),
+                    Ok(()) => pacer.keep(pts_us),
                     Err(TrySendError::Full(_)) => {
                         counters.dropped_busy.fetch_add(1, Ordering::Relaxed);
                         trace!("builtin: encoder busy; dropped a frame");
@@ -366,7 +326,7 @@ fn read_loop(
                     Err(TrySendError::Disconnected(_)) => break,
                 }
             }
-            Kind::Audio if !gate.open() => {}
+            Kind::Audio if !gate.is_open() => {}
             Kind::Audio => {
                 let pts_us = rel(&mut origin);
                 let p = Packet { pts_us, ..p };
@@ -389,29 +349,16 @@ fn encode_loop(
     fmt: PixelFormat,
     spec: RawVideoSpec,
     jobs: Receiver<Job>,
-    events: SyncSender<io::Result<Option<Packet>>>,
+    events: SyncSender<PacketEvent>,
     keyframe: Arc<AtomicBool>,
     counters: Arc<Counters>,
 ) {
     let (w, h) = (enc.config().width, enc.config().height);
     while let Ok(job) = jobs.recv() {
         let t0 = Instant::now();
-        let r = convert::to_i420(
-            fmt,
-            spec.size.width,
-            spec.size.height,
-            &job.data,
-            None,
-            ColorSpec::default(),
-        )
-        .and_then(|f| {
-            if (f.width, f.height) == (w, h) {
-                Ok(f)
-            } else {
-                convert::scale(&f, w, h)
-            }
-        })
-        .and_then(|f| enc.encode(&f, keyframe.swap(false, Ordering::AcqRel)));
+        let r = convert::to_i420(fmt, spec.size.width, spec.size.height, &job.data)
+            .and_then(|f| convert::scale(f, w, h))
+            .and_then(|f| enc.encode(&f, keyframe.swap(false, Ordering::AcqRel)));
         let au = match r {
             Ok(au) => au,
             Err(e) => {
@@ -423,7 +370,7 @@ fn encode_loop(
         counters.encoded.fetch_add(1, Ordering::Relaxed);
         counters.encode_us.fetch_add(took, Ordering::Relaxed);
         counters.encode_max_us.fetch_max(took, Ordering::Relaxed);
-        let p = Packet::new(Kind::H264 { annex_b: false }, job.pts_us, au.data);
+        let p = Packet::new(Kind::H264 { annex_b: false }, job.pts_us, au);
         if events.send(Ok(Some(p))).is_err() {
             return;
         }
@@ -437,7 +384,7 @@ impl Input for BuiltinInput {
     }
 
     fn next_frame(&mut self) -> Result<Option<EncodedFrame>> {
-        self.go.store(true, Ordering::Release);
+        self.gate.open.store(true, Ordering::Release);
         loop {
             if let Some(f) = self.st.pop() {
                 return Ok(Some(f));
@@ -445,7 +392,7 @@ impl Input for BuiltinInput {
             if self.st.ended() {
                 return Ok(None);
             }
-            if !self.pump()? {
+            if !self.st.pump(&self.rx, &self.stop)? {
                 return Ok(None);
             }
         }
@@ -462,8 +409,6 @@ impl Input for BuiltinInput {
     fn finish(self: Box<Self>, _clean_eof: bool) -> Result<()> {
         let c = &self.counters;
         let encoded = c.encoded.load(Ordering::Relaxed);
-        #[cfg(test)]
-        FINISHED.with(|f| f.set(Some(c.snapshot())));
         debug!(
             "builtin: {} frames in, {} encoded ({:.1} ms each, at most {:.1}), {} dropped \
              before the start, {} for the frame rate, {} while the encoder was busy",
@@ -591,7 +536,7 @@ impl TestPattern {
         let mut bars = [(0, 0, 0); 7];
         for (b, rgb) in bars.iter_mut().zip(RGB) {
             let px = [rgb[0], rgb[1], rgb[2]].repeat(4);
-            let f = convert::to_i420(PixelFormat::Rgb24, 2, 2, &px, None, ColorSpec::default())?;
+            let f = convert::to_i420(PixelFormat::Rgb24, 2, 2, &px)?;
             *b = (f.y[0], f.u[0], f.v[0]);
         }
         Ok(TestPattern {
@@ -611,6 +556,11 @@ impl TestPattern {
         (self.frames as u128 * 1_000_000 * self.fps.den as u128 / self.fps.num as u128) as u64
     }
 
+    /// The number of the frame on screen after `elapsed`.
+    fn current_frame(&self, elapsed: Duration) -> u64 {
+        (elapsed.as_micros() * self.fps.num as u128 / (self.fps.den as u128 * 1_000_000)) as u64
+    }
+
     fn audio_due_us(&self) -> u64 {
         (self.samples as u128 * 1_000_000 / self.rate as u128) as u64
     }
@@ -619,21 +569,23 @@ impl TestPattern {
     pub fn frame(&self, n: u64, t_us: u64, wall: Duration) -> Yuv420Frame {
         let (w, h) = (self.size.width as usize, self.size.height as usize);
         let mut f = Yuv420Frame::new(self.size.width, self.size.height);
-        let (cw, ch) = (f.chroma_width(), f.chroma_height());
+        let cw = f.chroma_width();
         let bars_h = h * 3 / 5;
         let shift = (n as usize * 4) % w.max(1);
         let bar_of = |x: usize| ((x + shift) % w * 7 / w).min(6);
-        for y in 0..bars_h {
-            let row = &mut f.y[y * w..(y + 1) * w];
-            for (x, p) in row.iter_mut().enumerate() {
-                *p = self.bars[bar_of(x)].0;
-            }
-        }
-        for cy in 0..(bars_h / 2).min(ch) {
-            for cx in 0..cw {
-                let b = self.bars[bar_of(cx * 2)];
-                f.u[cy * cw + cx] = b.1;
-                f.v[cy * cw + cx] = b.2;
+        // Every row of the bars is the same.
+        let row: Vec<u8> = (0..w).map(|x| self.bars[bar_of(x)].0).collect();
+        let (u, v): (Vec<u8>, Vec<u8>) = (0..cw)
+            .map(|x| self.bars[bar_of(x * 2)])
+            .map(|(_, u, v)| (u, v))
+            .unzip();
+        for (plane, row, rows) in [
+            (&mut f.y, row, bars_h),
+            (&mut f.u, u, bars_h / 2),
+            (&mut f.v, v, bars_h / 2),
+        ] {
+            for out in plane.chunks_exact_mut(row.len()).take(rows) {
+                out.copy_from_slice(&row);
             }
         }
         // A box moving along the bottom edge (motion is easy to judge).
@@ -686,6 +638,10 @@ impl PacketSource for TestPattern {
 
     fn next_packet(&mut self) -> io::Result<Option<Packet>> {
         let start = *self.start.get_or_insert_with(Instant::now);
+        // A machine too slow to draw every picture leaves some out (the
+        // counter shows it), or the pattern would run in slow motion. The
+        // sound has no gaps.
+        self.frames = self.frames.max(self.current_frame(start.elapsed()));
         let (v, a) = (self.video_due_us(), self.audio_due_us());
         let due = v.min(a);
         loop {
@@ -752,7 +708,7 @@ pub(crate) mod tests {
         buf
     }
 
-    /// Hands out packets at their due times, like a game.
+    /// Hands out packets at their due times, like a program that renders.
     pub(crate) struct Paced {
         packets: std::collections::VecDeque<(Duration, Packet)>,
         start: Option<Instant>,
@@ -844,14 +800,15 @@ pub(crate) mod tests {
         assert_eq!(video.len() as u64, c.encoded, "{c:?}");
         // Media time starts with the first packet after the gate opened:
         // this frame, or the sound of the frame that came just
-        // before (one game frame, 1500 ticks, earlier).
+        // before (one program frame, 1500 ticks, earlier).
         assert!(video[0].keyframe, "{c:?}");
         assert!([0, 1500].contains(&video[0].pts), "{} {c:?}", video[0].pts);
-        // 60 fps cut to 30 fps: kept frames are at least two game frames
-        // (33.3 ms, 3000 ticks) apart, and a frame is only cut right after
-        // a kept one (so without busy drops, every other frame is kept).
+        // 60 fps cut to 30 fps: every other frame (33.3 ms, 3000 ticks)
+        // without busy drops. After one, the next two may be closer.
         assert!(
-            video.windows(2).all(|p| p[1].pts >= p[0].pts + 2999),
+            video
+                .windows(2)
+                .all(|p| p[1].pts >= p[0].pts + if c.busy == 0 { 2999 } else { 1499 }),
             "{:?}",
             video.iter().map(|f| f.pts).collect::<Vec<_>>()
         );
@@ -932,16 +889,16 @@ pub(crate) mod tests {
     /// checks that nothing generated or read before the first
     /// `next_frame` was queued up (that would add the start-up time to the
     /// latency) and that frames then come within [`latency_bound`] of
-    /// their pts on the clock that starts with it. `first` is the first
-    /// video pts. `game`: when the program's frames were handed out
+    /// their pts on the clock that starts with it. `first` is the most the
+    /// first video pts can be, if there is a limit. `program`: when the program's frames were handed out
     /// ([`raw_stream`] layout); without it the source is the test pattern,
     /// which only starts generating when the session pulls. Returns the
     /// input's counts.
     fn assert_on_schedule(
         mut input: BuiltinInput,
         frames: usize,
-        first: u64,
-        game: Option<&std::sync::Mutex<Vec<Instant>>>,
+        first: Option<u64>,
+        program: Option<&std::sync::Mutex<Vec<Instant>>>,
     ) -> Counts {
         std::thread::sleep(Duration::from_millis(300));
         let go = Instant::now();
@@ -969,9 +926,9 @@ pub(crate) mod tests {
         assert!(video.len() >= 2, "{c:?}");
         let late = latency_bound(&c);
         assert!(video[0].0 - go < late, "{:?} {c:?}", video[0].0 - go);
-        assert!(video[0].1 <= first, "{video:?}");
+        assert!(first.is_none_or(|f| video[0].1 <= f), "{video:?}");
         let due = |pts: u64| Duration::from_micros(pts * 1000 / 90);
-        match game {
+        match program {
             None => {
                 // The pattern starts generating once the gate is open, in
                 // real time: no frame can be ahead of its pts.
@@ -985,7 +942,7 @@ pub(crate) mod tests {
                 }
             }
             Some(handed) => {
-                // The game sends in real time whether or not anyone reads,
+                // The program sends in real time whether or not anyone reads,
                 // and the reader can lag behind it (a loaded machine), so
                 // timing alone cannot tell queued-up packets from caught-up
                 // ones. Instead: media time starts with a packet read while
@@ -1010,27 +967,27 @@ pub(crate) mod tests {
                 };
                 assert!(
                     (before..=after).contains(&first),
-                    "media time starts at game frame {origin}, handed out at {:.1} ms; \
+                    "media time starts at program frame {origin}, handed out at {:.1} ms; \
                      frames {before} and {after} at {:.1} and {:.1} ms (gate open at {:.1}) {c:?}",
                     ms(handed[first]),
                     ms(handed[before]),
                     handed.get(after).map_or(f64::NAN, |&t| ms(t)),
                     ms(opened),
                 );
-                // Every frame keeps the game's timing: frame `origin + n`
-                // has pts n frames, and leaves only after the game sent it.
+                // Every frame keeps the program's timing: frame `origin + n`
+                // has pts n frames, and leaves only after the program sent it.
                 for &(at, pts) in &video {
                     let n = (pts as f64 / 1500.0).round() as u64;
                     let want = n * 16_667 * 90 / 1000;
                     assert!(
                         pts.abs_diff(want) <= 1,
-                        "game frame {}: pts {pts}",
+                        "program frame {}: pts {pts}",
                         origin + n
                     );
                     let sent = handed[first + n as usize];
                     assert!(
                         at >= sent,
-                        "game frame {} out {:?} before it was sent",
+                        "program frame {} out {:?} before it was sent",
                         origin + n,
                         sent - at
                     );
@@ -1061,7 +1018,9 @@ pub(crate) mod tests {
             gop: 30,
         };
         let input = BuiltinInput::test_pattern(out, 48_000, false, never()).unwrap();
-        let c = assert_on_schedule(input, 15, 0, None);
+        // The first frame is number 0, or a later one on a machine that
+        // is slow to start.
+        let c = assert_on_schedule(input, 15, None, None);
         // The pattern made nothing before the session pulled.
         assert_eq!(c.early, 0, "{c:?}");
     }
@@ -1089,14 +1048,14 @@ pub(crate) mod tests {
             audio: None,
             threads: 1,
         };
-        // 0.8 s of game frames, starting right away.
-        let game = raw_stream(48, 64, 36);
-        let handed = game.handed.clone();
-        let input = BuiltinInput::open(Box::new(game), opts, never()).unwrap();
+        // 0.8 s of program frames, starting right away.
+        let program = raw_stream(48, 64, 36);
+        let handed = program.handed.clone();
+        let input = BuiltinInput::open(Box::new(program), opts, never()).unwrap();
         // Media time starts with this frame, or with the sound of
-        // the game frame before it (16.7 ms, 1500 ticks).
-        let c = assert_on_schedule(input, 20, 1500, Some(&handed));
-        // What the game sent in the 300 ms before was read and dropped.
+        // the program frame before it (16.7 ms, 1500 ticks).
+        let c = assert_on_schedule(input, 20, Some(1500), Some(&handed));
+        // What the program sent in the 300 ms before was read and dropped.
         assert!(c.early > 0, "{c:?}");
     }
 
@@ -1133,25 +1092,65 @@ pub(crate) mod tests {
             elapsed < Duration::from_millis(500) + latency_bound(&c),
             "{elapsed:?} {c:?}"
         );
-        // 30 fps on the media clock: frames 0..=15 were all generated
-        // (the encoder may have dropped some while busy), none ahead.
+        // 30 fps on the media clock, none ahead (a loaded machine leaves
+        // some out).
         assert!(
-            (16..=1 + elapsed.as_micros() as u64 * 30 / 1_000_000).contains(&c.frames),
+            c.frames <= 1 + elapsed.as_micros() as u64 * 30 / 1_000_000,
             "{elapsed:?} {c:?}"
         );
-        assert_eq!(video[0], 0);
-        assert!(
-            video
-                .windows(2)
-                .all(|p| p[1] > p[0] && (p[1] - p[0]) % 3000 == 0),
-            "{video:?}"
-        );
+        assert!(video.iter().all(|pts| pts % 3000 == 0), "{video:?}");
+        assert!(video.windows(2).all(|p| p[1] > p[0]), "{video:?}");
         assert!(video.len() as u64 + c.busy <= c.frames, "{c:?}");
         // The beep is never dropped: 0.5 s at 44.1 kHz in 352-sample
         // frames are out before the video frame at 0.5 s.
         assert!(audio >= 22_050 / 352 - 1, "{audio}");
         assert!(input.next_frame().unwrap().is_none() || soon.requested());
         Box::new(input).finish(false).unwrap();
+    }
+
+    #[test]
+    fn a_slow_machine_skips_pictures_but_no_sound() {
+        let size = Size {
+            width: 32,
+            height: 32,
+        };
+        let mut p = TestPattern::new(size, Ratio::integer(30), 48_000, never()).unwrap();
+        // One second behind.
+        p.start = Instant::now().checked_sub(Duration::from_secs(1));
+        let mut sound = Vec::new();
+        let video = loop {
+            let packet = p.next_packet().unwrap().unwrap();
+            match packet.kind {
+                Kind::Audio => sound.push(packet.pts_us),
+                _ => break packet.pts_us,
+            }
+        };
+        assert!(video >= 999_000, "{video}");
+        assert_eq!(sound[0], 0);
+        assert!(sound.windows(2).all(|w| w[1] == w[0] + 10_000), "{sound:?}");
+        assert!(sound.last().unwrap() + 10_000 > video);
+    }
+
+    /// The threads hold on to the counters.
+    #[test]
+    fn an_input_that_never_started_leaves_no_threads() {
+        let out = VideoOut {
+            size: Size {
+                width: 32,
+                height: 32,
+            },
+            fps: Ratio::integer(30),
+            bitrate_kbps: 100,
+            gop: 0,
+        };
+        let input = BuiltinInput::test_pattern(out, 48_000, true, never()).unwrap();
+        let counters = Arc::downgrade(&input.counters);
+        drop(input);
+        let until = Instant::now() + Duration::from_secs(20);
+        while counters.strong_count() > 0 {
+            assert!(Instant::now() < until, "a thread is still running");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]
@@ -1168,6 +1167,11 @@ pub(crate) mod tests {
         .unwrap();
         let f = p.frame(3, 50_000, Duration::from_millis(1234));
         assert_eq!(f.y.len(), 320 * 180);
+        // Bars down to 3/5 of the height, in every plane.
+        assert_eq!(f.y[..320], f.y[107 * 320..108 * 320]);
+        assert_eq!(f.u[..160], f.u[53 * 160..54 * 160]);
+        assert_ne!(f.u[..160], [128; 160]);
+        assert_ne!(f.v[..160], [128; 160]);
         // Beep in the first 100 ms, silence after.
         let a = p.audio(480);
         assert!(a.chunks_exact(4).any(|s| s[0] != 0 || s[1] != 0));

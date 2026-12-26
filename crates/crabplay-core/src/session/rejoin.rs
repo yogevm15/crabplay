@@ -632,11 +632,11 @@ mod tests {
         };
         assert!(compatible(&tv, &tv, &portrait).is_ok());
         assert!(compatible(&caps, &tv, &portrait).is_err());
-        let hevc = Capabilities {
-            video_codecs: vec![VideoCodec::Hevc],
+        let no_h264 = Capabilities {
+            video_codecs: Vec::new(),
             ..caps.clone()
         };
-        assert!(compatible(&hevc, &hevc, &video).is_err());
+        assert!(compatible(&no_h264, &no_h264, &video).is_err());
     }
 
     use crate::airplay::fake_mirror::{Behaviour, FakeMirror};

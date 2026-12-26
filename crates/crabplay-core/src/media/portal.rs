@@ -35,8 +35,10 @@ use pw::spa;
 
 use crate::error::{Error, ErrorKind, Result};
 use crate::media::ffmpeg::{self, Process};
+use crate::media::pacer::FramePacer;
 use crate::media::packet::{Buffer, Kind, Packet, PacketSource, Pool};
 use crate::opts::ScreenTarget;
+use crate::util::ratio::Ratio;
 use crate::util::stop::Stop;
 
 /// How long to wait for the first frame after the portal answered.
@@ -992,10 +994,7 @@ pub struct PortalSource {
     cap: PortalCapture,
     _monitor: Option<MonitorAudio>,
     stop: Stop,
-    /// The shortest gap between frames (a little under the frame
-    /// interval, so a compositor at exactly the stream's rate is never
-    /// held back).
-    min_gap: Duration,
+    pacer: FramePacer,
     interval: Duration,
     /// A keyframe is wanted: they come by frame count, so do not let a
     /// still screen delay it.
@@ -1024,7 +1023,7 @@ impl PortalSource {
             cap,
             _monitor: audio,
             stop,
-            min_gap: interval * 4 / 5,
+            pacer: FramePacer::new(Ratio::integer(fps.max(1))),
             interval,
             hurry,
             stats: PaceStats::default(),
@@ -1072,9 +1071,11 @@ impl PacketSource for PortalSource {
                 STILL.max(self.interval)
             };
             let fresh = l.seq != self.sent_seq;
-            let due = self
-                .last_sent
-                .map_or(now, |t| t + if fresh { self.min_gap } else { still });
+            let due = if fresh {
+                self.epoch + Duration::from_micros(self.pacer.next())
+            } else {
+                self.last_sent.map_or(now, |t| t + still)
+            };
             if let (true, Some(frame)) = (now >= due, &l.frame) {
                 let frame = frame.clone();
                 let at = l.captured.filter(|_| fresh).unwrap_or(now);
@@ -1082,6 +1083,7 @@ impl PacketSource for PortalSource {
                 self.sent_seq = l.seq;
                 drop(l);
                 self.last_sent = Some(now);
+                self.pacer.keep(self.pts(now));
                 self.last_pts = self.pts(at).max(self.last_pts + 1);
                 return Ok(Some(Packet {
                     kind: Kind::Video,
