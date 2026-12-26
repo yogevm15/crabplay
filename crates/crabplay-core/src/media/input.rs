@@ -26,6 +26,7 @@ use std::sync::Mutex;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::airplay::audio::ALAC_FRAME_SAMPLES;
 use crate::error::{Error, Result};
 #[cfg(feature = "ffmpeg")]
 use crate::log::Level;
@@ -51,19 +52,21 @@ pub(crate) const STOP_POLL: Duration = Duration::from_millis(50);
 const KILL_GRACE: Duration = Duration::from_millis(300);
 /// Keyframe requests to an encoder are at most this frequent.
 pub(crate) const KEYFRAME_REQUEST_INTERVAL: Duration = Duration::from_millis(200);
-/// PCM frame size for AirPlay (what the ffmpeg path produces, too).
-pub const AIRPLAY_PCM_FRAME_SAMPLES: u32 = 352;
 /// Audio whose pts drifts this far from its sample count resyncs.
 const AUDIO_RESYNC: Duration = Duration::from_millis(50);
 /// Packets buffered between the reader thread and the session.
 const PACKET_QUEUE: usize = 64;
 
-/// The stop condition inputs poll (Ctrl-C by default; tests use their own).
+/// What the thread that reads the program's packets passes on; `None` is
+/// the end.
+pub(crate) type PacketEvent = io::Result<Option<Packet>>;
+
+/// The stop condition inputs poll.
 pub use crate::util::stop::Stop;
 
 /// A source of encoded frames for the fanout.
 pub trait Input: Send {
-    /// Video info plus the audio track of each family in use.
+    /// The video, and the sound if there is any.
     fn info(&self) -> &StreamInfo;
 
     /// The next frame; `None` at the end of the input or after a stop
@@ -97,6 +100,7 @@ pub trait Input: Send {
     fn finish(self: Box<Self>, clean_eof: bool) -> Result<()>;
 }
 
+#[cfg(feature = "ffmpeg")]
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -297,9 +301,12 @@ pub struct EncodedOptions {
 
 /// Encoded H.264 + PCM from the program.
 pub struct EncodedInput {
-    rx: Receiver<io::Result<Option<Packet>>>,
+    rx: Receiver<PacketEvent>,
     info: StreamInfo,
     st: EncodedState,
+    /// Pictures and sound are dropped: the configuration is known, and the
+    /// session does not pull yet.
+    hold: Arc<AtomicBool>,
     keyframe: KeyframeRequests,
     stop: Stop,
 }
@@ -323,12 +330,18 @@ impl PcmTrack {
         }
     }
 
+    /// Drops what is not cut yet; the next packet sets the time.
+    fn reset(&mut self) {
+        self.pcm.clear();
+        self.pcm_pts = None;
+    }
+
     pub fn info(&self) -> AudioInfo {
         AudioInfo {
             codec: AudioCodec::PcmS16le,
             sample_rate: self.spec.sample_rate,
             channels: self.spec.channels,
-            frame_samples: AIRPLAY_PCM_FRAME_SAMPLES,
+            frame_samples: ALAC_FRAME_SAMPLES,
             config: Vec::new(),
         }
     }
@@ -360,7 +373,7 @@ impl PcmTrack {
             self.pcm_pts = Some(expected);
         }
         self.pcm.extend_from_slice(&p.payload);
-        let samples = AIRPLAY_PCM_FRAME_SAMPLES as usize;
+        let samples = ALAC_FRAME_SAMPLES as usize;
         let whole = self.pcm.len() / (samples * bpf) * samples * bpf;
         let mut pts = self.pcm_pts.unwrap_or(expected);
         for chunk in self.pcm[..whole].chunks_exact(samples * bpf) {
@@ -388,6 +401,8 @@ pub(crate) struct EncodedState {
     /// A later SPS differed in its VUI only (logged once).
     vui_changed: bool,
     started: bool,
+    /// Media time 0. Until it is known everything before the next keyframe,
+    /// which sets it, is dropped.
     origin_us: Option<u64>,
     last_video_pts: Option<u64>,
     bumped: bool,
@@ -405,11 +420,17 @@ impl EncodedInput {
         stop: Stop,
     ) -> Result<Self> {
         let (tx, rx) = mpsc::sync_channel(PACKET_QUEUE);
+        let hold = Arc::new(AtomicBool::new(false));
+        let held = hold.clone();
         std::thread::Builder::new()
             .name("encoded-reader".into())
             .spawn(move || loop {
                 let p = source.next_packet();
                 let last = !matches!(p, Ok(Some(_)));
+                let config = matches!(&p, Ok(Some(p)) if matches!(p.kind, Kind::H264Config { .. }));
+                if held.load(Ordering::Acquire) && !last && !config {
+                    continue;
+                }
                 if tx.send(p).is_err() || last {
                     return;
                 }
@@ -428,6 +449,7 @@ impl EncodedInput {
                 audio: None,
             },
             st: EncodedState::new(opts.video, opts.audio),
+            hold,
             keyframe: KeyframeRequests::new(opts.keyframe),
             stop,
         };
@@ -437,36 +459,25 @@ impl EncodedInput {
                     "the program's stream ended before the first keyframe",
                 ));
             }
-            if !me.pump()? {
+            if !me.st.pump(&me.rx, &me.stop)? {
                 return Err(Error::closed("stopped before the first keyframe"));
             }
         }
+        me.hold.store(true, Ordering::Release);
         me.info = me.st.stream_info()?;
         Ok(me)
     }
 
-    /// Handles one packet; `false` on a stop request.
-    fn pump(&mut self) -> Result<bool> {
-        loop {
-            if self.stop.requested() {
-                return Ok(false);
-            }
-            match self.rx.recv_timeout(STOP_POLL) {
-                Ok(Ok(Some(p))) => {
-                    self.st.handle(p)?;
-                    return Ok(true);
-                }
-                Ok(Ok(None)) | Err(RecvTimeoutError::Disconnected) => {
-                    self.st.end();
-                    return Ok(true);
-                }
-                Ok(Err(e)) if e.kind() == io::ErrorKind::InvalidData => {
-                    return Err(Error::malformed(e.to_string()))
-                }
-                Ok(Err(e)) => return Err(Error::io("read the program's frames", e)),
-                Err(RecvTimeoutError::Timeout) => {}
-            }
+    /// Starts the timeline, now that the receivers are ready. Setting them
+    /// up takes seconds; pictures from before would stay that much late
+    /// for the whole stream, so it starts with the next keyframe instead.
+    fn go_live(&mut self) -> Result<()> {
+        while let Ok(p) = self.rx.try_recv() {
+            self.st.receive(p)?;
         }
+        self.st.restart();
+        self.hold.store(false, Ordering::Release);
+        Ok(())
     }
 }
 
@@ -505,9 +516,44 @@ impl EncodedState {
         self.out.pop_front()
     }
 
-    /// The program's stream ended.
-    pub(crate) fn end(&mut self) {
-        self.ended = true;
+    /// Handles the next packet of the reader thread; `false` on a stop
+    /// request.
+    pub(crate) fn pump(&mut self, rx: &Receiver<PacketEvent>, stop: &Stop) -> Result<bool> {
+        while !stop.requested() {
+            match rx.recv_timeout(STOP_POLL) {
+                Ok(p) => return self.receive(p).map(|()| true),
+                Err(RecvTimeoutError::Disconnected) => {
+                    self.ended = true;
+                    return Ok(true);
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
+        Ok(false)
+    }
+
+    fn receive(&mut self, p: PacketEvent) -> Result<()> {
+        match p {
+            Ok(Some(p)) => self.handle(p),
+            Ok(None) => {
+                self.ended = true;
+                Ok(())
+            }
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                Err(Error::malformed(e.to_string()))
+            }
+            Err(e) => Err(Error::io("read the program's frames", e)),
+        }
+    }
+
+    /// Forgets the timeline and what is on it, but not the configuration.
+    fn restart(&mut self) {
+        self.out.clear();
+        self.origin_us = None;
+        self.last_video_pts = None;
+        if let Some(track) = &mut self.audio {
+            track.reset();
+        }
     }
 
     pub(crate) fn stream_info(&self) -> Result<StreamInfo> {
@@ -593,12 +639,9 @@ impl EncodedState {
                 self.set_config(AvcConfig::from_parameter_sets(sps, pps)?.to_bytes()?)
             }
             Kind::H264 { annex_b } => self.video(&p, annex_b),
-            Kind::Audio => match &mut self.audio {
-                Some(track) => {
-                    let origin = *self.origin_us.get_or_insert(p.pts_us);
-                    track.push(&p, origin, &mut self.out)
-                }
-                None => Ok(()),
+            Kind::Audio => match (&mut self.audio, self.origin_us) {
+                (Some(track), Some(origin)) => track.push(&p, origin, &mut self.out),
+                _ => Ok(()),
             },
         }
     }
@@ -629,25 +672,26 @@ impl EncodedState {
             }
         }
         let key = h264::is_idr(&data, 4)?;
-        if !self.started {
-            if !key {
+        let origin = match self.origin_us {
+            Some(origin) => origin,
+            None if key => {
+                debug!(
+                    "dropped {} pictures waiting for a keyframe",
+                    std::mem::take(&mut self.dropped_before_key)
+                );
+                *self.origin_us.insert(p.pts_us)
+            }
+            None => {
                 self.dropped_before_key += 1;
                 return Ok(());
             }
-            if self.avcc.is_none() {
-                return Err(Error::malformed(
-                    "the first keyframe has no SPS/PPS and no configuration came before it",
-                ));
-            }
-            self.started = true;
-            if self.dropped_before_key > 0 {
-                debug!(
-                    "dropped {} frames before the first keyframe",
-                    self.dropped_before_key
-                );
-            }
+        };
+        if self.avcc.is_none() {
+            return Err(Error::malformed(
+                "the first keyframe has no SPS/PPS and no configuration came before it",
+            ));
         }
-        let origin = *self.origin_us.get_or_insert(p.pts_us);
+        self.started = true;
         let rel = p.pts_us.saturating_sub(origin) as u128;
         let mut pts = ((rel * VIDEO_CLOCK_RATE as u128 + 500_000) / 1_000_000) as u64;
         if let Some(last) = self.last_video_pts {
@@ -688,6 +732,9 @@ impl Input for EncodedInput {
     }
 
     fn next_frame(&mut self) -> Result<Option<EncodedFrame>> {
+        if self.hold.load(Ordering::Acquire) {
+            self.go_live()?;
+        }
         loop {
             if let Some(f) = self.st.out.pop_front() {
                 return Ok(Some(f));
@@ -695,7 +742,8 @@ impl Input for EncodedInput {
             if self.st.ended {
                 return Ok(None);
             }
-            if !self.pump()? {
+            self.keyframe.want(self.st.origin_us.is_none());
+            if !self.st.pump(&self.rx, &self.stop)? {
                 return Ok(None);
             }
         }
@@ -712,5 +760,112 @@ impl Input for EncodedInput {
     fn finish(self: Box<Self>, _clean_eof: bool) -> Result<()> {
         // The reader thread ends when the program closes its stream.
         Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "h264"))]
+mod tests {
+    use super::*;
+    use crate::media::convert::Yuv420Frame;
+    use crate::media::h264enc;
+    use crate::opts::Size;
+    use crate::util::ratio::Ratio;
+    use std::sync::mpsc::SyncSender;
+
+    impl PacketSource for Receiver<Packet> {
+        fn next_packet(&mut self) -> PacketEvent {
+            Ok(self.recv().ok())
+        }
+    }
+
+    /// A program that encodes H.264 by itself.
+    struct Program {
+        encoder: h264enc::Encoder,
+        out: SyncSender<Packet>,
+    }
+
+    impl Program {
+        fn picture(&mut self, pts_us: u64, keyframe: bool) {
+            let frame = Yuv420Frame::new(32, 32);
+            let au = self.encoder.encode(&frame, keyframe).unwrap().data;
+            let kind = Kind::H264 { annex_b: false };
+            self.out.send(Packet::new(kind, pts_us, au)).unwrap();
+        }
+
+        /// 10 ms.
+        fn sound(&self, pts_us: u64) {
+            let pcm = vec![0; 441 * 4];
+            self.out
+                .send(Packet::new(Kind::Audio, pts_us, pcm))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn the_receivers_start_up_time_does_not_stay_as_latency() {
+        // Every send waits until the reader is there to take it.
+        let (out, source) = mpsc::sync_channel(0);
+        let video = RawVideoSpec {
+            size: Size {
+                width: 32,
+                height: 32,
+            },
+            fps: Ratio::integer(60),
+            pix_fmt: crate::opts::H264_PIX_FMT.into(),
+        };
+        let encoder = h264enc::Encoder::new(h264enc::Config {
+            width: 32,
+            height: 32,
+            ..Default::default()
+        })
+        .unwrap();
+        let config = Packet::new(Kind::H264Config { annex_b: false }, 0, encoder.avcc());
+        let mut program = Program { encoder, out };
+        let keyframe = Arc::<AtomicBool>::default();
+        let wanted = keyframe.clone();
+        let (ready, start) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            program.out.send(config).unwrap();
+            program.picture(1_000_000, true);
+            // The receivers take five seconds to start. More than all the
+            // queues hold: the program is never held up.
+            for n in 1..300 {
+                program.picture(1_000_000 + n * 16_667, false);
+                program.sound(1_000_000 + n * 16_667);
+            }
+            ready.send(()).unwrap();
+            while !wanted.swap(false, Ordering::AcqRel) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            program.picture(6_000_000, false);
+            program.sound(6_000_000);
+            program.picture(6_100_000, true);
+            program.sound(6_100_000);
+            program.picture(6_116_667, false);
+        });
+        let opts = EncodedOptions {
+            video,
+            audio: Some(RawAudioSpec {
+                sample_rate: 44_100,
+                channels: 2,
+            }),
+            keyframe,
+        };
+        let mut input = EncodedInput::open(Box::new(source), opts, Stop::new()).unwrap();
+        assert_eq!(input.info().video.width, 32);
+        start.recv().unwrap();
+        let mut frames = Vec::new();
+        while let Some(f) = input.next_frame().unwrap() {
+            frames.push((f.track, f.pts, f.keyframe));
+        }
+        thread.join().unwrap();
+        assert_eq!(
+            frames,
+            [
+                (TrackKind::Video, 0, true),
+                (TrackKind::Audio, 0, true),
+                (TrackKind::Video, 1500, false),
+            ]
+        );
     }
 }
