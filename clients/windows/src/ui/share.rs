@@ -50,7 +50,7 @@ pub fn view(state: &State, start: &ElementRef, send: &Send) -> View {
                     .style(ButtonStyle::Accent)
                     .is_enabled(state.chosen_tile().is_some() && state.ready().is_some())
                     .horizontal_alignment(HorizontalAlignment::Stretch)
-                    .height(48.0)
+                    .min_height(48.0)
                     .on_click(send.callback(|()| Message::Share))
                     .content(labelled(SCREEN, &format!("Share to {to}"))),
             ),

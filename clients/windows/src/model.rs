@@ -241,7 +241,7 @@ impl Session {
             Phase::Reconnecting => "The connection was lost. It goes on as soon as it is back.",
             Phase::Stopping => "",
             Phase::Playing if self.health.slow => "The network is slow. Some pictures are skipped.",
-            Phase::Playing => "Everything arrives smoothly",
+            Phase::Playing => "Running smoothly",
         }
     }
 
@@ -537,7 +537,7 @@ impl State {
 /// between them.
 pub fn columns(width: f64, gap: f64) -> (usize, f64) {
     /// Wide enough to recognize a window.
-    const MIN: f64 = 150.0;
+    const MIN: f64 = 143.0;
     let n = ((width + gap) / (MIN + gap)).floor().max(1.0);
     (n as usize, ((width + gap) / n - gap).floor().max(1.0))
 }
@@ -759,8 +759,9 @@ mod tests {
 
     #[test]
     fn tiles_fill_the_row() {
-        assert_eq!(columns(312.0, 8.0), (2, 152.0));
-        assert_eq!(columns(472.0, 8.0), (3, 152.0));
+        assert_eq!(columns(292.0, 4.0), (2, 144.0));
+        assert_eq!(columns(432.0, 4.0), (2, 214.0));
+        assert_eq!(columns(512.0, 4.0), (3, 168.0));
         assert_eq!(columns(100.0, 8.0), (1, 100.0));
     }
 }

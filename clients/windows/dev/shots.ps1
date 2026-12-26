@@ -8,6 +8,14 @@ Add-Type -Namespace Win -Name Api -MemberDefinition @"
 [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(System.IntPtr c);
 [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool SetForegroundWindow(System.IntPtr w);
 [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool SetWindowPos(System.IntPtr w, System.IntPtr after, int x, int y, int cx, int cy, uint flags);
+[System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+struct HighContrast { public int Size; public int Flags; public string Scheme; }
+[System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)] static extern bool SystemParametersInfoW(int action, int size, ref HighContrast c, int flags);
+public static void Contrast(bool on) {
+    var c = new HighContrast { Flags = on ? 1 : 0, Scheme = "High Contrast Black" };
+    c.Size = System.Runtime.InteropServices.Marshal.SizeOf(c);
+    SystemParametersInfoW(0x43, c.Size, ref c, 3);
+}
 [System.Runtime.InteropServices.DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(System.IntPtr w, int a, int[] r, int size);
 "@
 [void][Win.Api]::SetProcessDpiAwarenessContext(-4)
@@ -20,7 +28,7 @@ function Shot([string]$Name, [string[]]$Arguments) {
     # Topmost and at the top: the screen is small.
     [void][Win.Api]::SetWindowPos($p.MainWindowHandle, -1, 10, 0, 0, 0, 1)
     [void][Win.Api]::SetForegroundWindow($p.MainWindowHandle)
-    Start-Sleep -Milliseconds 1800
+    Start-Sleep -Milliseconds 2500
     $p.Refresh()
     if ($p.HasExited) { $script:failed += $Name; return }
     $r = [int[]]::new(4)
@@ -58,4 +66,8 @@ foreach ($s in "several", "nothing-found", "share", "pin", "sharing-details", "s
     Shot "$s-large-text" @($s)
 }
 Set-ItemProperty $access TextScaleFactor 100 -Type DWord
+[Win.Api]::Contrast($true)
+Start-Sleep 2
+foreach ($s in "several", "share", "sharing-details", "settings", "error-details") { Shot "$s-contrast" @($s) }
+[Win.Api]::Contrast($false)
 if ($failed) { throw "These did not run: $failed" }

@@ -114,6 +114,8 @@ fn title_bar(state: &State, back: bool, send: &Send) -> View {
         .title("CrabPlay")
         .icon(Icon::image_svg(EncodedImage::from_static(ICON)))
         .preferred_height(WindowTitleBarHeight::Tall)
+        // It would be lower without the settings button.
+        .height(48.0)
         .is_back_button_visible(back)
         .on_back_requested(send.callback(|()| Message::Go(Page::Home)));
     if back || state.session.is_some() {

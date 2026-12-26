@@ -29,26 +29,24 @@ function Start-App([string]$Address) {
     $script:window = $ui::FromHandle($app.MainWindowHandle)
 }
 
-function Find([string]$Name) {
+# The control called $Name that can be used, with what $Pattern does.
+function Find([string]$Name, $Pattern) {
     $all = [System.Windows.Automation.Condition]::TrueCondition
     for ($i = 0; $i -lt 150; $i++) {
-        foreach ($e in $window.FindAll("Descendants", $all)) {
-            if ($e.Current.Name -eq $Name -and $e.Current.IsEnabled) { return $e }
+        $names = foreach ($e in $window.FindAll("Descendants", $all)) {
+            $e.Current.Name
+            $found = $null
+            if ($e.Current.Name -ne $Name -or -not $e.Current.IsEnabled) { continue }
+            if (-not $Pattern) { return $e }
+            if ($e.TryGetCurrentPattern($Pattern::Pattern, [ref]$found)) { return $found }
         }
         Start-Sleep -Milliseconds 100
     }
-    $names = $window.FindAll("Descendants", $all) | ForEach-Object { $_.Current.Name }
     throw "There is no '$Name', but: $($names -join ' | ')"
 }
 
 function Press([string]$Name) {
-    # The button, not its text.
-    $e = Find $Name
-    $pattern = $null
-    while (-not $e.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
-        $e = [System.Windows.Automation.TreeWalker]::ControlViewWalker.GetParent($e)
-    }
-    $pattern.Invoke()
+    (Find $Name ([System.Windows.Automation.InvokePattern])).Invoke()
 }
 
 function Stop-App {
@@ -69,8 +67,7 @@ Press "Share to $off"
 Press "Details"
 [void](Find "Copy")
 Press "Settings"
-$switch = Find "Send the sound of videos"
-$switch.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Toggle()
+(Find "Send the sound of videos" ([System.Windows.Automation.TogglePattern])).Toggle()
 Stop-App
 if (-not (Select-String -Quiet "sound=false" "$config/windows.txt")) { throw "It forgot a setting" }
 

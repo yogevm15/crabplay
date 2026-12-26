@@ -56,21 +56,9 @@ jobs:
       - run: cargo build --release -p crabplay-windows --all-features
       - run: clients/windows/package.ps1 package
       - run: clients/windows/dev/try.ps1 package
-      - name: TEMP capture
+      - name: TEMP repeat
         if: always()
-        run: |
-          choco install ffmpeg -y --no-progress | Select-Object -Last 3
-          ffmpeg -version | Select-Object -First 1
-          ffmpeg -hide_banner -filters | Select-String grab, capture
-          New-Item -ItemType Directory -Force shots | Out-Null
-          $p = Start-Process target/release/crabplay-windows-states.exe several -PassThru
-          Start-Sleep 4; $p.Refresh()
-          $h = [int64]$p.MainWindowHandle
-          ffmpeg -hide_banner -y -f lavfi -i "gfxcapture=hwnd=${h}:max_framerate=30:resize_mode=scale_aspect,hwdownload,format=bgra" -t 2 -r 10 -update 1 shots/gfx.png
-          ffmpeg -hide_banner -y -f gdigrab -framerate 30 -i title=CrabPlay -t 2 -r 10 -update 1 shots/gdi.png
-          ffmpeg -hide_banner -y -f lavfi -i "ddagrab=output_idx=0:framerate=30:draw_mouse=1,hwdownload,format=bgra" -t 2 -r 10 -update 1 shots/dda.png
-          Stop-Process $p
-          exit 0
+        run: 1..8 | % { clients/windows/dev/try.ps1 package }
       - name: Pictures of every state
         if: always()
         run: clients/windows/dev/shots.ps1 target/release/crabplay-windows-states.exe shots

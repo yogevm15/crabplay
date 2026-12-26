@@ -15,7 +15,12 @@ pub fn view(state: &State, start: &ElementRef, send: &Send) -> View {
     if !state.ffmpeg {
         above.push(no_ffmpeg());
     }
-    above.push(heading("Play on", 20.0).into());
+    let space = if above.is_empty() { 0.0 } else { 12.0 };
+    above.push(
+        heading("Play on", 20.0)
+            .margin(Thickness::new(0.0, space, 0.0, 0.0))
+            .into(),
+    );
     if let Some(error) = &state.search_error {
         above.push(cannot_search(error, send));
     } else if state.receivers.is_empty() {
@@ -170,7 +175,7 @@ fn actions(state: &State, start: &ElementRef, send: &Send) -> Border {
         Button::new()
             .is_enabled(ready)
             .horizontal_alignment(HorizontalAlignment::Stretch)
-            .height(40.0)
+            .min_height(40.0)
             .content(labelled(icon, label))
     };
     Border::new()
@@ -189,7 +194,7 @@ fn actions(state: &State, start: &ElementRef, send: &Send) -> Border {
                         .style(ButtonStyle::Accent)
                         .is_enabled(ready)
                         .horizontal_alignment(HorizontalAlignment::Stretch)
-                        .height(48.0)
+                        .min_height(48.0)
                         .on_click(send.callback(|()| Message::Go(Page::Share)))
                         .content(labelled(SCREEN, "Share screen")),
                     small(VIDEO, "Play a video")

@@ -10,31 +10,40 @@ use crate::model::{Phase, Session, What};
 pub fn view(session: &Session, start: &ElementRef, send: &Send) -> View {
     let busy = session.phase != Phase::Playing;
     let center = |t: TextBlock| t.text_alignment(TextAlignment::Center);
-    let clock = if session.rates.elapsed_ms > 0 {
-        session.rates.clock()
-    } else {
-        String::new()
-    };
-    let content = column(
-        0.0,
-        (
-            picture(&session.what, busy),
-            center(heading(session.headline(), 20.0))
-                .margin(Thickness::new(0.0, 24.0, 0.0, 0.0))
-                .automation_live_setting(AutomationLiveSetting::Polite),
-            center(body(session.what.title()))
-                .max_lines(2)
-                .text_trimming(TextTrimming::CharacterEllipsis)
-                .margin(Thickness::new(0.0, 4.0, 0.0, 0.0)),
-            center(text(clock, 28.0))
+    let mut parts = vec![
+        picture(&session.what, busy),
+        center(heading(session.headline(), 20.0))
+            .margin(Thickness::new(0.0, 24.0, 0.0, 0.0))
+            .automation_live_setting(AutomationLiveSetting::Polite)
+            .into(),
+        center(body(session.what.title()))
+            .max_lines(2)
+            .text_trimming(TextTrimming::CharacterEllipsis)
+            .margin(Thickness::new(0.0, 4.0, 0.0, 0.0))
+            .into(),
+    ];
+    if session.rates.elapsed_ms > 0 {
+        let clock = text(session.rates.clock(), 28.0);
+        parts.push(
+            center(clock)
                 .margin(Thickness::new(0.0, 16.0, 0.0, 0.0))
-                .automation_name("Elapsed time"),
-            health(session),
-            stop(session, start, send),
-            details(session, send),
-        ),
-    );
-    page(content.vertical_alignment(VerticalAlignment::Center)).into()
+                .into(),
+        );
+    }
+    let status = if session.slow() {
+        body(session.status())
+    } else {
+        quiet(session.status(), 14.0)
+    };
+    parts.extend([
+        center(status)
+            .margin(Thickness::new(0.0, 4.0, 0.0, 0.0))
+            .automation_live_setting(AutomationLiveSetting::Polite)
+            .into(),
+        stop(session, start, send),
+        details(session, send),
+    ]);
+    page(column(0.0, parts).vertical_alignment(VerticalAlignment::Center)).into()
 }
 
 /// The kind of thing that is sent; a ring turns around it while it has to be
@@ -59,23 +68,6 @@ fn picture(what: &What, busy: bool) -> View {
         .into()
 }
 
-fn health(session: &Session) -> View {
-    let mut line: Vec<View> = Vec::new();
-    if session.slow() {
-        line.push(glyph(WARNING, 16.0).into());
-    }
-    line.push(
-        quiet(session.status(), 14.0)
-            .text_alignment(TextAlignment::Center)
-            .automation_live_setting(AutomationLiveSetting::Polite)
-            .into(),
-    );
-    row(8.0, line)
-        .horizontal_alignment(HorizontalAlignment::Center)
-        .margin(Thickness::new(0.0, 4.0, 0.0, 0.0))
-        .into()
-}
-
 fn stop(session: &Session, start: &ElementRef, send: &Send) -> View {
     let label = match session.phase {
         Phase::Connecting => "Cancel",
@@ -85,7 +77,7 @@ fn stop(session: &Session, start: &ElementRef, send: &Send) -> View {
         .element_ref(start)
         .is_enabled(session.phase != Phase::Stopping)
         .width(200.0)
-        .height(48.0)
+        .min_height(48.0)
         .margin(Thickness::new(0.0, 32.0, 0.0, 0.0))
         .horizontal_alignment(HorizontalAlignment::Center)
         .on_click(send.callback(|()| Message::Stop));
@@ -106,7 +98,11 @@ fn details(session: &Session, send: &Send) -> View {
     let line = |i: i32, name: &str, value: String| -> [View; 2] {
         [
             quiet(name, 14.0).grid_row(i).into(),
-            body(value).grid_row(i).grid_column(1).into(),
+            body(value)
+                .grid_row(i)
+                .grid_column(1)
+                .text_alignment(TextAlignment::Right)
+                .into(),
         ]
     };
     let rows = [
