@@ -84,18 +84,31 @@ pub struct SliceEnc {
     pub stats: SliceStats,
 }
 
-/// Lagrangian multiplier for SAD/SATD costs: ≈ 0.85^½ · 2^((qp − 12) / 6)
-/// (the usual H.264 reference-encoder choice), in 1/16 units.
-fn lambda16(qp: u8) -> u32 {
-    let v = 0.92 * 16.0 * 2f64.powf((qp.min(51) as f64 - 12.0) / 6.0);
-    (v.round() as u32).max(1)
+/// The slice's QP and what mode decisions derive from it.
+#[derive(Debug, Clone, Copy)]
+struct Quality {
+    qp: u8,
+    /// Lagrangian multiplier for SAD/SATD costs: ≈ 0.85^½ · 2^((qp − 12) / 6)
+    /// (the usual H.264 reference-encoder choice), in 1/16 units.
+    lambda: u32,
+    /// λ for SSD costs, 0.85 · 2^((qp − 12) / 3) (the reference encoder's
+    /// mode-decision λ), in 1/16 units.
+    lambda_ssd: u64,
+    /// The luma SAD of a macroblock that is off by one quantiser step
+    /// everywhere.
+    step_sad: f64,
 }
 
-/// λ for SSD costs, 0.85 · 2^((qp − 12) / 3) (the reference encoder's
-/// mode-decision λ), in 1/16 units.
-fn lambda_ssd16(qp: u8) -> u64 {
-    let v = 0.85 * 16.0 * 2f64.powf((qp.min(51) as f64 - 12.0) / 3.0);
-    (v.round() as u64).max(1)
+impl Quality {
+    fn new(qp: u8) -> Quality {
+        let octaves = (qp as f64 - 12.0) / 6.0;
+        Quality {
+            qp,
+            lambda: ((0.92 * 16.0 * 2f64.powf(octaves)).round() as u32).max(1),
+            lambda_ssd: ((0.85 * 16.0 * 2f64.powf(2.0 * octaves)).round() as u64).max(1),
+            step_sad: 256.0 * 0.625 * 2f64.powf(qp as f64 / 6.0),
+        }
+    }
 }
 
 /// Copies the chroma part of `from` into `to`.
@@ -113,7 +126,6 @@ fn chroma_qp(qp: u8) -> u8 {
 }
 
 /// Everything needed to write one coded (non-skipped) macroblock.
-#[derive(Clone)]
 struct Coded {
     kind: Kind,
     /// Intra_4x4 modes, raster by block position.
@@ -157,6 +169,27 @@ impl Coded {
             mv: [0; 2],
             mvd: [0; 2],
         }
+    }
+}
+
+/// Where the motion search starts, without duplicates: the predictor, zero,
+/// the skip vector, three neighbours and three of the previous picture.
+#[derive(Default)]
+struct Candidates {
+    mv: [[i32; 2]; 9],
+    n: usize,
+}
+
+impl Candidates {
+    fn push(&mut self, mv: [i32; 2]) {
+        if !self.get().contains(&mv) {
+            self.mv[self.n] = mv;
+            self.n += 1;
+        }
+    }
+
+    fn get(&self) -> &[[i32; 2]] {
+        &self.mv[..self.n]
     }
 }
 
@@ -234,14 +267,14 @@ impl SliceEnc {
         hdr.first_mb = (self.row0 * self.mb_w) as u32;
         hdr.write(&mut self.bw);
         let qp = hdr.qp;
-        let lambda = lambda16(qp);
+        let q = Quality::new(qp);
         let mut skip_run = 0u32;
         let mut qp_pred = qp;
         for my in 0..self.rows {
             for mx in 0..self.mb_w {
                 let coded = match (f.refp, hdr.p) {
-                    (Some(r), true) => self.decide_p(f, r, mx, my, qp, lambda),
-                    _ => Some(self.decide_intra(f, mx, my, qp, lambda)),
+                    (Some(r), true) => self.decide_p(f, r, mx, my, q),
+                    _ => Some(self.decide_intra(f, mx, my, q)),
                 };
                 match coded {
                     None => {
@@ -324,14 +357,7 @@ impl SliceEnc {
 
     // ---- intra ----------------------------------------------------------
 
-    fn decide_intra(
-        &mut self,
-        f: &FrameIn<'_>,
-        mx: usize,
-        my: usize,
-        qp: u8,
-        lambda: u32,
-    ) -> Coded {
+    fn decide_intra(&mut self, f: &FrameIn<'_>, mx: usize, my: usize, q: Quality) -> Coded {
         let src = self.src_luma(f.src, mx, my);
         let srcc = self.src_chroma(f.src, mx, my);
         if f.tools.pcm {
@@ -343,8 +369,7 @@ impl SliceEnc {
             &srcc,
             mx,
             my,
-            qp,
-            lambda,
+            q,
             mode16,
             cost16,
             f.tools.i4x4,
@@ -379,22 +404,22 @@ impl SliceEnc {
         srcc: &[[u8; 64]; 2],
         mx: usize,
         my: usize,
-        qp: u8,
-        lambda: u32,
+        q: Quality,
         mode16: u8,
         cost16: u32,
         try_i4: bool,
         p: bool,
     ) -> Coded {
+        let qp = q.qp;
         let mut ch = Coded::new(Kind::I16(mode16));
         self.code_intra_chroma(srcc, mx, my, qp, &mut ch);
         let mut c = if try_i4 {
-            let i16_cost = cost16 + (lambda * 6) / 16;
-            let (mut c4, cost4) = self.code_i4(src, mx, my, qp, lambda, i16_cost + i16_cost / 4);
+            let i16_cost = cost16 + (q.lambda * 6) / 16;
+            let (mut c4, cost4) = self.code_i4(src, mx, my, q, i16_cost + i16_cost / 4);
             if cost4 == u32::MAX {
                 self.code_i16(src, mx, my, qp, mode16)
             } else {
-                let ls = lambda_ssd16(qp);
+                let ls = q.lambda_ssd;
                 merge_chroma(&mut c4, &ch);
                 let j4 =
                     self.ssd_luma(src, mx, my) * 16 + ls * self.mb_bits(&c4, mx, my, p, qp) as u64;
@@ -589,16 +614,14 @@ impl SliceEnc {
         src: &[u8; 256],
         mx: usize,
         my: usize,
-        qp: u8,
-        lambda: u32,
+        q: Quality,
         limit: u32,
     ) -> (Coded, u32) {
         let mut c = Coded::new(Kind::I4);
-        let mut cost = (lambda * 24) / 16;
+        let mut cost = (q.lambda * 24) / 16;
         let mut pred = [0u8; 16];
         let mut best_pred = [0u8; 16];
-        for (blk, &(bx, by)) in BLK_XY.iter().enumerate() {
-            let _ = blk;
+        for &(bx, by) in &BLK_XY {
             let e = self.edges4(mx, my, bx, by);
             let pm = self.pred_i4_mode(mx, my, &c.i4, bx, by);
             let mut s = [0u8; 16];
@@ -612,7 +635,7 @@ impl SliceEnc {
                 }
                 intra::pred4(mode, &e, &mut pred);
                 let bits = if mode == pm { 1 } else { 4 };
-                let j = satd4(&residual4::<4>(&s, &pred, 0, 0)) + (lambda * bits) / 16;
+                let j = satd4(&residual4::<4>(&s, &pred, 0, 0)) + (q.lambda * bits) / 16;
                 if j < best.1 {
                     best = (mode, j);
                     best_pred = pred;
@@ -624,12 +647,12 @@ impl SliceEnc {
             }
             c.i4[by * 4 + bx] = best.0;
             let mut w = fdct4(&residual4::<4>(&s, &best_pred, 0, 0));
-            let n = quant4(&mut w, qp, Deadzone::Intra, false);
+            let n = quant4(&mut w, q.qp, Deadzone::Intra, false);
             c.nz[by * 4 + bx] = n as u8;
             c.luma[by * 4 + bx] = to_scan(&w);
             let mut out = [0u8; 16];
             if n > 0 {
-                dequant4(&mut w, qp, false);
+                dequant4(&mut w, q.qp, false);
                 add4::<4>(&mut out, &best_pred, &idct4(&w), 0, 0);
             } else {
                 out = best_pred;
@@ -929,9 +952,9 @@ impl SliceEnc {
         r: &RefPic,
         mx: usize,
         my: usize,
-        qp: u8,
-        lambda: u32,
+        q: Quality,
     ) -> Option<Coded> {
+        let qp = q.qp;
         let src = self.src_luma(f.src, mx, my);
         let srcc = self.src_chroma(f.src, mx, my);
         let (x0, y0) = (mx * 16, (self.row0 + my) * 16);
@@ -943,16 +966,13 @@ impl SliceEnc {
         r.luma_pred(x0, y0, skip_mv, &mut pred);
         let skip_pred = pred;
         let skip_sad = sad16(&src, &pred, 0, 16);
-        let qstep = 0.625 * 2f64.powf(qp as f64 / 6.0);
-        if (skip_sad as f64) < 256.0 * qstep * 0.5 {
+        if (skip_sad as f64) < q.step_sad * 0.5 {
             let mut c = Coded::new(Kind::Inter);
             let rec = self.code_inter_luma(&src, &pred, qp, &mut c);
             if c.cbp_luma == 0 {
                 r.chroma_pred(x0, y0, skip_mv, &mut predc);
-                let mut cc = c.clone();
-                let saved = self.save_chroma(mx, my);
-                self.code_chroma_residual(&srcc, &predc, mx, my, qp, Deadzone::Inter, &mut cc);
-                if cc.cbp_chroma == 0 {
+                self.code_chroma_residual(&srcc, &predc, mx, my, qp, Deadzone::Inter, &mut c);
+                if c.cbp_chroma == 0 {
                     Self::store::<16>(&mut self.rec[0], mx, my, &rec);
                     self.info[my * self.mb_w + mx] = MbInfo {
                         intra: false,
@@ -965,12 +985,14 @@ impl SliceEnc {
                     };
                     return None;
                 }
-                self.restore_chroma(mx, my, &saved);
             }
         }
 
         // Motion search.
-        let mut cands = vec![mvp, [0, 0], skip_mv];
+        let mut cands = Candidates::default();
+        for m in [mvp, [0, 0], skip_mv] {
+            cands.push(m);
+        }
         for (dx, dy) in [(-1isize, 0isize), (0, -1), (1, -1)] {
             if let Some((0, m)) = self.nb_motion(mx as isize + dx, my as isize + dy) {
                 cands.push(m);
@@ -987,8 +1009,17 @@ impl SliceEnc {
                 }
             }
         }
-        let (mv, inter_cost) =
-            self.motion_search(r, &src, x0, y0, mvp, &cands, lambda, &f.tools, f.mv_limit);
+        let (mv, inter_cost) = self.motion_search(
+            r,
+            &src,
+            x0,
+            y0,
+            mvp,
+            cands.get(),
+            q.lambda,
+            &f.tools,
+            f.mv_limit,
+        );
 
         // Inter coding.
         r.luma_pred(x0, y0, mv, &mut pred);
@@ -1013,11 +1044,11 @@ impl SliceEnc {
 
         // Rate-distortion checks against P_Skip (when its prediction is
         // close) and intra (when its SATD cost is in reach).
-        let ls = lambda_ssd16(qp);
+        let ls = q.lambda_ssd;
         let (mode16, cost16) = self.best_i16(&src, mx, my);
-        let intra_bias = (lambda * 8) / 16;
+        let intra_bias = (q.lambda * 8) / 16;
         let try_intra = (cost16.saturating_add(intra_bias) as u64) * 4 < inter_cost as u64 * 5;
-        let try_skip = !skippable && (skip_sad as f64) < 256.0 * qstep;
+        let try_skip = !skippable && (skip_sad as f64) < q.step_sad;
         if !try_intra && !try_skip {
             if skippable {
                 self.info[idx].nz = [0; 16];
@@ -1056,18 +1087,7 @@ impl SliceEnc {
         if try_intra {
             let inter_px = (self.save_luma(mx, my), self.save_chroma(mx, my));
             let inter_info = self.info[idx];
-            let ci = self.code_intra(
-                &src,
-                &srcc,
-                mx,
-                my,
-                qp,
-                lambda,
-                mode16,
-                cost16,
-                f.tools.i4x4,
-                true,
-            );
+            let ci = self.code_intra(&src, &srcc, mx, my, q, mode16, cost16, f.tools.i4x4, true);
             let j_intra = (self.ssd_luma(&src, mx, my) + self.ssd_chroma(&srcc, mx, my)) * 16
                 + ls * self.mb_bits(&ci, mx, my, true, qp) as u64;
             if j_intra < j_best {

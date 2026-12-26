@@ -24,7 +24,7 @@ pub struct RateControl {
     /// Bits sent above the nominal budget so far (VBV fullness).
     buffer: f64,
     last_p_qp: Option<f64>,
-    last_qp: f64,
+    pub last_qp: f64,
     /// Complexity at which `k_p` was estimated, and the current one.
     prev_luma: Vec<u8>,
     cplx_p: Option<f64>,

@@ -1,28 +1,61 @@
 //! Oracle tests: ffmpeg must decode our streams to exactly our
 //! reconstruction. Skipped when ffmpeg is not installed.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use super::*;
+use crate::media::convert;
 
+/// ffmpeg, if it is installed.
 pub(crate) fn ffmpeg() -> Option<PathBuf> {
-    for cand in [
-        "ffmpeg",
-        "/opt/homebrew/bin/ffmpeg",
-        "/usr/local/bin/ffmpeg",
-        "/usr/bin/ffmpeg",
-    ] {
-        let ok = Command::new(cand)
-            .arg("-version")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
-        if ok {
-            return Some(PathBuf::from(cand));
+    let ran = Command::new("ffmpeg").arg("-version").output();
+    ran.is_ok_and(|o| o.status.success())
+        .then(|| PathBuf::from("ffmpeg"))
+}
+
+/// An access unit and what the tests want to know about it.
+struct Encoded {
+    data: Vec<u8>,
+    keyframe: bool,
+    /// QP the picture was coded with.
+    qp: u8,
+}
+
+/// Views into the encoder.
+impl Encoder {
+    fn encode_au(&mut self, frame: &Yuv420Frame, force_idr: bool) -> Encoded {
+        let data = self.encode(frame, force_idr).unwrap();
+        Encoded {
+            keyframe: crate::media::h264::is_idr(&data, 4).unwrap(),
+            qp: self.cfg.qp.unwrap_or(self.rc.last_qp as u8),
+            data,
         }
     }
-    None
+
+    /// The last reconstructed picture, cropped.
+    fn recon(&self) -> Yuv420Frame {
+        let r = self.refp.as_ref().unwrap();
+        let mut out = Yuv420Frame::new(self.cfg.width, self.cfg.height);
+        let w = out.width as usize;
+        for (out, plane, w) in [
+            (&mut out.y, &r.y, w),
+            (&mut out.u, &r.u, w / 2),
+            (&mut out.v, &r.v, w / 2),
+        ] {
+            for (y, row) in out.chunks_exact_mut(w).enumerate() {
+                row.copy_from_slice(&plane.row(y)[..w]);
+            }
+        }
+        out
+    }
+
+    /// Macroblocks of the last picture: (intra, inter, skip).
+    fn last_stats(&self) -> (u32, u32, u32) {
+        self.slices.iter().fold((0, 0, 0), |a, s| {
+            (a.0 + s.stats.intra, a.1 + s.stats.inter, a.2 + s.stats.skip)
+        })
+    }
 }
 
 fn tmp_path(name: &str) -> PathBuf {
@@ -33,7 +66,7 @@ fn tmp_path(name: &str) -> PathBuf {
 
 /// Deterministic "natural-ish" content: a moving gradient, a scrolling
 /// textured layer, moving rectangles with sharp edges at sub-pixel speeds.
-pub(crate) fn synth(w: u32, h: u32, t: u32) -> Yuv420Frame {
+fn synth(w: u32, h: u32, t: u32) -> Yuv420Frame {
     let mut f = Yuv420Frame::new(w, h);
     let (wu, hu) = (w as usize, h as usize);
     let tf = t as f64;
@@ -80,10 +113,9 @@ pub(crate) fn synth(w: u32, h: u32, t: u32) -> Yuv420Frame {
 }
 
 /// AVCC access units → Annex B stream with the parameter sets in front.
-pub(crate) fn annexb(enc: &Encoder, aus: &[Encoded]) -> Vec<u8> {
+fn annexb(enc: &Encoder, aus: &[Encoded]) -> Vec<u8> {
     let mut out = Vec::new();
-    let (sps, pps) = enc.parameter_sets();
-    for ps in [sps, pps] {
+    for ps in [&enc.sps, &enc.pps] {
         out.extend_from_slice(&[0, 0, 0, 1]);
         out.extend_from_slice(ps);
     }
@@ -97,7 +129,7 @@ pub(crate) fn annexb(enc: &Encoder, aus: &[Encoded]) -> Vec<u8> {
 }
 
 /// Decodes an Annex B stream with ffmpeg into raw I420.
-pub(crate) fn decode(ffmpeg: &PathBuf, stream: &[u8], name: &str) -> Vec<u8> {
+fn decode(ffmpeg: &Path, stream: &[u8], name: &str) -> Vec<u8> {
     let inp = tmp_path(&format!("{name}.264"));
     let out = tmp_path(&format!("{name}.yuv"));
     std::fs::write(&inp, stream).unwrap();
@@ -124,7 +156,7 @@ pub(crate) fn decode(ffmpeg: &PathBuf, stream: &[u8], name: &str) -> Vec<u8> {
     data
 }
 
-pub(crate) fn psnr(a: &[u8], b: &[u8]) -> f64 {
+fn psnr(a: &[u8], b: &[u8]) -> f64 {
     let se: u64 = a
         .iter()
         .zip(b)
@@ -156,14 +188,14 @@ fn roundtrip(
     };
     let (w, h) = (cfg.width, cfg.height);
     let mut enc = Encoder::new(cfg).unwrap();
-    enc.set_tools(tools);
+    enc.tools = tools;
     let mut aus = Vec::new();
     let mut recon = Vec::new();
     let mut psnr_sum = 0.0;
     for t in 0..n {
         let f = synth(w, h, t);
-        let au = enc.encode(&f, idr_at.contains(&t)).unwrap();
-        let r = enc.recon().unwrap();
+        let au = enc.encode_au(&f, idr_at.contains(&t));
+        let r = enc.recon();
         psnr_sum += psnr(&f.y, &r.y);
         recon.push(r.to_i420());
         aus.push(au);
@@ -292,12 +324,7 @@ fn keyframes_on_request_and_gop() {
     let mut enc = Encoder::new(c).unwrap();
     let f = synth(32, 32, 0);
     let kinds: Vec<bool> = (0..12)
-        .map(|i| {
-            if i == 7 {
-                enc.request_keyframe();
-            }
-            enc.encode(&f, i == 2).unwrap().keyframe
-        })
+        .map(|i| enc.encode_au(&f, i == 2).keyframe)
         .collect();
     let idx: Vec<usize> = (0..12).filter(|&i| kinds[i]).collect();
     assert_eq!(idx, vec![0, 2, 7]);
@@ -307,7 +334,7 @@ fn keyframes_on_request_and_gop() {
     })
     .unwrap();
     let k: Vec<usize> = (0..10)
-        .filter(|_| enc.encode(&f, false).unwrap().keyframe)
+        .filter(|_| enc.encode_au(&f, false).keyframe)
         .collect();
     assert_eq!(k, vec![0, 4, 8]);
 }
@@ -330,7 +357,7 @@ fn rate_control_hits_target() {
         let mut bits = 0usize;
         let mut max_p = 0usize;
         for f in &frames {
-            let au = enc.encode(f, false).unwrap();
+            let au = enc.encode_au(f, false);
             bits += au.data.len() * 8;
             if !au.keyframe {
                 max_p = max_p.max(au.data.len() * 8);
@@ -405,10 +432,10 @@ fn bench_speed() {
             let mut qps = Vec::new();
             for t in 0..n {
                 let f = &frames[t % frames.len()];
-                let au = enc.encode(f, false).unwrap();
+                let au = enc.encode_au(f, false);
                 bytes += au.data.len();
                 qps.push(au.qp);
-                ps += psnr(&f.y, &enc.recon().unwrap().y);
+                ps += psnr(&f.y, &enc.recon().y);
             }
             let el = start.elapsed().as_secs_f64();
             let kbps_out = bytes as f64 * 8.0 / (n as f64 / fps as f64) / 1000.0;
@@ -440,7 +467,7 @@ fn bench_rq() {
         .unwrap();
         let mut sizes = Vec::new();
         for f in &frames {
-            sizes.push(enc.encode(f, false).unwrap().data.len() * 8 / 1000);
+            sizes.push(enc.encode_au(f, false).data.len() * 8 / 1000);
         }
         eprintln!("qp {qp}: kbit {:?} stats {:?}", sizes, enc.last_stats());
     }
@@ -460,7 +487,7 @@ fn ffprobe_accepts_stream() {
     };
     let mut enc = Encoder::new(cfg(150, 86, 30)).unwrap();
     let aus: Vec<_> = (0..3)
-        .map(|t| enc.encode(&synth(150, 86, t), false).unwrap())
+        .map(|t| enc.encode_au(&synth(150, 86, t), false))
         .collect();
     let inp = tmp_path("probe.264");
     std::fs::write(&inp, annexb(&enc, &aus)).unwrap();
@@ -493,7 +520,7 @@ fn ffprobe_accepts_stream() {
 }
 
 /// Raw I420 frames from an ffmpeg lavfi source.
-pub(crate) fn lavfi_frames(ff: &PathBuf, src: &str, w: u32, h: u32, n: u32) -> Vec<Yuv420Frame> {
+fn lavfi_frames(ff: &Path, src: &str, w: u32, h: u32, n: u32) -> Vec<Yuv420Frame> {
     let out = tmp_path(&format!("lavfi-{}.yuv", src.len()));
     let o = Command::new(ff)
         .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
@@ -517,7 +544,7 @@ pub(crate) fn lavfi_frames(ff: &PathBuf, src: &str, w: u32, h: u32, n: u32) -> V
     let _ = std::fs::remove_file(&out);
     let fs = (w * h * 3 / 2) as usize;
     data.chunks_exact(fs)
-        .map(|c| Yuv420Frame::from_i420(w, h, c).unwrap())
+        .map(|c| convert::to_i420(convert::PixelFormat::I420, w, h, c).unwrap())
         .collect()
 }
 
@@ -545,10 +572,10 @@ fn bench_quality() {
             let mut max_frame = 0;
             let start = std::time::Instant::now();
             for f in &frames {
-                let au = enc.encode(f, false).unwrap();
+                let au = enc.encode_au(f, false);
                 bytes += au.data.len();
                 max_frame = max_frame.max(au.data.len());
-                ps += psnr(&f.y, &enc.recon().unwrap().y);
+                ps += psnr(&f.y, &enc.recon().y);
             }
             let el = start.elapsed().as_secs_f64();
             let secs = frames.len() as f64 / 60.0;
@@ -585,13 +612,13 @@ fn bench_trace() {
     })
     .unwrap();
     for (i, f) in frames.iter().enumerate() {
-        let au = enc.encode(f, false).unwrap();
+        let au = enc.encode_au(f, false);
         eprintln!(
             "{i:>3} {} qp {:>2} {:>7} bits psnr {:.2} stats {:?}",
             if au.keyframe { "I" } else { "P" },
             au.qp,
             au.data.len() * 8,
-            psnr(&f.y, &enc.recon().unwrap().y),
+            psnr(&f.y, &enc.recon().y),
             enc.last_stats()
         );
     }
@@ -625,7 +652,7 @@ fn bench_profile() {
     .unwrap();
     let start = std::time::Instant::now();
     for i in 0..n {
-        enc.encode(&frames[i % frames.len()], false).unwrap();
+        enc.encode_au(&frames[i % frames.len()], false);
     }
     eprintln!(
         "1080p single thread: {:.1} fps",
@@ -654,8 +681,8 @@ fn oracle_1080p() {
         let mut aus = Vec::new();
         let mut recon = Vec::new();
         for (i, f) in frames.iter().enumerate() {
-            aus.push(enc.encode(f, i == 25).unwrap());
-            recon.extend_from_slice(&enc.recon().unwrap().to_i420());
+            aus.push(enc.encode_au(f, i == 25));
+            recon.extend_from_slice(&enc.recon().to_i420());
         }
         let dec = decode(&ff, &annexb(&enc, &aus), src);
         assert!(
@@ -687,14 +714,14 @@ fn bench_scene_cuts() {
             &b[i % 30]
         };
         let t = std::time::Instant::now();
-        let au = enc.encode(f, false).unwrap();
+        let au = enc.encode_au(f, false);
         if i % 30 < 3 {
             eprintln!(
                 "{i:>3} qp {} {:.2}x avg, {:.1} ms, psnr {:.2}",
                 au.qp,
                 au.data.len() as f64 * 8.0 / avg,
                 t.elapsed().as_secs_f64() * 1000.0,
-                psnr(&f.y, &enc.recon().unwrap().y)
+                psnr(&f.y, &enc.recon().y)
             );
         }
     }
@@ -711,9 +738,8 @@ fn parameter_set_vectors() {
             ..Config::default()
         })
         .unwrap();
-        let (sps, pps) = enc.parameter_sets();
-        assert_eq!(sps, &b.hex("sps")[..], "{}", b.name());
-        assert_eq!(pps, &b.hex("pps")[..], "{}", b.name());
+        assert_eq!(enc.sps, b.hex("sps"), "{}", b.name());
+        assert_eq!(enc.pps, b.hex("pps"), "{}", b.name());
         assert_eq!(enc.avcc(), b.hex("avcc"), "{}", b.name());
     }
 }
@@ -740,8 +766,8 @@ fn bench_fixed_qp() {
         let mut bytes = 0;
         let mut ps = 0.0;
         for f in &frames {
-            bytes += enc.encode(f, false).unwrap().data.len();
-            ps += psnr(&f.y, &enc.recon().unwrap().y);
+            bytes += enc.encode_au(f, false).data.len();
+            ps += psnr(&f.y, &enc.recon().y);
         }
         eprintln!(
             "{src} qp {qp}: {:.2} dB {:.0} kbps",
@@ -752,14 +778,7 @@ fn bench_fixed_qp() {
 }
 
 /// A fast pan over a still picture (`dx`, `dy` px per frame).
-pub(crate) fn pan_frames(
-    big: &Yuv420Frame,
-    w: u32,
-    h: u32,
-    n: u32,
-    dx: u32,
-    dy: u32,
-) -> Vec<Yuv420Frame> {
+fn pan_frames(big: &Yuv420Frame, w: u32, h: u32, n: u32, dx: u32, dy: u32) -> Vec<Yuv420Frame> {
     (0..n)
         .map(|t| {
             let (ox, oy) = ((t * dx) as usize, (t * dy) as usize);
@@ -804,8 +823,8 @@ fn bench_pan() {
         let mut bytes = 0;
         let mut ps = 0.0;
         for f in &frames {
-            bytes += enc.encode(f, false).unwrap().data.len();
-            ps += psnr(&f.y, &enc.recon().unwrap().y);
+            bytes += enc.encode_au(f, false).data.len();
+            ps += psnr(&f.y, &enc.recon().y);
         }
         eprintln!(
             "pan qp {qp}: {:.2} dB {:.0} kbps stats {:?}",
@@ -813,5 +832,51 @@ fn bench_pan() {
             bytes as f64 * 8.0 / 1000.0,
             enc.last_stats()
         );
+    }
+}
+
+/// Pictures of noise, flat areas and extremes that jump around, at sizes
+/// and QPs of all kinds.
+#[test]
+fn random_pictures_match_ffmpeg() {
+    let Some(ff) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let mut seed = 1u32;
+    let mut random = |n: u32| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 8) % n
+    };
+    for round in 0..12 {
+        let (w, h) = (2 + 2 * random(100), 2 + 2 * random(60));
+        let (qp, threads) = (random(52) as u8, 1 + random(4));
+        let mut enc = Encoder::new(Config {
+            threads,
+            ..cfg(w, h, qp)
+        })
+        .unwrap();
+        let mut frame = Yuv420Frame::new(w, h);
+        let (mut aus, mut recon) = (Vec::new(), Vec::new());
+        for _ in 0..5 {
+            for plane in [&mut frame.y, &mut frame.u, &mut frame.v] {
+                let by = random(plane.len() as u32) as usize;
+                plane.rotate_left(by);
+                let from = random(plane.len() as u32) as usize;
+                let (kind, level) = (random(4), random(256) as u8);
+                for p in &mut plane[from..] {
+                    *p = match kind {
+                        0 => random(256) as u8,
+                        1 => 255 * random(2) as u8,
+                        2 => level,
+                        _ => *p,
+                    };
+                }
+            }
+            aus.push(enc.encode_au(&frame, random(4) == 0));
+            recon.extend(enc.recon().to_i420());
+        }
+        let decoded = decode(&ff, &annexb(&enc, &aus), &format!("random{round}"));
+        assert!(decoded == recon, "{w}x{h} qp {qp}, {threads} slices");
     }
 }

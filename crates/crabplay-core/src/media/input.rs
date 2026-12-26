@@ -787,7 +787,7 @@ mod tests {
     impl Program {
         fn picture(&mut self, pts_us: u64, keyframe: bool) {
             let frame = Yuv420Frame::new(32, 32);
-            let au = self.encoder.encode(&frame, keyframe).unwrap().data;
+            let au = self.encoder.encode(&frame, keyframe).unwrap();
             let kind = Kind::H264 { annex_b: false };
             self.out.send(Packet::new(kind, pts_us, au)).unwrap();
         }

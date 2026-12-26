@@ -129,8 +129,8 @@ pub fn dequant4(c: &mut [i32; 16], qp: u8, skip_dc: bool) {
     }
 }
 
-/// 4x4 Hadamard H · c · H with H = [[1,1,1,1],[1,1,-1,-1],[1,-1,-1,1],
-/// [1,-1,1,-1]] (§8.5.10).
+/// 4x4 Hadamard H · c · H, the rows of H being `1 1 1 1`, `1 1 -1 -1`,
+/// `1 -1 -1 1` and `1 -1 1 -1` (§8.5.10).
 #[inline]
 pub fn hadamard4(c: &[i32; 16]) -> [i32; 16] {
     let mut t = [0i32; 16];
@@ -194,7 +194,7 @@ pub fn luma_dc_dequant(levels: &[i32; 16], qp: u8) -> [i32; 16] {
     out
 }
 
-/// 2x2 Hadamard [[1,1],[1,-1]] · c · [[1,1],[1,-1]] (raster).
+/// 2x2 Hadamard H · c · H, the rows of H being `1 1` and `1 -1` (raster).
 #[inline]
 pub fn hadamard2(c: &[i32; 4]) -> [i32; 4] {
     let a = c[0] + c[1];

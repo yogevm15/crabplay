@@ -1,12 +1,12 @@
 //! Raw picture formats for the built-in encoder: the planar 4:2:0 frame it
 //! takes, conversions from packed RGB/BGR and NV12, and a bilinear scaler.
 //!
-//! RGB → Y'CbCr uses the matrix of ITU-R BT.709 (default) or BT.601 in
-//! 14-bit fixed point, limited ("studio", 16-235/240) or full range.
-//! Chroma is the average of each 2x2 block of RGB samples.
+//! RGB → Y'CbCr uses the matrix of ITU-R BT.709 in 14-bit fixed point,
+//! limited ("studio", 16-235/240) range. Chroma is the average of each 2x2
+//! block of RGB samples.
 //!
-//! Sources: ITU-R BT.709-6 Table 3 items 3.2-3.5, ITU-R BT.601-7 §2.5
-//! (Kr/Kb and quantisation), ITU-T H.273 §8.3 (equations 26-31, range).
+//! Sources: ITU-R BT.709-6 Table 3 items 3.2-3.5 (Kr/Kb and quantisation),
+//! ITU-T H.273 §8.3 (equations 26-31, range).
 
 use crate::error::{Error, Result};
 
@@ -32,45 +32,6 @@ impl Yuv420Frame {
             u: vec![128; cw * ch],
             v: vec![128; cw * ch],
         }
-    }
-
-    /// Wraps planes after checking their sizes.
-    pub fn from_planes(
-        width: u32,
-        height: u32,
-        y: Vec<u8>,
-        u: Vec<u8>,
-        v: Vec<u8>,
-    ) -> Result<Yuv420Frame> {
-        let (cw, ch) = chroma_size(width, height);
-        if y.len() != width as usize * height as usize || u.len() != cw * ch || v.len() != cw * ch {
-            return Err(Error::malformed("yuv420: plane sizes do not match"));
-        }
-        Ok(Yuv420Frame {
-            width,
-            height,
-            y,
-            u,
-            v,
-        })
-    }
-
-    /// Parses a packed I420 buffer (Y, then U, then V).
-    #[cfg(test)]
-    pub fn from_i420(width: u32, height: u32, data: &[u8]) -> Result<Yuv420Frame> {
-        let ys = width as usize * height as usize;
-        let (cw, ch) = chroma_size(width, height);
-        let cs = cw * ch;
-        if data.len() != ys + 2 * cs {
-            return Err(Error::malformed("yuv420: buffer size does not match"));
-        }
-        Ok(Yuv420Frame {
-            width,
-            height,
-            y: data[..ys].to_vec(),
-            u: data[ys..ys + cs].to_vec(),
-            v: data[ys + cs..].to_vec(),
-        })
     }
 
     pub fn chroma_width(&self) -> usize {
@@ -137,22 +98,6 @@ impl PixelFormat {
     }
 }
 
-/// Y'CbCr matrix.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum Matrix {
-    #[default]
-    Bt709,
-    #[cfg(test)]
-    Bt601,
-}
-
-/// How RGB input is mapped to Y'CbCr.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct ColorSpec {
-    pub matrix: Matrix,
-    pub full_range: bool,
-}
-
 /// Fixed-point (Q14) coefficients: Y = (yr·R + yg·G + yb·B) >> 14 + 16,
 /// etc.
 struct Coeffs {
@@ -165,22 +110,14 @@ struct Coeffs {
     vr: i32,
     vg: i32,
     vb: i32,
-    y_off: i32,
 }
 
 impl Coeffs {
-    fn new(spec: ColorSpec) -> Coeffs {
-        let (kr, kb) = match spec.matrix {
-            Matrix::Bt709 => (0.2126, 0.0722),
-            #[cfg(test)]
-            Matrix::Bt601 => (0.299, 0.114),
-        };
+    fn bt709() -> Coeffs {
+        let (kr, kb) = (0.2126, 0.0722);
         let kg = 1.0 - kr - kb;
-        let (ys, cs, y_off) = if spec.full_range {
-            (1.0, 1.0, 0)
-        } else {
-            (219.0 / 255.0, 224.0 / 255.0, 16)
-        };
+        // Limited range: 219 steps of luma, 224 of chroma.
+        let (ys, cs) = (219.0 / 255.0, 224.0 / 255.0);
         let q = |v: f64| (v * 16384.0).round() as i32;
         let ud = 2.0 * (1.0 - kb);
         let vd = 2.0 * (1.0 - kr);
@@ -194,14 +131,12 @@ impl Coeffs {
             vr: q((1.0 - kr) / vd * cs),
             vg: q(-kg / vd * cs),
             vb: q(-kb / vd * cs),
-            y_off,
         }
     }
 
     #[inline]
     fn y(&self, r: i32, g: i32, b: i32) -> u8 {
-        (((self.yr * r + self.yg * g + self.yb * b + (1 << 13)) >> 14) + self.y_off).clamp(0, 255)
-            as u8
+        (((self.yr * r + self.yg * g + self.yb * b + (1 << 13)) >> 14) + 16).clamp(0, 255) as u8
     }
 
     /// Cb, Cr from the sum of four RGB samples.
@@ -213,79 +148,32 @@ impl Coeffs {
     }
 }
 
-/// Converts a packed frame to I420. `stride` is the byte distance between
-/// rows of packed RGB formats or of the luma plane (NV12, I420; chroma
-/// rows then use `stride` for NV12 and `stride / 2` rounded up for
-/// I420); `None` means tightly packed.
-pub fn to_i420(
-    fmt: PixelFormat,
-    width: u32,
-    height: u32,
-    data: &[u8],
-    stride: Option<usize>,
-    spec: ColorSpec,
-) -> Result<Yuv420Frame> {
+/// Converts a packed frame to I420.
+pub fn to_i420(fmt: PixelFormat, width: u32, height: u32, data: &[u8]) -> Result<Yuv420Frame> {
     if width == 0 || height == 0 || width > 16384 || height > 16384 {
         return Err(Error::malformed("convert: invalid frame size"));
     }
-    let (w, h) = (width as usize, height as usize);
-    let (cw, ch) = chroma_size(width, height);
-    let bpp = match fmt {
-        PixelFormat::Rgba | PixelFormat::Bgra => 4,
-        PixelFormat::Rgb24 | PixelFormat::Bgr24 => 3,
-        _ => 1,
-    };
-    let stride = stride.unwrap_or(w * bpp);
-    if stride < w * bpp {
-        return Err(Error::malformed("convert: stride smaller than a row"));
+    if data.len() < fmt.frame_size(width, height) {
+        return Err(Error::malformed("convert: frame buffer too short"));
     }
     let mut out = Yuv420Frame::new(width, height);
+    let (luma, chroma) = data.split_at(out.y.len());
     match fmt {
-        PixelFormat::Nv12 | PixelFormat::I420 => {
-            let cstride = if fmt == PixelFormat::Nv12 {
-                stride.max(cw * 2)
-            } else {
-                stride.div_ceil(2).max(cw)
-            };
-            let need = stride * h
-                + if fmt == PixelFormat::Nv12 {
-                    cstride * ch
-                } else {
-                    2 * cstride * ch
-                };
-            if data.len() < need {
-                return Err(Error::malformed("convert: frame buffer too short"));
-            }
-            for y in 0..h {
-                out.y[y * w..(y + 1) * w].copy_from_slice(&data[y * stride..y * stride + w]);
-            }
-            let c0 = stride * h;
-            for y in 0..ch {
-                if fmt == PixelFormat::Nv12 {
-                    let row = &data[c0 + y * cstride..c0 + y * cstride + 2 * cw];
-                    for x in 0..cw {
-                        out.u[y * cw + x] = row[2 * x];
-                        out.v[y * cw + x] = row[2 * x + 1];
-                    }
-                } else {
-                    let u0 = c0 + y * cstride;
-                    let v0 = c0 + cstride * ch + y * cstride;
-                    out.u[y * cw..(y + 1) * cw].copy_from_slice(&data[u0..u0 + cw]);
-                    out.v[y * cw..(y + 1) * cw].copy_from_slice(&data[v0..v0 + cw]);
-                }
+        PixelFormat::Rgba => rgb_rows::<4, 0, 2>(data, &mut out),
+        PixelFormat::Bgra => rgb_rows::<4, 2, 0>(data, &mut out),
+        PixelFormat::Rgb24 => rgb_rows::<3, 0, 2>(data, &mut out),
+        PixelFormat::Bgr24 => rgb_rows::<3, 2, 0>(data, &mut out),
+        PixelFormat::Nv12 => {
+            out.y.copy_from_slice(luma);
+            for ((u, v), uv) in out.u.iter_mut().zip(&mut out.v).zip(chroma.chunks_exact(2)) {
+                (*u, *v) = (uv[0], uv[1]);
             }
         }
-        _ => {
-            if data.len() < stride * (h - 1) + w * bpp {
-                return Err(Error::malformed("convert: frame buffer too short"));
-            }
-            let k = Coeffs::new(spec);
-            match fmt {
-                PixelFormat::Rgba => rgb_rows::<4, 0, 2>(&k, data, stride, &mut out),
-                PixelFormat::Bgra => rgb_rows::<4, 2, 0>(&k, data, stride, &mut out),
-                PixelFormat::Rgb24 => rgb_rows::<3, 0, 2>(&k, data, stride, &mut out),
-                _ => rgb_rows::<3, 2, 0>(&k, data, stride, &mut out),
-            }
+        PixelFormat::I420 => {
+            let n = out.u.len();
+            out.y.copy_from_slice(luma);
+            out.u.copy_from_slice(&chroma[..n]);
+            out.v.copy_from_slice(&chroma[n..2 * n]);
         }
     }
     Ok(out)
@@ -293,15 +181,11 @@ pub fn to_i420(
 
 /// Packed RGB → I420, two rows at a time. `BPP` bytes per pixel, red at
 /// byte `R`, blue at byte `B`, green at 1. The caller checked the sizes.
-fn rgb_rows<const BPP: usize, const R: usize, const B: usize>(
-    k: &Coeffs,
-    data: &[u8],
-    stride: usize,
-    out: &mut Yuv420Frame,
-) {
+fn rgb_rows<const BPP: usize, const R: usize, const B: usize>(data: &[u8], out: &mut Yuv420Frame) {
+    let k = Coeffs::bt709();
     let (w, h) = (out.width as usize, out.height as usize);
     let cw = out.chroma_width();
-    let row = |y: usize| &data[y * stride..y * stride + w * BPP];
+    let row = |y: usize| &data[y * w * BPP..(y + 1) * w * BPP];
     let px = |r: &[u8], x: usize| -> (i32, i32, i32) {
         let p = &r[x * BPP..x * BPP + 3];
         (p[R] as i32, p[1] as i32, p[B] as i32)
@@ -379,34 +263,24 @@ fn scale_plane(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8
 }
 
 /// Bilinear scaler for I420 frames.
-pub fn scale(src: &Yuv420Frame, width: u32, height: u32) -> Result<Yuv420Frame> {
+pub fn scale(src: Yuv420Frame, width: u32, height: u32) -> Result<Yuv420Frame> {
     if width == 0 || height == 0 || width > 16384 || height > 16384 {
         return Err(Error::malformed("convert: invalid scale size"));
     }
-    if src.y.len() != src.width as usize * src.height as usize
-        || src.u.len() != src.chroma_width() * src.chroma_height()
-        || src.v.len() != src.u.len()
-    {
-        return Err(Error::malformed("convert: plane sizes do not match"));
+    if (src.width, src.height) == (width, height) {
+        return Ok(src);
     }
-    if src.width == width && src.height == height {
-        return Ok(src.clone());
-    }
+    let (w, h) = (width as usize, height as usize);
     let (cw, ch) = chroma_size(width, height);
+    let (sw, sh) = (src.width as usize, src.height as usize);
     let (scw, sch) = (src.chroma_width(), src.chroma_height());
-    Yuv420Frame::from_planes(
+    Ok(Yuv420Frame {
         width,
         height,
-        scale_plane(
-            &src.y,
-            src.width as usize,
-            src.height as usize,
-            width as usize,
-            height as usize,
-        ),
-        scale_plane(&src.u, scw, sch, cw, ch),
-        scale_plane(&src.v, scw, sch, cw, ch),
-    )
+        y: scale_plane(&src.y, sw, sh, w, h),
+        u: scale_plane(&src.u, scw, sch, cw, ch),
+        v: scale_plane(&src.v, scw, sch, cw, ch),
+    })
 }
 
 #[cfg(test)]
@@ -442,15 +316,7 @@ mod tests {
             PixelFormat::Bgr24,
         ] {
             for (rgb, (y, u, v)) in cases {
-                let f = to_i420(
-                    fmt,
-                    5,
-                    3,
-                    &solid(fmt, rgb, 5, 3),
-                    None,
-                    ColorSpec::default(),
-                )
-                .unwrap();
+                let f = to_i420(fmt, 5, 3, &solid(fmt, rgb, 5, 3)).unwrap();
                 assert_eq!((f.y[0], f.u[0], f.v[0]), (y, u, v), "{fmt:?} {rgb:?}");
                 assert_eq!(f.u.len(), 3 * 2);
                 assert!(f.y.iter().all(|&s| s == y));
@@ -460,72 +326,37 @@ mod tests {
     }
 
     #[test]
-    fn bt601_full_range() {
-        let spec = ColorSpec {
-            matrix: Matrix::Bt601,
-            full_range: true,
-        };
-        let f = to_i420(
-            PixelFormat::Rgb24,
-            2,
-            2,
-            &solid(PixelFormat::Rgb24, [255, 0, 0], 2, 2),
-            None,
-            spec,
-        )
-        .unwrap();
-        // Y = 0.299 · 255 = 76.2, Cr = 128 + 127.5 → 255 (clipped).
-        assert_eq!((f.y[0], f.u[0], f.v[0]), (76, 85, 255));
-    }
-
-    #[test]
-    fn nv12_and_strides() {
-        // 4x2 NV12 with a luma stride of 6.
-        let mut d = vec![0u8; 6 * 2 + 6];
-        d[..4].copy_from_slice(&[1, 2, 3, 4]);
-        d[6..10].copy_from_slice(&[5, 6, 7, 8]);
-        d[12..16].copy_from_slice(&[10, 20, 30, 40]);
-        let f = to_i420(PixelFormat::Nv12, 4, 2, &d, Some(6), ColorSpec::default()).unwrap();
-        assert_eq!(f.y, vec![1, 2, 3, 4, 5, 6, 7, 8]);
-        assert_eq!(f.u, vec![10, 30]);
-        assert_eq!(f.v, vec![20, 40]);
-        assert!(to_i420(
-            PixelFormat::Nv12,
-            4,
-            2,
-            &d[..10],
-            Some(6),
-            ColorSpec::default()
-        )
-        .is_err());
-        assert!(to_i420(
-            PixelFormat::Rgba,
-            4,
-            2,
-            &[0; 31],
-            None,
-            ColorSpec::default()
-        )
-        .is_err());
-        assert!(to_i420(PixelFormat::Rgba, 0, 2, &[], None, ColorSpec::default()).is_err());
+    fn planar_formats() {
+        let mut nv12: Vec<u8> = (1..=8).collect();
+        let mut i420 = nv12.clone();
+        nv12.extend([10, 20, 30, 40]);
+        i420.extend([10, 30, 20, 40]);
+        for (fmt, data) in [(PixelFormat::Nv12, nv12), (PixelFormat::I420, i420)] {
+            let f = to_i420(fmt, 4, 2, &data).unwrap();
+            assert_eq!(f.y, [1, 2, 3, 4, 5, 6, 7, 8]);
+            assert_eq!((&f.u[..], &f.v[..]), (&[10, 30][..], &[20, 40][..]));
+            assert!(to_i420(fmt, 4, 2, &data[..11]).is_err());
+        }
+        assert!(to_i420(PixelFormat::Rgba, 4, 2, &[0; 31]).is_err());
+        assert!(to_i420(PixelFormat::Rgba, 0, 2, &[]).is_err());
     }
 
     #[test]
     fn scaler() {
         let mut f = Yuv420Frame::new(4, 4);
         f.y = (0..16).map(|i| (i % 4) as u8 * 60).collect();
-        let s = scale(&f, 8, 8).unwrap();
+        let s = scale(f.clone(), 8, 8).unwrap();
         assert_eq!(s.y.len(), 64);
         // Monotonic along x, constant along y, ends clamp to the edges.
         assert_eq!(s.y[0], 0);
         assert_eq!(s.y[7], 180);
         assert!(s.y[..8].windows(2).all(|p| p[0] <= p[1]));
         assert_eq!(&s.y[..8], &s.y[56..64]);
-        let d = scale(&s, 4, 4).unwrap();
+        let d = scale(s, 4, 4).unwrap();
         assert_eq!(d.y[1], 60);
-        let odd = scale(&f, 7, 5).unwrap();
+        let odd = scale(f.clone(), 7, 5).unwrap();
         assert_eq!((odd.u.len(), odd.y.len()), (4 * 3, 35));
-        assert!(scale(&f, 0, 4).is_err());
+        assert!(scale(f, 0, 4).is_err());
     }
 }
 
@@ -539,7 +370,7 @@ mod oracle {
     #[test]
     #[cfg(feature = "h264")]
     fn matches_swscale() {
-        let Some(ff) = crate::media::h264enc::test_ffmpeg() else {
+        let Some(ff) = crate::media::h264enc::tests::ffmpeg() else {
             eprintln!("ffmpeg not found; skipping");
             return;
         };
@@ -574,9 +405,7 @@ mod oracle {
         let theirs = std::fs::read(&out).unwrap();
         let _ = std::fs::remove_file(&inp);
         let _ = std::fs::remove_file(&out);
-        let ours = to_i420(PixelFormat::Rgba, w, h, &rgba, None, ColorSpec::default())
-            .unwrap()
-            .to_i420();
+        let ours = to_i420(PixelFormat::Rgba, w, h, &rgba).unwrap().to_i420();
         let ys = (w * h) as usize;
         for (i, (a, b)) in ours.iter().zip(&theirs).enumerate() {
             let tol = if i < ys { 1 } else { 2 };
@@ -598,15 +427,13 @@ mod bench {
         let n = 50;
         let t = std::time::Instant::now();
         for _ in 0..n {
-            std::hint::black_box(
-                to_i420(PixelFormat::Rgba, w, h, &rgba, None, ColorSpec::default()).unwrap(),
-            );
+            std::hint::black_box(to_i420(PixelFormat::Rgba, w, h, &rgba).unwrap());
         }
         let rgb_ms = t.elapsed().as_secs_f64() * 1000.0 / n as f64;
-        let f = to_i420(PixelFormat::Rgba, w, h, &rgba, None, ColorSpec::default()).unwrap();
+        let f = to_i420(PixelFormat::Rgba, w, h, &rgba).unwrap();
         let t = std::time::Instant::now();
         for _ in 0..n {
-            std::hint::black_box(scale(&f, 1280, 720).unwrap());
+            std::hint::black_box(scale(f.clone(), 1280, 720).unwrap());
         }
         let scale_ms = t.elapsed().as_secs_f64() * 1000.0 / n as f64;
         eprintln!("1080p rgba->i420 {rgb_ms:.2} ms, 1080p->720p scale {scale_ms:.2} ms");

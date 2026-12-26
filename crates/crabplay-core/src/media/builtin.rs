@@ -26,7 +26,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::error::{Error, Result};
-use crate::media::convert::{self, ColorSpec, PixelFormat, Yuv420Frame};
+use crate::media::convert::{self, PixelFormat, Yuv420Frame};
 use crate::media::h264enc;
 use crate::media::input::{EncodedState, Input, KeyframeRequests, PacketEvent, Stop, STOP_POLL};
 use crate::media::pacer::FramePacer;
@@ -356,22 +356,9 @@ fn encode_loop(
     let (w, h) = (enc.config().width, enc.config().height);
     while let Ok(job) = jobs.recv() {
         let t0 = Instant::now();
-        let r = convert::to_i420(
-            fmt,
-            spec.size.width,
-            spec.size.height,
-            &job.data,
-            None,
-            ColorSpec::default(),
-        )
-        .and_then(|f| {
-            if (f.width, f.height) == (w, h) {
-                Ok(f)
-            } else {
-                convert::scale(&f, w, h)
-            }
-        })
-        .and_then(|f| enc.encode(&f, keyframe.swap(false, Ordering::AcqRel)));
+        let r = convert::to_i420(fmt, spec.size.width, spec.size.height, &job.data)
+            .and_then(|f| convert::scale(f, w, h))
+            .and_then(|f| enc.encode(&f, keyframe.swap(false, Ordering::AcqRel)));
         let au = match r {
             Ok(au) => au,
             Err(e) => {
@@ -383,7 +370,7 @@ fn encode_loop(
         counters.encoded.fetch_add(1, Ordering::Relaxed);
         counters.encode_us.fetch_add(took, Ordering::Relaxed);
         counters.encode_max_us.fetch_max(took, Ordering::Relaxed);
-        let p = Packet::new(Kind::H264 { annex_b: false }, job.pts_us, au.data);
+        let p = Packet::new(Kind::H264 { annex_b: false }, job.pts_us, au);
         if events.send(Ok(Some(p))).is_err() {
             return;
         }
@@ -549,7 +536,7 @@ impl TestPattern {
         let mut bars = [(0, 0, 0); 7];
         for (b, rgb) in bars.iter_mut().zip(RGB) {
             let px = [rgb[0], rgb[1], rgb[2]].repeat(4);
-            let f = convert::to_i420(PixelFormat::Rgb24, 2, 2, &px, None, ColorSpec::default())?;
+            let f = convert::to_i420(PixelFormat::Rgb24, 2, 2, &px)?;
             *b = (f.y[0], f.u[0], f.v[0]);
         }
         Ok(TestPattern {
@@ -1180,6 +1167,11 @@ pub(crate) mod tests {
         .unwrap();
         let f = p.frame(3, 50_000, Duration::from_millis(1234));
         assert_eq!(f.y.len(), 320 * 180);
+        // Bars down to 3/5 of the height, in every plane.
+        assert_eq!(f.y[..320], f.y[107 * 320..108 * 320]);
+        assert_eq!(f.u[..160], f.u[53 * 160..54 * 160]);
+        assert_ne!(f.u[..160], [128; 160]);
+        assert_ne!(f.v[..160], [128; 160]);
         // Beep in the first 100 ms, silence after.
         let a = p.audio(480);
         assert!(a.chunks_exact(4).any(|s| s[0] != 0 || s[1] != 0));
