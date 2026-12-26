@@ -63,8 +63,11 @@ jobs:
           Add-Type -Namespace W -Name A -MemberDefinition '
             [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern void mouse_event(uint f, int x, int y, uint d, System.IntPtr e);
             [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+            [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+            [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern System.IntPtr GetDC(System.IntPtr w);
+            [System.Runtime.InteropServices.DllImport("gdi32.dll")] public static extern bool BitBlt(System.IntPtr a, int x, int y, int w, int h, System.IntPtr b, int x1, int y1, int rop);
             [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool MoveWindow(System.IntPtr w, int x, int y, int a, int b, bool r);'
-          function Snap($n) { $b = [Drawing.Bitmap]::new(1024, 768); $g = [Drawing.Graphics]::FromImage($b); $g.CopyFromScreen(0, 0, 0, 0, $b.Size); New-Item -ItemType Directory -Force shots | Out-Null; $b.Save("$pwd/shots/$n.png") }
+          function Snap($n) { $b = [Drawing.Bitmap]::new(1024, 768); $g = [Drawing.Graphics]::FromImage($b); $t = $g.GetHdc(); [void][W.A]::BitBlt($t, 0, 0, 1024, 768, [W.A]::GetDC(0), 0, 0, 0x40CC0020); $g.ReleaseHdc($t); New-Item -ItemType Directory -Force shots | Out-Null; $b.Save("$pwd/shots/$n.png") }
           $l = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0); $l.Start()
           $d = (New-Item -ItemType Directory -Force target/drop).FullName
           "x" | Set-Content $d/film.mp4
@@ -82,9 +85,12 @@ jobs:
           $r = $f.Current.BoundingRectangle; "$r"
           Snap drop-1
           $x = [int]($r.X + 30); $y = [int]($r.Y + $r.Height / 2)
-          [void][W.A]::SetCursorPos($x, $y); Start-Sleep -Milliseconds 300
-          [W.A]::mouse_event(2, 0, 0, 0, 0); Start-Sleep -Milliseconds 300
-          for ($i = 1; $i -le 20; $i++) { [void][W.A]::SetCursorPos($x + ($(760 - $x) * $i / 20), $y + ((400 - $y) * $i / 20)); [W.A]::mouse_event(1, 1, 0, 0, 0); Start-Sleep -Milliseconds 60 }
+          function Move($x, $y) { [W.A]::mouse_event(0x8001, [int]($x * 65536 / 1024 + 32), [int]($y * 65536 / 768 + 42), 0, 0); Start-Sleep -Milliseconds 60 }
+          Move $x $y; Start-Sleep -Milliseconds 500
+          [W.A]::mouse_event(2, 0, 0, 0, 0); Start-Sleep -Milliseconds 500
+          for ($i = 1; $i -le 12; $i++) { Move ($x + $i * 2) ($y + $i) }
+          for ($i = 1; $i -le 40; $i++) { Move ($x + (760 - $x) * $i / 40) ($y + (400 - $y) * $i / 40) }
+          for ($i = 1; $i -le 10; $i++) { Move (760 + $i) 400 }
           Start-Sleep 1; Snap drop-2
           [W.A]::mouse_event(4, 0, 0, 0, 0); Start-Sleep 2; Snap drop-3
           Stop-Process $p
