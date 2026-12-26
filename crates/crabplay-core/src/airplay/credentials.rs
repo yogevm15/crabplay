@@ -38,11 +38,13 @@
 //! permissions 0600 on unix.
 
 use std::fmt::Write as _;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Mutex, MutexGuard};
 
 use crate::airplay::options::ReceiverKey;
 use crate::crypto::ring::{random_array, Ed25519KeyPair, ED25519_PUBLIC_KEY_LEN};
 use crate::error::{Error, Result};
-use crate::storage::{Storage, CREDENTIALS};
+use crate::storage::Storage;
 use crate::util::hex;
 
 /// Our long-term controller identity.
@@ -95,7 +97,7 @@ pub struct Receiver {
     pub name: String,
     /// The TXT `deviceid`, if known.
     pub device_id: Option<String>,
-    /// The last address we reached it at (`ip:port`).
+    /// The address it was paired at (`ip:port`).
     pub addr: Option<String>,
     /// A legacy raw pairing (`pairing = raw`): `public_key` came from raw
     /// pair-setup and `id` is ours (raw pairing has no receiver id).
@@ -126,7 +128,9 @@ impl Receiver {
     }
 }
 
-/// What a lookup knows about the target.
+/// What a lookup knows about the target. The key and the device id identify
+/// a receiver; a name or an address may have moved on to another one, so
+/// they only count while the device ids do not contradict them.
 #[derive(Debug, Clone, Default)]
 pub struct Query<'a> {
     /// The receiver's TXT `pk` (its long-term key on Apple devices).
@@ -134,36 +138,44 @@ pub struct Query<'a> {
     pub device_id: Option<&'a str>,
     /// Names the device answers to (case-insensitive).
     pub names: Vec<&'a str>,
-    /// `ip` or `ip:port`.
-    pub addr: Option<&'a str>,
+    pub addr: Option<IpAddr>,
 }
 
 impl Query<'_> {
-    fn matches(&self, r: &Receiver) -> bool {
-        if let Some(pk) = self.public_key {
-            if pk == r.public_key {
-                return true;
-            }
-        }
-        if let (Some(want), Some(have)) = (self.device_id, &r.device_id) {
-            if want.eq_ignore_ascii_case(have) {
-                return true;
-            }
-        }
-        if self
-            .names
-            .iter()
-            .any(|n| n.to_lowercase() == r.name.to_lowercase())
-        {
-            return true;
-        }
-        if let (Some(want), Some(have)) = (self.addr, &r.addr) {
-            if want == have || have.rsplit_once(':').is_some_and(|(ip, _)| ip == want) {
-                return true;
-            }
-        }
-        false
+    fn has_key(&self, r: &Receiver) -> bool {
+        self.public_key.is_some_and(|pk| pk == r.public_key)
     }
+
+    /// Whether the device ids agree; `None` when one is not known.
+    fn same_device(&self, r: &Receiver) -> Option<bool> {
+        same_id(self.device_id, r.device_id.as_deref())
+    }
+
+    fn has_name(&self, r: &Receiver) -> bool {
+        self.same_device(r) != Some(false)
+            && self
+                .names
+                .iter()
+                .any(|n| n.to_lowercase() == r.name.to_lowercase())
+    }
+
+    fn has_addr(&self, r: &Receiver) -> bool {
+        self.same_device(r) != Some(false)
+            && self.addr.is_some()
+            && self.addr == r.addr.as_deref().and_then(ip_of)
+    }
+}
+
+fn same_id(a: Option<&str>, b: Option<&str>) -> Option<bool> {
+    Some(a?.eq_ignore_ascii_case(b?))
+}
+
+/// The IP address of `ip` or `ip:port` (IPv6 with a port in brackets).
+fn ip_of(addr: &str) -> Option<IpAddr> {
+    addr.parse::<SocketAddr>()
+        .map(|a| a.ip())
+        .or_else(|_| addr.parse())
+        .ok()
 }
 
 /// A receiver PTP failed with (spec §2.5).
@@ -183,12 +195,21 @@ pub struct Store {
     pub ptp_failed: Vec<PtpFailed>,
 }
 
+/// Held while a store is read, changed and written back, so sessions and
+/// pairings on other threads do not undo each other's changes.
+static UPDATE: Mutex<()> = Mutex::new(());
+
+fn update_lock() -> MutexGuard<'static, ()> {
+    UPDATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 const HEADER: &str = "# crabplay AirPlay credentials: private, do not share\n";
 
 impl Store {
     /// Loads the store from `storage`, creating a new identity (and
     /// saving it) if there is none yet.
     pub fn open(storage: &Storage) -> Result<Store> {
+        let _lock = update_lock();
         if let Some(store) = Store::load(storage)? {
             return Ok(store);
         }
@@ -205,7 +226,7 @@ impl Store {
 
     /// Loads the store from `storage` without creating one.
     pub fn load(storage: &Storage) -> Result<Option<Store>> {
-        match storage.load(CREDENTIALS)? {
+        match storage.load()? {
             Some(text) => Ok(Some(Store::parse(storage, &text)?)),
             None => Ok(None),
         }
@@ -213,31 +234,51 @@ impl Store {
 
     /// Where the store is, for messages: the file of a directory storage.
     pub fn location(&self) -> String {
-        self.storage.describe(CREDENTIALS)
+        self.storage.describe()
     }
 
     /// The file of a directory storage.
     pub fn file(&self) -> Option<std::path::PathBuf> {
-        self.storage.file(CREDENTIALS)
+        self.storage.file()
     }
 
+    /// Applies `change` to what is stored now (which may be newer than
+    /// this copy) and saves it.
+    pub fn update<T>(&mut self, change: impl FnOnce(&mut Store) -> T) -> Result<T> {
+        let _lock = update_lock();
+        if let Some(stored) = Store::load(&self.storage)? {
+            if stored.identity.public_key() != self.identity.public_key() {
+                // What was agreed with our identity is of no use with that one.
+                return Err(Error::auth(format!(
+                    "credentials: {} was replaced meanwhile; try again",
+                    self.location()
+                )));
+            }
+            *self = stored;
+        }
+        let out = change(self);
+        self.save()?;
+        Ok(out)
+    }
+
+    /// The best match for `q`: by key, then device id, name and address,
+    /// the newest first.
     pub fn find(&self, q: &Query<'_>) -> Option<&Receiver> {
-        // Key and device id beat names and addresses.
-        let strong = Query {
-            public_key: q.public_key,
-            device_id: q.device_id,
-            ..Query::default()
-        };
-        self.receivers
-            .iter()
-            .find(|r| strong.matches(r))
-            .or_else(|| self.receivers.iter().find(|r| q.matches(r)))
+        let newest = |f: &dyn Fn(&Receiver) -> bool| self.receivers.iter().rev().find(|r| f(r));
+        newest(&|r| q.has_key(r))
+            .or_else(|| newest(&|r| q.same_device(r) == Some(true)))
+            .or_else(|| newest(&|r| q.has_name(r)))
+            .or_else(|| newest(&|r| q.has_addr(r)))
     }
 
-    /// Adds `r`, replacing any receiver with the same id or public key.
+    /// Adds `r`, replacing what it supersedes: records with its id, public
+    /// key or device id (a receiver that was reset has a new id and key).
     pub fn upsert(&mut self, r: Receiver) {
-        self.receivers
-            .retain(|o| o.id != r.id && o.public_key != r.public_key);
+        self.receivers.retain(|o| {
+            o.id != r.id
+                && o.public_key != r.public_key
+                && same_id(o.device_id.as_deref(), r.device_id.as_deref()) != Some(true)
+        });
         self.receivers.push(r);
     }
 
@@ -257,7 +298,7 @@ impl Store {
     }
 
     /// Records that PTP failed with it (replacing an older version's
-    /// record); [`save`](Store::save) persists it.
+    /// record).
     pub fn remember_ptp_failed(&mut self, key: &ReceiverKey, name: &str) {
         self.ptp_failed
             .retain(|p| !p.key.device_id.eq_ignore_ascii_case(&key.device_id));
@@ -270,10 +311,7 @@ impl Store {
     /// Parses the file format (see the module docs).
     pub fn parse(storage: &Storage, text: &str) -> Result<Store> {
         let err = |line: usize, msg: &str| {
-            Error::malformed(format!(
-                "credentials: {}:{line}: {msg}",
-                storage.describe(CREDENTIALS)
-            ))
+            Error::malformed(format!("credentials: {}:{line}: {msg}", storage.describe()))
         };
         let mut identity: Option<Identity> = None;
         let mut receivers = Vec::new();
@@ -389,10 +427,8 @@ impl Store {
         out
     }
 
-    /// Writes the store (a directory storage writes a temporary file and
-    /// renames it, creating the directory if needed).
     pub fn save(&self) -> Result<()> {
-        self.storage.save(CREDENTIALS, &self.to_text())
+        self.storage.save(&self.to_text())
     }
 }
 
@@ -589,7 +625,7 @@ pub(crate) mod tests {
         };
         assert_eq!(store.find(&by_name).unwrap().id, b"receiver-1");
         let by_addr = Query {
-            addr: Some("192.168.1.2"),
+            addr: Some("192.168.1.2".parse().unwrap()),
             ..Query::default()
         };
         assert_eq!(store.find(&by_addr).unwrap().id, b"receiver-2");
@@ -614,6 +650,97 @@ pub(crate) mod tests {
         let removed = store.remove(&by_dev);
         assert_eq!(removed.len(), 1);
         assert_eq!(store.receivers.len(), 1);
+    }
+
+    #[test]
+    fn repairing_after_a_reset_replaces_the_record() {
+        let mut store = Store::open(&Storage::memory()).unwrap();
+        store.upsert(receiver(1));
+        // Same device id, new identifier and key.
+        let mut reset = receiver(9);
+        reset.device_id = Some("aa:bb:cc:00:00:01".into());
+        store.upsert(reset.clone());
+        assert_eq!(store.receivers, [reset]);
+
+        // Without device ids only the address links the two: newest first.
+        let mut old = receiver(2);
+        old.device_id = None;
+        let mut new = receiver(3);
+        new.device_id = None;
+        new.addr = old.addr.clone();
+        store.upsert(old);
+        store.upsert(new.clone());
+        let q = Query {
+            addr: Some("192.168.1.2".parse().unwrap()),
+            ..Query::default()
+        };
+        assert_eq!(store.find(&q), Some(&new));
+        // The key counts most, wherever its record is.
+        let q = Query {
+            public_key: Some(&[2; 32]),
+            ..q
+        };
+        assert_eq!(store.find(&q).unwrap().id, b"receiver-2");
+    }
+
+    /// Another receiver with the name or address of a paired one.
+    #[test]
+    fn device_ids_beat_names_and_addresses() {
+        let mut store = Store::open(&Storage::memory()).unwrap();
+        store.upsert(receiver(1));
+        let q = |device_id| Query {
+            device_id,
+            names: vec!["TV 1"],
+            addr: Some("192.168.1.1".parse().unwrap()),
+            ..Query::default()
+        };
+        assert!(store.find(&q(Some("AA:BB:CC:00:00:02"))).is_none());
+        assert!(store.find(&q(None)).is_some());
+        store.receivers[0].device_id = None;
+        assert!(store.find(&q(Some("AA:BB:CC:00:00:02"))).is_some());
+    }
+
+    #[test]
+    fn finds_ipv6_pairings() {
+        let mut store = Store::open(&Storage::memory()).unwrap();
+        let mut r = receiver(1);
+        r.addr = Some("[2001:db8::5]:7000".into());
+        store.upsert(r);
+        let by = |ip: &str| Query {
+            addr: Some(ip.parse().unwrap()),
+            ..Query::default()
+        };
+        assert!(store.find(&by("2001:db8::5")).is_some());
+        assert!(store.find(&by("2001:db8::6")).is_none());
+    }
+
+    #[test]
+    fn concurrent_first_opens_share_one_identity() {
+        let storage = Storage::dir(temp_dir("credentials-first-open"));
+        let ids: Vec<String> = std::thread::scope(|s| {
+            let open = || Store::open(&storage).unwrap().identity.id;
+            let threads: Vec<_> = (0..8).map(|_| s.spawn(open)).collect();
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert!(ids.iter().all(|id| *id == ids[0]), "{ids:?}");
+    }
+
+    #[test]
+    fn updates_keep_what_others_stored() {
+        let storage = Storage::memory();
+        let mut a = Store::open(&storage).unwrap();
+        let mut b = Store::open(&storage).unwrap();
+        a.update(|s| s.upsert(receiver(1))).unwrap();
+        b.update(|s| s.upsert(receiver(2))).unwrap();
+        assert_eq!(b.receivers.len(), 2);
+        assert_eq!(Store::open(&storage).unwrap().receivers.len(), 2);
+
+        // A new identity took over: a pairing made with the old one is dead.
+        storage
+            .save(&Store::open(&Storage::memory()).unwrap().to_text())
+            .unwrap();
+        assert!(a.update(|s| s.upsert(receiver(3))).is_err());
+        assert!(Store::open(&storage).unwrap().receivers.is_empty());
     }
 
     #[test]

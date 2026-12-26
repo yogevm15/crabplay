@@ -167,8 +167,7 @@ impl PtpMemory for StoreMemory<'_> {
     }
     fn remember_ptp_failed(&mut self, key: &ReceiverKey, name: &str) {
         let mut store = self.0.borrow_mut();
-        store.remember_ptp_failed(key, name);
-        if let Err(e) = store.save() {
+        if let Err(e) = store.update(|s| s.remember_ptp_failed(key, name)) {
             debug!("airplay: could not remember the PTP failure: {e}");
         }
     }

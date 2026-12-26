@@ -206,9 +206,9 @@ pub fn connect(target: &Target, store: &Store) -> Result<Control> {
 /// [`connect`] that has to authenticate within `io` (per read).
 pub fn connect_within(target: &Target, store: &Store, io: Duration) -> Result<Control> {
     let found = store.find(&target.query()).or_else(|| {
-        let ip = target.addr.ip().to_string();
+        let ip = target.addr.ip();
         store.find(&Query {
-            addr: Some(&ip),
+            addr: Some(ip),
             ..Query::default()
         })
     });
@@ -311,8 +311,7 @@ pub fn pair_with(
         addr: Some(target.addr.to_string()),
         raw: false,
     };
-    store.upsert(record.clone());
-    store.save()?;
+    store.update(|s| s.upsert(record.clone()))?;
     Ok(record)
 }
 
@@ -383,16 +382,16 @@ pub fn forget(
     target: &str,
     resolve: impl FnOnce(&str) -> Result<Target>,
 ) -> Result<Vec<Receiver>> {
-    let addr = parse_addr(target).map(|a| a.ip().to_string());
+    let addr = parse_addr(target).map(|a| a.ip());
     let local = Query {
         names: if addr.is_none() { vec![target] } else { vec![] },
-        addr: addr.as_deref(),
+        addr,
         ..Query::default()
     };
-    let mut removed = store.remove(&local);
+    let mut removed = store.update(|s| s.remove(&local))?;
     if removed.is_empty() && addr.is_none() {
         match resolve(target) {
-            Ok(t) => removed = store.remove(&t.query()),
+            Ok(t) => removed = store.update(|s| s.remove(&t.query()))?,
             Err(e) => debug!("unpair: cannot resolve {target:?}: {e}"),
         }
     }
@@ -401,7 +400,6 @@ pub fn forget(
             "no stored pairing for {target:?}"
         )));
     }
-    store.save()?;
     Ok(removed)
 }
 

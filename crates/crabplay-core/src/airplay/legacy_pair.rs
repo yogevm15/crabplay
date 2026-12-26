@@ -129,12 +129,12 @@ pub enum Connected {
 }
 
 fn find_raw<'a>(target: &Target, store: &'a Store) -> Option<&'a Receiver> {
-    let ip = target.addr.ip().to_string();
+    let ip = target.addr.ip();
     store
         .find(&target.query())
         .or_else(|| {
             store.find(&Query {
-                addr: Some(&ip),
+                addr: Some(ip),
                 ..Query::default()
             })
         })
@@ -142,12 +142,12 @@ fn find_raw<'a>(target: &Target, store: &'a Store) -> Option<&'a Receiver> {
 }
 
 fn has_hap_pairing(target: &Target, store: &Store) -> bool {
-    let ip = target.addr.ip().to_string();
+    let ip = target.addr.ip();
     store
         .find(&target.query())
         .or_else(|| {
             store.find(&Query {
-                addr: Some(&ip),
+                addr: Some(ip),
                 ..Query::default()
             })
         })
@@ -225,8 +225,7 @@ fn raw_setup_and_verify(target: &Target, store: &mut Store) -> Result<Connected>
         raw: true,
     };
     let secret = pair_verify(&mut client, &store.identity, &key)?;
-    store.upsert(record);
-    store.save()?;
+    store.update(|s| s.upsert(record))?;
     Ok(Connected::Legacy {
         client,
         addr: target.addr,
