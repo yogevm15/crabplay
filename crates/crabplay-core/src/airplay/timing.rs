@@ -5,16 +5,17 @@
 //! PTP needs no PTP stack: the receiver's
 //! `X-Apple-RequestReceivedTimestamp` (+ `X-Apple-ProcessingTime`) is on
 //! the same base as its PTP timeline, so a response read at local time
-//! `t0` anchors `R(t) = R0 + (t − t0)`. Every `/feedback` response
-//! re-anchors it, never backwards.
+//! `t0` anchors `R(t) = R0 + (t − t0)`. The `/feedback` responses keep it
+//! right while the two clocks drift apart ([`PtpClock::reanchor`]).
 //!
 //! Sources: docs/airplay-mirroring.md §3, §7.1–§7.4; vectors
 //! tests/vectors/airplay-mirror/audio.txt (sync packet inputs),
 //! appletv-session.txt.
 
+use std::collections::VecDeque;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -50,16 +51,43 @@ pub fn anchor_from_headers(headers: &Headers) -> Option<u64> {
     Some(fp_from_ms(received.checked_add(processing)?))
 }
 
-#[derive(Debug, Clone, Copy)]
-struct Anchor {
+/// How many responses back the best clock offset is looked for (a minute,
+/// at one `/feedback` every 2 s).
+const OFFSET_WINDOW: usize = 30;
+/// How far one response may move the mapping back, 0.5 ms: 250 ppm at one
+/// every 2 s, more than two clocks drift apart, and too little to hear.
+const MAX_STEP_BACK: i64 = (1 << 32) / 2000;
+
+#[derive(Debug)]
+struct Mapping {
+    /// The receiver said `remote` at `local`.
     local: Instant,
     remote: u64,
+    /// What to add to the projection from there (32.32).
+    offset: i64,
+    /// The offsets the latest responses gave.
+    samples: VecDeque<i64>,
+    /// The timeline changed: the next response starts a new mapping.
+    restart: bool,
+    /// Counts the new mappings.
+    generation: u32,
+}
+
+impl Mapping {
+    /// The receiver's time at `t` by the first response alone.
+    fn project(&self, t: Instant) -> u64 {
+        if t >= self.local {
+            self.remote.wrapping_add(fp_from_duration(t - self.local))
+        } else {
+            self.remote.saturating_sub(fp_from_duration(self.local - t))
+        }
+    }
 }
 
 /// The receiver's PTP timeline seen through response headers (§7.2).
 #[derive(Debug)]
 pub struct PtpClock {
-    anchor: Mutex<Anchor>,
+    mapping: Mutex<Mapping>,
     timeline: AtomicU64,
 }
 
@@ -67,30 +95,56 @@ impl PtpClock {
     /// `remote` (32.32) was the receiver's time at local `local`.
     pub fn new(local: Instant, remote: u64, timeline: u64) -> PtpClock {
         PtpClock {
-            anchor: Mutex::new(Anchor { local, remote }),
+            mapping: Mutex::new(Mapping {
+                local,
+                remote,
+                offset: 0,
+                samples: VecDeque::from([0]),
+                restart: false,
+                generation: 0,
+            }),
             timeline: AtomicU64::new(timeline),
         }
     }
 
-    fn get(&self) -> Anchor {
-        *self.anchor.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock(&self) -> MutexGuard<'_, Mapping> {
+        self.mapping.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// `R(t)` in 32.32 seconds.
     pub fn at(&self, t: Instant) -> u64 {
-        project(self.get(), t)
+        let m = self.lock();
+        m.project(t).wrapping_add_signed(m.offset)
     }
 
-    /// Re-anchors on a later response: `(t1, max(R1, R(t1)))`.
+    /// A later response, read at `t1`, said `r1`. The network delays
+    /// responses, so each sample is a little too low and the highest recent
+    /// one is the best. The mapping goes up to it at once (being behind
+    /// costs playout time) and down to it slowly: a receiver clock slower
+    /// than ours would else add its drift to the delay for as long as the
+    /// session runs.
     pub fn reanchor(&self, t1: Instant, r1: u64) {
-        let mut a = self.anchor.lock().unwrap_or_else(|e| e.into_inner());
-        let projected = project(*a, t1);
-        let remote = r1.max(projected);
+        let mut m = self.lock();
+        if std::mem::take(&mut m.restart) {
+            debug!("ptp: new mapping for the new timeline");
+            m.local = t1;
+            m.remote = r1;
+            m.offset = 0;
+            m.samples = VecDeque::from([0]);
+            m.generation = m.generation.wrapping_add(1);
+            return;
+        }
+        let sample = r1.wrapping_sub(m.project(t1)) as i64;
+        if m.samples.len() == OFFSET_WINDOW {
+            m.samples.pop_front();
+        }
+        m.samples.push_back(sample);
+        let best = m.samples.iter().copied().max().unwrap_or(sample);
         trace!(
-            "ptp: re-anchor, receiver {} ms ahead of the projection",
-            ((r1 as i128 - projected as i128) * 1000) >> 32
+            "ptp: receiver {} ms ahead of the mapping",
+            ((sample - m.offset) as i128 * 1000) >> 32
         );
-        *a = Anchor { local: t1, remote };
+        m.offset = best.max(m.offset - MAX_STEP_BACK);
     }
 
     /// The timeline id (`ClockID` as u64).
@@ -98,16 +152,12 @@ impl PtpClock {
         self.timeline.load(Ordering::Relaxed)
     }
 
+    /// The receiver follows another clock now. It may read anything, so
+    /// what we know of the old one no longer counts.
     pub fn set_timeline(&self, id: u64) {
-        self.timeline.store(id, Ordering::Relaxed);
-    }
-}
-
-fn project(a: Anchor, t: Instant) -> u64 {
-    if t >= a.local {
-        a.remote.wrapping_add(fp_from_duration(t - a.local))
-    } else {
-        a.remote.saturating_sub(fp_from_duration(a.local - t))
+        if self.timeline.swap(id, Ordering::Relaxed) != id {
+            self.lock().restart = true;
+        }
     }
 }
 
@@ -132,6 +182,15 @@ impl Timeline {
         match self {
             Timeline::Ptp(c) => c.at(t),
             Timeline::Ntp => ntp_clock(t),
+        }
+    }
+
+    /// Changes when [`at`](Self::at) jumps to a new mapping: timestamps
+    /// made before say nothing about those made after.
+    pub fn generation(&self) -> u32 {
+        match self {
+            Timeline::Ptp(c) => c.lock().generation,
+            Timeline::Ntp => 0,
         }
     }
 
@@ -258,25 +317,70 @@ mod tests {
         assert_eq!(anchor_from_headers(&h), None);
     }
 
+    const SEC: Duration = Duration::from_secs(1);
+
+    /// `a - b` in milliseconds.
+    fn diff_ms(a: u64, b: u64) -> f64 {
+        a.wrapping_sub(b) as i64 as f64 * 1000.0 / 4_294_967_296.0
+    }
+
     #[test]
-    fn ptp_mapping_never_moves_back() {
+    fn ptp_mapping_follows_the_best_sample() {
         let t0 = Instant::now();
         let r0 = fp_from_ms(1_201_707_448);
         let c = PtpClock::new(t0, r0, 7);
-        let ms = |fp: u64| (fp_to_ns(fp) + 500_000) / 1_000_000;
-        let t = t0 + Duration::from_millis(1500);
-        assert_eq!(ms(c.at(t)), 1_201_708_948);
-        // A receiver timestamp behind the projection keeps the projection.
-        c.reanchor(t, fp_from_ms(1_201_708_000));
-        assert_eq!(ms(c.at(t)), 1_201_708_948);
-        // One ahead moves the mapping forward.
-        c.reanchor(t, fp_from_ms(1_201_709_000));
-        assert_eq!(ms(c.at(t)), 1_201_709_000);
-        assert!(c.at(t0) < c.at(t));
+        let at = |s: u32| r0 + fp_from_duration(SEC * s);
+        assert_eq!(c.at(t0 + SEC), at(1));
+        // A delayed response says nothing new.
+        c.reanchor(t0 + SEC * 2, at(2) - fp_from_ms(300));
+        assert_eq!(c.at(t0 + SEC * 2), at(2));
+        // A faster one than ever before: the mapping was behind.
+        c.reanchor(t0 + SEC * 4, at(4) + fp_from_ms(40));
+        assert_eq!(c.at(t0 + SEC * 4), at(4) + fp_from_ms(40));
+        // Later instants stay later.
+        assert!(c.at(t0) < c.at(t0 + SEC));
         assert_eq!(c.timeline(), 7);
-        c.set_timeline(9);
-        assert_eq!(Timeline::Ptp(Arc::new(c)).timeline_id(), 9);
+        assert_eq!(Timeline::Ptp(Arc::new(c)).timeline_id(), 7);
         assert_eq!(Timeline::Ntp.timeline_id(), 0);
+    }
+
+    /// Three hours with clocks 100 ppm apart, either way: the mapping stays
+    /// close, although most responses arrive late.
+    #[test]
+    fn ptp_mapping_follows_a_drifting_clock() {
+        for ppm in [-100.0, 100.0] {
+            let t0 = Instant::now();
+            let r0 = fp_from_ms(1_201_707_448);
+            let receiver =
+                |s: f64| r0 + fp_from_duration(Duration::from_secs_f64(s + s * ppm / 1e6));
+            let c = PtpClock::new(t0, r0, 7);
+            for n in 1..5400u32 {
+                let (t, s) = (t0 + SEC * (2 * n), f64::from(2 * n));
+                let before = c.at(t);
+                let delay = Duration::from_millis(u64::from(n * 7 % 10) * 10);
+                c.reanchor(t, receiver(s) - fp_from_duration(delay));
+                let error = diff_ms(c.at(t), receiver(s));
+                assert!((-3.0..8.0).contains(&error), "{ppm} ppm, {s} s: {error} ms");
+                let step = diff_ms(c.at(t), before);
+                assert!(step >= -0.51, "{ppm} ppm, {s} s: {step} ms back at once");
+            }
+        }
+    }
+
+    /// A new clock id brings its own time, also when that is far behind.
+    #[test]
+    fn a_new_timeline_starts_over() {
+        let t0 = Instant::now();
+        let c = Arc::new(PtpClock::new(t0, fp_from_ms(9_000_000), 7));
+        let timeline = Timeline::Ptp(c.clone());
+        c.set_timeline(7);
+        c.reanchor(t0 + SEC, fp_from_ms(8_000_000));
+        assert_eq!((timeline.generation(), timeline.timeline_id()), (0, 7));
+        assert!(timeline.at(t0 + SEC) > fp_from_ms(9_000_000));
+        c.set_timeline(9);
+        c.reanchor(t0 + SEC, fp_from_ms(5_000));
+        assert_eq!((timeline.generation(), timeline.timeline_id()), (1, 9));
+        assert_eq!(timeline.at(t0 + SEC * 2), fp_from_ms(6_000));
     }
 
     #[test]
