@@ -9,12 +9,14 @@ import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.net.wifi.WifiManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
+import android.view.WindowInsets
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.CheckBox
@@ -26,9 +28,10 @@ import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
-class MainActivity : Activity(), Controller.Listener {
+class MainActivity : Activity() {
 
     private val main = Handler(Looper.getMainLooper())
     private lateinit var receivers: Spinner
@@ -40,7 +43,10 @@ class MainActivity : Activity(), Controller.Listener {
     private lateinit var fps60: RadioButton
     private lateinit var latency: EditText
     private lateinit var sound: CheckBox
-    @Volatile private var discovering = false
+    /** Cleared to end the current discovery thread. */
+    private var discovering = AtomicBoolean()
+    private var pinDialog: AlertDialog? = null
+    /** A file shared from another app; plays once a receiver is known. */
     private var pendingFile: Pair<Controller.Mode, Uri>? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -48,10 +54,30 @@ class MainActivity : Activity(), Controller.Listener {
         actionBar?.hide()
         Native.init(filesDir.absolutePath)
         setContentView(buildLayout())
-        handleShare(intent)
-        val wanted = listOf(Manifest.permission.POST_NOTIFICATIONS, Manifest.permission.RECORD_AUDIO)
-            .filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (savedInstanceState == null) {
+            handleShare(intent)
+            askPermissions()
+        } else {
+            // The intent is still there after a rotation; its file may have played.
+            savedInstanceState.getString(STATE_MODE)?.let { mode ->
+                pendingFile = Controller.Mode.valueOf(mode) to Uri.parse(savedInstanceState.getString(STATE_URI))
+            }
+        }
+    }
+
+    private fun askPermissions() {
+        val wanted = mutableListOf(Manifest.permission.RECORD_AUDIO)
+        if (Build.VERSION.SDK_INT >= 33) wanted += Manifest.permission.POST_NOTIFICATIONS
+        wanted.removeAll { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
         if (wanted.isNotEmpty()) requestPermissions(wanted.toTypedArray(), REQ_PERMISSIONS)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        pendingFile?.let { (mode, uri) ->
+            outState.putString(STATE_MODE, mode.name)
+            outState.putString(STATE_URI, uri.toString())
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -61,15 +87,34 @@ class MainActivity : Activity(), Controller.Listener {
 
     override fun onResume() {
         super.onResume()
-        Controller.listener = this
-        onStatus(Controller.status, Controller.running)
+        Controller.onChange = ::showState
+        showState()
         startDiscovery()
     }
 
     override fun onPause() {
-        Controller.listener = null
-        discovering = false
+        Controller.onChange = null
+        discovering.set(false)
         super.onPause()
+    }
+
+    override fun onDestroy() {
+        // Not cancelled: the activity that replaces this one asks again.
+        pinDialog?.dismiss()
+        super.onDestroy()
+    }
+
+    private fun showState() {
+        status.text = Controller.status
+        stop.isEnabled = Controller.running
+        sendButtons.forEach { it.isEnabled = !Controller.running }
+        val receiver = Controller.pinWanted
+        if (receiver == null) {
+            pinDialog?.dismiss()
+            pinDialog = null
+        } else if (pinDialog == null) {
+            pinDialog = askPin(receiver)
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -100,7 +145,7 @@ class MainActivity : Activity(), Controller.Listener {
         receiversAdapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, mutableListOf())
         receivers = Spinner(this).apply { adapter = receiversAdapter }
         col.addView(receivers)
-        searching = TextView(this).apply { text = "Looking for AirPlay receivers…" }
+        searching = TextView(this).apply { text = SEARCHING }
         col.addView(searching)
         col.addView(Button(this).apply {
             text = "Add receiver by address"
@@ -146,8 +191,10 @@ class MainActivity : Activity(), Controller.Listener {
             addView(col)
             // Edge to edge (targetSdk 35+): keep clear of the system bars.
             setOnApplyWindowInsetsListener { v, insets ->
-                val bars = insets.getInsets(android.view.WindowInsets.Type.systemBars())
-                v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+                if (Build.VERSION.SDK_INT >= 30) {
+                    val bars = insets.getInsets(WindowInsets.Type.systemBars())
+                    v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+                }
                 insets
             }
         }
@@ -157,40 +204,44 @@ class MainActivity : Activity(), Controller.Listener {
     // Discovery
 
     private fun startDiscovery() {
-        if (discovering) return
-        discovering = true
-        thread(name = "airplay-discovery") {
+        val active = AtomicBoolean(true)
+        discovering = active
+        thread(name = "crabplay-discovery") {
             val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-            val lock = wifi.createMulticastLock("airplay-discovery").apply { setReferenceCounted(false); acquire() }
-            try {
-                while (discovering) {
+            val lock = wifi.createMulticastLock("crabplay-discovery")
+            while (active.get()) {
+                // Not while streaming: it would share the Wi-Fi with the stream.
+                if (!Controller.running) {
+                    lock.acquire()
                     val found = try {
-                        Native.discover(2500).toList()
+                        Result.success(Native.discover(2500).toList())
                     } catch (e: RuntimeException) {
-                        main.post { searching.text = "Discovery failed: ${e.message}" }
-                        emptyList()
+                        Result.failure(e)
+                    } finally {
+                        lock.release()
                     }
-                    main.post { updateReceivers(found) }
-                    Thread.sleep(3000)
+                    main.post { if (active.get()) showFound(found) }
                 }
-            } finally {
-                lock.release()
+                Thread.sleep(3000)
             }
         }
     }
 
-    private fun updateReceivers(found: List<String>) {
-        val current = receivers.selectedItem as String?
+    private fun showFound(found: Result<List<String>>) {
+        searching.text = found.exceptionOrNull()?.let { "Discovery failed: ${it.message}" } ?: SEARCHING
+        updateReceivers(found.getOrDefault(emptyList()))
+    }
+
+    private fun updateReceivers(found: List<String>, select: String? = receivers.selectedItem as String?) {
         val names = (0 until receiversAdapter.count).map { receiversAdapter.getItem(it)!! }
         // Keep receivers seen before (a scan can miss one) and add new ones.
         val merged = (names + found).distinct().sorted()
         if (merged != names) {
             receiversAdapter.clear()
             receiversAdapter.addAll(merged)
-            current?.let { receivers.setSelection(merged.indexOf(it).coerceAtLeast(0)) }
         }
+        receivers.setSelection(merged.indexOf(select).coerceAtLeast(0))
         searching.visibility = if (merged.isEmpty()) View.VISIBLE else View.GONE
-        // A file shared from another app plays once a receiver is known.
         val shared = pendingFile
         if (shared != null && merged.isNotEmpty() && !Controller.running) {
             pendingFile = null
@@ -211,8 +262,7 @@ class MainActivity : Activity(), Controller.Listener {
             .setPositiveButton("Add") { _, _ ->
                 val a = input.text.toString().trim()
                 if (a.isNotEmpty()) {
-                    updateReceivers(listOf(a))
-                    receivers.setSelection((0 until receiversAdapter.count).indexOfFirst { receiversAdapter.getItem(it) == a })
+                    updateReceivers(listOf(a), select = a)
                 }
             }
             .setNegativeButton("Cancel", null)
@@ -249,7 +299,7 @@ class MainActivity : Activity(), Controller.Listener {
     }
 
     private fun startFile(mode: Controller.Mode, uri: Uri) {
-        val r = receiver() ?: run { pendingFile = mode to uri; return }
+        val r = receiver() ?: return
         // The read grant this activity got (picker or share) must travel
         // with the URI to the service: ClipData + the grant flag carry it.
         try {
@@ -261,16 +311,18 @@ class MainActivity : Activity(), Controller.Listener {
                 },
             )
         } catch (e: SecurityException) {
-            status.text = "Cannot read that file: ${e.message}"
+            Controller.post("Cannot read that file: ${e.message}")
         }
     }
 
-    private fun handleShare(intent: Intent?) {
-        if (intent?.action != Intent.ACTION_SEND) return
-        val uri = intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java) ?: return
+    private fun handleShare(intent: Intent) {
+        // The list of recent apps starts the activity with its last intent.
+        if (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
+        if (intent.action != Intent.ACTION_SEND) return
+        val uri = intent.parcelable<Uri>(Intent.EXTRA_STREAM) ?: return
         val mode = if (intent.type?.startsWith("audio/") == true) Controller.Mode.AUDIO else Controller.Mode.VIDEO
         pendingFile = mode to uri
-        status.text = "Looking for a receiver to play the shared file…"
+        if (!Controller.running) Controller.post("Looking for a receiver to play the shared file…")
     }
 
     @Deprecated("startActivityForResult is enough for this app")
@@ -295,61 +347,27 @@ class MainActivity : Activity(), Controller.Listener {
     }
 
     // -----------------------------------------------------------------------
-    // Controller.Listener
+    // Pairing
 
-    override fun onStatus(status: String, running: Boolean) {
-        this.status.text = status
-        stop.isEnabled = running
-        sendButtons.forEach { it.isEnabled = !running }
-    }
-
-    override fun onPairingNeeded(receiver: String) {
-        thread(name = "airplay-pairing") {
-            val h = try {
-                Native.pairStart(receiver)
-            } catch (e: RuntimeException) {
-                main.post { Toast.makeText(this, "Pairing failed: ${e.message}", Toast.LENGTH_LONG).show() }
-                return@thread
-            }
-            try {
-                var asked = false
-                while (true) {
-                    val st = Native.pairState(h)
-                    when {
-                        st == "pin" && !asked -> {
-                            asked = true
-                            main.post { askPin(receiver, h) }
-                        }
-                        st == "done" -> {
-                            main.post { Toast.makeText(this, "Paired with $receiver; start again", Toast.LENGTH_LONG).show() }
-                            return@thread
-                        }
-                        st.startsWith("failed") -> {
-                            main.post { Toast.makeText(this, "Pairing ${st.removePrefix("failed:")}", Toast.LENGTH_LONG).show() }
-                            return@thread
-                        }
-                    }
-                    Thread.sleep(200)
-                }
-            } finally {
-                Thread.sleep(500)
-                Native.pairFree(h)
-            }
-        }
-    }
-
-    private fun askPin(receiver: String, handle: Long) {
+    private fun askPin(receiver: String): AlertDialog {
         val input = EditText(this).apply { inputType = InputType.TYPE_CLASS_NUMBER }
-        AlertDialog.Builder(this)
+        val dialog = AlertDialog.Builder(this)
             .setTitle("Pair with $receiver")
             .setMessage("Enter the PIN shown on the TV")
             .setView(input)
-            .setPositiveButton("Pair") { _, _ ->
-                val pin = input.text.toString()
-                thread { runCatching { Native.pairSubmit(handle, pin) } }
-            }
-            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Pair", null)
+            .setNegativeButton("Cancel") { dialog, _ -> dialog.cancel() }
+            .setOnCancelListener { Controller.answerPin(null) }
             .show()
+        // Set here, not in the builder, it does not close the dialog by itself.
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val pin = input.text.toString().trim()
+            if (pin.isNotEmpty()) {
+                Controller.answerPin(pin)
+                dialog.dismiss()
+            }
+        }
+        return dialog
     }
 
     companion object {
@@ -357,5 +375,8 @@ class MainActivity : Activity(), Controller.Listener {
         private const val REQ_VIDEO = 2
         private const val REQ_AUDIO = 3
         private const val REQ_PERMISSIONS = 4
+        private const val STATE_MODE = "pendingMode"
+        private const val STATE_URI = "pendingUri"
+        private const val SEARCHING = "Looking for AirPlay receivers…"
     }
 }

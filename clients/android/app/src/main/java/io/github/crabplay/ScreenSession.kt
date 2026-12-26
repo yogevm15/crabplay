@@ -1,0 +1,108 @@
+package io.github.crabplay
+
+import android.Manifest
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.hardware.display.DisplayManager
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioPlaybackCaptureConfiguration
+import android.media.AudioRecord
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+
+/** Shares the screen and the sound other apps play. */
+class ScreenSession(
+    context: Context,
+    settings: Settings,
+    private val resultCode: Int,
+    private val resultData: Intent,
+) : Session(context, settings) {
+
+    override fun play() {
+        val projection = context.getSystemService(MediaProjectionManager::class.java)
+            .getMediaProjection(resultCode, resultData)
+            ?: throw RuntimeException("screen capture was not allowed")
+        val callback = object : MediaProjection.Callback() {
+            override fun onStop() = stop()
+        }
+        projection.registerCallback(callback, Handler(Looper.getMainLooper()))
+        try {
+            share(projection)
+        } finally {
+            projection.unregisterCallback(callback)
+            projection.stop()
+        }
+    }
+
+    private fun share(projection: MediaProjection) {
+        val sound = settings.sound &&
+            context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        connect(WIDTH, HEIGHT, settings.fps, if (sound) AUDIO_RATE else 0, 2)
+        Encoder(this, WIDTH, HEIGHT, settings.fps).use { encoder ->
+            // The system fits the screen into the picture, however the phone is turned.
+            val display = projection.createVirtualDisplay(
+                "crabplay", WIDTH, HEIGHT, context.resources.displayMetrics.densityDpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, encoder.surface, null, null,
+            )
+            val audio = if (sound) startThread("screen-audio") { captureAudio(projection) } else null
+            try {
+                monitor("Sharing the screen") { false }
+            } finally {
+                end()
+                audio?.join()
+                display?.release()
+            }
+        }
+    }
+
+    private fun captureAudio(projection: MediaProjection) {
+        val pcm = ShortArray(AUDIO_RATE) // half a second
+        val record = try {
+            AudioRecord.Builder()
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(AUDIO_RATE)
+                        .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
+                        .build(),
+                )
+                .setBufferSizeInBytes(pcm.size * 2)
+                .setAudioPlaybackCaptureConfig(
+                    AudioPlaybackCaptureConfiguration.Builder(projection)
+                        .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                        .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                        .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                        .build(),
+                )
+                .build()
+                .apply { startRecording() }
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "sharing the screen without sound", e)
+            return
+        }
+        try {
+            do {
+                // Not a blocking read: that could outlast the session.
+                val n = record.read(pcm, 0, pcm.size, AudioRecord.READ_NON_BLOCKING)
+                if (n < 0) {
+                    Log.w(TAG, "the sound capture ended ($n)")
+                    return
+                }
+                val now = System.nanoTime()
+                // The last sample was captured just now.
+                if (n > 0) Native.streamAudio(stream, pcm, n, now / 1000 - n / 2 * 1_000_000L / AUDIO_RATE)
+            } while (sleepUntil(now + 10_000_000))
+        } finally {
+            record.release()
+        }
+    }
+
+    private companion object {
+        const val AUDIO_RATE = 44_100
+    }
+}
