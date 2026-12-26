@@ -44,7 +44,21 @@ jobs:
   windows:
     if: inputs.only == '' || inputs.only == 'windows'
     runs-on: windows-latest
+    env:
+      RUSTFLAGS: -C target-feature=+crt-static
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build -p crabplay-windows -p crabplay-cli
+      - run: cargo clippy -p crabplay-windows -p crabplay-cli --all-targets --all-features -- -D warnings
+      - run: cargo test -p crabplay-windows -p crabplay-client
+      - run: cargo build --release -p crabplay-windows --all-features
+      # What users get has to run without anything installed.
+      - run: clients/windows/package.ps1 package
+      - run: clients/windows/dev/try.ps1 package
+      - name: Pictures of every state
+        run: clients/windows/dev/shots.ps1 target/release/crabplay-windows-states.exe shots
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-shots
+          path: shots
