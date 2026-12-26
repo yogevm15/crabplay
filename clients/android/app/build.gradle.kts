@@ -16,21 +16,30 @@ android {
         applicationId = "io.github.crabplay"
         minSdk = 29
         targetSdk = 36
-        versionCode = 1
         versionName = "0.1.0"
+        // 1.2.3 is 10203: Android only installs what is newer.
+        versionCode = versionName!!.split(".").fold(0) { code, part -> code * 100 + part.toInt() }
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
         }
     }
 
+    // The key every release has to have, or it does not install over the one before.
+    val releaseKey = System.getenv("ANDROID_KEYSTORE")?.let { path ->
+        signingConfigs.create("release") {
+            storeFile = file(path)
+            storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+            keyAlias = "crabplay"
+            keyPassword = storePassword
+        }
+    }
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
-            // Signed with the debug key so `assembleRelease` installs as is;
-            // use your own key for distribution.
-            signingConfig = signingConfigs.getByName("debug")
+            // Without that key, installs only over builds of this computer.
+            signingConfig = releaseKey ?: signingConfigs.getByName("debug")
         }
     }
 
@@ -77,7 +86,7 @@ dependencies {
 
 // The Rust core: `cargo ndk` builds libcrabplay_jni.so into src/main/jniLibs.
 val workspace: File = rootDir.resolve("../..")
-val cargoNdk by tasks.registering(Exec::class) {
+val cargoNdk = tasks.register<Exec>("cargoNdk") {
     workingDir = workspace
     commandLine(
         "cargo", "ndk", "-t", "arm64-v8a", "-t", "x86_64",
@@ -88,7 +97,7 @@ val cargoNdk by tasks.registering(Exec::class) {
 tasks.named("preBuild") { dependsOn(cargoNdk) }
 
 // The tests load the core built for this computer.
-val cargoHost by tasks.registering(Exec::class) {
+val cargoHost = tasks.register<Exec>("cargoHost") {
     workingDir = workspace
     commandLine("cargo", "build", "-p", "crabplay-ffi")
 }
