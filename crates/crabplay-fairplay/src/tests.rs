@@ -5,6 +5,8 @@
 
 use super::md5::{self, Mutation};
 use super::*;
+use aes::cipher::BlockDecrypt;
+
 use crate::test_util::hex;
 use crate::test_util::vectors::{self, Block};
 
@@ -27,9 +29,9 @@ fn md5_le(state: &[u8; 16], block: &[u8; 64], m: Mutation) -> [u8; 16] {
 
 /// Test-only inverse of `wrap_key`: what the receiver does.
 fn unwrap_key(local: &[u8; 128], remote: &[u8; 128], ekey: &[u8]) -> [u8; 16] {
-    let aes = Aes::new(&whitebox::wrapping_key(local, remote)).unwrap();
+    let aes = Aes128::new(&whitebox::wrapping_key(local, remote).into());
     let mut key: [u8; 16] = arr(&ekey[56..72]);
-    aes.decrypt_block(&mut key);
+    aes.decrypt_block((&mut key).into());
     for i in 0..16 {
         key[i] ^= ekey[16 + i];
     }

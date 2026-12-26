@@ -544,6 +544,7 @@ dependencies = [
 name = "crabplay-fairplay"
 version = "0.1.0"
 dependencies = [
+ "aes",
  "ring",
 ]
 
