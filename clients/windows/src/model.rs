@@ -65,11 +65,23 @@ pub struct State {
     pub prompt: Option<Prompt>,
 }
 
-/// The colours Windows shows.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// How the user wants Windows to look.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Look {
     pub dark: bool,
     pub high_contrast: bool,
+    /// From 1 to 2.25.
+    pub text_scale: f64,
+}
+
+impl Look {
+    /// The height of a line of text. WinUI makes small text grow more than
+    /// large text.
+    pub fn line(&self, size: f64) -> f64 {
+        const LINE: f64 = 1.33;
+        let growth = (18.0 - std::f64::consts::E * size.ln()).max(0.0);
+        ((size + growth * (self.text_scale - 1.0)) * LINE).round()
+    }
 }
 
 /// Whether ffmpeg is there.
@@ -460,11 +472,15 @@ fn ip(address: &str) -> Option<IpAddr> {
 }
 
 impl State {
-    pub fn new(settings: Settings) -> State {
+    pub fn new(settings: Settings, ffmpeg: Ffmpeg) -> State {
         let mut state = State {
             page: Page::Home,
             size: (480.0, 640.0),
-            look: Look::default(),
+            look: Look {
+                dark: false,
+                high_contrast: false,
+                text_scale: 1.0,
+            },
             more_below: false,
             settings,
             found: Vec::new(),
@@ -475,7 +491,7 @@ impl State {
             invites: false,
             touched: false,
             search_error: None,
-            ffmpeg: Ffmpeg::Ready,
+            ffmpeg,
             tiles: None,
             chosen_tile: None,
             session: None,
@@ -512,6 +528,14 @@ impl State {
         self.searching >= PATIENCE
     }
 
+    pub fn nothing_found(&self) -> &'static str {
+        if self.receivers.is_empty() {
+            t().nothing_found
+        } else {
+            t().nothing_else_found
+        }
+    }
+
     /// The title of the window, which the task bar shows.
     pub fn title(&self) -> String {
         match &self.session {
@@ -539,7 +563,7 @@ impl State {
                 Ffmpeg::Missing => t().ffmpeg_needed,
                 Ffmpeg::Installing => t().ffmpeg_installing,
                 Ffmpeg::Failed { .. } => t().ffmpeg_failed,
-                Ffmpeg::Ready if self.needs_help() => t().nothing_found,
+                Ffmpeg::Ready if self.needs_help() => self.nothing_found(),
                 Ffmpeg::Ready if self.is_searching() => t().searching,
                 Ffmpeg::Ready => return None,
             };
@@ -847,10 +871,11 @@ mod tests {
     }
 
     fn state(names: &[&str], last: Option<&str>) -> State {
-        let mut s = State::new(Settings {
+        let settings = Settings {
             receiver: last.map(|n| receiver(n).id),
             ..Settings::default()
-        });
+        };
+        let mut s = State::new(settings, Ffmpeg::Ready);
         s.show(names.iter().map(|n| receiver(n)).collect());
         s
     }
@@ -909,7 +934,7 @@ mod tests {
     #[test]
     fn receivers_of_the_same_name_are_not_mixed_up() {
         let twin = |id: &str| Receiver::new(id, "TV", None);
-        let mut s = State::new(Settings::default());
+        let mut s = State::new(Settings::default(), Ffmpeg::Ready);
         s.show(vec![twin("b"), twin("a")]);
         s.choose(1);
         assert_eq!(s.ready().unwrap().id, "b");
@@ -924,7 +949,7 @@ mod tests {
 
     #[test]
     fn receivers_that_cannot_work_are_not_chosen() {
-        let mut s = State::new(Settings::default());
+        let mut s = State::new(Settings::default(), Ffmpeg::Ready);
         let locked = Receiver::new("1", "Attic", Some(Note::NeedsPassword));
         s.show(vec![locked.clone()]);
         assert!(s.chosen.is_none());
@@ -937,7 +962,7 @@ mod tests {
 
     #[test]
     fn an_added_receiver_does_not_end_the_search() {
-        let mut s = State::new(Settings::default());
+        let mut s = State::new(Settings::default(), Ffmpeg::Ready);
         s.prompt = Some(Prompt::Address {
             text: " 10.0.0.7 ".into(),
         });
@@ -983,7 +1008,7 @@ mod tests {
 
     #[test]
     fn help_comes_after_a_while_and_goes_with_the_first_receiver() {
-        let mut s = State::new(Settings::default());
+        let mut s = State::new(Settings::default(), Ffmpeg::Ready);
         s.tick();
         assert!(!s.needs_help());
         wait(&mut s);
@@ -995,7 +1020,7 @@ mod tests {
 
     #[test]
     fn the_keyboard_is_not_pulled_away_from_the_user() {
-        let mut s = State::new(Settings::default());
+        let mut s = State::new(Settings::default(), Ffmpeg::Ready);
         s.touched = true;
         s.show(vec![receiver("TV")]);
         assert!(s.ready().is_some() && !s.invites);
@@ -1176,7 +1201,7 @@ mod tests {
     fn nothing_else_is_shared_than_what_was_chosen() {
         let mail = ScreenSource::WindowId(7);
         let title = |s: &State| s.chosen_tile.as_ref().map(|t| t.title.clone());
-        let mut s = State::new(Settings::default());
+        let mut s = State::new(Settings::default(), Ffmpeg::Ready);
         s.open(Page::Share);
         s.offer(all(&[screen(1), window(7, "Mail")]));
         assert_eq!(title(&s).as_deref(), Some("Entire screen"));
@@ -1193,7 +1218,7 @@ mod tests {
         assert_eq!(title(&s), None);
 
         // The first of two screens was unplugged: the other one is now 1.
-        let mut s = State::new(Settings::default());
+        let mut s = State::new(Settings::default(), Ffmpeg::Ready);
         s.offer(all(&[screen(1), screen(2)]));
         let mut left = screen(1);
         if let Shareable::Screen { x, .. } = &mut left {
@@ -1201,6 +1226,14 @@ mod tests {
         }
         s.offer(all(&[left]));
         assert_eq!(title(&s), None);
+    }
+
+    #[test]
+    fn lines_grow_with_the_text() {
+        let mut look = State::new(Settings::default(), Ffmpeg::Ready).look;
+        assert_eq!((look.line(14.0), look.line(12.0)), (19.0, 16.0));
+        look.text_scale = 2.0;
+        assert_eq!((look.line(14.0), look.line(12.0)), (33.0, 31.0));
     }
 
     #[test]

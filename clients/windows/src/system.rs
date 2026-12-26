@@ -33,7 +33,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     FLASHW_TRAY, GWL_EXSTYLE, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, SM_CXICON,
     SM_CXSMICON, SPI_GETHIGHCONTRAST, WM_SETICON, WS_EX_LAYOUTRTL,
 };
+use windows::UI::ViewManagement::UISettings;
 
+use crate::model::Look;
 use crate::text::{t, Texts};
 
 /// The window of the app, for other threads.
@@ -210,8 +212,16 @@ pub fn decimal_separator() -> String {
     }
 }
 
+/// Fills in what the window library does not tell.
+pub fn update_look(look: &mut Look) {
+    look.high_contrast = high_contrast();
+    if let Ok(scale) = UISettings::new().and_then(|s| s.TextScaleFactor()) {
+        look.text_scale = scale;
+    }
+}
+
 /// Whether one of the contrast themes is on.
-pub fn high_contrast() -> bool {
+fn high_contrast() -> bool {
     let size = size_of::<HIGHCONTRASTW>() as u32;
     let mut info = HIGHCONTRASTW {
         cbSize: size,

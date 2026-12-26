@@ -16,7 +16,8 @@ pub fn view(state: &State, links: &Links, send: &Send) -> View {
     let look = state.look;
     let resolution = choose(t().resolution, RESOLUTIONS, &s.resolution, send, |s, i| {
         s.resolution = RESOLUTIONS[i].1;
-    });
+    })
+    .element_ref(&links.start.control);
     let frame_rate = choose(t().frame_rate, FRAME_RATES, &s.frame_rate, send, |s, i| {
         s.frame_rate = FRAME_RATES[i].1;
     });

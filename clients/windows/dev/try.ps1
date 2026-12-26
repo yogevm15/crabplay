@@ -93,6 +93,11 @@ Press "Details"
 Press "Copy"
 Start-Sleep 1
 if ((Get-Clipboard -Raw) -notmatch $off) { throw "It copied: $(Get-Clipboard -Raw)" }
+# A window can be closed with a dialog in it.
+Press "Connect by address"
+[void](Find "IP address")
+Stop-App
+Start-App
 Press "Settings"
 (Find "Send the sound of videos" ([System.Windows.Automation.TogglePattern])).Toggle()
 Stop-App

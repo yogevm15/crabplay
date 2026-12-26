@@ -9,9 +9,12 @@ use windows_core::{factory, IInspectable, IInspectable_Vtbl, IUnknown, Interface
 use windows_core::{Result, RuntimeName, GUID, HRESULT, HSTRING};
 
 /// Right to left, for everything: elements inherit it from the borders around
-/// them.
+/// them, but dialogs are not in the window's tree.
 const RIGHT_TO_LEFT: &str = "\
-    <Style TargetType='Border'><Setter Property='FlowDirection' Value='RightToLeft'/></Style>";
+    <Style TargetType='Border'><Setter Property='FlowDirection' Value='RightToLeft'/></Style>\
+    <Style TargetType='ContentDialog' BasedOn='{StaticResource DefaultContentDialogStyle}'>\
+      <Setter Property='FlowDirection' Value='RightToLeft'/>\
+    </Style>";
 
 /// Text boxes for a PIN: large digits, in the middle, and digits on a touch
 /// keyboard. Without wrapping there would be a button to clear it.

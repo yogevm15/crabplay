@@ -90,7 +90,7 @@ mod scene {
 
         fn create((name, size): &Self::Input, cx: &ComponentContext<Self>) -> Self {
             let mut state = state(name);
-            state.look.high_contrast = system::high_contrast();
+            system::update_look(&mut state.look);
             state.settings.place = size.map(|(width, height)| Place {
                 x: 20,
                 y: 10,
@@ -131,7 +131,7 @@ mod scene {
     }
 
     fn state(name: &str) -> State {
-        let mut s = State::new(Settings::default());
+        let mut s = State::new(Settings::default(), Ffmpeg::Ready);
         let several = [
             ("Bedroom", Some(Note::NeedsPin)),
             ("Kitchen", None),

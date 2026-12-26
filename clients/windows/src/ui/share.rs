@@ -5,7 +5,7 @@ use windows_reactor::*;
 use super::parts::*;
 use super::{Links, Send};
 use crate::app::Message;
-use crate::model::{State, Tile};
+use crate::model::{Look, State, Tile};
 use crate::text::{t, with};
 
 /// The narrowest tile in which a window can be recognized.
@@ -56,7 +56,7 @@ fn group(name: &str, tiles: &[&Tile], state: &State, send: &Send) -> View {
             format!("{:?}", t.source),
             GridViewItem::new()
                 .automation_name(&t.title)
-                .content(tile(t, width)),
+                .content(tile(t, state.look, width)),
         )
     });
     let send = send.clone();
@@ -73,7 +73,7 @@ fn group(name: &str, tiles: &[&Tile], state: &State, send: &Send) -> View {
         .into()
 }
 
-fn tile(tile: &Tile, width: f64) -> View {
+fn tile(tile: &Tile, look: Look, width: f64) -> View {
     const PADDING: f64 = 8.0;
     let width = width - 2.0 * PADDING;
     let picture: View = match &tile.picture {
@@ -92,7 +92,7 @@ fn tile(tile: &Tile, width: f64) -> View {
                 .corner_radius(4.0)
                 .background(ThemeBrush::CardBackground)
                 .content(picture),
-            title(tile),
+            title(tile, look),
         ),
     )
     .width(width)
@@ -102,13 +102,11 @@ fn tile(tile: &Tile, width: f64) -> View {
 
 /// Windows get two lines, always: the tiles of a grid view are as high as the
 /// first one.
-fn title(tile: &Tile) -> View {
-    let title = text(&tile.title, 12.0)
-        .max_lines(2)
-        .text_trimming(TextTrimming::CharacterEllipsis);
-    if tile.is_screen() {
-        return title.into();
-    }
-    let two_lines = text("\n", 12.0).opacity(0.0);
-    Grid::new().children((two_lines, title)).into()
+fn title(tile: &Tile, look: Look) -> TextBlock {
+    const SIZE: f64 = 12.0;
+    let lines = if tile.is_screen() { 1 } else { 2 };
+    text(&tile.title, SIZE)
+        .max_lines(lines)
+        .min_height(f64::from(lines) * look.line(SIZE))
+        .text_trimming(TextTrimming::CharacterEllipsis)
 }

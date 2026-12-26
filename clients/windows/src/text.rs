@@ -99,6 +99,8 @@ texts! {
     receivers
     searching
     nothing_found
+    /// The same when there are only those the user added.
+    nothing_else_found
     still_looking
     tip_receiver
     tip_network

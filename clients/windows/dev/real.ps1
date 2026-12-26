@@ -77,7 +77,7 @@ Start-Sleep 3; Shot "installing"
 $t = Get-Date
 [void](Look "Share screen" ([System.Windows.Automation.InvokePattern]) 240)
 "installed after $(((Get-Date) - $t).TotalSeconds) s"
-Start-Sleep 1; Shot "installed"
+Start-Sleep 2; Shot "installed"
 "focus: $($ui::FocusedElement.Current.Name)"
 
 $ff = (Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet" -Recurse -Filter ffmpeg.exe | Select-Object -Last 1).FullName

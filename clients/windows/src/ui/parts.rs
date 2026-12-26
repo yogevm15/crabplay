@@ -73,6 +73,12 @@ pub fn heading(s: impl AsRef<str>, size: f64) -> TextBlock {
         .automation_heading_level(AutomationHeadingLevel::Level1)
 }
 
+/// How far down an icon of 16 pixels has to be to stand beside a line of
+/// text.
+pub fn beside(look: Look) -> f64 {
+    ((look.line(14.0) - 16.0) / 2.0).round()
+}
+
 /// A margin above only.
 pub fn above(space: f64) -> Thickness {
     Thickness::new(0.0, space, 0.0, 0.0)

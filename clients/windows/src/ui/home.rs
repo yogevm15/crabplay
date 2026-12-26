@@ -33,7 +33,7 @@ pub fn view(state: &State, links: &Links, send: &Send) -> View {
     if let Some(error) = &state.search_error {
         parts.push(keyed("no search", cannot_search(error, state.look)));
     } else if state.needs_help() {
-        parts.push(keyed("help", help()));
+        parts.push(keyed("help", help(state)));
     } else if state.is_searching() {
         parts.push(keyed("searching", searching(state.receivers.is_empty())));
     }
@@ -182,7 +182,7 @@ fn searching(alone: bool) -> View {
 }
 
 /// What may keep a receiver from being found, while the search goes on.
-fn help() -> View {
+fn help(state: &State) -> View {
     let tip = |what: &str| {
         Grid::new()
             .columns([GridLength::Auto, GridLength::STAR])
@@ -204,12 +204,12 @@ fn help() -> View {
                 ProgressRing::new()
                     .width(16.0)
                     .height(16.0)
-                    .margin(above(2.0))
+                    .margin(above(beside(state.look)))
                     .vertical_alignment(VerticalAlignment::Top),
                 column(
                     8.0,
                     (
-                        strong(t().nothing_found),
+                        strong(state.nothing_found()),
                         body(t().still_looking),
                         column(4.0, tips),
                     ),
@@ -383,7 +383,7 @@ fn message(
     let mut parts: Vec<View> = vec![
         glyph(icon, 16.0)
             .foreground(tone_color(tone, look))
-            .margin(above(2.0))
+            .margin(above(beside(look)))
             .vertical_alignment(VerticalAlignment::Top)
             .into(),
         column(4.0, lines).grid_column(1).into(),

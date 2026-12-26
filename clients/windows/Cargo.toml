@@ -39,6 +39,7 @@ windows-reactor = "=0.101.0"
 windows-core = "0.101"
 windows = { version = "0.101", features = [
     "Foundation_Collections",
+    "UI_ViewManagement",
     "Win32_Globalization",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",

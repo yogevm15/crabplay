@@ -74,6 +74,8 @@ fn picture(what: &What, waiting: bool) -> View {
 
 /// How it goes, in words, on up to two lines that are always kept free.
 fn status(session: &Session, state: &State) -> View {
+    const ICON: f64 = 16.0;
+    const GAP: f64 = 8.0;
     let words = session.status();
     let look = state.look;
     let text = if session.troubled() {
@@ -81,38 +83,26 @@ fn status(session: &Session, state: &State) -> View {
     } else {
         quiet(&words, 14.0, look)
     };
-    let mut parts: Vec<View> = Vec::new();
+    let mut parts: Vec<View> = vec![text
+        // A row does not limit what is in it.
+        .max_width(item_width(state, f64::INFINITY) - ICON - GAP)
+        .text_alignment(TextAlignment::Center)
+        .into()];
     if session.phase == Phase::Playing {
         let (icon, tone) = match session.troubled() {
             true => (WARNING, Tone::Caution),
             false => (DONE, Tone::Plain),
         };
-        parts.push(
-            glyph(icon, 16.0)
-                .foreground(tone_color(tone, look))
-                .margin(above(2.0))
-                .vertical_alignment(VerticalAlignment::Top)
-                .into(),
-        );
+        let icon = glyph(icon, ICON)
+            .foreground(tone_color(tone, look))
+            .margin(above(beside(look)))
+            .vertical_alignment(VerticalAlignment::Top);
+        parts.insert(0, icon.into());
     }
-    parts.push(
-        text.grid_column(1)
-            .text_alignment(TextAlignment::Center)
-            .automation_live_setting(AutomationLiveSetting::Polite)
-            .into(),
-    );
-    let two_lines = body("\n").opacity(0.0);
-    Grid::new()
+    row(GAP, parts)
         .margin(above(4.0))
-        .children((
-            two_lines,
-            Grid::new()
-                .columns([GridLength::Auto, GridLength::Auto])
-                .column_spacing(8.0)
-                .horizontal_alignment(HorizontalAlignment::Center)
-                .vertical_alignment(VerticalAlignment::Top)
-                .children(parts),
-        ))
+        .min_height(2.0 * look.line(14.0))
+        .horizontal_alignment(HorizontalAlignment::Center)
         .into()
 }
 

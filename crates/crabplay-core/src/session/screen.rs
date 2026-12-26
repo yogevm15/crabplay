@@ -189,4 +189,9 @@ fn screen_ffmpeg(target: ScreenTarget, opts: PlayOptions, ctx: &Ctx) -> Result<(
         Frames::none(),
         ctx,
     )
+    .map_err(|e| match (e.code(), e.device()) {
+        // Neither the network nor a receiver: ffmpeg could not go on.
+        (None, None) => e.with_code("capture-failed"),
+        _ => e,
+    })
 }

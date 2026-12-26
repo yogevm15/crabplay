@@ -112,7 +112,7 @@ impl App {
 
     fn second(&mut self, cx: &ComponentContext<Self>) {
         let state = &mut self.state;
-        state.look.high_contrast = system::high_contrast();
+        system::update_look(&mut state.look);
         // It may be installed while the app runs.
         if matches!(state.ffmpeg, Ffmpeg::Missing | Ffmpeg::Failed { .. }) {
             system::refresh_path();
@@ -225,11 +225,12 @@ impl Component for App {
     type Message = Message;
 
     fn create(_: &(), cx: &ComponentContext<Self>) -> Self {
-        let mut state = State::new(Settings::load());
-        state.look.high_contrast = system::high_contrast();
-        if crabplay_core::find_ffmpeg().is_none() {
-            state.ffmpeg = Ffmpeg::Missing;
-        }
+        let ffmpeg = match crabplay_core::find_ffmpeg() {
+            Some(_) => Ffmpeg::Ready,
+            None => Ffmpeg::Missing,
+        };
+        let mut state = State::new(Settings::load(), ffmpeg);
+        system::update_look(&mut state.look);
         let discovery = Discovery::start(&Options::new())
             .map_err(|e| state.search_error = Some(e.to_string()))
             .ok();
@@ -390,6 +391,7 @@ impl Component for App {
 impl Drop for App {
     /// The window was closed.
     fn drop(&mut self) {
+        eprintln!("DIAG drop");
         self.state.settings.save();
         // The receiver has to hear that it is over, or it would keep showing
         // the last picture.

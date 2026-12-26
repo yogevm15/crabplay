@@ -42,36 +42,38 @@ pub struct Links {
 #[derive(Clone, Default)]
 struct Start {
     control: ElementRef,
-    /// It is on its way to the keyboard.
-    moving: Rc<Cell<bool>>,
-    /// What to say once it is there.
+    /// It does not have the keyboard yet: what is on a new page takes it, and
+    /// is heard, only after the page was laid out.
+    waits: Rc<Cell<bool>>,
+    /// What to say then.
     unsaid: Rc<RefCell<Option<Announcement>>>,
 }
 
 impl Start {
     fn focus(&self) {
-        self.moving.set(true);
-        self.try_to_focus(100);
+        self.waits.set(true);
+        self.laid_out();
     }
 
-    /// A new control takes the keyboard, and is heard, only after WinUI has
-    /// laid it out. Nothing tells when.
-    fn try_to_focus(&self, tries: u32) {
+    /// Something was laid out, maybe this.
+    fn laid_out(&self) {
+        if !self.waits.get() {
+            return;
+        }
         let this = self.clone();
         let asked = self.control.request_focus_result(move |done| {
-            if done == Ok(true) || tries == 0 {
-                eprintln!("DIAG focus {done:?} left {tries}"); this.arrived();
-            } else {
-                this.try_to_focus(tries - 1);
+            if done == Ok(true) {
+                this.arrived();
             }
         });
+        // This page has none.
         if !asked {
             self.arrived();
         }
     }
 
     fn arrived(&self) {
-        self.moving.set(false);
+        self.waits.set(false);
         if let Some(what) = self.unsaid.take() {
             self.announce(what);
         }
@@ -80,7 +82,7 @@ impl Start {
     /// Lets a screen reader say it.
     fn announce(&self, what: Announcement) {
         use AutomationNotificationProcessing::{CurrentThenMostRecent, ImportantAll};
-        if self.moving.get() {
+        if self.waits.get() {
             self.unsaid.replace(Some(what));
             return;
         }
@@ -120,10 +122,12 @@ impl Scroll {
 
 impl Links {
     pub fn new(send: &Send) -> Links {
-        let list = Scroll::default();
+        let (start, list) = (Start::default(), Scroll::default());
         let (send, shown, last) = (send.clone(), list.shown.clone(), Cell::new(false));
+        let laid_out = start.clone();
         let watching = list.view.observe_view(move |m: ScrollViewMetrics| {
             shown.set(Some(m));
+            laid_out.laid_out();
             // Not for a pixel.
             let below = m.extent_height - m.viewport_height - m.vertical_offset > 1.0;
             if last.replace(below) != below {
@@ -131,7 +135,7 @@ impl Links {
             }
         });
         Links {
-            start: Start::default(),
+            start,
             list,
             _watching: watching,
         }
@@ -174,6 +178,7 @@ where
         key,
         state.tiles.is_some(),
         state.notice.is_some(),
+        std::mem::discriminant(&state.ffmpeg),
         state.invites,
     );
     cx.use_effect("focus", stage, move || {
