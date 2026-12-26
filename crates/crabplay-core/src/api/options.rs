@@ -5,7 +5,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use super::Stopper;
 use crate::ctx::Ctx;
+use crate::error::{Error, Result};
 use crate::events::{Event, PinRequest};
 use crate::net::discover::DeviceInfo;
 use crate::opts::{InputSpec, PlayOptions, RawAudioSpec, RawVideoSpec, Size};
@@ -168,6 +170,7 @@ pub struct Options {
     pub(crate) storage: Option<Storage>,
     pub(crate) on_pin: Option<Arc<Mutex<PinFn>>>,
     pub(crate) on_event: Option<Arc<Mutex<EventFn>>>,
+    pub(crate) stopper: Option<Stopper>,
 }
 
 impl std::fmt::Debug for Options {
@@ -212,6 +215,7 @@ impl Options {
             storage: None,
             on_pin: None,
             on_event: None,
+            stopper: None,
         }
     }
 
@@ -356,11 +360,34 @@ impl Options {
         self
     }
 
+    /// Stops the session with `stopper` from the start: while it finds,
+    /// pairs and connects the receivers too (starting it then fails with the
+    /// code `stopped`). Use a new one for each session.
+    pub fn stopper(mut self, stopper: Stopper) -> Self {
+        self.stopper = Some(stopper);
+        self
+    }
+
     // -----------------------------------------------------------------
     // To the internal options
 
     pub(crate) fn ctx(&self) -> Ctx {
-        Ctx::new(self.storage.clone().unwrap_or_default())
+        let mut ctx = Ctx::new(self.storage.clone().unwrap_or_default());
+        if let Some(s) = &self.stopper {
+            ctx.stop = s.0.clone();
+        }
+        ctx
+    }
+
+    /// Refuses settings no session can run with.
+    pub(crate) fn check(&self) -> Result<()> {
+        if self.fps == Some(0) {
+            return Err(Error::usage("the frame rate must be positive"));
+        }
+        if self.size.is_some_and(|(w, h)| w == 0 || h == 0) {
+            return Err(Error::usage("the picture size must be positive"));
+        }
+        Ok(())
     }
 
     pub(crate) fn play_options(&self, input: InputSpec) -> PlayOptions {

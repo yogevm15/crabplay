@@ -615,8 +615,11 @@ impl Stream {
         self.session().stopper()
     }
 
-    pub(crate) fn wait_connected(&self) -> Result<()> {
-        self.session().wait_connected()
+    pub(crate) fn wait_connected(&mut self) -> Result<()> {
+        match &mut self.session {
+            Some(s) => s.wait_connected(),
+            None => Err(Error::closed("the stream was stopped")),
+        }
     }
 
     /// Stops now: every receiver gets its TEARDOWN/STOP.
@@ -649,9 +652,7 @@ impl Stream {
 impl Drop for Stream {
     fn drop(&mut self) {
         self.pipe.close();
-        if let Some(s) = self.session.take() {
-            let _ = s.stop();
-        }
+        drop(self.session.take());
     }
 }
 

@@ -742,7 +742,11 @@ fn play_with(
     let d = desired(&opts, &input, leads.video_ms);
 
     // 2. Receivers, before ffmpeg.
-    let targets = resolve_all(&opts.to, rejoin, &ctx.events)?;
+    let targets = resolve_all(&opts.to, rejoin, &ctx.events);
+    if stop.requested() {
+        return Ok(());
+    }
+    let targets = targets?;
     let mirror = MirrorOptions {
         latency_ms: opts.latency_ms,
         audio,
