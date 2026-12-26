@@ -1,10 +1,10 @@
-# A version tag builds every app and publishes them; the tag's message becomes
-# the release notes. Started by hand, it only builds.
+# Publishing a release (with the tag v<version>) builds every app and attaches
+# them to it. Started by hand, it only builds.
 name: Release
 
 on:
-  push:
-    tags: ["v*"]
+  release:
+    types: [published]
   workflow_dispatch:
 
 permissions:
@@ -24,7 +24,7 @@ jobs:
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
           grep -q "versionName = \"$version\"" clients/android/app/build.gradle.kts
-          if [ "$GITHUB_REF_TYPE" = tag ]; then [ "$GITHUB_REF_NAME" = "v$version" ]; fi
+          if [ "$GITHUB_EVENT_NAME" = release ]; then [ "$GITHUB_REF_NAME" = "v$version" ]; fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
   linux:
@@ -107,24 +107,20 @@ jobs:
           path: ${{ env.NAME }}.apk
           if-no-files-found: error
 
-  publish:
-    if: github.ref_type == 'tag'
+  attach:
+    if: github.event_name == 'release'
     needs: [linux, windows, android]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
-      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
       - run: |
-          # The checkout has the tag without its message.
-          git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
-          git tag -l --format='%(contents:body)' "$GITHUB_REF_NAME" > notes.md
           (cd dist && sha256sum crabplay-* > SHA256SUMS && cat SHA256SUMS)
-          gh release create "$GITHUB_REF_NAME" --verify-tag \
-            --title "CrabPlay ${GITHUB_REF_NAME#v}" --notes-file notes.md dist/*
+          gh release upload "$GITHUB_REF_NAME" --clobber dist/*
