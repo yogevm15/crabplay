@@ -37,6 +37,20 @@ fn capture_fps(fps: Ratio) -> u32 {
     fps.as_f64().round().clamp(1.0, MAX_CAPTURE_FPS) as u32
 }
 
+/// Fails when none of the receivers can take a session. The desktop asks
+/// the user what to share before the session connects: that would be for
+/// nothing when the receiver is off, and once more after pairing with it.
+#[cfg(all(target_os = "linux", feature = "portal"))]
+fn check_receivers(to: &[String], ctx: &Ctx) -> Result<()> {
+    use crate::airplay::{credentials::Store, pair};
+    let store = Store::open(&ctx.storage)?;
+    let check = |to: &String| {
+        let r = pair::resolve(to).and_then(|t| pair::check(&t, &store));
+        (to.clone(), r)
+    };
+    keep_working("reachable", to.iter().map(check).collect()).map(drop)
+}
+
 /// The portal engine: frames from the desktop's ScreenCast portal over
 /// PipeWire, and the output's sound.
 #[cfg(all(target_os = "linux", feature = "portal"))]
@@ -46,6 +60,7 @@ fn screen_portal(target: ScreenTarget, opts: PlayOptions, ctx: &Ctx) -> Result<(
     /// The compositor sends frames at the display's rate: 60 by default.
     const PORTAL_FPS: Ratio = Ratio::integer(60);
 
+    check_receivers(&opts.to, ctx)?;
     let fps = opts.fps.unwrap_or(PORTAL_FPS);
     let fps_int = capture_fps(fps);
     let cap = PortalCapture::start(&target, fps_int, &ctx.stop)?;

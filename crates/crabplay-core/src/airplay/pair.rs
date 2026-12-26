@@ -205,15 +205,8 @@ pub fn connect(target: &Target, store: &Store) -> Result<Control> {
 
 /// [`connect`] that has to authenticate within `io` (per read).
 pub fn connect_within(target: &Target, store: &Store, io: Duration) -> Result<Control> {
-    let found = store.find(&target.query()).or_else(|| {
-        let ip = target.addr.ip().to_string();
-        store.find(&Query {
-            addr: Some(&ip),
-            ..Query::default()
-        })
-    });
     // Legacy raw pairings are verified by `airplay::legacy_pair` (W7).
-    match found.filter(|r| !r.raw) {
+    match stored(target, store).filter(|r| !r.raw) {
         Some(r) => connect_auth(
             target.addr,
             &store.identity,
@@ -223,10 +216,7 @@ pub fn connect_within(target: &Target, store: &Store, io: Duration) -> Result<Co
         ),
         // A transient try is a failed authentication to such a receiver,
         // and the LG doubles its pairing back-off on each one.
-        None if pin_required(target) => Err(pairing_required(
-            target,
-            "discovery says PIN pairing is required",
-        )),
+        None if pin_required(target) => Err(pin_pairing_required(target)),
         None => connect_auth(
             target.addr,
             &store.identity,
@@ -244,6 +234,27 @@ pub fn connect_within(target: &Target, store: &Store, io: Duration) -> Result<Co
     }
 }
 
+/// The pairing stored for `target`.
+fn stored<'a>(target: &Target, store: &'a Store) -> Option<&'a Receiver> {
+    store.find(&target.query()).or_else(|| {
+        let ip = target.addr.ip().to_string();
+        store.find(&Query {
+            addr: Some(&ip),
+            ..Query::default()
+        })
+    })
+}
+
+/// Checks cheaply that a session with `target` can start: it answers, and
+/// it is paired if discovery says it has to be.
+#[cfg(any(test, all(target_os = "linux", feature = "portal")))]
+pub fn check(target: &Target, store: &Store) -> Result<()> {
+    if stored(target, store).is_none() && pin_required(target) {
+        return Err(pin_pairing_required(target));
+    }
+    open(target.addr).map(drop)
+}
+
 /// Whether discovery says the receiver takes only PIN pairing (status
 /// flag 0x8 or 0x200), so transient pair-setup cannot succeed.
 fn pin_required(target: &Target) -> bool {
@@ -252,6 +263,10 @@ fn pin_required(target: &Target) -> bool {
         .as_ref()
         .and_then(|d| d.airplay.as_ref().or(d.raop.as_ref()))
         .is_some_and(|a| a.txt.pin_required())
+}
+
+fn pin_pairing_required(target: &Target) -> Error {
+    pairing_required(target, "discovery says PIN pairing is required")
 }
 
 fn pairing_required(target: &Target, why: &str) -> Error {
@@ -332,6 +347,9 @@ pub fn pair(
         Err(e) => Progress::Failed(Step::Find(target.to_owned()), e.to_string()),
     });
     let target = found?;
+    if ctx.stop.requested() {
+        return Err(Error::closed("pairing was stopped").with_code("stopped"));
+    }
     let mut store = Store::open(&ctx.storage)?;
     let label = target.label();
     info!("pairing with {label} at {}", target.addr);
@@ -485,6 +503,32 @@ mod tests {
         };
         assert_eq!(e.code(), Some("pairing-required"));
         assert!(fake.log().is_empty(), "{:?}", fake.log());
+    }
+
+    #[test]
+    fn check_finds_what_would_fail_the_start() {
+        let fake = FakeReceiver::start(Config::default());
+        let mut store = Store::open(&Storage::memory()).unwrap();
+        let mut dev = crate::net::device::tests::lan_devices()
+            .into_iter()
+            .find(|d| d.airplay.is_some())
+            .unwrap();
+        dev.airplay.as_mut().unwrap().txt.flags = Some(0x244);
+        let device = Some(dev);
+        let tv = Target {
+            addr: fake.addr,
+            device,
+        };
+        // It takes only PIN pairing and there is none yet.
+        let e = check(&tv, &store).unwrap_err();
+        assert_eq!(e.code(), Some("pairing-required"));
+        pair_with(&tv, &mut store, None, || Ok("1234".into())).unwrap();
+        check(&tv, &store).unwrap();
+        // It is off.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = closed.local_addr().unwrap();
+        drop(closed);
+        assert!(check(&Target { addr, device: None }, &store).is_err());
     }
 
     #[test]
