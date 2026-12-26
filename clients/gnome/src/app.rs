@@ -1,61 +1,76 @@
-//! The window and what happens in it.
+//! Carries out what the user asks for: finds receivers, runs sessions, and
+//! keeps the [model](crate::model) that the window draws.
 
-use std::cell::{Cell, OnceCell, RefCell};
-use std::path::PathBuf;
+use std::cell::{OnceCell, RefCell};
+use std::net::SocketAddr;
 use std::rc::Rc;
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use adw::prelude::*;
-use crabplay_client::{Job, Msg};
+use crabplay_client::{Failure, Job, Msg};
 use crabplay_core::{Device, Discovery, Encoder, Options, ScreenSource, Stopper};
 use gtk::{gio, glib};
 
-use crate::choices::{self, Limits, Probes};
+use crate::i18n::{self, gettext, gettext_with};
+use crate::model::{self, Home, Media, Phase, Session};
 use crate::settings::Settings;
+use crate::ui::{self, dialogs, Window, ACTIONS};
+use crate::APP_ID;
+
+/// How long a search without a result is normal.
+const HELP_AFTER: Duration = Duration::from_secs(8);
 
 /// How long a closed window waits for its session to end (the receiver has
 /// to answer) before the program quits anyway.
 const CLOSE_WAIT: Duration = Duration::from_secs(5);
 
+const NOTIFICATION: &str = "session";
+
 const SIGINT: i32 = 2;
 const SIGTERM: i32 = 15;
 
-/// From the worker threads to the UI.
-enum Event {
-    Job(Msg),
-    /// What the receiver of this name at this address takes; `None` when it
-    /// did not answer.
-    Limits(String, (String, u16), Option<Limits>),
+pub fn run() -> glib::ExitCode {
+    i18n::init();
+    let application = adw::Application::builder()
+        .application_id(APP_ID)
+        .flags(gio::ApplicationFlags::HANDLES_OPEN)
+        .build();
+    // There is one window. Launching the program again shows it, even while
+    // it is hidden because its session still ends.
+    let app: Rc<OnceCell<Rc<App>>> = Rc::default();
+    let a = app.clone();
+    application.connect_activate(move |application| {
+        a.get_or_init(|| App::new(application)).ui.window.present();
+    });
+    application.connect_open(move |application, files, _| {
+        let app = app.get_or_init(|| App::new(application));
+        app.ui.window.present();
+        if let Some(file) = files.first() {
+            app.open_file(file);
+        }
+    });
+    application.run()
 }
 
 struct App {
     application: adw::Application,
-    window: adw::ApplicationWindow,
-    toasts: adw::ToastOverlay,
-    /// The names of `devices`.
-    names: gtk::StringList,
-    device_row: adw::ComboRow,
-    send_group: adw::PreferencesGroup,
-    status_row: adw::ActionRow,
-    stop_button: gtk::Button,
-    fps_row: adw::ComboRow,
-    size_row: adw::ComboRow,
+    ui: Window,
+    settings: Rc<RefCell<Settings>>,
+    home: RefCell<Home>,
+    session: RefCell<Option<Session>>,
 
-    events: async_channel::Sender<Event>,
-    settings: RefCell<Settings>,
-    /// The receivers found so far, as listed.
+    /// The receiver the user chose or used in this run.
+    chosen: RefCell<Option<String>>,
+    /// All found so far.
     devices: RefCell<Vec<Device>>,
-    probes: RefCell<Probes>,
-    discovery: OnceCell<Discovery>,
-    session: RefCell<Option<Running>>,
-    /// The user chose or used the selected receiver.
-    settled: Cell<bool>,
-    /// The program changes the rows: that is not the user choosing.
-    filling: Cell<bool>,
+    discovery: Option<Discovery>,
+    running: RefCell<Option<Running>>,
+    /// From the running session's thread.
+    messages: async_channel::Sender<Msg>,
 }
 
-/// The session under way.
+/// The part of a session that is not for show.
 struct Running {
     stopper: Stopper,
     /// Keeps the desktop from going to sleep.
@@ -64,347 +79,285 @@ struct Running {
     pin: Option<adw::AlertDialog>,
 }
 
-/// Opens the window.
-pub fn open(application: &adw::Application) {
-    let settings = Settings::load();
+impl App {
+    fn new(application: &adw::Application) -> Rc<App> {
+        gtk::Window::set_default_icon_name(APP_ID);
+        let settings = Settings::load();
+        let ui = Window::new(application);
+        ui.window
+            .set_default_size(settings.window.0, settings.window.1);
+        ui.window.set_maximized(settings.maximized);
 
-    let names = gtk::StringList::new(&[]);
-    let device_row = adw::ComboRow::builder()
-        .title("Receiver")
-        .subtitle("Looking for AirPlay receivers…")
-        .use_markup(false)
-        .model(&names)
-        .build();
-    let receiver_group = group("Receiver", &[device_row.upcast_ref()]);
+        let discovery = Discovery::start(&Options::new())
+            .inspect_err(|e| eprintln!("crabplay: cannot search for receivers: {e}"))
+            .ok();
+        let (messages, incoming) = async_channel::unbounded();
+        let app = Rc::new(App {
+            application: application.clone(),
+            ui,
+            settings: Rc::new(RefCell::new(settings)),
+            home: RefCell::default(),
+            session: RefCell::default(),
+            chosen: RefCell::default(),
+            devices: RefCell::default(),
+            discovery,
+            running: RefCell::default(),
+            messages,
+        });
+        app.add_actions();
+        app.connect_window();
+        app.show();
+        app.find_receivers();
 
-    let video_row = action_row(
-        "Video file",
-        "Play a video to the receiver",
-        "video-x-generic-symbolic",
-    );
-    let audio_row = action_row(
-        "Audio file",
-        "Play music or any audio file",
-        "audio-x-generic-symbolic",
-    );
-    let screen_row = action_row(
-        "Share screen",
-        "Mirror your screen (the desktop asks which one)",
-        "video-display-symbolic",
-    );
-    let send_group = group(
-        "Send",
-        &[
-            video_row.upcast_ref(),
-            audio_row.upcast_ref(),
-            screen_row.upcast_ref(),
-        ],
-    );
-
-    let stop_button = gtk::Button::builder()
-        .label("Stop")
-        .valign(gtk::Align::Center)
-        .sensitive(false)
-        .css_classes(["destructive-action"])
-        .build();
-    // File names and errors are not markup, and errors may be long.
-    let status_row = adw::ActionRow::builder()
-        .title("Idle")
-        .use_markup(false)
-        .subtitle_lines(0)
-        .build();
-    status_row.add_suffix(&stop_button);
-    let status_group = group("Now", &[status_row.upcast_ref()]);
-
-    let fps_row = adw::ComboRow::builder()
-        .title("Frame rate")
-        .subtitle("For screen sharing")
-        .build();
-    let size_row = adw::ComboRow::builder()
-        .title("Resolution")
-        .subtitle("Largest picture sent")
-        .build();
-    let latency_row = adw::SpinRow::with_range(0.0, 1000.0, 10.0);
-    latency_row.set_title("Latency");
-    latency_row.set_subtitle("Milliseconds; 0 picks automatically");
-    latency_row.set_value(settings.latency_ms.into());
-    let sound_row = switch_row("Send sound", "", settings.sound);
-    let pick_row = switch_row(
-        "Ask what to share every time",
-        "Otherwise the last screen chosen is reused",
-        settings.pick,
-    );
-    let hardware_row = switch_row(
-        "Hardware encoding",
-        "Let the graphics card compress the picture if it can",
-        settings.hardware_encoding,
-    );
-    let options_group = group(
-        "Options",
-        &[
-            fps_row.upcast_ref(),
-            size_row.upcast_ref(),
-            latency_row.upcast_ref(),
-            sound_row.upcast_ref(),
-            pick_row.upcast_ref(),
-            hardware_row.upcast_ref(),
-        ],
-    );
-
-    let page = adw::PreferencesPage::new();
-    for g in [&receiver_group, &send_group, &status_group, &options_group] {
-        page.add(g);
-    }
-    let view = adw::ToolbarView::new();
-    view.add_top_bar(&adw::HeaderBar::new());
-    view.set_content(Some(&page));
-    let toasts = adw::ToastOverlay::new();
-    toasts.set_child(Some(&view));
-    let window = adw::ApplicationWindow::builder()
-        .application(application)
-        .title("CrabPlay")
-        .default_width(480)
-        .default_height(720)
-        .content(&toasts)
-        .build();
-
-    let (events, incoming) = async_channel::unbounded();
-    let app = Rc::new(App {
-        application: application.clone(),
-        window,
-        toasts,
-        names,
-        device_row,
-        send_group,
-        status_row,
-        stop_button,
-        fps_row,
-        size_row,
-        events,
-        settings: RefCell::new(settings),
-        devices: RefCell::default(),
-        probes: RefCell::default(),
-        discovery: OnceCell::new(),
-        settled: Cell::new(false),
-        session: RefCell::default(),
-        filling: Cell::new(false),
-    });
-    app.update_choices();
-
-    let a = app.clone();
-    video_row.connect_activated(move |_| a.choose_file("Choose a video", "video/*", Job::Video));
-    let a = app.clone();
-    audio_row
-        .connect_activated(move |_| a.choose_file("Choose an audio file", "audio/*", Job::Audio));
-    let a = app.clone();
-    screen_row.connect_activated(move |_| {
-        let source = if a.settings.borrow().pick {
-            ScreenSource::Pick
-        } else {
-            ScreenSource::Main
-        };
-        a.start(Job::Screen(source), a.device());
-    });
-    let a = app.clone();
-    app.stop_button.connect_clicked(move |_| a.stop());
-
-    // Changed options.
-    let a = app.clone();
-    app.device_row.connect_selected_notify(move |row| {
-        if !a.filling.get() {
-            a.settled.set(true);
-            a.remember(|s| s.receiver = label(row));
-            a.update_choices();
-        }
-    });
-    let a = app.clone();
-    app.fps_row.connect_selected_notify(move |row| {
-        a.remember(|s| s.fps = row_fps(row));
-    });
-    let a = app.clone();
-    app.size_row.connect_selected_notify(move |row| {
-        a.remember(|s| s.size = label(row).unwrap_or_default());
-    });
-    let a = app.clone();
-    latency_row.connect_value_notify(move |row| {
-        a.remember(|s| s.latency_ms = row.value().round() as u32);
-    });
-    let a = app.clone();
-    sound_row.connect_active_notify(move |row| a.remember(|s| s.sound = row.is_active()));
-    let a = app.clone();
-    pick_row.connect_active_notify(move |row| a.remember(|s| s.pick = row.is_active()));
-    let a = app.clone();
-    hardware_row
-        .connect_active_notify(move |row| a.remember(|s| s.hardware_encoding = row.is_active()));
-
-    match Discovery::start(&Options::new()) {
-        Ok(discovery) => {
-            let _ = app.discovery.set(discovery);
+        let a = app.clone();
+        glib::timeout_add_seconds_local(1, move || {
+            a.find_receivers();
+            glib::ControlFlow::Continue
+        });
+        let a = app.clone();
+        glib::timeout_add_local_once(HELP_AFTER, move || {
+            a.home.borrow_mut().help = true;
+            a.show();
+        });
+        let a = app.clone();
+        glib::spawn_future_local(async move {
+            while let Ok(msg) = incoming.recv().await {
+                a.handle(msg);
+            }
+        });
+        for signal in [SIGINT, SIGTERM] {
             let a = app.clone();
-            glib::timeout_add_seconds_local(1, move || {
-                if let Some(discovery) = a.discovery.get() {
-                    a.refresh_devices(discovery.devices());
-                }
+            glib_unix::unix_signal_add_local(signal, move || {
+                a.quit();
                 glib::ControlFlow::Continue
             });
         }
-        Err(e) => app
-            .device_row
-            .set_subtitle(&format!("Discovery failed: {e}")),
+        app
     }
 
-    let a = app.clone();
-    app.window.connect_close_request(move |_| {
-        a.quit();
-        glib::Propagation::Stop
-    });
-    for signal in [SIGINT, SIGTERM] {
-        let a = app.clone();
-        glib_unix::unix_signal_add_local(signal, move || {
-            a.quit();
-            glib::ControlFlow::Continue
+    fn add_actions(self: &Rc<Self>) {
+        for (name, keys) in ACTIONS {
+            let keys: &[&str] = if keys.is_empty() { &[] } else { &[keys] };
+            self.application.set_accels_for_action(name, keys);
+        }
+        self.application
+            .set_accels_for_action("app.quit", &["<Control>q"]);
+        self.application
+            .set_accels_for_action("window.close", &["<Control>w"]);
+
+        let quit = gio::SimpleAction::new("quit", None);
+        let app = self.clone();
+        quit.connect_activate(move |_, _| app.quit());
+        self.application.add_action(&quit);
+
+        self.add_action("share-screen", |app| app.start(Media::Screen));
+        self.add_action("play-video", |app| {
+            app.choose_file(&gettext("Play a Video"), "video/*")
+        });
+        self.add_action("play-music", |app| {
+            app.choose_file(&gettext("Play Music"), "audio/*")
+        });
+        self.add_action("play-file", |app| {
+            let file = app.home.borrow().file.clone();
+            if let Some(file) = file {
+                app.start(file);
+            }
+        });
+        self.add_action("discard-file", |app| {
+            app.home.borrow_mut().file = None;
+            app.show();
+        });
+        self.add_action("add-address", App::ask_address);
+        self.add_action("stop", |app| app.stop());
+        self.add_action("try-again", |app| {
+            let session = app.session.borrow().clone();
+            if let Some(session) = session {
+                app.start_on(session.media, session.receiver);
+            }
+        });
+        self.add_action("copy-details", |app| {
+            let details = app.session.borrow().as_ref().and_then(Session::details);
+            if let Some(details) = details {
+                app.ui.window.clipboard().set_text(&details);
+                app.ui.toast(&gettext("Copied"));
+            }
+        });
+        self.add_action("preferences", |app| {
+            ui::preferences(&app.settings).present(Some(&app.ui.window));
+        });
+        self.add_action("about", |app| {
+            dialogs::about().present(Some(&app.ui.window));
+        });
+
+        let text = Some(glib::VariantTy::STRING);
+        let receiver = gio::SimpleAction::new_stateful("receiver", text, &"".to_variant());
+        let app = self.clone();
+        receiver.connect_activate(move |_, name| {
+            if let Some(name) = name.and_then(glib::Variant::get::<String>) {
+                app.choose_receiver(name);
+            }
+        });
+        self.ui.window.add_action(&receiver);
+        let remove = gio::SimpleAction::new("remove-address", text);
+        let app = self.clone();
+        remove.connect_activate(move |_, address| {
+            if let Some(address) = address.and_then(glib::Variant::get::<String>) {
+                app.remember(|s| s.addresses.retain(|a| *a != address));
+                app.find_receivers();
+            }
+        });
+        self.ui.window.add_action(&remove);
+    }
+
+    fn add_action(self: &Rc<Self>, name: &str, run: impl Fn(&Rc<App>) + 'static) {
+        let action = gio::SimpleAction::new(name, None);
+        let app = self.clone();
+        action.connect_activate(move |action, _| {
+            // Shortcuts work behind a dialog, too. Stopping has to.
+            if app.ui.window.visible_dialog().is_none() || action.name() == "stop" {
+                run(&app);
+            }
+        });
+        self.ui.window.add_action(&action);
+    }
+
+    fn connect_window(self: &Rc<Self>) {
+        let app = self.clone();
+        self.ui.connect_left_session(move || {
+            // Also when the program went back; then it is gone already.
+            app.session.borrow_mut().take_if(|s| s.is_over());
+            app.show();
+        });
+        let app = self.clone();
+        self.ui.connect_dropped(move |file| {
+            app.open_file(&file);
+            // Unlike a file opened from elsewhere, it was dropped with the
+            // receiver in view.
+            let file = app.home.borrow().file.clone();
+            if let (Some(file), true) = (file, app.can_start()) {
+                app.start(file);
+            }
+        });
+        let app = self.clone();
+        self.ui.window.connect_is_active_notify(move |window| {
+            if window.is_active() {
+                app.application.withdraw_notification(NOTIFICATION);
+            }
+        });
+        let app = self.clone();
+        self.ui.window.connect_close_request(move |_| {
+            app.quit();
+            glib::Propagation::Stop
         });
     }
 
-    app.window.present();
-    glib::spawn_future_local(async move {
-        while let Ok(event) = incoming.recv().await {
-            match event {
-                Event::Job(msg) => app.handle(msg),
-                Event::Limits(name, address, limits) => {
-                    let mut probes = app.probes.borrow_mut();
-                    probes.done(&name, &address, limits, Instant::now());
-                    drop(probes);
-                    app.update_choices();
-                }
-            }
+    /// Draws the state, and allows the actions that make sense in it.
+    fn show(&self) {
+        // Copies: leaving the session's view comes back here.
+        let (home, session) = (self.home.borrow().clone(), self.session.borrow().clone());
+        let selected = home.selected.clone().unwrap_or_default();
+        self.ui
+            .window
+            .change_action_state("receiver", &selected.to_variant());
+        for name in ["share-screen", "play-video", "play-music", "play-file"] {
+            self.enable(name, self.can_start());
         }
-    });
-}
-
-impl App {
-    /// The receiver the user selected.
-    fn device(&self) -> Option<Device> {
-        let devices = self.devices.borrow();
-        devices.get(self.device_row.selected() as usize).cloned()
+        let phase = session.as_ref().map(|s| &s.phase);
+        let stoppable = !matches!(phase, None | Some(Phase::Stopping | Phase::Over(_)));
+        self.enable("stop", stoppable);
+        self.enable("try-again", matches!(phase, Some(Phase::Over(_))));
+        self.ui.show(&home, session.as_ref());
     }
 
-    fn toast(&self, text: &str) {
-        let toast = adw::Toast::new(text);
-        toast.set_use_markup(false);
-        self.toasts.add_toast(toast);
+    fn enable(&self, action: &str, enabled: bool) {
+        let action = self.ui.window.lookup_action(action);
+        if let Some(action) = action.and_downcast::<gio::SimpleAction>() {
+            action.set_enabled(enabled);
+        }
     }
 
-    fn set_status(&self, title: &str, subtitle: &str) {
-        self.status_row.set_title(title);
-        self.status_row.set_subtitle(subtitle);
-    }
-
-    /// Keeps a choice the user made, for the next run too.
+    /// Keeps a choice for the next run, too.
     fn remember(&self, change: impl FnOnce(&mut Settings)) {
-        if self.filling.get() {
-            return;
-        }
         let mut settings = self.settings.borrow_mut();
         change(&mut settings);
         settings.save();
     }
 
-    /// Changes rows without that counting as the user's choice.
-    fn fill(&self, change: impl FnOnce()) {
-        self.filling.set(true);
-        change();
-        self.filling.set(false);
-    }
-
     // The receivers.
 
-    fn refresh_devices(&self, mut found: Vec<Device>) {
-        found.retain(|d| d.airplay.is_some());
-        found.sort_by(|a, b| a.name.cmp(&b.name));
-        let names: Vec<&str> = found.iter().map(|d| d.name.as_str()).collect();
-        if names != labels(&self.names) {
-            let shown = label(&self.device_row);
-            let last = self.settings.borrow().receiver.clone();
-            let index = choices::receiver(
-                &names,
-                shown.as_deref(),
-                last.as_deref(),
-                self.settled.get(),
-            );
-            self.fill(|| {
-                self.names.splice(0, self.names.n_items(), &names);
-                self.device_row.set_selected(index as u32);
-            });
-            self.device_row.set_subtitle(if names.is_empty() {
-                "Looking for AirPlay receivers…"
-            } else {
-                ""
-            });
+    fn find_receivers(&self) {
+        if let Some(discovery) = &self.discovery {
+            self.devices.replace(discovery.devices());
         }
-        // Always: a known receiver may have got another address.
-        self.devices.replace(found);
-        self.update_choices();
-    }
-
-    /// Shows what can be chosen for the selected receiver, and asks the
-    /// receiver what it takes if that is not known.
-    fn update_choices(&self) {
-        let device = self.device();
-        let running = self.session.borrow().is_some();
-        self.send_group.set_sensitive(device.is_some() && !running);
-        self.fps_row.set_sensitive(device.is_some());
-        self.size_row.set_sensitive(device.is_some());
-
-        let mut limits = Limits::default();
-        if let Some(device) = device {
-            limits = self.probes.borrow().limits(&device.name);
-            if !running {
-                self.probe(device);
-            }
-        }
+        self.forget_found_addresses();
         let settings = self.settings.borrow();
-        let (rates, rate) = choices::fps(limits, settings.fps);
-        let rates: Vec<String> = rates.iter().map(|f| format!("{f} fps")).collect();
-        let rates: Vec<&str> = rates.iter().map(String::as_str).collect();
-        let (sizes, size) = choices::sizes(limits, &settings.size);
-        self.fill(|| {
-            set_choices(&self.fps_row, &rates, rate);
-            set_choices(&self.size_row, &sizes, size);
-        });
-    }
-
-    fn probe(&self, device: Device) {
-        let Some(endpoint) = device.airplay.as_ref().map(|a| &a.endpoint) else {
-            return;
-        };
-        let address = (endpoint.address.clone(), endpoint.port);
-        let mut probes = self.probes.borrow_mut();
-        if !probes.due(&device.name, &address, Instant::now()) {
+        let receivers = model::receivers(&self.devices.borrow(), &settings.addresses);
+        let mut home = self.home.borrow_mut();
+        if home.receivers == receivers {
             return;
         }
-        let events = self.events.clone();
-        std::thread::spawn(move || {
-            let limits = match crabplay_core::display_limits(&device) {
-                Ok(Some(l)) => Some(Limits {
-                    width: l.width,
-                    height: l.height,
-                    fps: l.fps,
-                }),
-                // It answers, but does not say.
-                Ok(None) => Some(Limits::default()),
-                Err(e) => {
-                    eprintln!("crabplay: {}: {e}", device.name);
-                    None
-                }
-            };
-            let _ = events.send_blocking(Event::Limits(device.name, address, limits));
-        });
+        home.receivers = receivers;
+        home.select(
+            self.chosen.borrow().as_deref(),
+            settings.receiver.as_deref(),
+        );
+        drop((home, settings));
+        self.show();
     }
 
-    // Sessions.
+    /// An address the user added is of no use once its receiver is found.
+    fn forget_found_addresses(&self) {
+        let devices = self.devices.borrow();
+        let settings = self.settings.borrow();
+        let found: Vec<(String, String)> = devices
+            .iter()
+            .filter(|d| d.plays_video())
+            .flat_map(|d| settings.addresses.iter().map(move |a| (a, d)))
+            .filter(|(address, device)| is_at(device, address))
+            .map(|(address, device)| (address.clone(), device.name.clone()))
+            .collect();
+        drop(settings);
+        for (address, name) in found {
+            if self.chosen.borrow().as_ref() == Some(&address) {
+                self.chosen.replace(Some(name.clone()));
+            }
+            self.remember(|s| {
+                s.addresses.retain(|a| *a != address);
+                if s.receiver.as_ref() == Some(&address) {
+                    s.receiver = Some(name);
+                }
+            });
+        }
+    }
 
-    fn choose_file(self: &Rc<Self>, title: &str, mime: &str, job: fn(PathBuf) -> Job) {
+    fn choose_receiver(&self, name: String) {
+        self.home.borrow_mut().selected = Some(name.clone());
+        self.chosen.replace(Some(name));
+        self.show();
+    }
+
+    fn ask_address(self: &Rc<Self>) {
+        let app = self.clone();
+        let dialog = dialogs::address(move |address| {
+            app.remember(|s| {
+                if !s.addresses.contains(&address) {
+                    s.addresses.push(address.clone());
+                }
+            });
+            // Before the search, which replaces it if it finds a name.
+            app.chosen.replace(Some(address));
+            app.find_receivers();
+            let chosen = app.chosen.borrow().clone();
+            if let Some(name) = chosen {
+                app.choose_receiver(name);
+            }
+        });
+        dialog.present(Some(&self.ui.window));
+    }
+
+    // Files.
+
+    fn choose_file(self: &Rc<Self>, title: &str, mime: &str) {
         let filter = gtk::FileFilter::new();
         filter.add_mime_type(mime);
         let dialog = gtk::FileDialog::builder()
@@ -412,236 +365,268 @@ impl App {
             .default_filter(&filter)
             .build();
         let app = self.clone();
+        let receiver = self.home.borrow().selected.clone();
         // The list may change while the user looks for the file.
-        let device = self.device();
-        self.settled.set(true);
-        dialog.open(Some(&self.window), gio::Cancellable::NONE, move |file| {
+        self.chosen.replace(receiver.clone());
+        dialog.open(Some(&self.ui.window), gio::Cancellable::NONE, move |file| {
             // An error is the user closing the dialog.
-            let Ok(file) = file else { return };
-            match file.path() {
-                Some(path) => app.start(job(path), device.clone()),
-                None => app.toast("Only files on this computer can be played"),
+            let media = file.ok().and_then(|f| app.media(&f));
+            if let (Some(media), Some(receiver)) = (media, receiver) {
+                app.start_on(media, receiver);
             }
         });
     }
 
-    /// Starts `job` on `device`.
-    fn start(&self, job: Job, device: Option<Device>) {
-        // The rows cannot be activated without a receiver or during a
-        // session, but a file dialog can outlast both.
-        if self.session.borrow().is_some() {
-            return self.toast("Stop the current session first");
+    /// Offers to play a file that did not come through the app's own
+    /// buttons.
+    fn open_file(&self, file: &gio::File) {
+        if let Some(media) = self.media(file) {
+            if self.running.borrow().is_some() {
+                self.ui.toast(&gettext_with(
+                    "“{}” can play once this is stopped",
+                    &media.title(),
+                ));
+            }
+            self.home.borrow_mut().file = Some(media);
+            // Not what went wrong before.
+            self.session.borrow_mut().take_if(|s| s.is_over());
+            self.show();
         }
-        let Some(device) = device else {
-            return self.toast("No AirPlay receiver found yet");
-        };
-        self.settled.set(true);
-        self.remember(|s| s.receiver = Some(device.name.clone()));
+    }
 
+    /// What is in `file`; says so if it cannot be played.
+    fn media(&self, file: &gio::File) -> Option<Media> {
+        let Some(path) = file.path() else {
+            self.ui
+                .toast(&gettext("Only files on this computer can be played"));
+            return None;
+        };
+        let mime = file
+            .query_info(
+                gio::FILE_ATTRIBUTE_STANDARD_CONTENT_TYPE,
+                gio::FileQueryInfoFlags::NONE,
+                gio::Cancellable::NONE,
+            )
+            .ok()
+            .and_then(|info| gio::content_type_get_mime_type(&info.content_type()?))
+            .unwrap_or_default();
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let media = Media::from_file(path.clone(), &mime);
+        if media.is_none() {
+            self.ui
+                .toast(&gettext_with("“{}” is neither a video nor music", &name));
+        }
+        media
+    }
+
+    // Sessions.
+
+    fn can_start(&self) -> bool {
+        self.home.borrow().selected.is_some() && self.running.borrow().is_none()
+    }
+
+    /// Sends `media` to the selected receiver.
+    fn start(&self, media: Media) {
+        let receiver = self.home.borrow().selected.clone();
+        if let Some(receiver) = receiver {
+            self.start_on(media, receiver);
+        }
+    }
+
+    fn start_on(&self, media: Media, receiver: String) {
+        // A file dialog can outlast the start of another session.
+        if self.running.borrow().is_some() {
+            return;
+        }
+        self.chosen.replace(Some(receiver.clone()));
+        self.remember(|s| s.receiver = Some(receiver.clone()));
+
+        // The laptop's own screen may go dark while it plays a file.
+        let mut awake = gtk::ApplicationInhibitFlags::SUSPEND;
+        if media == Media::Screen {
+            awake |= gtk::ApplicationInhibitFlags::IDLE;
+        }
+        let inhibitor = self.application.inhibit(
+            Some(&self.ui.window),
+            awake,
+            Some(&gettext("Playing on a TV")),
+        );
         let settings = self.settings.borrow().clone();
-        let mut options = Options::new().to_device(&device);
+        let messages = self.messages.clone();
+        let stopper = crabplay_client::start(
+            job(&media, &settings),
+            self.options(&media, &receiver, &settings),
+            settings.sound,
+            move |msg| {
+                let _ = messages.send_blocking(msg);
+            },
+        );
+        self.running.replace(Some(Running {
+            stopper,
+            inhibitor,
+            pin: None,
+        }));
+        // Its multicasts compete with the stream for the Wi-Fi.
+        if let Some(discovery) = &self.discovery {
+            discovery.pause();
+        }
+        self.home.borrow_mut().file = None;
+        self.session.replace(Some(Session::new(media, receiver)));
+        self.show();
+    }
+
+    fn options(&self, media: &Media, receiver: &str, settings: &Settings) -> Options {
+        let devices = self.devices.borrow();
+        let mut options = match devices.iter().find(|d| d.name == receiver) {
+            Some(device) => Options::new().to_device(device),
+            // An address, or it just went away.
+            None => Options::new().to(receiver),
+        };
         if !settings.hardware_encoding {
             options = options.encoder(Encoder::X264);
         }
         if settings.latency_ms > 0 {
             options = options.latency(Duration::from_millis(settings.latency_ms.into()));
         }
-        let size = label(&self.size_row).and_then(|l| choices::pixels(&l));
-        if let (Some((width, height)), false) = (size, matches!(job, Job::Audio(_))) {
+        // A music file gets a title card of its own size.
+        if let (Some((width, height)), false) = (settings.size, matches!(media, Media::Music(_))) {
             options = options.size(width, height);
         }
-        // The laptop's own screen may go dark while it plays a file.
-        let mut awake = gtk::ApplicationInhibitFlags::SUSPEND;
-        let mut hint = "";
-        if matches!(job, Job::Screen(_)) {
-            options = options.fps(row_fps(&self.fps_row));
-            awake |= gtk::ApplicationInhibitFlags::IDLE;
-            hint = "The desktop may ask what to share";
+        if *media == Media::Screen {
+            options = options.fps(settings.fps);
         }
-
-        self.set_status(&format!("Connecting to {}…", device.name), hint);
-        self.stop_button.set_sensitive(true);
-        let inhibitor =
-            self.application
-                .inhibit(Some(&self.window), awake, Some("Sending to a receiver"));
-        let events = self.events.clone();
-        let stopper = crabplay_client::start(job, options, settings.sound, move |msg| {
-            let _ = events.send_blocking(Event::Job(msg));
-        });
-        self.session.replace(Some(Running {
-            stopper,
-            inhibitor,
-            pin: None,
-        }));
-        // Its multicasts compete with the stream for the Wi-Fi.
-        if let Some(discovery) = self.discovery.get() {
-            discovery.pause();
-        }
-        self.update_choices();
+        options
     }
 
     fn handle(&self, msg: Msg) {
         match msg {
-            Msg::Playing if self.stopping() => {}
-            Msg::Playing => self.set_status("Playing", ""),
-            Msg::Reconnecting => self.set_status("Reconnecting…", ""),
-            Msg::Rates(rates) => self.status_row.set_subtitle(&rates.to_string()),
-            Msg::NoSound => self.toast("Sharing the screen without sound"),
             Msg::Pin(receiver, answer) => self.ask_pin(&receiver, answer),
-            Msg::Ended(error) => self.ended(error.map(|f| f.detail)),
+            Msg::Ended(failure) => self.ended(failure),
+            msg => {
+                if let Some(session) = &mut *self.session.borrow_mut() {
+                    session.update(&msg);
+                }
+                self.show();
+            }
         }
     }
 
-    fn stopping(&self) -> bool {
-        let session = self.session.borrow();
-        session.as_ref().is_some_and(|s| s.stopper.stopped())
+    fn ask_pin(&self, receiver: &str, answer: mpsc::Sender<String>) {
+        let mut running = self.running.borrow_mut();
+        // After a stop, dropping `answer` ends the pairing.
+        let Some(running) = running.as_mut().filter(|r| !r.stopper.stopped()) else {
+            return;
+        };
+        let dialog = dialogs::pin(receiver, move |pin| {
+            let _ = answer.send(pin);
+        });
+        dialog.present(Some(&self.ui.window));
+        close_pin(&mut running.pin);
+        running.pin = Some(dialog);
     }
 
     fn stop(&self) {
-        let Some(session) = &mut *self.session.borrow_mut() else {
-            return;
-        };
-        session.stopper.stop();
-        close_pin(&mut session.pin);
-        self.stop_button.set_sensitive(false);
-        self.set_status("Stopping…", "");
+        if let Some(running) = &mut *self.running.borrow_mut() {
+            running.stopper.stop();
+            close_pin(&mut running.pin);
+        }
+        if let Some(session) = &mut *self.session.borrow_mut() {
+            session.phase = Phase::Stopping;
+        }
+        self.show();
     }
 
-    fn ended(&self, error: Option<String>) {
-        if let Some(mut session) = self.session.take() {
-            close_pin(&mut session.pin);
-            if session.inhibitor != 0 {
-                self.application.uninhibit(session.inhibitor);
+    fn ended(&self, failure: Option<Failure>) {
+        if let Some(mut running) = self.running.take() {
+            close_pin(&mut running.pin);
+            if running.inhibitor != 0 {
+                self.application.uninhibit(running.inhibitor);
             }
         }
-        self.stop_button.set_sensitive(false);
-        if let Some(discovery) = self.discovery.get() {
+        if let Some(discovery) = &self.discovery {
             discovery.resume();
         }
-        match error {
-            // It stays until the next start: these can be long.
-            Some(e) => self.set_status("Something went wrong", &e),
-            None => self.set_status("Idle", ""),
+        let Some(mut session) = self.session.take() else {
+            return self.quit_if_closed();
+        };
+        match failure {
+            Some(failure) => {
+                self.notify(&failure.title, &failure.hint);
+                session.phase = Phase::Over(failure);
+                self.session.replace(Some(session));
+            }
+            // Played to its end.
+            None if session.phase == Phase::Playing && session.media != Media::Screen => {
+                let text = gettext_with("“{}” has ended", &session.media.title());
+                self.notify(&text, "");
+                self.ui.toast(&text);
+            }
+            None => {}
         }
-        self.update_choices();
+        self.show();
         self.quit_if_closed();
     }
+
+    /// For a user who does something else meanwhile.
+    fn notify(&self, title: &str, body: &str) {
+        if !self.ui.window.is_active() {
+            let notification = gio::Notification::new(title);
+            if !body.is_empty() {
+                notification.set_body(Some(body));
+            }
+            self.application
+                .send_notification(Some(NOTIFICATION), &notification);
+        }
+    }
+
+    // The end.
 
     /// Closes the window and quits once the session has ended: otherwise the
     /// receiver would keep showing its last picture.
     fn quit(self: &Rc<Self>) {
-        self.stop();
-        self.window.set_visible(false);
-        if self.session.borrow().is_none() {
+        let window = &self.ui.window;
+        self.remember(|s| {
+            s.window = window.default_size();
+            s.maximized = window.is_maximized();
+        });
+        window.set_visible(false);
+        if self.running.borrow().is_none() {
             return self.application.quit();
         }
+        self.stop();
         let app = self.clone();
         glib::timeout_add_local_once(CLOSE_WAIT, move || app.quit_if_closed());
     }
 
     /// Unless the user launched it again meanwhile.
     fn quit_if_closed(&self) {
-        if !self.window.is_visible() {
+        if !self.ui.window.is_visible() {
             self.application.quit();
         }
     }
+}
 
-    fn ask_pin(&self, receiver: &str, answer: mpsc::Sender<String>) {
-        let mut session = self.session.borrow_mut();
-        // After a stop, dropping `answer` ends the pairing.
-        let Some(session) = session.as_mut().filter(|s| !s.stopper.stopped()) else {
-            return;
-        };
-        let entry = gtk::Entry::builder()
-            .input_purpose(gtk::InputPurpose::Digits)
-            .activates_default(true)
-            .build();
-        let dialog = adw::AlertDialog::new(
-            Some("Pair with the receiver"),
-            Some(&format!("Enter the PIN shown on {receiver}")),
-        );
-        dialog.set_extra_child(Some(&entry));
-        dialog.set_focus(Some(&entry));
-        dialog.add_responses(&[("cancel", "Cancel"), ("pair", "Pair")]);
-        dialog.set_response_appearance("pair", adw::ResponseAppearance::Suggested);
-        dialog.set_default_response(Some("pair"));
-        dialog.set_close_response("cancel");
-        let answer = Cell::new(Some(answer));
-        dialog.connect_response(None, move |_, response| {
-            // Dropped for any other response: that gives up.
-            let answer = answer.take();
-            let pin = entry.text().trim().to_owned();
-            if let (Some(answer), "pair", false) = (answer, response, pin.is_empty()) {
-                let _ = answer.send(pin);
-            }
-        });
-        dialog.present(Some(&self.window));
-        close_pin(&mut session.pin);
-        session.pin = Some(dialog);
+/// Whether an address the user typed is this device's.
+fn is_at(device: &Device, address: &str) -> bool {
+    let port = device.airplay.as_ref().map(|a| a.endpoint.port);
+    device.addresses.iter().any(|ip| {
+        address == ip.to_string()
+            || port.is_some_and(|port| address == SocketAddr::from((*ip, port)).to_string())
+    })
+}
+
+fn job(media: &Media, settings: &Settings) -> Job {
+    match media {
+        Media::Video(path) => Job::Video(path.clone()),
+        Media::Music(path) => Job::Audio(path.clone()),
+        Media::Screen if settings.pick => Job::Screen(ScreenSource::Pick),
+        Media::Screen => Job::Screen(ScreenSource::Main),
     }
 }
 
 /// Closing the dialog gives the pairing up, if it still waits.
 fn close_pin(dialog: &mut Option<adw::AlertDialog>) {
-    if let Some(d) = dialog.take() {
-        d.force_close();
+    if let Some(dialog) = dialog.take() {
+        dialog.force_close();
     }
-}
-
-fn group(title: &str, rows: &[&gtk::Widget]) -> adw::PreferencesGroup {
-    let group = adw::PreferencesGroup::builder().title(title).build();
-    for row in rows {
-        group.add(*row);
-    }
-    group
-}
-
-fn action_row(title: &str, subtitle: &str, icon: &str) -> adw::ActionRow {
-    let row = adw::ActionRow::builder()
-        .title(title)
-        .subtitle(subtitle)
-        .activatable(true)
-        .build();
-    row.add_prefix(&gtk::Image::from_icon_name(icon));
-    row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
-    row
-}
-
-fn switch_row(title: &str, subtitle: &str, active: bool) -> adw::SwitchRow {
-    adw::SwitchRow::builder()
-        .title(title)
-        .subtitle(subtitle)
-        .active(active)
-        .build()
-}
-
-/// Shows `choices` in `row` with the one at `selected` selected. An
-/// unchanged row is left alone: its list may be open.
-fn set_choices(row: &adw::ComboRow, choices: &[&str], selected: usize) {
-    let model = row.model().and_downcast::<gtk::StringList>();
-    if model.is_none_or(|m| labels(&m) != choices) {
-        row.set_model(Some(&gtk::StringList::new(choices)));
-    }
-    if row.selected() != selected as u32 {
-        row.set_selected(selected as u32);
-    }
-}
-
-fn labels(model: &gtk::StringList) -> Vec<glib::GString> {
-    (0..model.n_items())
-        .filter_map(|i| model.string(i))
-        .collect()
-}
-
-/// The selected label.
-fn label(row: &adw::ComboRow) -> Option<String> {
-    let item = row.selected_item().and_downcast::<gtk::StringObject>()?;
-    Some(item.string().into())
-}
-
-/// The frame rate of a label like "60 fps".
-fn row_fps(row: &adw::ComboRow) -> u32 {
-    label(row)
-        .and_then(|l| l.split(' ').next()?.parse().ok())
-        .unwrap_or(60)
 }
