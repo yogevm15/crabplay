@@ -172,7 +172,7 @@ fn probe_input(ffmpeg: &Path, url: &OsString) -> InputInfo {
         debug!("ffprobe not found; not probing the input");
         return InputInfo::default();
     };
-    let child = StdCommand::new(&ffprobe)
+    let child = ffmpeg::command(&ffprobe)
         .args(["-v", "error", "-show_entries"])
         .arg("stream=codec_type,width,height,avg_frame_rate:format=duration")
         .args(["-of", "compact"])

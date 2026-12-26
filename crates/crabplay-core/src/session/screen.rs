@@ -138,6 +138,10 @@ fn screen_ffmpeg(target: ScreenTarget, opts: PlayOptions, ctx: &Ctx) -> Result<(
         os: std::env::consts::OS,
         var: &var,
         run: &run,
+        #[cfg(windows)]
+        windows: &crate::media::windows::titles,
+        #[cfg(not(windows))]
+        windows: &Vec::new,
     };
     let input = screencap::ffmpeg_input(&env, &target, capture_fps(fps), !opts.no_audio)?;
     for n in &input.notes {
