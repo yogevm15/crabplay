@@ -10,35 +10,34 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, WS_EX_TOOLWINDOW,
 };
 
-use crate::media::screencap::{Monitor, Window};
+use crate::media::screencap::{Screen, Window};
 
-/// The screens in the order of ddagrab's `output_idx`: the outputs of the
-/// first graphics adapter.
-pub fn monitors() -> Vec<Monitor> {
-    let mut monitors = Vec::new();
+/// The screens of all graphics adapters, those of the first one in the order
+/// of ddagrab's `output_idx`.
+pub fn screens() -> Vec<Screen> {
+    let mut screens = Vec::new();
     // SAFETY: plain COM calls on objects that live as long as they are used.
     unsafe {
-        let adapter = CreateDXGIFactory1::<IDXGIFactory1>().and_then(|f| f.EnumAdapters1(0));
-        let Ok(adapter) = adapter else {
-            return monitors;
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+            return screens;
         };
-        while let Ok(output) = adapter.EnumOutputs(monitors.len() as u32) {
-            let Ok(desc) = output.GetDesc() else { break };
-            let r = desc.DesktopCoordinates;
-            let name = &desc.DeviceName;
-            let end = name.iter().position(|c| *c == 0).unwrap_or(name.len());
-            monitors.push(Monitor {
-                name: String::from_utf16_lossy(&name[..end]),
-                // The main screen is where the desktop's coordinates start.
-                primary: (r.left, r.top) == (0, 0),
-                width: (r.right - r.left) as u32,
-                height: (r.bottom - r.top) as u32,
-                x: r.left,
-                y: r.top,
-            });
+        let adapters = (0..).map_while(|i| factory.EnumAdapters1(i).ok());
+        for (i, adapter) in adapters.enumerate() {
+            let outputs = (0..).map_while(|n| adapter.EnumOutputs(n).ok());
+            for desc in outputs.map_while(|output| output.GetDesc().ok()) {
+                let r = desc.DesktopCoordinates;
+                screens.push(Screen {
+                    handle: desc.Monitor.0 as usize,
+                    first_adapter: i == 0,
+                    x: r.left,
+                    y: r.top,
+                    width: (r.right - r.left) as u32,
+                    height: (r.bottom - r.top) as u32,
+                });
+            }
         }
     }
-    monitors
+    screens
 }
 
 /// The windows a user would call open, topmost first.

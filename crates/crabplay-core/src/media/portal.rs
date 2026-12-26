@@ -220,13 +220,13 @@ impl PortalCapture {
                 .filter(|t| !t.is_empty()),
         };
         let sources = match target {
-            ScreenTarget::Window(_) => SourceType::WINDOW,
+            ScreenTarget::Window(_) | ScreenTarget::WindowId(_) => SourceType::WINDOW,
             ScreenTarget::Display(2..) => SourceType::MONITOR,
             ScreenTarget::Display(_) | ScreenTarget::Pick => {
                 SourceType::MONITOR | SourceType::WINDOW
             }
         };
-        if matches!(target, ScreenTarget::Window(_) | ScreenTarget::Display(2..)) {
+        if !matches!(target, ScreenTarget::Display(1) | ScreenTarget::Pick) {
             warn!("screen: the desktop's picker chooses the screen or window (the portal cannot be told which)");
         }
         info!("screen: asking the desktop's screen-sharing portal (answer its dialog)");

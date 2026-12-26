@@ -351,6 +351,9 @@ pub enum ScreenSource {
     /// The first window whose title contains this text, in any case (X11
     /// and Windows; on Wayland the desktop's dialog chooses).
     Window(String),
+    /// The window with this ID: an X11 window ID or an `HWND`. Unlike its
+    /// title, it stays the same ([`screen_sources`] has it).
+    WindowId(u64),
     /// Ask the user (the desktop's picker; Wayland asks again even when a
     /// choice was remembered).
     Pick,
@@ -398,17 +401,17 @@ pub fn screen_sources() -> Vec<Shareable> {
     #[cfg(all(windows, feature = "ffmpeg"))]
     {
         use crate::media::windows;
-        let screens = windows::monitors().into_iter().zip(1..);
-        let screens = screens.map(|(m, n)| Shareable::Screen {
+        let screens = windows::screens().into_iter().zip(1..);
+        let screens = screens.map(|(s, n)| Shareable::Screen {
             source: ScreenSource::Display(n),
-            x: m.x,
-            y: m.y,
-            width: m.width,
-            height: m.height,
+            x: s.x,
+            y: s.y,
+            width: s.width,
+            height: s.height,
         });
         let windows = windows::open_windows().into_iter();
         let windows = windows.map(|w| Shareable::Window {
-            source: ScreenSource::Window(w.title.clone()),
+            source: ScreenSource::WindowId(w.handle as u64),
             title: w.title,
         });
         screens.chain(windows).collect()
@@ -434,6 +437,7 @@ pub fn screen(source: ScreenSource, options: Options) -> Result<Session> {
         ScreenSource::Main => ScreenTarget::Display(1),
         ScreenSource::Display(n) => ScreenTarget::Display(n.max(1)),
         ScreenSource::Window(t) => ScreenTarget::Window(t),
+        ScreenSource::WindowId(id) => ScreenTarget::WindowId(id),
         ScreenSource::Pick => ScreenTarget::Pick,
     };
     start_session(&options, |o| {

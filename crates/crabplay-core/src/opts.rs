@@ -97,6 +97,8 @@ pub enum ScreenTarget {
     Display(u32),
     /// A window by a part of its title (X11 and Windows).
     Window(String),
+    /// The window with this ID (an X11 ID, an `HWND`).
+    WindowId(u64),
     /// The user chooses (the desktop's picker).
     Pick,
 }
