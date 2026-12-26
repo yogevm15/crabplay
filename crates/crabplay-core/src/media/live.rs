@@ -34,6 +34,7 @@ use crate::log::Level;
 use crate::media::ffmpeg::{self, Process};
 use crate::media::h264::{self, AvcConfig};
 use crate::media::input::{Input, PcmTrack, Stop, STOP_POLL};
+use crate::media::pacer::FramePacer;
 use crate::media::packet::{Buffer, Kind, PacketSource};
 use crate::opts::{RawAudioSpec, RawVideoSpec};
 use crate::types::{
@@ -795,10 +796,10 @@ impl LiveInput {
             threads: Vec::new(),
             stop,
         };
-        let gap = 0.8e6 / opts.video_out.fps.as_f64().max(1.0);
+        let pacer = FramePacer::cutting(opts.video_in.fps, opts.video_out.fps);
         let shared = live.clone();
         me.spawn("live-source", move || {
-            read_source(source, audio, gap as u64, &shared)
+            read_source(source, audio, pacer, &shared)
         })?;
         me.spawn("live-encoder", move || {
             Supervisor::new(opts, live, encoder).run()
@@ -820,10 +821,9 @@ impl LiveInput {
 fn read_source(
     mut source: Box<dyn PacketSource>,
     mut audio: Option<PcmTrack>,
-    min_gap_us: u64,
+    mut pacer: FramePacer,
     live: &Live,
 ) {
-    let mut last = None;
     let mut sound = VecDeque::new();
     loop {
         let packet = source.next_packet();
@@ -849,10 +849,10 @@ fn read_source(
         }
         match p.kind {
             Kind::Video => {
-                if last.is_some_and(|l| p.pts_us < l + min_gap_us) {
+                if p.pts_us < pacer.next() {
                     continue;
                 }
-                last = Some(p.pts_us);
+                pacer.keep(p.pts_us);
                 st.offered += 1;
                 if st.slot.replace((p.pts_us, p.payload)).is_some() {
                     st.replaced += 1;

@@ -1,6 +1,6 @@
 //! [`Stream`]: a program's own frames and sound, in process.
 //!
-//! The writers queue packets that the session reads as its input: raw
+//! The writers queue packets that the session reads: raw
 //! frames go to the built-in H.264 encoder (keyframes on demand), the
 //! program's own H.264 is passed through. Writing never blocks: a frame
 //! the encoder has no room for is dropped and reported as
@@ -12,13 +12,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use super::options::{Options, VideoSpec};
+use super::options::{Options, PixelFormat, VideoSpec};
 use super::session::{ReceiverInfo, Session, SessionState, Stopper};
 use crate::error::{Error, Result};
 use crate::events::{EndInfo, Event, Started, Stats};
+use crate::media::pacer::FramePacer;
 use crate::media::packet::{Buffer, Kind, Packet, PacketSource, Pool};
 use crate::opts::InputSpec;
 use crate::session::Frames;
+use crate::util::ratio::Ratio;
 
 /// Raw frames (or access units) waiting for the session; more are
 /// dropped. The encoder keeps a queue of its own.
@@ -106,7 +108,8 @@ pub struct H264 {
     pub keyframe: bool,
     /// Start codes (Annex B); otherwise 4-byte big-endian lengths (AVCC).
     pub annex_b: bool,
-    /// Presentation time; must increase (no B-frames).
+    /// When to show it; must increase (no B-frames). On the clock of the
+    /// sound's timestamps: with an [`AudioWriter`], [`Stream::elapsed`].
     pub pts: Duration,
 }
 
@@ -148,8 +151,7 @@ impl Pipe {
     }
 
     fn push(&self, kind: Kind, pts: Duration, payload: impl Into<Buffer>) {
-        let pts_us = u64::try_from(pts.as_micros()).unwrap_or(u64::MAX);
-        let p = Packet::new(kind, pts_us, payload);
+        let p = Packet::new(kind, micros(pts), payload);
         let mut st = self.lock();
         if st.closed {
             return;
@@ -222,6 +224,55 @@ impl std::ops::DerefMut for FrameBuffer {
 // ---------------------------------------------------------------------------
 // The stream
 
+/// Cuts the program's raw frames down to the stream's rate.
+struct RateLimit {
+    /// By the frames' timestamps.
+    pts: FramePacer,
+    last_pts: Duration,
+    /// By when the frames were given: [`Stream::wants_frame`] has no
+    /// timestamp, and the program's may be on a clock of its own.
+    given: FramePacer,
+}
+
+fn micros(t: Duration) -> u64 {
+    u64::try_from(t.as_micros()).unwrap_or(u64::MAX)
+}
+
+impl RateLimit {
+    fn new(fps: u32) -> RateLimit {
+        let pacer = FramePacer::new(Ratio::integer(fps));
+        RateLimit {
+            pts: pacer.clone(),
+            last_pts: Duration::ZERO,
+            given: pacer,
+        }
+    }
+
+    /// Whether a frame given at `now` would be taken.
+    fn wants(&self, now: Duration) -> bool {
+        micros(now) >= self.given.next()
+    }
+
+    /// Whether the frame with `pts` is taken.
+    fn accepts(&self, pts: Duration) -> Result<bool> {
+        if pts < self.last_pts {
+            return Err(Error::usage(format!(
+                "a frame at {pts:?} after one at {:?}: the timestamps have to go forward, \
+                 also when a clip starts over (Stream::elapsed does)",
+                self.last_pts
+            )));
+        }
+        Ok(micros(pts) >= self.pts.next())
+    }
+
+    /// The frame with `pts` was taken at `now`.
+    fn take(&mut self, pts: Duration, now: Duration) {
+        self.pts.keep(micros(pts));
+        self.given.keep(micros(now));
+        self.last_pts = pts;
+    }
+}
+
 /// A live stream of the program's own frames and sound to the receivers
 /// of its [`Options`]. Dropping it stops it: every receiver gets its
 /// teardown before `drop` returns.
@@ -250,8 +301,7 @@ pub struct Stream {
     video: VideoSpec,
     audio: Option<(u32, u8)>,
     frame_size: usize,
-    min_gap: Duration,
-    last_video: Option<Duration>,
+    rate: RateLimit,
     /// The program's H.264: drop until the next IDR.
     need_idr: bool,
     t0: Instant,
@@ -332,10 +382,9 @@ impl Stream {
             frame_size: video
                 .format
                 .map_or(0, |f| f.frame_size(video.width, video.height)),
-            min_gap: Duration::from_micros(850_000 / u64::from(video.fps)),
+            rate: RateLimit::new(video.fps),
             video,
             audio: options.audio,
-            last_video: None,
             need_idr: true,
             t0,
             convert,
@@ -357,7 +406,8 @@ impl Stream {
         self.session().state_handle().connected()
     }
 
-    /// Time since the stream started: a clock for programs without one.
+    /// Time since the stream started: the clock of [`AudioWriter`], and
+    /// one to take the timestamps of frames from.
     pub fn elapsed(&self) -> Duration {
         self.t0.elapsed()
     }
@@ -368,16 +418,33 @@ impl Stream {
         self.video.format.is_some()
             && self.open()
             && self.pipe.lock().video < VIDEO_QUEUE
-            && self
-                .last_video
-                .is_none_or(|l| self.elapsed() >= l + self.min_gap)
+            && self.rate.wants(self.elapsed())
+    }
+
+    fn raw_format(&self) -> Result<PixelFormat> {
+        self.video
+            .format
+            .ok_or_else(|| Error::usage("this stream takes H.264 (write_h264)"))
+    }
+
+    fn accepts_video(&self, pts: Duration) -> Result<bool> {
+        Ok(self.rate.accepts(pts)? && self.open() && self.pipe.lock().video < VIDEO_QUEUE)
+    }
+
+    fn queue_video(&mut self, frame: Buffer, pts: Duration) -> Written {
+        self.pipe.push(Kind::Video, pts, frame);
+        self.rate.take(pts, self.elapsed());
+        Written::Queued
     }
 
     /// One raw frame in the stream's size and pixel format, rows packed.
+    ///
+    /// `pts` is when to show it, on the clock of the sound's timestamps.
+    /// With an [`AudioWriter`] that is [`elapsed`](Stream::elapsed); else
+    /// any clock will do, as long as it goes forward: a frame from before
+    /// the last one is an error.
     pub fn write_video(&mut self, frame: &[u8], pts: Duration) -> Result<Written> {
-        let Some(format) = self.video.format else {
-            return Err(Error::usage("this stream takes H.264 (write_h264)"));
-        };
+        let format = self.raw_format()?;
         if frame.len() != self.frame_size {
             return Err(Error::usage(format!(
                 "a {}x{} {} frame is {} bytes, not {}",
@@ -388,23 +455,19 @@ impl Stream {
                 frame.len()
             )));
         }
-        if !self.accept_video(pts) {
+        if !self.accepts_video(pts)? {
             return Ok(Written::Dropped);
         }
         let mut buffer = self.pipe.pool.get(frame.len());
         buffer.copy_from_slice(frame);
-        self.pipe.push(Kind::Video, pts, buffer);
-        self.last_video = Some(pts);
-        Ok(Written::Queued)
+        Ok(self.queue_video(buffer, pts))
     }
 
     /// One raw frame with padded rows, bottom-up rows or separate planes
     /// (see [`Frame`]); packed while copied.
     pub fn write_video_frame(&mut self, frame: Frame<'_>, pts: Duration) -> Result<Written> {
-        let Some(format) = self.video.format else {
-            return Err(Error::usage("this stream takes H.264 (write_h264)"));
-        };
-        if !self.accept_video(pts) {
+        let format = self.raw_format()?;
+        if !self.accepts_video(pts)? {
             return Ok(Written::Dropped);
         }
         let mut buffer = self.pipe.pool.get(self.frame_size);
@@ -437,9 +500,7 @@ impl Stream {
                 out = rest;
             }
         }
-        self.pipe.push(Kind::Video, pts, buffer);
-        self.last_video = Some(pts);
-        Ok(Written::Queued)
+        Ok(self.queue_video(buffer, pts))
     }
 
     /// A buffer for one packed raw frame (reused between frames) to fill
@@ -452,22 +513,18 @@ impl Stream {
     /// Queues a filled [`FrameBuffer`] (or drops it, like
     /// [`write_video`](Stream::write_video); the buffer is reused).
     pub fn submit(&mut self, buffer: FrameBuffer, pts: Duration) -> Result<Written> {
-        if self.video.format.is_none() {
-            return Err(Error::usage("this stream takes H.264 (write_h264)"));
-        }
+        self.raw_format()?;
         if buffer.len() != self.frame_size {
             return Err(Error::usage("a frame buffer of another stream"));
         }
-        if !self.accept_video(pts) {
+        if !self.accepts_video(pts)? {
             return Ok(Written::Dropped);
         }
-        self.pipe.push(Kind::Video, pts, buffer.0);
-        self.last_video = Some(pts);
-        Ok(Written::Queued)
+        Ok(self.queue_video(buffer.0, pts))
     }
 
     /// One frame of `0x00RRGGBB` pixels (softbuffer, minifb): the
-    /// stream's format must be [`PixelFormat::Bgr0`](super::PixelFormat::Bgr0) on little-endian
+    /// stream's format must be [`PixelFormat::Bgr0`] on little-endian
     /// machines.
     pub fn write_video_u32(&mut self, frame: &[u32], pts: Duration) -> Result<Written> {
         let mut bytes = std::mem::take(&mut self.scratch);
@@ -481,15 +538,8 @@ impl Stream {
         r
     }
 
-    fn accept_video(&mut self, pts: Duration) -> bool {
-        self.open()
-            && self.pipe.lock().video < VIDEO_QUEUE
-            && self
-                .last_video
-                .is_none_or(|l| pts >= l + self.min_gap || pts < l)
-    }
-
-    /// Interleaved 16-bit PCM in the stream's rate and channels.
+    /// Interleaved 16-bit PCM in the stream's rate and channels. `pts` is
+    /// on the clock of the frames' timestamps.
     pub fn write_audio(&mut self, pcm: &[i16], pts: Duration) -> Result<()> {
         let Some((_, ch)) = self.audio else {
             return Err(Error::usage("this stream has no audio (Options::audio)"));
@@ -536,6 +586,10 @@ impl Stream {
     /// The program's own H.264: one access unit. When the session has no
     /// room for it, it and every following non-IDR picture are dropped and
     /// a keyframe is requested ([`take_keyframe_request`]).
+    ///
+    /// The picture on the receivers starts with the first keyframe after
+    /// they are set up, a second or more after they are connected; one is
+    /// requested then.
     ///
     /// [`take_keyframe_request`]: Stream::take_keyframe_request
     pub fn write_h264(&mut self, au: &[u8], h: H264) -> Result<Written> {
@@ -655,8 +709,8 @@ impl Drop for Stream {
     }
 }
 
-/// -1.0..1.0 to s16, as the Node SDK converts (`floatToS16`): negative
-/// samples scale by 32768, positive ones by 32767.
+/// -1.0..1.0 to s16: negative samples scale by 32768, positive ones by
+/// 32767.
 pub(crate) fn f32_to_i16(s: f32) -> i16 {
     let s = if s.is_nan() { 0.0 } else { s.clamp(-1.0, 1.0) };
     (if s < 0.0 { s * 32768.0 } else { s * 32767.0 }).round() as i16
@@ -816,6 +870,53 @@ impl AudioWriter {
             let pcm: Vec<i16> = pcm.iter().map(|&s| f32_to_i16(s)).collect();
             push_converted(&self.pipe, open, self.convert.as_deref(), pcm, pts);
         }
+    }
+}
+
+#[cfg(test)]
+mod rate_tests {
+    use super::*;
+
+    /// Frames taken of ten seconds at `fps`, with the program's clock
+    /// `ahead` of the stream's. The program asks first, like one that
+    /// reads frames back from the GPU.
+    fn taken(fps: u64, ahead: Duration) -> usize {
+        let mut rate = RateLimit::new(60);
+        (0..fps * 10)
+            .map(|n| Duration::from_micros(3_000_000 + n * 1_000_000 / fps))
+            .filter(|&now| {
+                let take = rate.wants(now) && rate.accepts(now + ahead).unwrap();
+                if take {
+                    rate.take(now + ahead, now);
+                }
+                take
+            })
+            .count()
+    }
+
+    #[test]
+    fn a_faster_display_still_gives_the_full_rate() {
+        for fps in [60, 75, 90, 144] {
+            let n = taken(fps, Duration::ZERO);
+            assert!((597..=601).contains(&n), "{fps} Hz: {n}");
+        }
+    }
+
+    #[test]
+    fn frames_are_wanted_whatever_the_programs_clock() {
+        let n = taken(75, Duration::from_secs(100_000));
+        assert!((597..=601).contains(&n), "{n}");
+    }
+
+    #[test]
+    fn timestamps_that_go_back_are_an_error() {
+        let mut rate = RateLimit::new(60);
+        let s = Duration::from_secs;
+        assert!(rate.accepts(s(600)).unwrap());
+        rate.take(s(600), s(1));
+        assert!(rate.accepts(s(0)).is_err());
+        assert!(!rate.accepts(s(600)).unwrap());
+        assert!(rate.accepts(s(601)).unwrap());
     }
 }
 
