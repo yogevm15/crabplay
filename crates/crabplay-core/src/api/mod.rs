@@ -472,6 +472,7 @@ mod tests {
     use crate::airplay::pairing::fake::{Config, FakeReceiver};
     use crate::events::{ConnectedEvent, EndReason};
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
     use std::time::Duration;
 
     fn device_at(fake: &FakeMirror) -> DeviceInfo {
@@ -483,6 +484,46 @@ mod tests {
         ep.port = fake.addr.port();
         ep.addrs = vec![fake.addr.ip()];
         DeviceInfo::new(&dev, None)
+    }
+
+    /// TEMPORARY: receivers to try an app with by hand.
+    #[test]
+    #[ignore]
+    fn fake_tv() {
+        let slow = Arc::new(AtomicUsize::new(0));
+        let tv = FakeMirror::start(Behaviour {
+            raw_pairing: Some([5; 32]),
+            legacy: Some(([0; 16], [0; 16])),
+            data_rate: Some(slow.clone()),
+            ..Behaviour::default()
+        });
+        let pin = FakeReceiver::start(Config {
+            allow_transient: false,
+            ..Config::default()
+        });
+        let dir = std::path::PathBuf::from(std::env::var_os("FAKE_TV").unwrap());
+        std::fs::write(dir.join("tv.txt"), tv.addr.to_string()).unwrap();
+        std::fs::write(dir.join("pin.txt"), pin.addr.to_string()).unwrap();
+        let start = std::time::Instant::now();
+        while start.elapsed() < Duration::from_secs(600) && !dir.join("over").exists() {
+            std::thread::sleep(Duration::from_millis(200));
+            let rate = if dir.join("slow").exists() { 60_000 } else { 0 };
+            slow.store(rate, Ordering::Relaxed);
+            if std::fs::remove_file(dir.join("vanish")).is_ok() {
+                tv.vanish();
+            }
+            let rec = tv.rec();
+            let state = format!(
+                "video {} audio {} teardown {}\n{:?}\npin {:?}",
+                rec.video.len(),
+                rec.audio.len(),
+                rec.teardown,
+                rec.requests,
+                pin.log()
+            );
+            drop(rec);
+            std::fs::write(dir.join("state.txt"), state).unwrap();
+        }
     }
 
     #[test]

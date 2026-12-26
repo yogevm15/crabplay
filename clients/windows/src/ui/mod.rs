@@ -104,12 +104,7 @@ impl Start {
             .processing(how)
             // Windows refuses one without.
             .activity_id(TITLE);
-        let text = what.text.clone();
-        let _ = self
-            .control
-            .request_notification_result(notification, move |r| {
-                eprintln!("DIAG said {text:?}: {r:?}")
-            });
+        let _ = self.control.request_notification(notification);
     }
 }
 
@@ -158,8 +153,9 @@ impl Links {
             list.shown.set(Some(now));
             list.scroll();
             start.laid_out();
-            // Not for a pixel.
-            let below = now.extent_height - now.viewport_height - now.vertical_offset > 1.0;
+            // Not for the empty margin at the end.
+            let rest = now.extent_height - now.viewport_height - now.vertical_offset;
+            let below = rest > MARGIN;
             if was_below.replace(below) != below {
                 let _ = send.send(Message::MoreBelow(below));
             }

@@ -55,6 +55,13 @@ jobs:
       # What users get has to run without anything installed.
       - run: clients/windows/package.ps1 package
       - run: clients/windows/dev/try.ps1 package target/release/crabplay-windows-listen.exe
+      - run: clients/windows/dev/real.ps1 package real
+        if: ${{ !cancelled() }}
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: real
+          path: real
       - name: Pictures of every state
         if: ${{ !cancelled() }}
         run: clients/windows/dev/shots.ps1 target/release/crabplay-windows-states.exe shots

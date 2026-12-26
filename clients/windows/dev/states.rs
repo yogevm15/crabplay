@@ -147,17 +147,22 @@ mod scene {
                     None,
                 ),
                 ("Conference room 3.14", Some(Note::NeedsPassword)),
+                ("Garage", None),
                 ("Kitchen", None),
                 ("Living Room", None),
                 ("Projector", None),
+                ("Studio", None),
+                ("Terrace", None),
                 ("Workshop", None),
                 ("غرفة الجلوس", None),
             ],
             _ => &several,
         };
-        if name != "undecided" {
-            s.settings.receiver = Some("Living Room".into());
-        }
+        s.settings.receiver = match name {
+            "undecided" => None,
+            "many" => Some("Workshop".into()),
+            _ => Some("Living Room".into()),
+        };
         s.show(
             names
                 .iter()

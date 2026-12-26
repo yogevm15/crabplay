@@ -54,9 +54,6 @@ mod listener {
             let window = automation.ElementFromHandle(HWND(handle as *mut _))?;
             let printer: IUIAutomationNotificationEventHandler = Printer.into();
             automation.AddNotificationEventHandler(&window, TreeScope_Subtree, None, &printer)?;
-            let root = automation.GetRootElement()?;
-            let other: IUIAutomationNotificationEventHandler = Printer.into();
-            automation.AddNotificationEventHandler(&root, TreeScope_Subtree, None, &other)?;
         }
         println!("Listening");
         loop {

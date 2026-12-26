@@ -63,7 +63,6 @@ function Use-Keyboard {
         [void][Win.Input]::SetForegroundWindow($app.MainWindowHandle)
         Start-Sleep -Milliseconds 200
     }
-    "The keyboard is at '$($ui::FocusedElement.Current.Name)'"
 }
 
 # What has the keyboard.
@@ -101,7 +100,6 @@ if ($Listen) {
     Start-Sleep 1
     Stop-Process $listener
     $said = Get-Content -Raw "$config/said.txt"
-    $said
     foreach ($text in "Listening", "Connecting to $off", "isn't responding. Make sure") {
         if (-not $said.Contains($text)) { throw "Screen readers were not told '$text', but: $said" }
     }
