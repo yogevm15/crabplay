@@ -15,6 +15,18 @@ Rust.
 | `crates/crabplay-ffi` | JNI bindings of the core for the Android app. |
 | `crates/crabplay-fairplay` | FairPlay, for receivers without HomeKit pairing (LGPL). |
 
+## Install
+
+The [releases](https://github.com/yogevm15/crabplay/releases) have the apps for
+Linux, Windows and Android. On Linux (GTK 4.14, libadwaita 1.5 or newer), for
+the current user:
+
+```sh
+tar -xzf crabplay-*-linux-x86_64.tar.gz --strip-components=1 -C ~/.local
+```
+
+All but the Android app need ffmpeg (6 or newer).
+
 ## Command line
 
 Playing files needs ffmpeg (6 or newer) on `PATH` or beside the program.
