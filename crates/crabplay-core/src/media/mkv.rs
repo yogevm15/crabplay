@@ -456,7 +456,7 @@ fn unlace(lacing: u8, r: &mut Reader<'_>) -> Result<Vec<Vec<u8>>> {
         // Fixed: equal sizes.
         2 => {
             let rest = r.remaining();
-            if rest % count != 0 {
+            if !rest.is_multiple_of(count) {
                 return Err(r.error("fixed lacing size not divisible by frame count"));
             }
             sizes = vec![rest / count; count - 1];

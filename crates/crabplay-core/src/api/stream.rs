@@ -545,7 +545,7 @@ impl Stream {
         let Some((_, ch)) = self.audio else {
             return Err(Error::usage("this stream has no audio (Options::audio)"));
         };
-        if pcm.len() % ch as usize != 0 {
+        if !pcm.len().is_multiple_of(ch as usize) {
             return Err(Error::usage("PCM must hold whole sample frames"));
         }
         push_converted(
@@ -564,7 +564,7 @@ impl Stream {
         let Some((_, ch)) = self.audio else {
             return Err(Error::usage("this stream has no audio (Options::audio)"));
         };
-        if pcm.len() % ch as usize != 0 {
+        if !pcm.len().is_multiple_of(ch as usize) {
             return Err(Error::usage("PCM must hold whole sample frames"));
         }
         let pcm: Vec<i16> = pcm.iter().map(|&s| f32_to_i16(s)).collect();

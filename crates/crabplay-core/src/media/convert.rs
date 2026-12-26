@@ -165,7 +165,7 @@ pub fn to_i420(fmt: PixelFormat, width: u32, height: u32, data: &[u8]) -> Result
         PixelFormat::Bgr24 => rgb_rows::<3, 2, 0>(data, &mut out),
         PixelFormat::Nv12 => {
             out.y.copy_from_slice(luma);
-            for ((u, v), uv) in out.u.iter_mut().zip(&mut out.v).zip(chroma.chunks_exact(2)) {
+            for ((u, v), uv) in out.u.iter_mut().zip(&mut out.v).zip(chroma.as_chunks::<2>().0) {
                 (*u, *v) = (uv[0], uv[1]);
             }
         }

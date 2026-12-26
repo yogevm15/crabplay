@@ -44,12 +44,12 @@ pub fn i16_available(mode: u8, e: &Edges<16>) -> bool {
 pub fn pred16(mode: u8, e: &Edges<16>, out: &mut [u8; 256]) {
     match (mode, e.top, e.left) {
         (I16_V, Some(t), _) => {
-            for row in out.chunks_exact_mut(16) {
+            for row in out.as_chunks_mut::<16>().0 {
                 row.copy_from_slice(&t);
             }
         }
         (I16_H, _, Some(l)) => {
-            for (row, &v) in out.chunks_exact_mut(16).zip(l.iter()) {
+            for (row, &v) in out.as_chunks_mut::<16>().0.iter_mut().zip(l.iter()) {
                 row.fill(v);
             }
         }
@@ -111,12 +111,12 @@ pub fn chroma_available(mode: u8, e: &Edges<8>) -> bool {
 pub fn pred_chroma(mode: u8, e: &Edges<8>, out: &mut [u8; 64]) {
     match (mode, e.top, e.left) {
         (C_V, Some(t), _) => {
-            for row in out.chunks_exact_mut(8) {
+            for row in out.as_chunks_mut::<8>().0 {
                 row.copy_from_slice(&t);
             }
         }
         (C_H, _, Some(l)) => {
-            for (row, &v) in out.chunks_exact_mut(8).zip(l.iter()) {
+            for (row, &v) in out.as_chunks_mut::<8>().0.iter_mut().zip(l.iter()) {
                 row.fill(v);
             }
         }

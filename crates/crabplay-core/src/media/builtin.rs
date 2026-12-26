@@ -1174,7 +1174,7 @@ pub(crate) mod tests {
         assert_ne!(f.v[..160], [128; 160]);
         // Beep in the first 100 ms, silence after.
         let a = p.audio(480);
-        assert!(a.chunks_exact(4).any(|s| s[0] != 0 || s[1] != 0));
+        assert!(a.as_chunks::<4>().0.iter().any(|s| s[0] != 0 || s[1] != 0));
         p.samples = 4800;
         let a = p.audio(480);
         assert!(a.iter().all(|&b| b == 0));

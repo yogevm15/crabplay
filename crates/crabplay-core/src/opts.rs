@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::airplay::pair::Wanted;
-#[cfg(feature = "ffmpeg")]
+#[cfg(all(target_os = "linux", feature = "portal"))]
 use crate::error::{Error, Result};
 use crate::types::Encoder;
 use crate::util::ratio::Ratio;
@@ -45,9 +45,9 @@ pub struct RawVideoSpec {
 /// The [`RawVideoSpec::pix_fmt`] of H.264 the program encoded itself.
 pub const H264_PIX_FMT: &str = "h264";
 
+#[cfg(all(target_os = "linux", feature = "portal"))]
 impl RawVideoSpec {
     /// Bytes of one packed raw frame.
-    #[cfg(feature = "ffmpeg")]
     pub fn frame_size(&self) -> Result<usize> {
         let pixels = self.size.width as usize * self.size.height as usize;
         match self.pix_fmt.as_str() {

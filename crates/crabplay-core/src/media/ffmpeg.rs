@@ -607,6 +607,7 @@ impl Process {
     }
 
     /// Like [`Process::spawn_logging`], with a pipe to its stdin.
+    #[cfg(all(target_os = "linux", feature = "portal"))]
     pub fn spawn_fed(
         ffmpeg: &Path,
         args: &[OsString],

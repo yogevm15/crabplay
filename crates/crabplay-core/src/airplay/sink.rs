@@ -71,7 +71,7 @@ const STOP_JOIN: Duration = Duration::from_secs(1);
 /// grows to megabytes, seconds of video that nobody sees waiting there and
 /// that arrive too late; this much is plenty for a local network, and the
 /// rest waits in our queue, where late frames can be dropped.
-const SEND_BUFFER: usize = 128 << 10;
+const SEND_BUFFER: usize = 64 << 10;
 /// Highest frame rate offered to a receiver whatever its maxFPS says.
 const MAX_FPS: u32 = 240;
 /// Bitrate ceiling the reference uses (§6.6).

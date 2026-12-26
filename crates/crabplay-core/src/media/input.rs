@@ -368,7 +368,7 @@ impl PcmTrack {
         out: &mut VecDeque<EncodedFrame>,
     ) -> Result<()> {
         let bpf = usize::from(self.spec.channels) * 2;
-        if p.payload.len() % bpf != 0 {
+        if !p.payload.len().is_multiple_of(bpf) {
             return Err(Error::malformed(format!(
                 "{} bytes of PCM are not a whole number of samples",
                 p.payload.len()

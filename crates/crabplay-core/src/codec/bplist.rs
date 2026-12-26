@@ -548,7 +548,11 @@ impl<'a> Decoder<'a> {
                 let n = Self::count(&mut r, low)?;
                 let len = n.checked_mul(2).ok_or_else(|| r.error("string too long"))?;
                 let b = self.take_bytes(&mut r, len)?;
-                let units = b.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]]));
+                let units = b
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_be_bytes([c[0], c[1]]));
                 Plist::String(
                     char::decode_utf16(units)
                         .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))

@@ -114,7 +114,7 @@ const fn gmul(mut a: u8, mut b: u8) -> u8 {
 }
 
 fn mix_columns(state: &mut [u8; 16]) {
-    for col in state.chunks_exact_mut(4) {
+    for col in state.as_chunks_mut::<4>().0 {
         let [a, b, c, d] = [col[0], col[1], col[2], col[3]];
         col[0] = gmul(a, 2) ^ gmul(b, 3) ^ c ^ d;
         col[1] = a ^ gmul(b, 2) ^ gmul(c, 3) ^ d;
@@ -124,7 +124,7 @@ fn mix_columns(state: &mut [u8; 16]) {
 }
 
 fn inv_mix_columns(state: &mut [u8; 16]) {
-    for col in state.chunks_exact_mut(4) {
+    for col in state.as_chunks_mut::<4>().0 {
         let [a, b, c, d] = [col[0], col[1], col[2], col[3]];
         col[0] = gmul(a, 14) ^ gmul(b, 11) ^ gmul(c, 13) ^ gmul(d, 9);
         col[1] = gmul(a, 9) ^ gmul(b, 14) ^ gmul(c, 11) ^ gmul(d, 13);

@@ -93,7 +93,7 @@ fn soak() {
         }));
     }
     let with_audio = var("AUDIO", 1.) > 0.;
-    let audio = with_audio.then(|| RawAudioSpec {
+    let audio = with_audio.then_some(RawAudioSpec {
         sample_rate: 44_100,
         channels: 2,
     });
@@ -116,7 +116,7 @@ fn soak() {
         raw_audio: audio,
         no_audio: !with_audio,
         ..crate::Options::new()
-            .to(&fake.addr.to_string())
+            .to(fake.addr.to_string())
             .play_options(InputSpec::Frames)
     };
     let (addr, secret) = (fake.addr, fake.secret.clone());
@@ -144,7 +144,7 @@ fn soak() {
         )
     });
     let mut seen = (0, 0);
-    let fp = |v: i128| (v * 1000 >> 32) as i64;
+    let fp = |v: i128| ((v * 1000) >> 32) as i64;
     let mut last_shown = 0u64;
     for s in 0..secs {
         rate.store(

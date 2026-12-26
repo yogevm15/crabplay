@@ -127,7 +127,11 @@ pub struct Encoder {
 
 impl Encoder {
     pub fn new(cfg: Config) -> Result<Encoder> {
-        if cfg.width == 0 || cfg.height == 0 || cfg.width % 2 != 0 || cfg.height % 2 != 0 {
+        if cfg.width == 0
+            || cfg.height == 0
+            || !cfg.width.is_multiple_of(2)
+            || !cfg.height.is_multiple_of(2)
+        {
             return Err(Error::unsupported(
                 "h264enc: width and height must be even and non-zero",
             ));

@@ -95,7 +95,7 @@ fn audio_info() -> AudioInfo {
 }
 
 fn video(i: u64, sps: &[u8], pps: &[u8]) -> EncodedFrame {
-    let idr = i % 15 == 0;
+    let idr = i.is_multiple_of(15);
     let data = if idr {
         [
             nal(&[0x09, 0xf0]),

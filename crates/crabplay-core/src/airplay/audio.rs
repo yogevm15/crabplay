@@ -77,7 +77,7 @@ pub fn alac_verbatim(pcm_s16le: &[u8], channels: u8) -> Result<Vec<u8>> {
         )));
     }
     let frame_bytes = ALAC_FRAME_SAMPLES as usize * ch * 2;
-    if pcm_s16le.len() > frame_bytes || pcm_s16le.len() % (2 * ch) != 0 {
+    if pcm_s16le.len() > frame_bytes || !pcm_s16le.len().is_multiple_of(2 * ch) {
         return Err(Error::malformed(format!(
             "alac: {} bytes of PCM is not at most one {}-sample frame",
             pcm_s16le.len(),

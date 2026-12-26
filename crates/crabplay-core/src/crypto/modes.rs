@@ -22,7 +22,7 @@ impl Ctr {
 }
 
 fn check_blocks(data: &[u8]) -> Result<()> {
-    if data.len() % BLOCK_LEN != 0 {
+    if !data.len().is_multiple_of(BLOCK_LEN) {
         return Err(Error::crypto(format!(
             "aes-cbc: length {} is not a multiple of {BLOCK_LEN}",
             data.len()
@@ -37,7 +37,7 @@ fn check_blocks(data: &[u8]) -> Result<()> {
 pub fn cbc_encrypt(aes: &Aes, iv: &mut [u8; BLOCK_LEN], data: &mut [u8]) -> Result<()> {
     check_blocks(data)?;
     let mut mode = cbc::Encryptor::inner_iv_init(aes, (&*iv).into());
-    for block in data.chunks_exact_mut(BLOCK_LEN) {
+    for block in data.as_chunks_mut::<BLOCK_LEN>().0 {
         mode.encrypt_block_mut(aes::Block::from_mut_slice(block));
     }
     *iv = mode.iv_state().into();
@@ -51,7 +51,7 @@ pub fn cbc_encrypt(aes: &Aes, iv: &mut [u8; BLOCK_LEN], data: &mut [u8]) -> Resu
 pub fn cbc_decrypt(aes: &Aes, iv: &mut [u8; BLOCK_LEN], data: &mut [u8]) -> Result<()> {
     check_blocks(data)?;
     let mut mode = cbc::Decryptor::inner_iv_init(aes, (&*iv).into());
-    for block in data.chunks_exact_mut(BLOCK_LEN) {
+    for block in data.as_chunks_mut::<BLOCK_LEN>().0 {
         mode.decrypt_block_mut(aes::Block::from_mut_slice(block));
     }
     *iv = mode.iv_state().into();
