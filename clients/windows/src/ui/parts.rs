@@ -2,6 +2,8 @@
 
 use windows_reactor::*;
 
+use crate::model::{self, State};
+
 // Glyphs of Segoe Fluent Icons, which Windows 10 has as Segoe MDL2 Assets.
 pub const SCREEN: &str = "\u{E7F4}";
 pub const VIDEO: &str = "\u{E714}";
@@ -18,6 +20,23 @@ pub const WINDOW: &str = "\u{E737}";
 pub const COLUMN: f64 = 560.0;
 /// Around the content of a page.
 pub const MARGIN: f64 = 24.0;
+
+/// Around each item of a grid view, to the right and below.
+const GAP: f64 = 4.0;
+/// Lets the last gap hang over the edge of the column.
+pub const OVERHANG: Thickness = Thickness {
+    left: 0.0,
+    top: 0.0,
+    right: -GAP,
+    bottom: 0.0,
+};
+
+/// How wide the items of a grid view are that fill the column, each at least
+/// `min` wide unless there is only one in a row.
+pub fn item_width(state: &State, min: f64) -> f64 {
+    let column = state.width.clamp(super::SMALLEST.0, COLUMN);
+    model::item_width(column - 2.0 * MARGIN, min, GAP)
+}
 
 pub fn text(text: impl AsRef<str>, size: f64) -> TextBlock {
     TextBlock::new()

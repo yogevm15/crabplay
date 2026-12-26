@@ -10,6 +10,9 @@ use crabplay_core::{Device, Options, ScreenSource, Shareable};
 
 use crate::settings::Settings;
 
+/// The title of the window.
+pub const TITLE: &str = "CrabPlay";
+
 /// How long nothing is found before the window offers help.
 const PATIENCE: u32 = 8;
 
@@ -94,7 +97,7 @@ impl Receiver {
 
 fn note(pin: bool, password: bool, paired: bool) -> Option<&'static str> {
     if password {
-        Some("Has a password, which CrabPlay does not support")
+        Some("Password not supported")
     } else {
         (pin && !paired).then_some("Needs a PIN")
     }
@@ -115,8 +118,9 @@ impl Tile {
     }
 }
 
-/// The tiles for `found`, each with its title. Windows with the same title
-/// cannot be told apart when capturing: only the first one is offered.
+/// The tiles for `found`, each with its title, without this app's window.
+/// Windows with the same title cannot be told apart when capturing: only the
+/// first one is offered.
 pub fn tiles(found: &[Shareable]) -> Vec<Tile> {
     let mut tiles: Vec<Tile> = Vec::new();
     let screens = |s: &&Shareable| matches!(s, Shareable::Screen { .. });
@@ -125,7 +129,7 @@ pub fn tiles(found: &[Shareable]) -> Vec<Tile> {
         let (source, title) = match shareable {
             Shareable::Screen { source, .. } if alone => (source, "Entire screen".to_owned()),
             Shareable::Screen { source, .. } => (source, format!("Screen {}", tiles.len() + 1)),
-            Shareable::Window { source, title } => (source, title.clone()),
+            Shareable::Window { source, title } if title != TITLE => (source, title.clone()),
             _ => continue,
         };
         if tiles.iter().all(|t| t.source != *source) {
@@ -533,13 +537,11 @@ impl State {
     }
 }
 
-/// How many tiles of which width fill a row `width` wide, with `gap`
-/// between them.
-pub fn columns(width: f64, gap: f64) -> (usize, f64) {
-    /// Wide enough to recognize a window.
-    const MIN: f64 = 143.0;
-    let n = ((width + gap) / (MIN + gap)).floor().max(1.0);
-    (n as usize, ((width + gap) / n - gap).floor().max(1.0))
+/// How wide equal items are that fill a row `width` wide with `gap` between
+/// them: as many as there is room for at `min`, or one.
+pub fn item_width(width: f64, min: f64, gap: f64) -> f64 {
+    let n = ((width + gap) / (min + gap)).floor().max(1.0);
+    ((width + gap) / n - gap).floor()
 }
 
 #[cfg(test)]
@@ -617,7 +619,7 @@ mod tests {
         assert_eq!(note(true, false, false), Some("Needs a PIN"));
         assert_eq!(note(true, false, true), None);
         assert_eq!(note(false, false, false), None);
-        assert!(note(false, true, false).unwrap().contains("password"));
+        assert!(note(false, true, false).unwrap().contains("Password"));
     }
 
     #[test]
@@ -732,7 +734,13 @@ mod tests {
         let titles = |found: &[Shareable]| -> Vec<String> {
             tiles(found).into_iter().map(|t| t.title).collect()
         };
-        let found = [screen(1), window("Mail"), window("Notes"), window("Mail")];
+        let found = [
+            screen(1),
+            window("Mail"),
+            window(TITLE),
+            window("Notes"),
+            window("Mail"),
+        ];
         assert_eq!(titles(&found), ["Entire screen", "Mail", "Notes"]);
         assert_eq!(titles(&[screen(1), screen(2)]), ["Screen 1", "Screen 2"]);
     }
@@ -758,10 +766,11 @@ mod tests {
     }
 
     #[test]
-    fn tiles_fill_the_row() {
-        assert_eq!(columns(292.0, 4.0), (2, 144.0));
-        assert_eq!(columns(432.0, 4.0), (2, 214.0));
-        assert_eq!(columns(512.0, 4.0), (3, 168.0));
-        assert_eq!(columns(100.0, 8.0), (1, 100.0));
+    fn items_fill_the_row() {
+        assert_eq!(item_width(292.0, 143.0, 4.0), 144.0);
+        assert_eq!(item_width(432.0, 143.0, 4.0), 214.0);
+        assert_eq!(item_width(512.0, 143.0, 4.0), 168.0);
+        assert_eq!(item_width(100.0, 143.0, 4.0), 100.0);
+        assert_eq!(item_width(432.0, f64::INFINITY, 4.0), 432.0);
     }
 }

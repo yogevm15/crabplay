@@ -55,10 +55,10 @@ pub fn view(session: &Session, start: &ElementRef, send: &Send) -> View {
 /// The kind of thing that is sent; a ring turns around it while it has to be
 /// waited for.
 fn picture(what: &What, busy: bool) -> View {
-    let icon = match what {
-        What::Video(_) => VIDEO,
-        What::Audio(_) => MUSIC,
-        What::Screen(..) => SCREEN,
+    let (icon, name) = match what {
+        What::Video(_) => (VIDEO, "Video"),
+        What::Audio(_) => (MUSIC, "Music"),
+        What::Screen(..) => (SCREEN, "Screen"),
     };
     Grid::new()
         .width(112.0)
@@ -69,7 +69,9 @@ fn picture(what: &What, busy: bool) -> View {
                 .width(112.0)
                 .height(112.0)
                 .is_active(busy),
-            glyph(icon, 44.0).foreground(ThemeBrush::AccentText),
+            glyph(icon, 44.0)
+                .foreground(ThemeBrush::AccentText)
+                .automation_name(name),
         ))
         .into()
 }

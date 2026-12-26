@@ -40,40 +40,47 @@ pub fn view(state: &State, start: &ElementRef, send: &Send) -> View {
         .into()
 }
 
+/// A grid of one column: a list view gives its items no names for screen
+/// readers here.
 fn receivers(state: &State, send: &Send) -> View {
+    let width = item_width(state, f64::INFINITY);
     let items = state.receivers.iter().enumerate().map(|(i, r)| {
         let spoken = [Some(r.name.as_str()), r.note].into_iter().flatten();
-        DataItem::new(i, spoken.collect::<Vec<_>>().join(", ")).content(receiver(r, send))
+        keyed(
+            i,
+            GridViewItem::new()
+                .automation_name(spoken.collect::<Vec<_>>().join(", "))
+                .content(receiver(r, width, send)),
+        )
     });
-    card(
-        ListView::new()
-            .selection_mode(ListViewSelectionMode::Single)
-            .automation_name("Receivers")
-            .items(items)
-            .selected_index(state.selected_index())
-            .on_selection_changed({
-                let send = send.clone();
-                move |index: Option<usize>| {
-                    if let Some(index) = index {
-                        let _ = send.send(Message::Select(index));
-                    }
-                }
-            }),
-    )
-    .padding(Thickness::new(0.0, 4.0, 0.0, 4.0))
-    .into()
+    let select = send.clone();
+    GridView::new()
+        .automation_name("Receivers")
+        .margin(OVERHANG)
+        .keyed_items(items)
+        .selected_index(state.selected_index())
+        .on_selection_changed(move |index: Option<usize>| {
+            if let Some(index) = index {
+                let _ = select.send(Message::Select(index));
+            }
+        })
+        .into()
 }
 
-fn receiver(r: &Receiver, send: &Send) -> View {
-    let mut lines: Vec<View> = vec![body(&r.name).into()];
-    lines.extend(r.note.map(|n| quiet(n, 12.0).into()));
+/// All in one line: the rows of a grid view are as high as the first one.
+fn receiver(r: &Receiver, width: f64, send: &Send) -> View {
+    let line = |t: TextBlock| {
+        t.text_wrapping(TextWrapping::NoWrap)
+            .text_trimming(TextTrimming::CharacterEllipsis)
+            .vertical_alignment(VerticalAlignment::Center)
+    };
     let mut parts: Vec<View> = vec![
         glyph(SCREEN, 20.0).into(),
-        column(0.0, lines)
-            .grid_column(1)
-            .vertical_alignment(VerticalAlignment::Center)
-            .into(),
+        line(body(&r.name)).grid_column(1).into(),
     ];
+    if let Some(note) = r.note {
+        parts.push(line(quiet(note, 12.0)).grid_column(2).into());
+    }
     if r.added {
         parts.push(
             Button::new()
@@ -85,12 +92,16 @@ fn receiver(r: &Receiver, send: &Send) -> View {
                 .tooltip("Remove"),
         );
     }
-    Grid::new()
-        .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
-        .column_spacing(16.0)
-        .min_height(52.0)
-        .children(parts)
-        .into()
+    card(
+        Grid::new()
+            .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
+            .column_spacing(16.0)
+            .margin(Thickness::new(16.0, 0.0, 12.0, 0.0))
+            .min_height(48.0)
+            .children(parts),
+    )
+    .width(width)
+    .into()
 }
 
 fn by_address(send: &Send) -> View {

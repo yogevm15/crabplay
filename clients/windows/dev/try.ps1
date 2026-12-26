@@ -33,8 +33,9 @@ function Start-App([string]$Address) {
 function Find([string]$Name, $Pattern) {
     $all = [System.Windows.Automation.Condition]::TrueCondition
     for ($i = 0; $i -lt 150; $i++) {
-        $names = foreach ($e in $window.FindAll("Descendants", $all)) {
-            $e.Current.Name
+        $names = [Collections.Generic.List[string]]::new()
+        foreach ($e in $window.FindAll("Descendants", $all)) {
+            $names.Add($e.Current.Name)
             $found = $null
             if ($e.Current.Name -ne $Name -or -not $e.Current.IsEnabled) { continue }
             if (-not $Pattern) { return $e }

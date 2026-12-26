@@ -10,7 +10,7 @@ use crate::settings::{index_of, Choices, Settings, DELAYS, FRAME_RATES, RESOLUTI
 
 const SOURCE: &str = "https://github.com/yogevm15/crabplay";
 
-pub fn view(state: &State, start: &ElementRef, send: &Send) -> View {
+pub fn view(state: &State, send: &Send) -> View {
     let s = &state.settings;
     page(column(
         4.0,
@@ -22,8 +22,7 @@ pub fn view(state: &State, start: &ElementRef, send: &Send) -> View {
                 "Automatic is up to 1080p. A receiver never gets more than it can show.",
                 choose("Resolution", RESOLUTIONS, &s.resolution, send, |s, i| {
                     s.resolution = RESOLUTIONS[i].1;
-                })
-                .element_ref(start),
+                }),
             ),
             setting(
                 "Frame rate",

@@ -100,7 +100,9 @@ impl App {
                 self.state.found(discovery.devices());
             }
             // It may be put there while the app runs.
-            self.state.ffmpeg |= crabplay_core::find_ffmpeg().is_some();
+            if !self.state.ffmpeg {
+                self.state.ffmpeg = crabplay_core::find_ffmpeg().is_some();
+            }
         }
         if self.state.page == Page::Share && self.seconds.is_multiple_of(2) {
             self.look_for_tiles(cx);

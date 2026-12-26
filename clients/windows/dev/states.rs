@@ -104,10 +104,7 @@ mod scene {
                     "Büro im Dachgeschoss, hinten links neben dem Fenster zum Hof",
                     None,
                 ),
-                (
-                    "Conference room 3.14",
-                    Some("Has a password, which CrabPlay does not support"),
-                ),
+                ("Conference room 3.14", Some("Password not supported")),
                 ("Kitchen", None),
                 ("Living Room", None),
                 ("Projector", None),

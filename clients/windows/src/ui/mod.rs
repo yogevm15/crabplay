@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use windows_reactor::*;
 
 use crate::app::Message;
-use crate::model::{Page, Prompt, State};
+use crate::model::{Page, Prompt, State, TITLE};
 use crate::settings::Place;
 use parts::*;
 
@@ -26,8 +26,8 @@ const ICON: &[u8] = include_bytes!("../../../icons/crabplay.svg");
 /// Callbacks to the component that shows the views.
 pub type Send = LocalSender<Message>;
 
-/// The whole window. `start` is the control of the page the keyboard starts
-/// at; it stays the same between calls.
+/// The whole window. `start` is the control the keyboard starts at on a page
+/// that has an obvious one; it stays the same between calls.
 pub fn window<C>(state: &State, start: &ElementRef, cx: &mut ViewContext<C>) -> View
 where
     C: Component<Message = Message>,
@@ -47,14 +47,14 @@ where
         visuals = visuals.initial_placement(placement(p));
     }
     cx.window_visuals(visuals);
-    cx.window_title("CrabPlay");
+    cx.window_title(TITLE);
 
     // Keyed, so that another page is another element and slides in.
     let (key, page) = match (&state.session, state.page) {
         (Some(s), _) => ("session", session::view(s, start, send)),
         (None, Page::Home) => ("home", home::view(state, start, send)),
         (None, Page::Share) => ("share", share::view(state, start, send)),
-        (None, Page::Settings) => ("settings", options::view(state, start, send)),
+        (None, Page::Settings) => ("settings", options::view(state, send)),
     };
     let first = start.clone();
     cx.use_effect("focus", key, move || {
@@ -111,7 +111,7 @@ fn placement(p: Place) -> WindowPlacement {
 
 fn title_bar(state: &State, back: bool, send: &Send) -> View {
     let bar = TitleBar::new()
-        .title("CrabPlay")
+        .title(TITLE)
         .icon(Icon::image_svg(EncodedImage::from_static(ICON)))
         .preferred_height(WindowTitleBarHeight::Tall)
         // It would be lower without the settings button.

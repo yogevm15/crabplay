@@ -5,10 +5,10 @@ use windows_reactor::*;
 use super::parts::*;
 use super::Send;
 use crate::app::Message;
-use crate::model::{columns, State, Tile};
+use crate::model::{State, Tile};
 
-/// Between two tiles: the margins of a grid view's items.
-const GAP: f64 = 4.0;
+/// The narrowest tile in which a window can be recognized.
+const MIN: f64 = 143.0;
 
 pub fn view(state: &State, start: &ElementRef, send: &Send) -> View {
     let mut parts: Vec<View> = vec![heading("What do you want to share?", 20.0).into()];
@@ -52,7 +52,7 @@ pub fn view(state: &State, start: &ElementRef, send: &Send) -> View {
 }
 
 fn group(name: &str, tiles: &[&Tile], state: &State, send: &Send) -> View {
-    let (_, width) = columns(state.width.min(COLUMN) - 2.0 * MARGIN, GAP);
+    let width = item_width(state, MIN);
     let sources: Vec<_> = tiles.iter().map(|t| t.source.clone()).collect();
     let selected = sources
         .iter()
@@ -68,8 +68,7 @@ fn group(name: &str, tiles: &[&Tile], state: &State, send: &Send) -> View {
     let send = send.clone();
     GridView::new()
         .automation_name(name)
-        // The items' right margin hangs over the edge of the column.
-        .margin(Thickness::new(0.0, 0.0, -GAP, 0.0))
+        .margin(OVERHANG)
         .keyed_items(items)
         .selected_index(selected)
         .on_selection_changed(move |index: Option<usize>| {
