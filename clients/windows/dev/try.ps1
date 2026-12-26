@@ -3,7 +3,7 @@
 #   try.ps1 <directory of the package>
 param([string]$Package)
 $ErrorActionPreference = "Stop"
-Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms
 $ui = [System.Windows.Automation.AutomationElement]
 trap { Get-Content "$config/log.txt" -ErrorAction Ignore; break }
 
@@ -80,8 +80,10 @@ $file = "$config/video.mp4"
 $address = "$($silent.LocalEndpoint)"
 Start-App $address
 Press "Play a video"
-(Find "File name:" ([System.Windows.Automation.ValuePattern])).SetValue($file)
-Press "Open"
+# The dialog of Windows, with the keyboard in the file's name.
+[void](Find "File name:")
+Start-Sleep 1
+[System.Windows.Forms.SendKeys]::SendWait(($file -replace "[+^%~(){}]", '{$0}') + "{ENTER}")
 [void](Find "Connecting to $address")
 Stop-App
 "It works."
