@@ -85,7 +85,7 @@ mod tests {
     fn fixture_body(rel: &str) -> Vec<u8> {
         let raw = crate::util::vectors::fixture(rel);
         let mut conn = Conn::new(crate::net::http::tests::Duplex::new(&raw));
-        let resp = conn.read_response(false).unwrap();
+        let resp = conn.read_response().unwrap();
         assert_eq!(resp.version, Version::Rtsp10);
         resp.body
     }
@@ -98,7 +98,7 @@ mod tests {
         assert_eq!(info.device_id.as_deref(), Some("AA:BB:CC:00:00:0A"));
         assert_eq!(info.features, 4330070159449382869);
         assert_eq!(
-            crate::airplay::discovery::format_features(info.features),
+            crate::airplay::txt::format_features(info.features),
             "0x4A7FDFD5,0x3C177FDE"
         );
         assert_eq!(info.pk.as_deref(), Some(&(0..32).collect::<Vec<u8>>()[..]));

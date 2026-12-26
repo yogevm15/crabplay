@@ -7,7 +7,7 @@ use super::device::{self, Device};
 use super::iface;
 use super::mdns::{self, BrowseOptions, Cache};
 use crate::airplay::credentials::Store;
-use crate::airplay::discovery::format_features;
+use crate::airplay::txt::format_features;
 use crate::error::{Error, Result};
 use crate::util::hex;
 

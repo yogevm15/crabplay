@@ -101,8 +101,6 @@ impl<'a> Reader<'a> {
 
     read_int!(u16_be, u16, from_be_bytes);
     read_int!(u32_be, u32, from_be_bytes);
-    #[cfg(test)]
-    read_int!(u32_le, u32, from_le_bytes);
     read_int!(u64_be, u64, from_be_bytes);
     #[cfg(feature = "ffmpeg")]
     read_int!(i16_be, i16, from_be_bytes);
@@ -165,10 +163,7 @@ impl Writer {
         self.buf.len()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.buf.is_empty()
-    }
-
+    #[cfg(test)]
     pub fn as_slice(&self) -> &[u8] {
         &self.buf
     }
@@ -193,13 +188,10 @@ impl Writer {
     }
 
     write_int!(u16_be, u16, to_be_bytes);
-    write_int!(u16_le, u16, to_le_bytes);
     write_int!(u32_be, u32, to_be_bytes);
-    write_int!(u32_le, u32, to_le_bytes);
     write_int!(u64_be, u64, to_be_bytes);
-    write_int!(u64_le, u64, to_le_bytes);
+    #[cfg(all(test, feature = "ffmpeg"))]
     write_int!(i16_be, i16, to_be_bytes);
-    write_int!(i32_be, i32, to_be_bytes);
     write_int!(i64_be, i64, to_be_bytes);
 
     /// Big-endian unsigned integer in `n` bytes (`n <= 8`); high bits that
@@ -217,12 +209,6 @@ impl Writer {
     }
 }
 
-impl From<Writer> for Vec<u8> {
-    fn from(w: Writer) -> Vec<u8> {
-        w.buf
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -232,7 +218,7 @@ mod tests {
         let mut w = Writer::new();
         w.u8(1)
             .u16_be(0x0203)
-            .u32_le(0x07060504)
+            .u32_be(0x04050607)
             .uint_be(0x08090a, 3)
             .bytes(b"xy");
         let v = w.into_vec();
@@ -240,7 +226,7 @@ mod tests {
         let mut r = Reader::new(&v, "test");
         assert_eq!(r.u8().unwrap(), 1);
         assert_eq!(r.u16_be().unwrap(), 0x0203);
-        assert_eq!(r.u32_le().unwrap(), 0x07060504);
+        assert_eq!(r.u32_be().unwrap(), 0x04050607);
         assert_eq!(r.uint_be(3).unwrap(), 0x08090a);
         assert_eq!(r.bytes(2).unwrap(), b"xy");
         assert!(r.is_at_end());

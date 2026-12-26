@@ -41,30 +41,6 @@ pub struct Record {
 }
 
 impl Level {
-    /// Parses a level's name (`as_str`: `"debug"`, …).
-    pub fn from_wire(s: &str) -> Option<Level> {
-        [
-            Level::Error,
-            Level::Warn,
-            Level::Info,
-            Level::Debug,
-            Level::Trace,
-        ]
-        .into_iter()
-        .find(|l| l.as_str() == s)
-    }
-
-    /// The level's lower-case name (`"warn"`).
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Level::Error => "error",
-            Level::Warn => "warn",
-            Level::Info => "info",
-            Level::Debug => "debug",
-            Level::Trace => "trace",
-        }
-    }
-
     /// A fixed-width upper-case label (`"WARN "`), for log lines.
     pub fn label(self) -> &'static str {
         match self {
@@ -79,7 +55,13 @@ impl Level {
 
 impl std::fmt::Display for Level {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
+        f.write_str(match self {
+            Level::Error => "error",
+            Level::Warn => "warn",
+            Level::Info => "info",
+            Level::Debug => "debug",
+            Level::Trace => "trace",
+        })
     }
 }
 
@@ -123,7 +105,7 @@ pub fn set_level(level: Level) {
 
 /// Whether a line at `level` would reach a handler.
 #[inline]
-pub fn enabled(level: Level) -> bool {
+pub(crate) fn enabled(level: Level) -> bool {
     level as u8 <= LEVEL.load(Ordering::Relaxed)
 }
 
@@ -137,8 +119,7 @@ pub fn to_stderr(level: Level) {
     set_level(level);
 }
 
-#[doc(hidden)]
-pub fn write(level: Level, module: &str, args: std::fmt::Arguments<'_>) {
+pub(crate) fn write(level: Level, module: &str, args: std::fmt::Arguments<'_>) {
     let Some(logger) = LOGGER.get() else { return };
     let module = module.strip_prefix("crabplay_core::").unwrap_or(module);
     // Messages quote peers (receiver names, their errors): no terminal
@@ -158,8 +139,6 @@ pub fn write(level: Level, module: &str, args: std::fmt::Arguments<'_>) {
     });
 }
 
-#[macro_export]
-#[doc(hidden)]
 macro_rules! log_at {
     ($level:expr, $($arg:tt)+) => {
         if $crate::log::enabled($level) {
@@ -168,18 +147,8 @@ macro_rules! log_at {
     };
 }
 
-#[macro_export]
-#[doc(hidden)]
-macro_rules! error { ($($arg:tt)+) => { $crate::log_at!($crate::log::Level::Error, $($arg)+) }; }
-#[macro_export]
-#[doc(hidden)]
-macro_rules! warn { ($($arg:tt)+) => { $crate::log_at!($crate::log::Level::Warn, $($arg)+) }; }
-#[macro_export]
-#[doc(hidden)]
-macro_rules! info { ($($arg:tt)+) => { $crate::log_at!($crate::log::Level::Info, $($arg)+) }; }
-#[macro_export]
-#[doc(hidden)]
-macro_rules! debug { ($($arg:tt)+) => { $crate::log_at!($crate::log::Level::Debug, $($arg)+) }; }
-#[macro_export]
-#[doc(hidden)]
-macro_rules! trace { ($($arg:tt)+) => { $crate::log_at!($crate::log::Level::Trace, $($arg)+) }; }
+macro_rules! error { ($($arg:tt)+) => { log_at!($crate::log::Level::Error, $($arg)+) }; }
+macro_rules! warn { ($($arg:tt)+) => { log_at!($crate::log::Level::Warn, $($arg)+) }; }
+macro_rules! info { ($($arg:tt)+) => { log_at!($crate::log::Level::Info, $($arg)+) }; }
+macro_rules! debug { ($($arg:tt)+) => { log_at!($crate::log::Level::Debug, $($arg)+) }; }
+macro_rules! trace { ($($arg:tt)+) => { log_at!($crate::log::Level::Trace, $($arg)+) }; }

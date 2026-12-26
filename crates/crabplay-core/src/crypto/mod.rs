@@ -1,4 +1,4 @@
-//! Cryptographic primitives and AirPlay pairing.
+//! Cryptographic primitives.
 
 pub mod modes;
 pub mod ring;

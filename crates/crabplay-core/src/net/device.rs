@@ -6,7 +6,7 @@ use std::net::IpAddr;
 use super::dns::Name;
 use super::mdns::{Cache, Instance};
 use crate::airplay::credentials::Query;
-use crate::airplay::discovery::{split_raop_name, AirPlayTxt, Source};
+use crate::airplay::txt::{split_raop_name, AirPlayTxt, Source};
 use crate::error::{Error, Result};
 
 pub const AIRPLAY_SERVICE: &str = "_airplay._tcp.local";

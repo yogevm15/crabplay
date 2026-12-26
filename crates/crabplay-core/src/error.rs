@@ -1,7 +1,5 @@
 //! Crate-wide error type.
 //!
-//! Conventions (frozen in M0, see ARCHITECTURE.md, "Code Conventions"):
-//!
 //! - Every fallible function returns [`Result<T>`].
 //! - Data from the network or from ffmpeg never causes a panic; malformed
 //!   input becomes [`ErrorKind::Malformed`] with a short message that names
@@ -12,7 +10,7 @@
 use std::borrow::Cow;
 use std::fmt;
 
-/// What went wrong, coarsely. Used for exit codes and retry decisions.
+/// What went wrong, coarsely; retries depend on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ErrorKind {
@@ -37,31 +35,11 @@ pub enum ErrorKind {
     Closed,
     /// An external process (ffmpeg) failed.
     Process,
-    /// Invalid user input that the CLI parser could not catch.
+    /// Invalid input from the user or the program.
     Usage,
-    /// Not implemented yet.
-    Unimplemented,
 }
 
 impl ErrorKind {
-    /// The kind's name in the machine interface (`docs/machine.md`).
-    pub fn id(self) -> &'static str {
-        match self {
-            ErrorKind::Io => "io",
-            ErrorKind::Malformed => "malformed",
-            ErrorKind::Protocol => "protocol",
-            ErrorKind::Crypto => "crypto",
-            ErrorKind::Auth => "auth",
-            ErrorKind::Unsupported => "unsupported",
-            ErrorKind::Timeout => "timeout",
-            ErrorKind::NotFound => "not-found",
-            ErrorKind::Closed => "closed",
-            ErrorKind::Process => "process",
-            ErrorKind::Usage => "usage",
-            ErrorKind::Unimplemented => "unimplemented",
-        }
-    }
-
     /// The kind in words (`"I/O error"`).
     pub fn as_str(self) -> &'static str {
         match self {
@@ -76,7 +54,6 @@ impl ErrorKind {
             ErrorKind::Closed => "connection closed",
             ErrorKind::Process => "process error",
             ErrorKind::Usage => "usage error",
-            ErrorKind::Unimplemented => "not implemented",
         }
     }
 }
@@ -84,16 +61,12 @@ impl ErrorKind {
 /// What went wrong: a [`kind`](Error::kind), a message for people, a
 /// stable [`code`](Error::code) where the case is known
 /// (`pairing-required`, `no-receiver`, `fairplay-required`,
-/// `feature-disabled`, … as in docs/machine.md) and the
-/// [`device`](Error::device) it is about.
+/// `feature-disabled`, …) and the [`device`](Error::device) it is about.
 pub struct Error {
     kind: ErrorKind,
     msg: Cow<'static, str>,
     source: Option<Box<dyn std::error::Error + Send + Sync + 'static>>,
-    /// A stable code for the machine interface (`docs/machine.md`), e.g.
-    /// `pairing-required`; set where the case is known.
     code: Option<&'static str>,
-    /// The receiver the error is about (`--to` label), with `code`.
     device: Option<String>,
 }
 
@@ -113,7 +86,7 @@ impl Error {
     }
 
     #[doc(hidden)]
-    /// Sets the stable machine-interface code.
+    /// Sets the stable code.
     pub fn with_code(mut self, code: &'static str) -> Error {
         self.code = Some(code);
         self
@@ -223,11 +196,6 @@ impl Error {
     #[doc(hidden)]
     pub fn usage(msg: impl Into<Cow<'static, str>>) -> Error {
         Error::new(ErrorKind::Usage, msg)
-    }
-
-    #[doc(hidden)]
-    pub fn unimplemented(what: impl Into<Cow<'static, str>>) -> Error {
-        Error::new(ErrorKind::Unimplemented, what)
     }
 
     #[doc(hidden)]

@@ -11,10 +11,10 @@ use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::time::Duration;
 
 use crate::airplay::credentials::{Identity, Query, Receiver, Store};
-use crate::airplay::discovery::AirPlayTxt;
 use crate::airplay::info::get_info;
 use crate::airplay::pairing::{self, Shared};
 use crate::airplay::secure::SecureStream;
+use crate::airplay::txt::AirPlayTxt;
 use crate::ctx::Ctx;
 use crate::error::{Error, ErrorKind, Result};
 use crate::events::{Event, Paired, PinRequest, Progress, Step, Unpaired};

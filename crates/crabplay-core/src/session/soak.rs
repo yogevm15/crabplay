@@ -20,11 +20,8 @@ fn var(name: &str, default: f64) -> f64 {
 #[test]
 #[ignore = "a measurement, not a check"]
 fn soak() {
-    if let Some(l) = std::env::var("LOG")
-        .ok()
-        .and_then(|l| crate::log::Level::from_wire(&l))
-    {
-        crate::log::to_stderr(l);
+    if std::env::var_os("LOG").is_some() {
+        crate::log::to_stderr(crate::log::Level::Debug);
     }
     let (w, h) = (var("W", 1920.) as u32, var("H", 1080.) as u32);
     let secs = var("SECS", 30.) as usize;
