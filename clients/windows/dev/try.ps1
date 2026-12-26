@@ -6,6 +6,7 @@ $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms
 Add-Type -Namespace Win -Name Input -MemberDefinition @"
 [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool SetForegroundWindow(System.IntPtr w);
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern System.IntPtr GetForegroundWindow();
 "@
 $ui = [System.Windows.Automation.AutomationElement]
 trap { Get-Content "$config/log.txt", "$config/said.txt" -ErrorAction Ignore; break }
@@ -30,7 +31,6 @@ function Start-App([string]$Address) {
         $app.Refresh()
     }
     $script:window = $ui::FromHandle($app.MainWindowHandle)
-    [void][Win.Input]::SetForegroundWindow($app.MainWindowHandle)
 }
 
 # The control called $Name that can be used, with what $Pattern does.
@@ -52,6 +52,18 @@ function Find([string]$Name, $Pattern) {
 
 function Press([string]$Name) {
     (Find $Name ([System.Windows.Automation.InvokePattern])).Invoke()
+}
+
+# Lets the window have what is typed.
+function Use-Keyboard {
+    for ($i = 0; [Win.Input]::GetForegroundWindow() -ne $app.MainWindowHandle; $i++) {
+        if ($i -gt 20) { throw "The window does not come to the front" }
+        # Windows lets only a program do this that was just used.
+        [System.Windows.Forms.SendKeys]::SendWait("%")
+        [void][Win.Input]::SetForegroundWindow($app.MainWindowHandle)
+        Start-Sleep -Milliseconds 200
+    }
+    "The keyboard is at '$($ui::FocusedElement.Current.Name)'"
 }
 
 # What has the keyboard.
@@ -80,7 +92,7 @@ $app.Modules | Where-Object ModuleName -in "Microsoft.ui.xaml.dll", "Microsoft.W
     if (-not $_.FileName.StartsWith((Resolve-Path $Package))) { throw "That is not the app's own" }
 }
 # The keyboard is at the first thing to do from the start.
-Start-Sleep 1
+Use-Keyboard
 [System.Windows.Forms.SendKeys]::SendWait("{ENTER}")
 Press "Share to $off"
 [void](Find "Try again")
