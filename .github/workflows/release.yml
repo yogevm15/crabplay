@@ -67,7 +67,8 @@ jobs:
       - uses: actions/checkout@v4
       - run: cargo build --release --locked -p crabplay-cli -p crabplay-windows
       - run: |
-          powershell -File clients/windows/package.ps1 "$NAME"
+          pwsh -File clients/windows/package.ps1 "$NAME"
+          pwsh -File clients/windows/dev/try.ps1 "$NAME"
           mkdir "$NAME/licenses"
           cp target/release/crabplay.exe "$NAME"
           cp clients/windows/README.md "$NAME/README.txt"

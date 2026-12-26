@@ -5,6 +5,7 @@ param([string]$Package)
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 $ui = [System.Windows.Automation.AutomationElement]
+trap { Get-Content "$config/log.txt" -ErrorAction Ignore; break }
 
 # A receiver that takes connections and never answers, and one that is off.
 $silent = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
@@ -19,7 +20,7 @@ $env:CRABPLAY_FFMPEG = "C:\Windows\System32\where.exe"
 
 function Start-App([string]$Address) {
     if ($Address) { "address=$Address" | Set-Content "$config/windows.txt" }
-    $script:app = Start-Process "$Package/crabplay-windows.exe" -PassThru
+    $script:app = Start-Process "$Package/crabplay-windows.exe" -PassThru -RedirectStandardError "$config/log.txt"
     for ($i = 0; $app.MainWindowHandle -eq 0; $i++) {
         if ($app.HasExited -or $i -gt 100) { throw "The app does not start" }
         Start-Sleep -Milliseconds 100

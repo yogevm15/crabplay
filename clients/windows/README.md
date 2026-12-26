@@ -3,9 +3,10 @@
 A WinUI 3 app in Rust ([windows-reactor](https://docs.rs/windows-reactor)) on
 `crabplay-core`, for Windows 11 and Windows 10 (1809 or newer):
 
-- **Share screen**: a screen (ffmpeg `ddagrab`, the Desktop Duplication API)
-  or a window (ffmpeg `gdigrab`), chosen from a list with previews. The sound
-  stays on the computer: ffmpeg cannot record it on Windows.
+- **Share screen**: a screen (ffmpeg `ddagrab`) or a window, chosen from a list
+  with previews. For windows, use ffmpeg 8.1 or newer (`gfxcapture`): older
+  ones (`gdigrab`) get a black picture of many. The sound stays on the
+  computer: ffmpeg cannot record it on Windows.
 - **Play a video** and **play music**: anything ffmpeg plays. A file can also
   be dropped onto the window. Music gets a title card on the TV.
 

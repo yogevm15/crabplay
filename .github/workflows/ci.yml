@@ -49,12 +49,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - run: cargo clippy -p crabplay-windows -p crabplay-cli --all-targets --all-features -- -D warnings
       - run: cargo test -p crabplay-windows -p crabplay-client
       - run: cargo build --release -p crabplay-windows --all-features
       - run: clients/windows/package.ps1 package
       - run: clients/windows/dev/try.ps1 package
       - name: TEMP capture
+        if: always()
         run: |
           choco install ffmpeg -y --no-progress | Select-Object -Last 3
           ffmpeg -version | Select-Object -First 1
@@ -69,6 +72,7 @@ jobs:
           Stop-Process $p
           exit 0
       - name: Pictures of every state
+        if: always()
         run: clients/windows/dev/shots.ps1 target/release/crabplay-windows-states.exe shots
       - if: always()
         uses: actions/upload-artifact@v4
