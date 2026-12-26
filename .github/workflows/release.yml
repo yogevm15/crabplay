@@ -90,11 +90,11 @@ jobs:
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: 17
+          java-version: 21
       - run: |
           rustup target add aarch64-linux-android x86_64-linux-android
           cargo install --locked cargo-ndk
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" > /dev/null
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.1" > /dev/null
       - run: ./gradlew --no-daemon assembleRelease
         working-directory: clients/android
       - run: |
