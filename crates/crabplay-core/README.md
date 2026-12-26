@@ -10,7 +10,7 @@ What it sends:
 - **Files and URLs** through an ffmpeg subprocess ([`play`], [`play_audio`]).
 - **The screen** natively ([`screen`]): the desktop's ScreenCast portal and
   PipeWire on Wayland (feature `portal`), ffmpeg's x11grab / ddagrab /
-  gdigrab / avfoundation elsewhere.
+  gfxcapture / avfoundation elsewhere.
 - **A program's own frames**: raw pixels (built-in or ffmpeg H.264 encoder)
   or H.264 it encoded itself, e.g. with a hardware encoder ([`stream`]).
 

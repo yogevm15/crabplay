@@ -5,7 +5,7 @@
 //!   encodes the frames with ffmpeg (`media::live`) or, without one, the
 //!   built-in encoder.
 //! - **ffmpeg** (elsewhere): [`play`] with ffmpeg input arguments for this
-//!   OS (`media::screencap`: x11grab, ddagrab/gdigrab, avfoundation).
+//!   OS (`media::screencap`: x11grab, ddagrab/gfxcapture, avfoundation).
 
 use super::*;
 #[cfg(all(target_os = "linux", feature = "portal"))]
@@ -147,14 +147,21 @@ fn screen_ffmpeg(target: ScreenTarget, opts: PlayOptions, ctx: &Ctx) -> Result<(
             .success()
             .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
     };
+    let filter = |name: &str| {
+        let ffmpeg = crate::media::ffmpeg::locate(opts.ffmpeg.as_deref());
+        ffmpeg
+            .and_then(|f| crate::media::ffmpeg::Probe::run(&f))
+            .is_ok_and(|p| p.has_filter(name))
+    };
     let env = screencap::Env {
         os: std::env::consts::OS,
         var: &var,
         run: &run,
         #[cfg(windows)]
-        windows: &crate::media::windows::titles,
+        windows: &crate::media::windows::open_windows,
         #[cfg(not(windows))]
         windows: &Vec::new,
+        filter: &filter,
     };
     let input = screencap::ffmpeg_input(&env, &target, capture_fps(fps), !opts.no_audio)?;
     for n in &input.notes {

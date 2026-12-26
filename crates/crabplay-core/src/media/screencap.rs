@@ -4,7 +4,7 @@
 //! | OS | Screen N | Window by title | Sound |
 //! |---|---|---|---|
 //! | macOS | `avfoundation` "Capture screen N-1" | — | — (needs a virtual device) |
-//! | Windows | `ddagrab` (Desktop Duplication) output N-1 | `gdigrab` `title=`, the whole title of a window from `EnumWindows` | — (no WASAPI loopback in ffmpeg) |
+//! | Windows | `ddagrab` (Desktop Duplication) output N-1 | `gfxcapture` (Windows.Graphics.Capture, ffmpeg 8.1) `hwnd=`, else `gdigrab` `title=`, of a window from `EnumWindows` | — (no WASAPI loopback in ffmpeg) |
 //! | Linux (X11) | `x11grab`, the monitor's area from `xrandr --listmonitors` | `x11grab -window_id` from `xwininfo -root -tree` | PulseAudio/PipeWire `@DEFAULT_MONITOR@` |
 //!
 //! Wayland sessions are refused (`x11grab` sees only X11 clients; the
@@ -12,8 +12,8 @@
 //! (`std::env::consts::OS`) and the helper programs' output is passed in,
 //! so every OS's arguments are tested everywhere.
 //!
-//! Sources: ffmpeg's device documentation (avfoundation, gdigrab,
-//! x11grab, pulse) and filter documentation (ddagrab, hwdownload);
+//! Sources: ffmpeg's device documentation (avfoundation, gdigrab, x11grab,
+//! pulse) and filter documentation (ddagrab, gfxcapture, hwdownload);
 //! PulseAudio's special source names (`@DEFAULT_MONITOR@`).
 
 use crate::error::{Error, Result};
@@ -29,6 +29,14 @@ pub struct ScreenInput {
     pub notes: Vec<String>,
 }
 
+/// An open window on Windows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Window {
+    /// Its `HWND`.
+    pub handle: usize,
+    pub title: String,
+}
+
 /// What the arguments are built from.
 pub struct Env<'a> {
     /// `std::env::consts::OS`.
@@ -38,8 +46,10 @@ pub struct Env<'a> {
     /// Runs a helper program (`xrandr`, `xwininfo`): its stdout, `None`
     /// if it cannot run.
     pub run: &'a dyn Fn(&str, &[&str]) -> Option<String>,
-    /// The titles of the visible windows (asked for on Windows only).
-    pub windows: &'a dyn Fn() -> Vec<String>,
+    /// The open windows (asked for on Windows only).
+    pub windows: &'a dyn Fn() -> Vec<Window>,
+    /// Whether ffmpeg has this filter.
+    pub filter: &'a dyn Fn(&str) -> bool,
 }
 
 /// ffmpeg input arguments that capture `target` at `fps`, with the
@@ -117,15 +127,31 @@ fn windows(env: &Env, target: &ScreenTarget, fps: &str, audio: bool) -> Result<S
                 n - 1
             ),
         ],
-        // gdigrab wants the window's whole title.
         ScreenTarget::Window(text) => {
-            let title = (env.windows)()
-                .into_iter()
-                .find(|title| title_matches(title, text))
+            let windows = (env.windows)();
+            let window = windows
+                .iter()
+                .find(|w| w.title == *text)
+                .or_else(|| windows.iter().find(|w| title_matches(&w.title, text)))
                 .ok_or_else(|| no_window(text))?;
-            let mut a = strings(&["-f", "gdigrab", "-framerate", fps, "-draw_mouse", "1", "-i"]);
-            a.push(format!("title={title}"));
-            a
+            if (env.filter)("gfxcapture") {
+                vec![
+                    "-f".into(),
+                    "lavfi".into(),
+                    "-i".into(),
+                    format!(
+                        "gfxcapture=hwnd={}:max_framerate={fps}:resize_mode=scale_aspect,\
+                         hwdownload,format=bgra",
+                        window.handle
+                    ),
+                ]
+            } else {
+                // Black for windows the graphics card draws, as most
+                // browsers' are.
+                let mut a = strings(&["-f", "gdigrab", "-framerate", fps, "-draw_mouse", "1"]);
+                a.extend(["-i".into(), format!("title={}", window.title)]);
+                a
+            }
         }
         ScreenTarget::Pick => {
             return Err(Error::unsupported(
@@ -148,7 +174,7 @@ fn windows(env: &Env, target: &ScreenTarget, fps: &str, audio: bool) -> Result<S
     })
 }
 
-/// A monitor from `xrandr --listmonitors`.
+/// A monitor, where it is on the desktop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Monitor {
     pub name: String,
@@ -344,7 +370,15 @@ mod tests {
             os,
             var,
             run,
-            windows: &|| vec!["Mail".into(), "Untitled - Notepad".into()],
+            windows: &|| {
+                let titles = ["Gmail", "Mail", "Untitled - Notepad"];
+                let window = |(i, title): (usize, &str)| Window {
+                    handle: 100 + i,
+                    title: title.into(),
+                };
+                titles.into_iter().enumerate().map(window).collect()
+            },
+            filter: &|_| false,
         }
     }
 
@@ -401,6 +435,9 @@ mod tests {
             "-f lavfi -i ddagrab=output_idx=1:framerate=30:draw_mouse=1,hwdownload,format=bgra"
         );
         assert!(!i.audio && i.notes.len() == 1);
+        // A whole title is that window's, wherever else it occurs.
+        let i = ffmpeg_input(&e, &ScreenTarget::Window("Mail".into()), 30, false).unwrap();
+        assert!(joined(&i).ends_with("-i title=Mail"));
         // gdigrab gets the whole title of the window with that part.
         let i = ffmpeg_input(&e, &ScreenTarget::Window("notepad".into()), 30, false).unwrap();
         assert_eq!(
@@ -417,6 +454,17 @@ mod tests {
             ]
         );
         assert!(ffmpeg_input(&e, &ScreenTarget::Window("Paint".into()), 30, false).is_err());
+        // An ffmpeg that can captures what the graphics card draws, too.
+        let e = Env {
+            filter: &|name| name == "gfxcapture",
+            ..e
+        };
+        let i = ffmpeg_input(&e, &ScreenTarget::Window("notepad".into()), 60, false).unwrap();
+        assert_eq!(
+            joined(&i),
+            "-f lavfi -i gfxcapture=hwnd=102:max_framerate=60:resize_mode=scale_aspect,\
+             hwdownload,format=bgra"
+        );
     }
 
     #[test]
