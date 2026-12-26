@@ -432,7 +432,7 @@ pub fn decode(data: &[u8]) -> Result<Plist> {
         ref_size,
         num_objects,
         path: Vec::new(),
-        nodes: 0,
+        nodes: 1,
         bytes: 0,
     };
     d.object(top as usize)
@@ -447,6 +447,7 @@ struct Decoder<'a> {
     num_objects: usize,
     /// Object numbers of the containers being decoded (cycle detection).
     path: Vec<usize>,
+    /// Values decoded or about to be: the top one and one per reference.
     nodes: usize,
     bytes: usize,
 }
@@ -484,7 +485,13 @@ impl<'a> Decoder<'a> {
         Ok(b)
     }
 
-    fn refs(&self, r: &mut Reader<'a>, count: usize) -> Result<Vec<usize>> {
+    fn refs(&mut self, r: &mut Reader<'a>, count: usize) -> Result<Vec<usize>> {
+        // Before allocating: nested containers may share their references,
+        // so a small file can ask for gigabytes.
+        self.nodes = self.nodes.saturating_add(count);
+        if self.nodes > MAX_NODES {
+            return Err(Error::malformed("bplist: too many objects after expansion"));
+        }
         let len = count
             .checked_mul(self.ref_size)
             .ok_or_else(|| r.error("container too large"))?;
@@ -501,10 +508,6 @@ impl<'a> Decoder<'a> {
     }
 
     fn object(&mut self, idx: usize) -> Result<Plist> {
-        self.nodes += 1;
-        if self.nodes > MAX_NODES {
-            return Err(Error::malformed("bplist: too many objects after expansion"));
-        }
         let offset = self.offset_of(idx)?;
         let mut r = Reader::new(self.objects, "bplist");
         r.seek(offset)?;
@@ -1030,6 +1033,26 @@ mod tests {
         raw.extend_from_slice(&offsets);
         raw.extend_from_slice(&[0, 0, 0, 0, 0, 0, 1, 1]);
         raw.extend_from_slice(&(objects.len() as u64).to_be_bytes());
+        raw.extend_from_slice(&0u64.to_be_bytes());
+        raw.extend_from_slice(&table.to_be_bytes());
+        let err = decode(&raw).unwrap_err();
+        assert!(err.to_string().contains("too many objects"), "{err}");
+    }
+
+    /// Too many references fail before any of them is read (or space is
+    /// made for them).
+    #[test]
+    fn references_are_counted_first() {
+        let count = MAX_NODES as u32;
+        let mut raw = MAGIC.to_vec();
+        raw.extend_from_slice(&[0xaf, 0x12]);
+        raw.extend_from_slice(&count.to_be_bytes());
+        // None of them is valid.
+        raw.resize(raw.len() + count as usize, 0xff);
+        let table = raw.len() as u64;
+        raw.push(8);
+        raw.extend_from_slice(&[0, 0, 0, 0, 0, 0, 1, 1]);
+        raw.extend_from_slice(&1u64.to_be_bytes());
         raw.extend_from_slice(&0u64.to_be_bytes());
         raw.extend_from_slice(&table.to_be_bytes());
         let err = decode(&raw).unwrap_err();

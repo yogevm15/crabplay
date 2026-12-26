@@ -31,7 +31,8 @@ impl Default for Limits {
             max_line: 8 * 1024,
             max_head: 64 * 1024,
             max_headers: 128,
-            max_body: 16 * 1024 * 1024,
+            // Read before pairing, from anyone; the largest `/info` is a few KB.
+            max_body: 1024 * 1024,
         }
     }
 }
