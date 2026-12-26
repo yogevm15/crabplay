@@ -8,11 +8,12 @@
 //! - A PipeWire stream on a thread of its own receives raw frames (shared
 //!   memory, BGRx/BGRA/RGBx/RGBA) and keeps only the newest one: the
 //!   compositor sends frames only when something changes.
-//! - [`PortalReader`] turns that into SLRW game input (docs/slrw.md):
-//!   each new frame as it arrives (at most the stream's rate; the newest
-//!   repeated when the screen is still), plus the default output's monitor as PCM
-//!   when sound is on. The session encodes it like `--raw-video` input
-//!   (ffmpeg's x264 tuned for latency, or the built-in encoder).
+//! - The default output's monitor, through ffmpeg's PulseAudio input, on
+//!   another thread. It is started again when it ends (the output was
+//!   unplugged); the picture goes on meanwhile.
+//! - [`PortalSource`] gives both to the session, each stamped with the
+//!   time it was captured: frames as they arrive (at most the stream's
+//!   rate; the newest again now and then when the screen is still).
 //!
 //! Sources: the XDG Desktop Portal ScreenCast interface
 //! (flatpak.github.io/xdg-desktop-portal, org.freedesktop.portal.ScreenCast);
@@ -21,8 +22,9 @@
 use std::collections::VecDeque;
 use std::io::{self, Read};
 use std::os::fd::OwnedFd;
-use std::path::PathBuf;
-use std::sync::{Arc, Condvar, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -33,19 +35,24 @@ use pw::spa;
 
 use crate::error::{Error, Result};
 use crate::media::ffmpeg::{self, Process};
-use crate::media::slrw::{self, Kind, MAGIC};
+use crate::media::packet::{Buffer, Kind, Packet, PacketSource, Pool};
 use crate::opts::ScreenTarget;
 use crate::util::stop::Stop;
 
 /// How long to wait for the first frame after the portal answered.
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
-/// The monitor's PCM format and capture interval.
-pub const AUDIO_RATE: u32 = 48_000;
+/// The monitor's PCM format (what AirPlay takes; ffmpeg converts).
+pub const AUDIO_RATE: u32 = 44_100;
 pub const AUDIO_CHANNELS: u8 = 2;
+/// Sound is read in pieces of 10 ms.
 const AUDIO_INTERVAL: Duration = Duration::from_millis(10);
-const AUDIO_CHUNK: usize = (AUDIO_RATE as usize / 100) * AUDIO_CHANNELS as usize * 2;
-const AUDIO_BACKLOG: usize = 10;
+const AUDIO_SAMPLES: u32 = AUDIO_RATE / 100;
+const AUDIO_CHUNK: usize = AUDIO_SAMPLES as usize * AUDIO_CHANNELS as usize * 2;
+/// Pieces kept when the session does not take them.
+const AUDIO_BACKLOG: usize = 20;
 const AUDIO_START_TIMEOUT: Duration = Duration::from_secs(2);
+/// The pause before the monitor is started again.
+const AUDIO_RETRY: Duration = Duration::from_secs(1);
 /// The file holding the portal's restore token.
 const TOKEN_FILE: &str = "screencast-restore-token";
 
@@ -55,20 +62,34 @@ pub fn wayland_session() -> bool {
         || std::env::var("XDG_SESSION_TYPE").as_deref() == Ok("wayland")
 }
 
-/// The newest frame and what the stream negotiated.
+/// What the capture threads collected.
 #[derive(Default)]
 struct Latest {
-    audio: AudioQueue,
-    /// Packed rows, `width * 4` bytes each.
-    frame: Vec<u8>,
-    width: u32,
-    height: u32,
-    /// The SLRW pixel format name (`bgr0`, ...).
-    format: Option<&'static str>,
+    /// The newest frame, rows packed, in [`Shared::size`] pixels.
+    frame: Option<Arc<Buffer>>,
+    captured: Option<Instant>,
     /// Frames received.
     seq: u64,
+    /// The first frame's size and pixel format; they stay (a window that
+    /// is resized later is cut or gets a border).
+    shape: Option<Shape>,
+    sound: VecDeque<Sound>,
     /// Why the stream ended, once it did.
     ended: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Shape {
+    width: u32,
+    height: u32,
+    /// ffmpeg's name of the pixel format (`bgr0`, ...).
+    format: &'static str,
+}
+
+/// A piece of sound and when its first sample was captured.
+struct Sound {
+    at: Instant,
+    pcm: Vec<u8>,
 }
 
 #[derive(Default)]
@@ -78,11 +99,65 @@ struct Shared {
 }
 
 impl Shared {
+    fn lock(&self) -> MutexGuard<'_, Latest> {
+        self.latest.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn wait<'a>(&self, l: MutexGuard<'a, Latest>, timeout: Duration) -> MutexGuard<'a, Latest> {
+        self.cv
+            .wait_timeout(l, timeout)
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+    }
+
     fn end(&self, why: String) {
-        let mut l = self.latest.lock().unwrap();
-        if l.ended.is_none() {
-            l.ended = Some(why);
+        self.lock().ended.get_or_insert(why);
+        self.cv.notify_all();
+    }
+
+    /// Waits for the first frame, which fixes the stream's shape.
+    fn first_shape(&self, stop: &Stop) -> Result<Shape> {
+        let deadline = Instant::now() + FIRST_FRAME_TIMEOUT;
+        let mut l = self.lock();
+        loop {
+            if let Some(why) = &l.ended {
+                return Err(Error::closed(format!("screen: {why}")));
+            }
+            if let Some(shape) = l.shape {
+                return Ok(shape);
+            }
+            if stop.requested() {
+                return Err(Error::closed("screen: stopped"));
+            }
+            if Instant::now() >= deadline {
+                return Err(Error::closed(
+                    "screen: the portal's PipeWire stream sent no frame within 10 s",
+                ));
+            }
+            l = self.wait(l, Duration::from_millis(100));
         }
+    }
+
+    fn push_frame(&self, frame: Buffer, shape: Shape) {
+        let captured = Instant::now();
+        let mut l = self.lock();
+        l.shape.get_or_insert(shape);
+        // Dropped outside the lock.
+        let old = l.frame.replace(Arc::new(frame));
+        l.captured = Some(captured);
+        l.seq += 1;
+        drop(l);
+        drop(old);
+        self.cv.notify_all();
+    }
+
+    fn push_sound(&self, sound: Sound) {
+        let mut l = self.lock();
+        if l.sound.len() == AUDIO_BACKLOG {
+            l.sound.pop_front();
+        }
+        l.sound.push_back(sound);
+        drop(l);
         self.cv.notify_all();
     }
 }
@@ -91,9 +166,7 @@ impl Shared {
 /// screencast) and the PipeWire thread.
 pub struct PortalCapture {
     shared: Arc<Shared>,
-    width: u32,
-    height: u32,
-    format: &'static str,
+    shape: Shape,
     quit: Option<pw::channel::Sender<()>>,
     thread: Option<JoinHandle<()>>,
     // Dropped last, after the PipeWire stream.
@@ -104,9 +177,7 @@ pub struct PortalCapture {
 impl std::fmt::Debug for PortalCapture {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PortalCapture")
-            .field("width", &self.width)
-            .field("height", &self.height)
-            .field("format", &self.format)
+            .field("shape", &self.shape)
             .finish_non_exhaustive()
     }
 }
@@ -171,61 +242,36 @@ impl PortalCapture {
         };
         let mut cap = PortalCapture {
             shared,
-            width: 0,
-            height: 0,
-            format: "bgr0",
+            shape: Shape {
+                width: 0,
+                height: 0,
+                format: "bgr0",
+            },
             quit: Some(quit_tx),
             thread: Some(thread),
             session: Some(opened.session),
             runtime: Some(runtime),
         };
-
-        // The first frame fixes the stream's size and pixel format.
-        let deadline = Instant::now() + FIRST_FRAME_TIMEOUT;
-        let mut l = cap.shared.latest.lock().unwrap();
-        loop {
-            if let Some(why) = &l.ended {
-                return Err(Error::closed(format!("screen: {why}")));
-            }
-            if l.seq > 0 {
-                break;
-            }
-            let now = Instant::now();
-            if stop.requested() {
-                return Err(Error::closed("screen: stopped"));
-            }
-            if now >= deadline {
-                return Err(Error::closed(
-                    "screen: the portal's PipeWire stream sent no frame within 10 s",
-                ));
-            }
-            l = cap
-                .shared
-                .cv
-                .wait_timeout(l, (deadline - now).min(Duration::from_millis(100)))
-                .unwrap()
-                .0;
-        }
-        let (w, h, f) = (l.width, l.height, l.format.unwrap_or("bgr0"));
-        drop(l);
-        cap.width = w;
-        cap.height = h;
-        cap.format = f;
-        info!("screen: capturing {w}x{h} ({f}) through the portal");
+        cap.shape = cap.shared.first_shape(stop)?;
+        let s = cap.shape;
+        info!(
+            "screen: capturing {}x{} ({}) through the portal",
+            s.width, s.height, s.format
+        );
         Ok(cap)
     }
 
     pub fn width(&self) -> u32 {
-        self.width
+        self.shape.width
     }
 
     pub fn height(&self) -> u32 {
-        self.height
+        self.shape.height
     }
 
-    /// The SLRW pixel format of the frames.
+    /// ffmpeg's name of the frames' pixel format.
     pub fn format(&self) -> &'static str {
-        self.format
+        self.shape.format
     }
 }
 
@@ -330,8 +376,8 @@ async fn open_portal(sources: SourceType, restore: Option<&str>) -> Result<Opene
     })
 }
 
-/// SLRW's name for a PipeWire video format we asked for.
-fn slrw_format(f: spa::param::video::VideoFormat) -> Option<&'static str> {
+/// ffmpeg's name for a PipeWire video format we asked for.
+fn format_name(f: spa::param::video::VideoFormat) -> Option<&'static str> {
     use spa::param::video::VideoFormat as F;
     Some(match f {
         F::BGRx => "bgr0",
@@ -345,7 +391,29 @@ fn slrw_format(f: spa::param::video::VideoFormat) -> Option<&'static str> {
 struct StreamData {
     info: spa::param::video::VideoInfoRaw,
     shared: Arc<Shared>,
+    /// What the frames that follow look like.
+    incoming: Option<Shape>,
+    /// What the session gets: the first frame's.
+    shape: Option<Shape>,
+    pool: Pool,
     logged_kind: bool,
+}
+
+/// Copies `src`'s frame (rows `stride` bytes apart) into `out`'s packed
+/// rows; what `out` has beyond it is black.
+fn copy_frame(src: &[u8], stride: usize, from: Shape, out: &mut [u8], to: Shape) -> bool {
+    let (row, h) = (from.width as usize * 4, from.height as usize);
+    if stride < row || src.len() < stride * (h - 1) + row {
+        return false;
+    }
+    let out_row = to.width as usize * 4;
+    let n = row.min(out_row);
+    for (y, out) in out.chunks_exact_mut(out_row).enumerate() {
+        let shared = if y < h { n } else { 0 };
+        out[..shared].copy_from_slice(&src[y * stride..][..shared]);
+        out[shared..].fill(0);
+    }
+    true
 }
 
 /// Runs PipeWire's loop until `quit` (or the stream fails).
@@ -375,7 +443,10 @@ fn pipewire_loop(
     )?;
     let data = StreamData {
         info: Default::default(),
-        shared: shared.clone(),
+        shared,
+        incoming: None,
+        shape: None,
+        pool: Pool::default(),
         logged_kind: false,
     };
     let _listener = stream
@@ -415,7 +486,7 @@ fn pipewire_loop(
                 return;
             }
             let size = d.info.size();
-            let fmt = slrw_format(d.info.format());
+            let fmt = format_name(d.info.format());
             debug!(
                 "pipewire: format {:?} {}x{} @ {}/{} (max {}/{}, modifier {:#x})",
                 d.info.format(),
@@ -433,20 +504,18 @@ fn pipewire_loop(
                     debug!("pipewire: buffer params: {e}");
                 }
             }
-            let mut l = d.shared.latest.lock().unwrap();
             match fmt {
-                Some(f) => {
-                    l.format = Some(f);
-                    l.width = size.width;
-                    l.height = size.height;
+                Some(format) if size.width > 0 && size.height > 0 => {
+                    d.incoming = Some(Shape {
+                        width: size.width,
+                        height: size.height,
+                        format,
+                    });
                 }
-                None => {
-                    l.ended = Some(format!(
-                        "PipeWire offered {:?}, not a format crabplay takes",
-                        d.info.format()
-                    ));
-                    d.shared.cv.notify_all();
-                }
+                _ => d.shared.end(format!(
+                    "PipeWire offered {:?}, not a format crabplay takes",
+                    d.info.format()
+                )),
             }
         })
         .process(|stream, d| {
@@ -467,43 +536,26 @@ fn pipewire_loop(
                 // A cursor-only or empty update.
                 return;
             }
-            let kind = plane.type_();
-            let mut l = d.shared.latest.lock().unwrap();
-            let (w, h) = (l.width as usize, l.height as usize);
-            if w == 0 || h == 0 || l.format.is_none() {
-                return;
-            }
-            let row = w * 4;
-            let stride = if stride > 0 { stride as usize } else { row };
-            let mut frame = std::mem::take(&mut l.frame);
-            frame.resize(row * h, 0);
-            let pack = |src: &[u8], frame: &mut [u8]| -> bool {
-                let Some(src) = src.get(offset..) else {
-                    return false;
-                };
-                if stride < row || src.len() < stride * (h - 1) + row {
-                    return false;
-                }
-                for y in 0..h {
-                    frame[y * row..(y + 1) * row]
-                        .copy_from_slice(&src[y * stride..y * stride + row]);
-                }
-                true
-            };
             if !d.logged_kind {
-                debug!("pipewire: frames arrive as {kind:?}");
+                debug!("pipewire: frames arrive as {:?}", plane.type_());
                 d.logged_kind = true;
             }
-            let ok = match plane.data() {
-                Some(bytes) => pack(bytes, &mut frame),
-                None => false,
-            };
-            l.frame = frame;
-            if !ok {
-                return;
+            let Some(incoming) = d.incoming else { return };
+            let shape = *d.shape.get_or_insert(incoming);
+            let row = incoming.width as usize * 4;
+            let stride = usize::try_from(stride).ok().filter(|&s| s > 0);
+            let mut frame = d.pool.get(shape.width as usize * shape.height as usize * 4);
+            // Copied without the lock: the session is not held up, and the
+            // compositor gets its buffer back soon.
+            let copied = plane
+                .data()
+                .and_then(|b| b.get(offset..))
+                .is_some_and(|src| {
+                    copy_frame(src, stride.unwrap_or(row), incoming, &mut frame, shape)
+                });
+            if copied {
+                d.shared.push_frame(frame, shape);
             }
-            l.seq += 1;
-            d.shared.cv.notify_all();
         })
         .register()?;
 
@@ -647,122 +699,205 @@ fn buffers_pod() -> Vec<u8> {
     })
 }
 
-/// A monitor read and the time its first sample was captured.
-struct AudioChunk {
-    captured: Instant,
-    pcm: [u8; AUDIO_CHUNK],
+/// Capture times for sound read in pieces.
+///
+/// The sound card's clock runs a little faster or slower than ours, and
+/// pieces get lost while the computer is busy, so counting samples alone
+/// drifts away from the picture; the time a piece was read is late by
+/// however long the reader had to wait for the CPU. So: samples are
+/// counted, and compared with the *least* delayed read of every couple of
+/// seconds.
+struct SoundClock {
+    start: Instant,
+    samples: u64,
+    /// The smallest delay (seconds) seen since then.
+    window: Option<(Instant, f64)>,
 }
 
-#[derive(Default)]
-struct AudioQueue {
-    chunks: VecDeque<AudioChunk>,
-    ended: bool,
-}
+impl SoundClock {
+    const WINDOW: Duration = Duration::from_secs(2);
+    /// Corrected in steps of at least this (each is audible).
+    const DRIFT: f64 = 0.06;
 
-impl AudioQueue {
-    fn push(&mut self, chunk: AudioChunk) {
-        if self.chunks.len() == AUDIO_BACKLOG {
-            self.chunks.pop_front();
-            trace!("screen: discarded old monitor audio");
+    fn new(now: Instant) -> SoundClock {
+        SoundClock {
+            start: now - AUDIO_INTERVAL,
+            samples: 0,
+            window: None,
         }
-        self.chunks.push_back(chunk);
+    }
+
+    fn counted(&self) -> Instant {
+        self.start + Duration::from_secs_f64(self.samples as f64 / f64::from(AUDIO_RATE))
+    }
+
+    /// The capture time of the next `samples`, read at `now`.
+    fn stamp(&mut self, samples: u32, now: Instant) -> Instant {
+        let counted = self.counted();
+        let read = now - AUDIO_INTERVAL;
+        let delay = if read >= counted {
+            (read - counted).as_secs_f64()
+        } else {
+            -(counted - read).as_secs_f64()
+        };
+        let (since, least) = self.window.get_or_insert((now, delay));
+        *least = least.min(delay);
+        if now - *since >= Self::WINDOW {
+            let drift = *least;
+            self.window = None;
+            if drift.abs() > Self::DRIFT {
+                debug!("screen: sound is {:.0} ms off; corrected", drift * 1000.0);
+                if drift < 0.0 {
+                    self.start -= Duration::from_secs_f64(-drift);
+                } else {
+                    self.start += Duration::from_secs_f64(drift);
+                }
+            }
+        }
+        let at = self.counted();
+        self.samples += u64::from(samples);
+        at
     }
 }
 
 /// The default output's monitor through ffmpeg's PulseAudio input.
 pub struct MonitorAudio {
-    process: Process,
+    stop: Arc<AtomicBool>,
+    process: Arc<Mutex<Option<Process>>>,
     thread: Option<JoinHandle<()>>,
 }
 
-impl PortalCapture {
-    pub fn start_audio(&self, ffmpeg_path: Option<&std::path::Path>) -> Result<MonitorAudio> {
-        let bin = ffmpeg::locate(ffmpeg_path)?;
-        let rate = AUDIO_RATE.to_string();
-        let channels = AUDIO_CHANNELS.to_string();
-        let fragment = AUDIO_CHUNK.to_string();
-        let args = [
-            "-hide_banner",
-            "-nostdin",
-            "-loglevel",
-            "error",
-            "-f",
-            "pulse",
-            "-fragment_size",
-            &fragment,
-            "-i",
-            "@DEFAULT_MONITOR@",
-            "-f",
-            "s16le",
-            "-ar",
-            &rate,
-            "-ac",
-            &channels,
-            "-flush_packets",
-            "1",
-            "pipe:1",
-        ]
-        .map(std::ffi::OsString::from);
-        let mut process = Process::spawn_logging(&bin, &args, crate::log::Level::Warn)?;
-        let mut out = process
-            .take_stdout()
-            .ok_or_else(|| Error::process("monitor stdout not piped"))?;
-        let shared = self.shared.clone();
-        let thread = std::thread::Builder::new()
-            .name("crabplay-monitor-audio".into())
-            .spawn(move || {
-                loop {
-                    let mut pcm = [0u8; AUDIO_CHUNK];
-                    if out.read_exact(&mut pcm).is_err() {
+fn monitor_args() -> Vec<std::ffi::OsString> {
+    let (rate, channels) = (AUDIO_RATE.to_string(), AUDIO_CHANNELS.to_string());
+    // 10 ms at the 48 kHz stereo the servers run at.
+    let fragment = (48_000 / 100 * 4).to_string();
+    [
+        "-hide_banner",
+        "-nostdin",
+        "-loglevel",
+        "error",
+        "-f",
+        "pulse",
+        "-fragment_size",
+        &fragment,
+        "-i",
+        "@DEFAULT_MONITOR@",
+        "-f",
+        "s16le",
+        "-ar",
+        &rate,
+        "-ac",
+        &channels,
+        "-flush_packets",
+        "1",
+        "pipe:1",
+    ]
+    .map(std::ffi::OsString::from)
+    .into()
+}
+
+impl MonitorAudio {
+    /// Reads the monitor on a thread of its own until dropped.
+    fn run(
+        shared: &Shared,
+        bin: &Path,
+        slot: &Mutex<Option<Process>>,
+        stop: &AtomicBool,
+        first: Process,
+    ) {
+        let mut next = Some(first);
+        while !stop.load(Ordering::Acquire) {
+            let process = match next.take() {
+                Some(p) => Ok(p),
+                None => Process::spawn_logging(bin, &monitor_args(), crate::log::Level::Debug),
+            };
+            match process {
+                Ok(mut p) => {
+                    let out = p.take_stdout();
+                    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
+                    if stop.load(Ordering::Acquire) {
                         break;
                     }
-                    let captured = Instant::now() - AUDIO_INTERVAL;
-                    shared
-                        .latest
-                        .lock()
-                        .unwrap()
-                        .audio
-                        .push(AudioChunk { captured, pcm });
-                    shared.cv.notify_all();
+                    if let Some(out) = out {
+                        Self::read(shared, out);
+                    }
+                    if !stop.load(Ordering::Acquire) {
+                        warn!("screen: the sound capture ended; starting it again");
+                    }
                 }
-                shared.latest.lock().unwrap().audio.ended = true;
-                shared.cv.notify_all();
-            })
-            .map_err(|e| Error::io("screen: spawn the sound reader", e))?;
-        let audio = MonitorAudio {
-            process,
-            thread: Some(thread),
-        };
-        let (latest, _) = self
-            .shared
-            .cv
-            .wait_timeout_while(
-                self.shared.latest.lock().unwrap(),
-                AUDIO_START_TIMEOUT,
-                |latest| latest.audio.chunks.is_empty() && !latest.audio.ended,
-            )
-            .unwrap();
-        if latest.audio.chunks.is_empty() || latest.audio.ended {
-            // The guard must be dropped before joining the reader.
-            drop(latest);
-            return Err(Error::process("screen: ffmpeg produced no monitor audio"));
+                Err(e) => debug!("screen: sound: {e}"),
+            }
+            let until = Instant::now() + AUDIO_RETRY;
+            while Instant::now() < until && !stop.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
         }
-        drop(latest);
+    }
+
+    fn read(shared: &Shared, mut out: impl Read) {
+        let mut clock = None;
+        loop {
+            let mut pcm = vec![0u8; AUDIO_CHUNK];
+            if out.read_exact(&mut pcm).is_err() {
+                return;
+            }
+            let now = Instant::now();
+            let clock = clock.get_or_insert_with(|| SoundClock::new(now));
+            let at = clock.stamp(AUDIO_SAMPLES, now);
+            shared.push_sound(Sound { at, pcm });
+        }
+    }
+}
+
+impl PortalCapture {
+    pub fn start_audio(&self, ffmpeg_path: Option<&Path>) -> Result<MonitorAudio> {
+        let bin = ffmpeg::locate(ffmpeg_path)?;
+        let first = Process::spawn_logging(&bin, &monitor_args(), crate::log::Level::Warn)?;
+        let mut audio = MonitorAudio {
+            stop: Arc::default(),
+            process: Arc::default(),
+            thread: None,
+        };
+        let (shared, slot, stop) = (
+            self.shared.clone(),
+            audio.process.clone(),
+            audio.stop.clone(),
+        );
+        audio.thread = Some(
+            std::thread::Builder::new()
+                .name("crabplay-monitor-audio".into())
+                .spawn(move || MonitorAudio::run(&shared, &bin, &slot, &stop, first))
+                .map_err(|e| Error::io("screen: spawn the sound reader", e))?,
+        );
+        let until = Instant::now() + AUDIO_START_TIMEOUT;
+        let mut l = self.shared.lock();
+        while l.sound.is_empty() {
+            let now = Instant::now();
+            if now >= until {
+                drop(l);
+                return Err(Error::process("screen: ffmpeg produced no monitor audio"));
+            }
+            l = self.shared.wait(l, until - now);
+        }
+        drop(l);
         Ok(audio)
     }
 }
 
 impl Drop for MonitorAudio {
     fn drop(&mut self) {
-        self.process.kill();
+        self.stop.store(true, Ordering::Release);
+        if let Some(p) = &mut *self.process.lock().unwrap_or_else(|e| e.into_inner()) {
+            p.kill();
+        }
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
     }
 }
 
-/// Frames sent per log period: new ones, repeats, captured frames that
-/// were replaced before they could be sent, and the longest gap.
+/// Frames given to the session per log period: new ones, repeats, captured
+/// frames that were replaced before that, and the longest gap.
 #[derive(Default)]
 struct PaceStats {
     since: Option<Instant>,
@@ -776,23 +911,24 @@ struct PaceStats {
 impl PaceStats {
     const PERIOD: Duration = Duration::from_secs(5);
 
-    fn note(&mut self, fresh: bool, now: Instant, captured: u64) {
+    /// `captured`: frames that arrived since the last one was taken.
+    fn note(&mut self, now: Instant, captured: u64) {
         let since = *self.since.get_or_insert(now);
         if let Some(l) = self.last {
             self.max_gap = self.max_gap.max(now - l);
         }
         self.last = Some(now);
-        if fresh {
+        if captured > 0 {
             self.fresh += 1;
-            self.skipped += captured.saturating_sub(1);
+            self.skipped += captured - 1;
         } else {
             self.repeated += 1;
         }
         if now - since >= Self::PERIOD {
             let secs = (now - since).as_secs_f64();
             debug!(
-                "screen: {:.1} new frames/s, {:.1} repeats/s, {} captured frames replaced \
-                 before sending, longest gap {} ms",
+                "screen: {:.1} new frames/s, {:.1} repeats/s, {} captured frames replaced, \
+                 longest gap {} ms",
                 f64::from(self.fresh) / secs,
                 f64::from(self.repeated) / secs,
                 self.skipped,
@@ -807,155 +943,114 @@ impl PaceStats {
     }
 }
 
-/// SLRW game input from a [`PortalCapture`] (and sound): see the module
-/// documentation. EOF when stopped or when the screencast ends.
-pub struct PortalReader {
+/// The capture as packets: see the module documentation. Ends when
+/// stopped or when the screencast ends.
+pub struct PortalSource {
     cap: PortalCapture,
-    monitor: Option<MonitorAudio>,
+    _monitor: Option<MonitorAudio>,
     stop: Stop,
     /// The shortest gap between frames (a little under the frame
     /// interval, so a compositor at exactly the stream's rate is never
     /// held back).
     min_gap: Duration,
-    /// How long the screen stays still before the newest frame is sent
-    /// again (receivers and the encoder want frames now and then).
-    idle: Duration,
+    interval: Duration,
+    /// A keyframe is wanted: they come by frame count, so do not let a
+    /// still screen delay it.
+    hurry: Arc<AtomicBool>,
     stats: PaceStats,
-    t0: Instant,
+    epoch: Instant,
     last_sent: Option<Instant>,
+    last_pts: u64,
     sent_seq: u64,
-    buf: Vec<u8>,
-    pos: usize,
-    started: bool,
-    ended: bool,
-    frame: Vec<u8>,
 }
 
-impl PortalReader {
-    pub fn new(cap: PortalCapture, fps: u32, audio: Option<MonitorAudio>, stop: Stop) -> Self {
-        let frame = vec![0u8; cap.width as usize * cap.height as usize * 4];
-        PortalReader {
+/// How often a still screen's frame is sent again (receivers and the
+/// encoder want frames now and then).
+const STILL: Duration = Duration::from_millis(100);
+
+impl PortalSource {
+    pub fn new(
+        cap: PortalCapture,
+        fps: u32,
+        audio: Option<MonitorAudio>,
+        hurry: Arc<AtomicBool>,
+        stop: Stop,
+    ) -> Self {
+        let interval = Duration::from_secs(1) / fps.max(1);
+        PortalSource {
             cap,
-            monitor: audio,
+            _monitor: audio,
             stop,
-            min_gap: Duration::from_nanos(800_000_000 / u64::from(fps.max(1))),
-            idle: Duration::from_nanos(3_000_000_000 / u64::from(fps.max(1)))
-                .max(Duration::from_millis(50)),
+            min_gap: interval * 4 / 5,
+            interval,
+            hurry,
             stats: PaceStats::default(),
-            t0: Instant::now(),
+            epoch: Instant::now(),
             last_sent: None,
+            last_pts: 0,
             sent_seq: 0,
-            buf: Vec::new(),
-            pos: 0,
-            started: false,
-            ended: false,
-            frame,
         }
     }
 
-    fn push_audio(&mut self, chunk: AudioChunk) {
-        let pts = chunk.captured.saturating_duration_since(self.t0);
-        slrw::write_packet(
-            &mut self.buf,
-            Kind::Audio,
-            pts.as_micros() as u64,
-            &chunk.pcm,
-        )
-        .expect("writing to a Vec");
+    fn pts(&self, at: Instant) -> u64 {
+        at.saturating_duration_since(self.epoch).as_micros() as u64
+    }
+}
+
+impl PacketSource for PortalSource {
+    fn epoch(&self) -> Option<Instant> {
+        Some(self.epoch)
     }
 
-    fn refill(&mut self) -> io::Result<bool> {
-        self.buf.clear();
-        self.pos = 0;
-        if !self.started {
-            self.started = true;
-            self.t0 = Instant::now();
-            self.buf.extend_from_slice(MAGIC);
-            return Ok(true);
-        }
-        if self.ended {
-            return Ok(false);
-        }
+    fn next_packet(&mut self) -> io::Result<Option<Packet>> {
         let shared = self.cap.shared.clone();
-        let mut latest = shared.latest.lock().unwrap();
+        let mut l = shared.lock();
         loop {
             if self.stop.requested() {
-                return Ok(false);
+                return Ok(None);
             }
-            if let Some(why) = &latest.ended {
+            if let Some(why) = &l.ended {
                 info!("screen: {why}");
-                self.ended = true;
-                return Ok(false);
+                return Ok(None);
             }
-            if self.monitor.is_some() && latest.audio.ended {
-                warn!("screen: the audio monitor disconnected");
-                self.ended = true;
-                return Err(io::Error::other("screen: the audio monitor disconnected"));
-            }
-
-            let now = Instant::now();
-            let (fresh_at, repeat_at) = match self.last_sent {
-                Some(t) => (t + self.min_gap, t + self.idle),
-                None => (now, now),
-            };
-            let fresh = latest.seq != self.sent_seq;
-            if (fresh && now >= fresh_at) || now >= repeat_at {
-                self.stats.note(fresh, now, latest.seq - self.sent_seq);
-                self.sent_seq = latest.seq;
-                if self.last_sent.is_none() {
-                    latest.audio.chunks.clear();
+            // Sound first: it is little and always due.
+            if let Some(s) = l.sound.pop_front() {
+                drop(l);
+                if s.at < self.epoch {
+                    l = shared.lock();
+                    continue;
                 }
+                return Ok(Some(Packet::new(Kind::Audio, self.pts(s.at), s.pcm)));
+            }
+            let now = Instant::now();
+            let still = if self.hurry.load(Ordering::Relaxed) {
+                self.interval
+            } else {
+                STILL.max(self.interval)
+            };
+            let fresh = l.seq != self.sent_seq;
+            let due = self
+                .last_sent
+                .map_or(now, |t| t + if fresh { self.min_gap } else { still });
+            if let (true, Some(frame)) = (now >= due, &l.frame) {
+                let frame = frame.clone();
+                let at = l.captured.filter(|_| fresh).unwrap_or(now);
+                self.stats.note(now, l.seq - self.sent_seq);
+                self.sent_seq = l.seq;
+                drop(l);
                 self.last_sent = Some(now);
-                self.copy_frame(&latest);
-                drop(latest);
-                slrw::write_packet(
-                    &mut self.buf,
-                    Kind::Video,
-                    (now - self.t0).as_micros() as u64,
-                    &self.frame,
-                )
-                .expect("writing to a Vec");
-                return Ok(true);
+                self.last_pts = self.pts(at).max(self.last_pts + 1);
+                return Ok(Some(Packet {
+                    kind: Kind::Video,
+                    pts_us: self.last_pts,
+                    payload: frame,
+                }));
             }
-
-            // A static screen still needs a continuous audio stream.
-            if let Some(chunk) = latest.audio.chunks.pop_front() {
-                drop(latest);
-                self.push_audio(chunk);
-                return Ok(true);
-            }
-            let until = if fresh { fresh_at } else { repeat_at };
-            let wait = (until - now).min(Duration::from_millis(50));
-            latest = shared.cv.wait_timeout(latest, wait).unwrap().0;
+            let wait = due
+                .saturating_duration_since(now)
+                .clamp(Duration::from_micros(100), Duration::from_millis(50));
+            l = shared.wait(l, wait);
         }
-    }
-
-    fn copy_frame(&mut self, latest: &Latest) {
-        let (w, h) = (self.cap.width as usize, self.cap.height as usize);
-        let (lw, lh) = (latest.width as usize, latest.height as usize);
-        if (w, h) == (lw, lh) {
-            self.frame.copy_from_slice(&latest.frame[..w * h * 4]);
-            return;
-        }
-        // The window was resized. Copy the overlap and fill the rest with black.
-        self.frame.fill(0);
-        let cw = lw.min(w) * 4;
-        for y in 0..lh.min(h) {
-            self.frame[y * w * 4..y * w * 4 + cw]
-                .copy_from_slice(&latest.frame[y * lw * 4..y * lw * 4 + cw]);
-        }
-    }
-}
-
-impl Read for PortalReader {
-    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        if self.pos >= self.buf.len() && !self.refill()? {
-            return Ok(0);
-        }
-        let n = out.len().min(self.buf.len() - self.pos);
-        out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
-        self.pos += n;
-        Ok(n)
     }
 }
 
@@ -972,53 +1067,153 @@ mod tests {
     }
 
     #[test]
-    fn formats_map_to_slrw() {
+    fn formats_have_names() {
         use spa::param::video::VideoFormat as F;
-        assert_eq!(slrw_format(F::BGRx), Some("bgr0"));
-        assert_eq!(slrw_format(F::RGBA), Some("rgba"));
-        assert_eq!(slrw_format(F::I420), None);
+        assert_eq!(format_name(F::BGRx), Some("bgr0"));
+        assert_eq!(format_name(F::RGBA), Some("rgba"));
+        assert_eq!(format_name(F::I420), None);
+    }
+
+    fn shape(width: u32, height: u32) -> Shape {
+        Shape {
+            width,
+            height,
+            format: "bgr0",
+        }
     }
 
     #[test]
-    fn audio_flows_before_the_next_video_frame() {
-        let shared = Arc::new(Shared::default());
-        {
-            let mut latest = shared.latest.lock().unwrap();
-            latest.frame = vec![0; 16];
-            latest.width = 2;
-            latest.height = 2;
-            latest.seq = 1;
-            latest.audio.push(AudioChunk {
-                captured: Instant::now(),
-                pcm: [1; AUDIO_CHUNK],
-            });
-        }
-        let cap = PortalCapture {
-            shared: shared.clone(),
-            width: 2,
-            height: 2,
-            format: "bgr0",
-            quit: None,
-            thread: None,
-            session: None,
-            runtime: None,
+    fn a_resized_window_keeps_the_stream_size() {
+        // 3x2 pixels with 4 bytes of padding per row.
+        let src: Vec<u8> = (0..32).collect();
+        // Narrower and taller: cut on the right, black below.
+        let mut out = vec![9u8; 2 * 3 * 4];
+        assert!(copy_frame(&src, 16, shape(3, 2), &mut out, shape(2, 3)));
+        assert_eq!(out[..8], src[..8]);
+        assert_eq!(out[8..16], src[16..24]);
+        assert_eq!(out[16..], [0; 8]);
+        // Wider: black on the right.
+        let mut out = vec![9u8; 4 * 2 * 4];
+        assert!(copy_frame(&src, 16, shape(3, 2), &mut out, shape(4, 2)));
+        assert_eq!(out[12..16], [0; 4]);
+        assert_eq!(out[16..28], src[16..28]);
+        // A buffer that is too short is not read past its end.
+        assert!(!copy_frame(
+            &src[..20],
+            16,
+            shape(3, 2),
+            &mut out,
+            shape(4, 2)
+        ));
+    }
+
+    #[test]
+    fn sound_does_not_wait_for_the_picture() {
+        let (desk, cap) = fake::Desktop::capture(2, 2);
+        let mut source = PortalSource::new(cap, 60, None, Arc::default(), Stop::new());
+        let mut next = || source.next_packet().unwrap().unwrap();
+        assert_eq!(next().kind, Kind::Video);
+        // The screen is still now; the sound comes at once.
+        let t = Instant::now();
+        desk.sound(1, t + Duration::from_millis(1));
+        desk.sound(2, t + Duration::from_millis(11));
+        let (a, b) = (next(), next());
+        assert_eq!((a.kind, b.kind), (Kind::Audio, Kind::Audio));
+        assert_eq!((a.payload[0], b.payload[0]), (1, 2));
+        assert_eq!(b.pts_us - a.pts_us, 10_000);
+        assert!(t.elapsed() < STILL);
+        // And then the still picture again, later.
+        assert_eq!(next().kind, Kind::Video);
+        assert!(t.elapsed() >= Duration::from_millis(50));
+    }
+
+    #[test]
+    fn a_new_frame_is_sent_with_its_capture_time() {
+        let (desk, cap) = fake::Desktop::capture(2, 2);
+        let mut source = PortalSource::new(cap, 60, None, Arc::default(), Stop::new());
+        let first = source.next_packet().unwrap().unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+        desk.frame(&[7; 16]);
+        let at = Instant::now();
+        // The session comes back late: the time is the capture's.
+        std::thread::sleep(Duration::from_millis(40));
+        let p = source.next_packet().unwrap().unwrap();
+        assert_eq!(p.payload[..], [7; 16]);
+        assert!(p.pts_us > first.pts_us);
+        assert!(p.pts_us <= source.pts(at));
+    }
+
+    #[test]
+    fn sound_follows_the_clock() {
+        let piece = AUDIO_INTERVAL;
+        let t0 = Instant::now();
+        let ahead = |a: Instant, b: Instant| {
+            a.saturating_duration_since(b).as_secs_f64()
+                - b.saturating_duration_since(a).as_secs_f64()
         };
-        let mut reader = PortalReader::new(cap, 60, None, Stop::new());
-        reader.idle = Duration::from_secs(10);
-        let mut stream = slrw::SlrwReader::new(reader);
-        assert_eq!(stream.next_packet().unwrap().unwrap().kind, Kind::Video);
-        {
-            let mut latest = shared.latest.lock().unwrap();
-            assert!(latest.audio.chunks.is_empty());
-            for i in 0..=AUDIO_BACKLOG {
-                latest.audio.push(AudioChunk {
-                    captured: Instant::now(),
-                    pcm: [i as u8; AUDIO_CHUNK],
-                });
+        // Late reads now and then do not move it.
+        let mut c = SoundClock::new(t0);
+        for n in 0..1000u32 {
+            let jitter = Duration::from_millis(if n % 7 == 0 { 90 } else { 0 });
+            let at = c.stamp(AUDIO_SAMPLES, t0 + piece * n + jitter);
+            assert!(ahead(at, t0 + piece * n - piece).abs() < 0.001, "{n}");
+        }
+        // A sound card 1 % slow or fast, for ten minutes.
+        for speed in [0.99, 1.01] {
+            let mut c = SoundClock::new(t0);
+            for n in 0..60_000u32 {
+                let now = t0 + (piece * n).mul_f64(speed);
+                let at = c.stamp(AUDIO_SAMPLES, now);
+                assert!(
+                    ahead(at, now).abs() < 0.12,
+                    "{speed} {n}: {}",
+                    ahead(at, now)
+                );
             }
         }
-        let packet = stream.next_packet().unwrap().unwrap();
-        assert_eq!(packet.kind, Kind::Audio);
-        assert_eq!(packet.payload, [1; AUDIO_CHUNK]);
+    }
+}
+
+/// A desktop to capture without a compositor: the tests push frames and
+/// sound where the PipeWire threads would.
+#[cfg(test)]
+pub(crate) mod fake {
+    use super::*;
+
+    #[derive(Clone)]
+    pub(crate) struct Desktop(Arc<Shared>, Pool, Shape);
+
+    impl Desktop {
+        /// A black screen.
+        pub(crate) fn capture(width: u32, height: u32) -> (Desktop, PortalCapture) {
+            let shape = Shape {
+                width,
+                height,
+                format: "bgr0",
+            };
+            let desk = Desktop(Arc::default(), Pool::default(), shape);
+            desk.frame(&vec![0; (width * height * 4) as usize]);
+            let cap = PortalCapture {
+                shared: desk.0.clone(),
+                shape,
+                quit: None,
+                thread: None,
+                session: None,
+                runtime: None,
+            };
+            (desk, cap)
+        }
+
+        pub(crate) fn frame(&self, pixels: &[u8]) {
+            let mut frame = self.1.get(pixels.len());
+            frame.copy_from_slice(pixels);
+            self.0.push_frame(frame, self.2);
+        }
+
+        /// 10 ms of a constant level, captured at `at`.
+        pub(crate) fn sound(&self, level: u8, at: Instant) {
+            let pcm = [level, 0].repeat(AUDIO_CHUNK / 2);
+            self.0.push_sound(Sound { at, pcm });
+        }
     }
 }

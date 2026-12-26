@@ -70,7 +70,8 @@ pub const FEEDBACK_INTERVAL: Duration = Duration::from_secs(2);
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 pub const SYNC_INTERVAL: Duration = Duration::from_secs(1);
 /// Write timeouts (§6.5).
-const FRAME_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+/// A stalled Wi-Fi link (roaming, a scan) comes back within seconds.
+const FRAME_WRITE_TIMEOUT: Duration = Duration::from_secs(6);
 const CODEC_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 const HEARTBEAT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long `stop` lets the writer send what is still queued.
@@ -80,8 +81,16 @@ const STOP_JOIN: Duration = Duration::from_secs(1);
 /// After a failed write: how long the writer waits for the reader to see
 /// the receiver closing the connection (which makes it no failure).
 const WRITE_FAILURE_GRACE: Duration = Duration::from_millis(250);
+/// The kernel's send buffer for the video connection. Left to itself it
+/// grows to megabytes, seconds of video that nobody sees waiting there and
+/// that arrive too late; this much is plenty for a local network, and the
+/// rest waits in our queue, where late frames can be dropped.
+const SEND_BUFFER: usize = 128 << 10;
+/// Frames are not dropped as late before they waited this long (a very
+/// short playout lead would drop everything).
+const MIN_WAIT_BEFORE_DROP: Duration = Duration::from_millis(100);
 /// Video packets queued for the writer before frames are dropped.
-const MAX_QUEUED: usize = 32;
+const MAX_QUEUED: usize = 128;
 const MAX_QUEUED_BYTES: usize = 8 << 20;
 /// Capture instants further than this from the predicted ones mean the
 /// media clock was re-anchored.
@@ -200,6 +209,9 @@ impl Sink for AnyMirrorSink {
     }
     fn wants_keyframe(&self) -> bool {
         any!(self, s => s.wants_keyframe())
+    }
+    fn backlog(&self) -> Duration {
+        any!(self, s => s.backlog())
     }
     fn stop(&mut self) -> Result<()> {
         any!(self, s => s.stop())
@@ -336,6 +348,8 @@ impl Item {
 struct Queue {
     items: VecDeque<Item>,
     bytes: usize,
+    /// When the frame being written was queued.
+    writing: Option<Instant>,
     closed: bool,
     /// After `closed`: queued packets are written until then, the rest
     /// is dropped (a slow receiver must not hold up a stop).
@@ -399,6 +413,51 @@ fn write_packet(sock: &mut TcpStream, bytes: &[u8], timeout: Duration) -> Result
         .map_err(|e| Error::io("airplay: video data write", e))
 }
 
+impl Queue {
+    /// How long the oldest frame has waited.
+    fn backlog(&self, now: Instant) -> Duration {
+        let oldest = self.writing.or_else(|| {
+            self.items.iter().find_map(|i| match i {
+                Item::Frame { queued, .. } => Some(*queued),
+                Item::Codec(_) => None,
+            })
+        });
+        oldest.map_or(Duration::ZERO, |t| now.saturating_duration_since(t))
+    }
+
+    /// Drops the frames up to the next keyframe when the first one is too
+    /// late to be shown: sending it would only make the others late, too.
+    /// Without a keyframe in the queue all go, and `true` asks for one.
+    /// Codec packets stay (the next keyframe needs them).
+    fn drop_late(&mut self, now: Instant) -> bool {
+        let late = self.items.iter().find_map(|i| match i {
+            Item::Frame {
+                queued, deadline, ..
+            } => Some(now > *deadline && now.duration_since(*queued) > MIN_WAIT_BEFORE_DROP),
+            Item::Codec(_) => None,
+        });
+        if late != Some(true) {
+            return false;
+        }
+        let mut first = true;
+        let mut resumed = false;
+        let before = self.items.len();
+        self.items.retain(|i| {
+            let Item::Frame { idr, .. } = i else {
+                return true;
+            };
+            resumed |= *idr && !std::mem::take(&mut first);
+            resumed
+        });
+        self.bytes = self.items.iter().map(Item::len).sum();
+        debug!(
+            "airplay: dropped {} late video frames",
+            before - self.items.len()
+        );
+        !resumed
+    }
+}
+
 enum Next {
     Item(Item, usize),
     Heartbeat,
@@ -459,8 +518,14 @@ fn writer_loop(shared: &Shared, mut sock: TcpStream, mut cipher: VideoCipher, ti
                     q.items.clear();
                     q.bytes = 0;
                 }
+                if !q.closed && q.drop_late(Instant::now()) {
+                    shared.need_key.store(true, Ordering::Release);
+                }
                 if let Some(it) = q.items.pop_front() {
                     q.bytes -= it.len();
+                    if let Item::Frame { queued, .. } = &it {
+                        q.writing = Some(*queued);
+                    }
                     break Next::Item(it, q.items.len() + 1);
                 }
                 if q.closed {
@@ -516,6 +581,7 @@ fn writer_loop(shared: &Shared, mut sock: TcpStream, mut cipher: VideoCipher, ti
                     Ok(())
                 }),
         };
+        shared.queue().writing = None;
         if let Err(e) = r {
             // The receiver closing the connection fails the write too;
             // that is the end of the session, not a loss, once the
@@ -1041,6 +1107,9 @@ impl<S: ControlStream> MirrorSink<S> {
         let vstate = VideoState::new(video, self.session.leads.video_ms)?;
         let astate = self.audio_state(audio)?;
         let data = self.session.start_video()?;
+        if let Err(e) = socket2::SockRef::from(&data).set_send_buffer_size(SEND_BUFFER) {
+            debug!("airplay: send buffer size: {e}");
+        }
         let cipher = if self.session.hap {
             VideoCipher::chacha(&keys::video_key(
                 &self.session.secret.0,
@@ -1411,6 +1480,10 @@ impl<S: ControlStream> Sink for MirrorSink<S> {
                 .load(Ordering::Acquire)
     }
 
+    fn backlog(&self) -> Duration {
+        self.shared.queue().backlog(Instant::now())
+    }
+
     fn stop(&mut self) -> Result<()> {
         if self.stopped {
             return Ok(());
@@ -1466,6 +1539,55 @@ mod tests {
     use crate::codec::bplist::Plist;
     use crate::net::rtsp::RtspClient;
     use crate::util::vectors;
+
+    #[test]
+    fn late_frames_make_room_for_the_next_keyframe() {
+        let now = Instant::now();
+        let ms = Duration::from_millis;
+        let frame = |age: u64, lead: u64, idr| Item::Frame {
+            queued: now - ms(age),
+            deadline: now - ms(age) + ms(lead),
+            payload: vec![0; 10],
+            ts: age,
+            idr,
+        };
+        let queue = |items: Vec<Item>| Queue {
+            bytes: items.iter().map(Item::len).sum(),
+            items: items.into(),
+            ..Queue::default()
+        };
+        let ages = |q: &Queue| -> Vec<u64> {
+            let age = |i: &Item| match i {
+                Item::Frame { ts, .. } => *ts,
+                Item::Codec(_) => 0,
+            };
+            q.items.iter().map(age).collect()
+        };
+        // In time: nothing happens.
+        let mut q = queue(vec![frame(300, 750, false), frame(200, 750, true)]);
+        assert!(!q.drop_late(now));
+        assert_eq!(ages(&q), [300, 200]);
+        assert_eq!(q.backlog(now), ms(300));
+        // Late: on to the next keyframe, with the codec packet before it.
+        let mut q = queue(vec![
+            frame(800, 750, true),
+            frame(780, 750, false),
+            Item::Codec(vec![1; 5]),
+            frame(500, 750, true),
+            frame(480, 750, false),
+        ]);
+        assert!(!q.drop_late(now));
+        assert_eq!(ages(&q), [0, 500, 480]);
+        assert_eq!(q.bytes, 25);
+        // No keyframe: everything goes, and one is needed.
+        let mut q = queue(vec![Item::Codec(vec![1; 5]), frame(800, 750, false)]);
+        assert!(q.drop_late(now));
+        assert_eq!(ages(&q), [0]);
+        assert_eq!(q.backlog(now), Duration::ZERO);
+        // A tiny lead does not drop what is hardly late.
+        let mut q = queue(vec![frame(60, 5, false)]);
+        assert!(!q.drop_late(now));
+    }
 
     fn connect(fake: &FakeMirror, opts: &MirrorOptions) -> MirrorSink<TcpStream> {
         try_connect(fake, opts).unwrap()

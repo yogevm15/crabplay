@@ -533,7 +533,9 @@ dependencies = [
  "ctr",
  "pipewire",
  "ring",
+ "rustix 1.1.6",
  "serde_json",
+ "socket2",
  "tokio",
 ]
 

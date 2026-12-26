@@ -8,11 +8,11 @@
 //!    connect all of them before the input starts, so their capabilities
 //!    are known.
 //! 3. Choose the route: H.264 the program encoded itself is sent as it is
-//!    (`SlrwEncodedInput`); raw frames and the test pattern go through the
+//!    (`EncodedInput`); raw frames and the test pattern go through the
 //!    built-in encoder (`media::builtin`) when asked or when ffmpeg is
-//!    missing; everything else is encoded by ffmpeg (`FfmpegInput`) after
-//!    planning the encode from the options and the receivers'
-//!    capabilities. ffmpeg is only located when needed.
+//!    missing; the frames of a screen share go through ffmpeg live
+//!    (`media::live`); ffmpeg reads and encodes everything else
+//!    (`FfmpegInput`). ffmpeg is only located when needed.
 //! 4. Push every frame through the fanout; while a receiver wants a
 //!    keyframe, ask the input for one. A receiver that drops out is
 //!    reconnected meanwhile (`rejoin`).
@@ -24,6 +24,8 @@ use std::ffi::OsString;
 use std::path::Path;
 #[cfg(feature = "ffmpeg")]
 use std::process::{Command as StdCommand, Stdio};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::airplay::pair::Target;
@@ -41,9 +43,10 @@ use crate::media::fanout::{Fanout, FanoutConfig, SinkEnd, SinkStats};
 use crate::media::ffmpeg::{self, Source};
 #[cfg(feature = "ffmpeg")]
 use crate::media::input::FfmpegInput;
-use crate::media::input::{self, EncodedOptions, Input, SlrwEncodedInput};
-#[cfg(feature = "ffmpeg")]
-use crate::media::rawin;
+use crate::media::input::{self, EncodedInput, EncodedOptions, Input};
+#[cfg(all(target_os = "linux", feature = "portal"))]
+use crate::media::live::{self, LiveInput, LiveOptions};
+use crate::media::packet::{Nothing, PacketSource};
 use crate::opts::{InputSpec, PlayOptions, RawAudioSpec, Size};
 use crate::types::{AudioCodec, Capabilities, Encoder, Sink, StreamInfo, TrackKind, VideoCodec};
 #[cfg(any(feature = "ffmpeg", feature = "h264"))]
@@ -52,6 +55,8 @@ use crate::util::ratio::Ratio;
 
 mod rejoin;
 mod screen;
+#[cfg(all(test, target_os = "linux", feature = "portal"))]
+mod soak;
 
 pub use screen::screen;
 
@@ -79,6 +84,9 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the session waits for every sink's `start()` before it pulls
 /// the input anyway.
 const SINK_START_WAIT: Duration = Duration::from_secs(5);
+/// What a live encode may take on top of the playout delay, which is meant
+/// for the network and the receiver.
+const LIVE_ENCODE: Duration = Duration::from_millis(40);
 /// How often `Stats` events go out.
 const STATS_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -583,12 +591,29 @@ enum Route {
     Ffmpeg,
 }
 
+/// Whether ffmpeg can encode raw frames as they come.
+#[cfg(all(target_os = "linux", feature = "portal"))]
+fn live_encoder(wanted: Encoder, tools: &mut Tools<'_>) -> Result<()> {
+    let (_, probe) = tools.get()?;
+    if live::available(wanted, probe) {
+        Ok(())
+    } else {
+        Err(Error::unsupported("ffmpeg has no H.264 encoder we know"))
+    }
+}
+
+/// Only screen shares through the portal bring raw frames to ffmpeg.
+#[cfg(not(all(target_os = "linux", feature = "portal")))]
+fn live_encoder(_: Encoder, _: &mut Tools<'_>) -> Result<()> {
+    Err(Error::feature("portal", "raw frames through ffmpeg"))
+}
+
 /// Whether raw frames or the test pattern go through the built-in encoder
 /// instead of ffmpeg: when asked ([`Encoder::Builtin`]), for the test
 /// pattern unless an ffmpeg encoder is named, and for raw frames when
 /// ffmpeg is missing.
 fn use_builtin(opts: &PlayOptions, encoded: bool, tools: &mut Tools<'_>) -> Result<bool> {
-    let raw = opts.input == InputSpec::Stdin && !encoded;
+    let raw = opts.input == InputSpec::Frames && !encoded;
     let pattern = opts.input == InputSpec::TestPattern;
     let builtin = match opts.encoder {
         _ if encoded => false,
@@ -599,8 +624,8 @@ fn use_builtin(opts: &PlayOptions, encoded: bool, tools: &mut Tools<'_>) -> Resu
                  files, URLs and capture need ffmpeg",
             ))
         }
-        Encoder::Auto if raw => match tools.get() {
-            Ok(_) => false,
+        _ if raw => match live_encoder(opts.encoder, tools) {
+            Ok(()) => false,
             Err(e) => {
                 debug!("{e}; encoding the raw frames with the built-in H.264 encoder");
                 true
@@ -634,36 +659,36 @@ fn use_builtin(opts: &PlayOptions, encoded: bool, tools: &mut Tools<'_>) -> Resu
     Ok(builtin)
 }
 
-/// The program's ends of the session's frame pipe: SLRW in (raw or
-/// encoded frames, see `media::slrw`), keyframe requests out.
-pub struct GameIo {
-    pub stdin: Box<dyn std::io::Read + Send>,
-    pub stdout: Box<dyn std::io::Write + Send>,
+/// The program's frames ([`InputSpec::Frames`]).
+pub struct Frames {
+    pub source: Box<dyn PacketSource>,
+    /// Set while a receiver needs a keyframe.
+    pub keyframe: Arc<AtomicBool>,
 }
 
-impl GameIo {
-    /// No program frames: an empty input, requests go nowhere.
-    pub fn none() -> GameIo {
-        GameIo {
-            stdin: Box::new(std::io::empty()),
-            stdout: Box::new(std::io::sink()),
+impl Frames {
+    /// For the other inputs.
+    pub fn none() -> Frames {
+        Frames {
+            source: Box::new(Nothing),
+            keyframe: Arc::default(),
         }
     }
 }
 
 /// Runs a session to its end, reconnecting receivers that drop out within
 /// `opts.reconnect`.
-pub fn play(opts: PlayOptions, io: GameIo, ctx: &Ctx) -> Result<()> {
+pub fn play(opts: PlayOptions, frames: Frames, ctx: &Ctx) -> Result<()> {
     let rejoin = Rejoin::system(opts.reconnect, ctx);
     let connect = |t: &Target, m: &MirrorOptions| connect_one(t, m, ctx);
-    play_with(opts, io, &connect, ctx, &rejoin)
+    play_with(opts, frames, &connect, ctx, &rejoin)
 }
 
 /// [`play`] with the connector and the reconnect hooks given: the tests
 /// use fakes.
 fn play_with(
     opts: PlayOptions,
-    io: GameIo,
+    frames: Frames,
     connect: Connector<'_>,
     ctx: &Ctx,
     rejoin: &Rejoin,
@@ -685,8 +710,8 @@ fn play_with(
     let encoded = opts
         .raw_video
         .as_ref()
-        .is_some_and(|v| v.pix_fmt == crate::media::slrw::ENCODED_PIX_FMT);
-    if encoded && opts.input != InputSpec::Stdin {
+        .is_some_and(|v| v.pix_fmt == crate::opts::H264_PIX_FMT);
+    if encoded && opts.input != InputSpec::Frames {
         return Err(Error::usage(
             "encoded H.264 comes from the program's frames",
         ));
@@ -699,7 +724,7 @@ fn play_with(
             has_video: Some(true),
             ..InputInfo::default()
         },
-        InputSpec::Stdin => InputInfo {
+        InputSpec::Frames => InputInfo {
             has_audio: Some(opts.raw_audio.is_some()),
             has_video: Some(true),
             ..InputInfo::default()
@@ -742,7 +767,9 @@ fn play_with(
     } else {
         Route::Ffmpeg
     };
-    let opened = open_input(route, &opts, &d, &input, audio, &sinks, io, &mut tools, ctx);
+    let opened = open_input(
+        route, &opts, &d, &input, audio, &sinks, frames, &mut tools, ctx,
+    );
     let (input, latency_ms) = match opened {
         Ok(v) => v,
         Err(e) => {
@@ -792,7 +819,7 @@ fn open_input(
     input: &InputInfo,
     audio: bool,
     sinks: &[Box<dyn Sink>],
-    io: GameIo,
+    frames: Frames,
     tools: &mut Tools<'_>,
     ctx: &Ctx,
 ) -> Result<(Box<dyn Input>, u32)> {
@@ -807,12 +834,12 @@ fn open_input(
                 .raw_video
                 .clone()
                 .ok_or_else(|| Error::usage("encoded frames need a video format"))?;
-            let i = SlrwEncodedInput::open(
-                io.stdin,
+            let i = EncodedInput::open(
+                frames.source,
                 EncodedOptions {
                     video,
                     audio: program_audio(opts.raw_audio.as_ref(), audio, &named),
-                    back_channel: Some(io.stdout),
+                    keyframe: frames.keyframe,
                 },
                 stop.clone(),
             )?;
@@ -843,7 +870,10 @@ fn open_input(
             };
             let i = if opts.input == InputSpec::TestPattern {
                 // The pattern's beep, in the PCM AirPlay takes.
-                let beep = RawAudioSpec::s16le(44_100, 2);
+                let beep = RawAudioSpec {
+                    sample_rate: 44_100,
+                    channels: 2,
+                };
                 let audio = program_audio(Some(&beep), audio, &named).is_some();
                 BuiltinInput::test_pattern(out, beep.sample_rate, audio, stop.clone())?
             } else {
@@ -851,8 +881,8 @@ fn open_input(
                     .raw_video
                     .clone()
                     .ok_or_else(|| Error::usage("raw frames need a video format"))?;
-                BuiltinInput::open_slrw(
-                    io.stdin,
+                BuiltinInput::open(
+                    frames.source,
                     BuiltinOptions {
                         video_in,
                         video_out: out,
@@ -886,43 +916,40 @@ fn open_input(
                 plan.latency_ms
             );
             let (bin, probe) = tools.get()?;
-            let (source, raw) = ffmpeg_source(opts, input, io.stdin)?;
-            let i = FfmpegInput::start(bin, probe, &source, &plan, raw, stop.clone())?;
+            #[cfg(all(target_os = "linux", feature = "portal"))]
+            if let (InputSpec::Frames, Some(video_in)) = (&opts.input, &opts.raw_video) {
+                let live = LiveOptions {
+                    ffmpeg: bin.to_owned(),
+                    probe: probe.clone(),
+                    video_in: video_in.clone(),
+                    video_out: plan.video,
+                    audio: program_audio(opts.raw_audio.as_ref(), audio, &named),
+                };
+                let i = LiveInput::open(frames.source, live, frames.keyframe, stop.clone())?;
+                return Ok((Box::new(i), plan.latency_ms));
+            }
+            let source = ffmpeg_source(opts, input)?;
+            let i = FfmpegInput::start(bin, probe, &source, &plan, stop.clone())?;
             Ok((Box::new(i), plan.latency_ms))
         }
     }
 }
 
-/// Raw SLRW for ffmpeg: the bound listeners and the program's stream.
+/// What ffmpeg reads for `opts`.
 #[cfg(feature = "ffmpeg")]
-type RawFeed = (rawin::RawInput, Box<dyn std::io::Read + Send>);
-
-/// The ffmpeg input for `opts`.
-#[cfg(feature = "ffmpeg")]
-fn ffmpeg_source(
-    opts: &PlayOptions,
-    input: &InputInfo,
-    stdin: Box<dyn std::io::Read + Send>,
-) -> Result<(Source, Option<RawFeed>)> {
+fn ffmpeg_source(opts: &PlayOptions, input: &InputInfo) -> Result<Source> {
     Ok(match &opts.input {
-        InputSpec::Path(p) => (
-            Source::Url {
-                url: p.clone(),
-                realtime: opts
-                    .realtime
-                    .unwrap_or(input.duration.is_some() || Path::new(p).is_file()),
-                looped: opts.looped,
-            },
-            None,
-        ),
-        InputSpec::Audio(p) => (Source::Audio(p.clone()), None),
-        InputSpec::FfmpegArgs(a) => (Source::Args(a.clone()), None),
-        InputSpec::TestPattern => (Source::TestPattern { clock: true }, None),
-        InputSpec::Stdin => {
-            let r = rawin::RawInput::bind(opts.raw_video.as_ref(), opts.raw_audio.as_ref())?;
-            let s = r.source();
-            (s, Some((r, stdin)))
-        }
+        InputSpec::Path(p) => Source::Url {
+            url: p.clone(),
+            realtime: opts
+                .realtime
+                .unwrap_or(input.duration.is_some() || Path::new(p).is_file()),
+            looped: opts.looped,
+        },
+        InputSpec::Audio(p) => Source::Audio(p.clone()),
+        InputSpec::FfmpegArgs(a) => Source::Args(a.clone()),
+        InputSpec::TestPattern => Source::TestPattern { clock: true },
+        InputSpec::Frames => return Err(Error::usage("raw frames do not go to this input")),
     })
 }
 
@@ -960,6 +987,7 @@ fn stream(
         // Losing a delta frame would blank the receiver until the next IDR.
         max_age: Duration::from_millis(u64::from(latency_ms))
             .max(Duration::from_secs_f64(1.0 / v.fps.as_f64().max(1.0))),
+        epoch: input.epoch().map(|t| t + LIVE_ENCODE),
         ..FanoutConfig::default()
     };
     let mut fanout = match Fanout::new(sinks, &info, config) {
@@ -1007,9 +1035,8 @@ fn stream(
                     frames[1] += 1;
                 }
                 fanout.push(&f);
-                if fanout.keyframe_wanted() {
-                    input.request_keyframe();
-                }
+                input.want_keyframe(fanout.keyframe_wanted());
+                input.network_wait(fanout.backlog());
                 if fanout.active() == 0 {
                     debug!("every receiver ended the session");
                     break EndReason::ReceiversGone;

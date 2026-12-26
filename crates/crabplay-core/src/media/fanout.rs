@@ -40,6 +40,9 @@ pub struct FanoutConfig {
     pub max_age: Duration,
     /// Where receiver state changes go.
     pub events: Events,
+    /// The instant of media time 0, when the input knows it; else the
+    /// first frame sets it.
+    pub epoch: Option<Instant>,
 }
 
 impl Default for FanoutConfig {
@@ -50,6 +53,7 @@ impl Default for FanoutConfig {
             max_age: Duration::from_millis(300),
             max_bytes: 16 << 20,
             events: Events::none(),
+            epoch: None,
         }
     }
 }
@@ -106,6 +110,8 @@ struct State {
     /// What the sink's `wants_keyframe()` said when last polled (before
     /// pushing a video frame).
     sink_wants_key: bool,
+    /// The sink's `backlog()` when last polled (after a push).
+    backlog: Duration,
     stats: SinkStats,
 }
 
@@ -143,7 +149,7 @@ impl Fanout {
         info: &StreamInfo,
         config: FanoutConfig,
     ) -> Result<Fanout> {
-        let clock = Arc::new(MediaClock::new());
+        let clock = Arc::new(config.epoch.map_or_else(MediaClock::new, MediaClock::fixed));
         let mut fanout = Fanout {
             sinks: Vec::with_capacity(sinks.len()),
             config,
@@ -165,6 +171,7 @@ impl Fanout {
                     dead: false,
                     started: false,
                     sink_wants_key: false,
+                    backlog: Duration::ZERO,
                     stats: SinkStats::default(),
                 }),
                 cond: Condvar::new(),
@@ -285,6 +292,17 @@ impl Fanout {
             let st = h.shared.lock();
             !st.dead && !st.closed && (st.waiting_for_key || st.sink_wants_key)
         })
+    }
+
+    /// How long frames wait for the slowest running sink's network.
+    pub fn backlog(&self) -> Duration {
+        self.sinks
+            .iter()
+            .map(|h| h.shared.lock())
+            .filter(|st| !st.dead)
+            .map(|st| st.backlog)
+            .max()
+            .unwrap_or_default()
     }
 
     /// Sinks still running.
@@ -442,7 +460,9 @@ fn run_sink(
         if let Some((rate, t)) = at {
             clock.pin(frame.pts, rate, t);
         }
-        match sink.push(&frame) {
+        let pushed = sink.push(&frame);
+        shared.lock().backlog = sink.backlog();
+        match pushed {
             Ok(SinkStatus::Accepted) => shared.lock().stats.pushed += 1,
             Ok(SinkStatus::AudioPreroll) => {
                 let mut st = shared.lock();

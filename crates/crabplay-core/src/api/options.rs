@@ -365,7 +365,7 @@ impl Options {
 
     pub(crate) fn play_options(&self, input: InputSpec) -> PlayOptions {
         let (raw_video, raw_audio) = match input {
-            InputSpec::Stdin => (
+            InputSpec::Frames => (
                 self.video.map(|v| RawVideoSpec {
                     size: Size {
                         width: v.width,
@@ -374,10 +374,13 @@ impl Options {
                     fps: Ratio::integer(v.fps.max(1)),
                     pix_fmt: v
                         .format
-                        .map_or(crate::media::slrw::ENCODED_PIX_FMT, PixelFormat::as_str)
+                        .map_or(crate::opts::H264_PIX_FMT, PixelFormat::as_str)
                         .to_owned(),
                 }),
-                self.audio.map(|(rate, ch)| RawAudioSpec::s16le(rate, ch)),
+                self.audio.map(|(sample_rate, channels)| RawAudioSpec {
+                    sample_rate,
+                    channels,
+                }),
             ),
             _ => (None, None),
         };
@@ -391,7 +394,7 @@ impl Options {
             fps: self.fps.map(Ratio::integer),
             bitrate_kbps: self.bitrate_kbps,
             encoder: self.encoder,
-            no_audio: self.no_audio || (input == InputSpec::Stdin && self.audio.is_none()),
+            no_audio: self.no_audio || (input == InputSpec::Frames && self.audio.is_none()),
             #[cfg(feature = "ffmpeg")]
             looped: self.looped,
             #[cfg(feature = "ffmpeg")]

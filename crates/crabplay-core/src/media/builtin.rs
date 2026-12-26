@@ -1,13 +1,13 @@
-//! Built-in encoding without ffmpeg: a program's raw frames (SLRW), or a
+//! Built-in encoding without ffmpeg: a program's raw frames, or a
 //! generated test pattern, converted to I420 (`media::convert`), scaled to
 //! the plan size and encoded by `media::h264enc` with IDRs on demand. The
 //! program's PCM goes through as it is.
 //!
-//! Threads: a reader takes records from the game (or the pattern
+//! Threads: a reader takes packets from the program (or the pattern
 //! generator), cuts the video down to the plan's frame rate and hands
 //! frames to the encoder thread through a queue of [`VIDEO_QUEUE`]; when
 //! the encoder falls behind, frames are dropped, so reading never blocks
-//! on encoding. Audio records and encoded access units meet in one channel
+//! on encoding. Audio packets and encoded access units meet in one channel
 //! and go through [`EncodedState`], which owns the timeline.
 //!
 //! The test pattern: scrolling colour bars, a frame counter and the UTC
@@ -19,7 +19,7 @@
 //!
 //! Sources: ITU-R BT.709-6 (bar colours via `media::convert`).
 
-use std::io::{self, Read};
+use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::Arc;
@@ -28,8 +28,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::error::{Error, Result};
 use crate::media::convert::{self, ColorSpec, PixelFormat, Yuv420Frame};
 use crate::media::h264enc;
-use crate::media::input::{EncodedState, Input, Stop, KEYFRAME_REQUEST_INTERVAL, STOP_POLL};
-use crate::media::slrw::{self, Kind, Packet, SlrwReader};
+use crate::media::input::{EncodedState, Input, KeyframeRequests, Stop, STOP_POLL};
+use crate::media::packet::{Buffer, Kind, Packet, PacketSource};
 use crate::opts::{RawAudioSpec, RawVideoSpec, Size};
 use crate::types::{EncodedFrame, StreamInfo};
 use crate::util::ratio::Ratio;
@@ -61,27 +61,9 @@ pub struct BuiltinOptions {
     pub threads: u32,
 }
 
-/// Something that yields SLRW records: the game's stream or the pattern.
-pub trait PacketSource: Send + 'static {
-    fn next_packet(&mut self) -> io::Result<Option<Packet>>;
-
-    /// Whether the source can be held back until the session wants
-    /// frames (a generator). Otherwise (a game) records that arrive
-    /// earlier are read and dropped.
-    fn waits(&self) -> bool {
-        false
-    }
-}
-
-impl<R: Read + Send + 'static> PacketSource for SlrwReader<R> {
-    fn next_packet(&mut self) -> io::Result<Option<Packet>> {
-        SlrwReader::next_packet(self)
-    }
-}
-
 struct Job {
     pts_us: u64,
-    data: Vec<u8>,
+    data: Arc<Buffer>,
 }
 
 #[derive(Default)]
@@ -100,7 +82,7 @@ struct Counters {
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Counts {
-    /// Video records read (or generated).
+    /// Video frames read (or generated).
     pub frames: u64,
     pub early: u64,
     pub rate: u64,
@@ -135,10 +117,9 @@ pub struct BuiltinInput {
     rx: Receiver<io::Result<Option<Packet>>>,
     st: EncodedState,
     info: StreamInfo,
-    keyframe: Arc<AtomicBool>,
+    keyframe: KeyframeRequests,
     /// Set by the first `next_frame`: media time 0 starts then.
     go: Arc<AtomicBool>,
-    last_request: Option<Instant>,
     counters: Arc<Counters>,
     what: &'static str,
     stop: Stop,
@@ -149,18 +130,9 @@ fn invalid(msg: String) -> io::Error {
 }
 
 impl BuiltinInput {
-    /// Raw SLRW from the game (`--raw-video WxH@FPS:PIXFMT`, stdin).
-    pub fn open_slrw<R: Read + Send + 'static>(
-        input: R,
-        opts: BuiltinOptions,
-        stop: Stop,
-    ) -> Result<Self> {
-        let v = &opts.video_in;
-        let limit = PixelFormat::from_name(&v.pix_fmt)
-            .map(|f| f.frame_size(v.size.width, v.size.height) as u32)
-            .unwrap_or(u32::MAX);
-        let reader = SlrwReader::new(input).with_limits(limit, 16 << 20);
-        BuiltinInput::start(reader, opts, "SLRW raw", stop)
+    /// The program's raw frames.
+    pub fn open(source: Box<dyn PacketSource>, opts: BuiltinOptions, stop: Stop) -> Result<Self> {
+        BuiltinInput::start(source, opts, "raw frames", stop)
     }
 
     /// The generated test pattern at the plan's size and rate, with a
@@ -179,14 +151,17 @@ impl BuiltinInput {
                 pix_fmt: "yuv420p".into(),
             },
             video_out,
-            audio: audio.then(|| RawAudioSpec::s16le(sample_rate, 2)),
+            audio: audio.then_some(RawAudioSpec {
+                sample_rate,
+                channels: 2,
+            }),
             threads: 0,
         };
         BuiltinInput::start(pattern, opts, "test pattern", stop)
     }
 
     fn start(
-        src: impl PacketSource,
+        src: impl PacketSource + 'static,
         opts: BuiltinOptions,
         what: &'static str,
         stop: Stop,
@@ -194,8 +169,7 @@ impl BuiltinInput {
         let fmt = PixelFormat::from_name(&opts.video_in.pix_fmt).ok_or_else(|| {
             Error::unsupported(format!(
                 "the built-in encoder cannot read {:?} frames (rgba, bgra, rgb0, bgr0, \
-                 rgb24, bgr24, nv12, yuv420p); use ffmpeg (--encoder auto with ffmpeg \
-                 installed)",
+                 rgb24, bgr24, nv12, yuv420p)",
                 opts.video_in.pix_fmt
             ))
         })?;
@@ -209,22 +183,19 @@ impl BuiltinInput {
             threads: opts.threads,
             ..h264enc::Config::default()
         })?;
-        let mut avcc = vec![slrw::CONFIG_AVCC];
-        avcc.extend_from_slice(&enc.avcc());
-        // The timeline sees the output size (no "--raw-video says" warning
-        // when we scale).
+        // The timeline sees the output size.
         let spec_out = RawVideoSpec {
             size: out.size,
             fps: out.fps,
-            pix_fmt: crate::media::slrw::ENCODED_PIX_FMT.into(),
+            pix_fmt: crate::opts::H264_PIX_FMT.into(),
         };
-        let mut st = EncodedState::new(spec_out, opts.audio.clone(), None);
+        let mut st = EncodedState::new(spec_out, opts.audio.clone());
         st.set_origin(0);
-        st.handle(Packet {
-            kind: Kind::H264Config,
-            pts_us: 0,
-            payload: avcc,
-        })?;
+        st.handle(Packet::new(
+            Kind::H264Config { annex_b: false },
+            0,
+            enc.avcc().to_vec(),
+        ))?;
 
         let (tx, rx) = mpsc::sync_channel(EVENT_QUEUE);
         let (job_tx, job_rx) = mpsc::sync_channel::<Job>(VIDEO_QUEUE);
@@ -258,7 +229,7 @@ impl BuiltinInput {
                         gate,
                     )
                 })
-                .map_err(|e| Error::io("spawn SLRW reader", e))?;
+                .map_err(|e| Error::io("spawn the packet reader", e))?;
         }
         // The stream info is known from the encoder: no need to wait for a
         // first frame (which would then sit in a queue while the sinks
@@ -268,9 +239,8 @@ impl BuiltinInput {
             rx,
             info: st.stream_info()?,
             st,
-            keyframe,
+            keyframe: KeyframeRequests::new(keyframe),
             go,
-            last_request: None,
             counters,
             what,
             stop,
@@ -300,7 +270,7 @@ impl BuiltinInput {
                 Ok(Err(e)) if e.kind() == io::ErrorKind::InvalidData => {
                     return Err(Error::malformed(e.to_string()))
                 }
-                Ok(Err(e)) => return Err(Error::io("read SLRW input", e)),
+                Ok(Err(e)) => return Err(Error::io("read the program's frames", e)),
                 Err(RecvTimeoutError::Timeout) => {}
             }
         }
@@ -330,8 +300,8 @@ impl Gate {
     }
 }
 
-/// Reader thread: records → (rate-limited) encoder jobs and audio events.
-/// Media time starts with the first record after the gate opened.
+/// Reader thread: packets → (rate-limited) encoder jobs and audio events.
+/// Media time starts with the first packet after the gate opened.
 #[allow(clippy::too_many_arguments)]
 fn read_loop(
     mut src: impl PacketSource,
@@ -349,7 +319,7 @@ fn read_loop(
     let mut origin: Option<u64> = None;
     let mut last_kept: Option<u64> = None;
     // Frames closer than this to the last kept one are skipped when the
-    // game renders faster than the plan's rate (15% slack for jitter).
+    // program renders faster than the plan's rate (15% slack for jitter).
     let min_gap_us = if out_fps.as_f64() + 0.01 < in_fps.as_f64() && out_fps.num > 0 {
         (850_000.0 / out_fps.as_f64()) as u64
     } else {
@@ -366,11 +336,10 @@ fn read_loop(
         };
         let rel = |o: &mut Option<u64>| p.pts_us.saturating_sub(*o.get_or_insert(p.pts_us));
         match p.kind {
-            Kind::End => break,
             Kind::Video => {
                 if p.payload.len() != frame_bytes {
                     let _ = events.send(Err(invalid(format!(
-                        "slrw: video frame of {} bytes, expected {frame_bytes}",
+                        "a video frame of {} bytes, expected {frame_bytes}",
                         p.payload.len()
                     ))));
                     break;
@@ -405,13 +374,8 @@ fn read_loop(
                     break;
                 }
             }
-            Kind::Control => debug!("slrw: control record ignored in raw mode"),
-            k => {
-                let _ = events.send(Err(invalid(format!(
-                    "slrw: {k:?} record (encoded H.264) in raw mode; \
-                     use --raw-video WxH@FPS:{}",
-                    crate::media::slrw::ENCODED_PIX_FMT
-                ))));
+            _ => {
+                let _ = events.send(Err(invalid("H.264 in a stream of raw frames".into())));
                 break;
             }
         }
@@ -459,23 +423,11 @@ fn encode_loop(
         counters.encoded.fetch_add(1, Ordering::Relaxed);
         counters.encode_us.fetch_add(took, Ordering::Relaxed);
         counters.encode_max_us.fetch_max(took, Ordering::Relaxed);
-        let mut payload = Vec::with_capacity(au.data.len() + 1);
-        payload.push(if au.keyframe { slrw::H264_KEYFRAME } else { 0 });
-        payload.extend_from_slice(&au.data);
-        let p = Packet {
-            kind: Kind::H264,
-            pts_us: job.pts_us,
-            payload,
-        };
+        let p = Packet::new(Kind::H264 { annex_b: false }, job.pts_us, au.data);
         if events.send(Ok(Some(p))).is_err() {
             return;
         }
     }
-    let _ = events.send(Ok(Some(Packet {
-        kind: Kind::End,
-        pts_us: 0,
-        payload: Vec::new(),
-    })));
     let _ = events.send(Ok(None));
 }
 
@@ -499,16 +451,8 @@ impl Input for BuiltinInput {
         }
     }
 
-    fn request_keyframe(&mut self) -> bool {
-        let now = Instant::now();
-        if self
-            .last_request
-            .is_none_or(|l| now.duration_since(l) >= KEYFRAME_REQUEST_INTERVAL)
-        {
-            self.last_request = Some(now);
-            self.keyframe.store(true, Ordering::Release);
-        }
-        true
+    fn want_keyframe(&mut self, wanted: bool) {
+        self.keyframe.want(wanted);
     }
 
     fn describe(&self) -> String {
@@ -531,8 +475,7 @@ impl Input for BuiltinInput {
             c.dropped_rate.load(Ordering::Relaxed),
             c.dropped_busy.load(Ordering::Relaxed),
         );
-        // The reader may be blocked on the game's stdin; it ends with the
-        // process (like the other SLRW paths).
+        // The reader thread ends when the program closes its stream.
         Ok(())
     }
 }
@@ -625,7 +568,7 @@ pub struct TestPattern {
     stop: Stop,
 }
 
-/// Samples per audio record (10 ms).
+/// Samples per audio packet (10 ms).
 fn audio_chunk(rate: u32) -> u64 {
     (rate / 100).max(1) as u64
 }
@@ -760,28 +703,21 @@ impl PacketSource for TestPattern {
             let n = audio_chunk(self.rate);
             let payload = self.audio(n);
             self.samples += n;
-            return Ok(Some(Packet {
-                kind: Kind::Audio,
-                pts_us: a,
-                payload,
-            }));
+            return Ok(Some(Packet::new(Kind::Audio, a, payload)));
         }
         let wall = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
         let f = self.frame(self.frames, v, wall);
         self.frames += 1;
-        Ok(Some(Packet {
-            kind: Kind::Video,
-            pts_us: v,
-            payload: f.to_i420(),
-        }))
+        Ok(Some(Packet::new(Kind::Video, v, f.to_i420())))
     }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::media::packet::Nothing;
     use crate::types::{AudioCodec, TrackKind};
 
     fn never() -> crate::util::stop::Stop {
@@ -816,71 +752,51 @@ pub(crate) mod tests {
         buf
     }
 
-    /// Hands out byte chunks at their due times, like a game.
+    /// Hands out packets at their due times, like a game.
     pub(crate) struct Paced {
-        pub(crate) chunks: std::collections::VecDeque<(Duration, Vec<u8>)>,
-        pub(crate) start: Option<Instant>,
-        pub(crate) cur: Vec<u8>,
-        pub(crate) pos: usize,
-        /// When each chunk was handed out (the reader asked for it and
-        /// it was due), in order.
-        pub(crate) handed: Arc<std::sync::Mutex<Vec<Instant>>>,
+        packets: std::collections::VecDeque<(Duration, Packet)>,
+        start: Option<Instant>,
+        /// When each video frame was handed out (the reader asked for it
+        /// and it was due), in order.
+        handed: Arc<std::sync::Mutex<Vec<Instant>>>,
     }
 
-    impl Paced {
-        pub(crate) fn new(chunks: std::collections::VecDeque<(Duration, Vec<u8>)>) -> Paced {
-            Paced {
-                chunks,
-                start: None,
-                cur: Vec::new(),
-                pos: 0,
-                handed: Arc::default(),
-            }
-        }
-    }
-
-    impl Read for Paced {
-        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+    impl PacketSource for Paced {
+        fn next_packet(&mut self) -> io::Result<Option<Packet>> {
             let start = *self.start.get_or_insert_with(Instant::now);
-            if self.pos == self.cur.len() {
-                let Some((due, chunk)) = self.chunks.pop_front() else {
-                    return Ok(0);
-                };
-                std::thread::sleep((start + due).saturating_duration_since(Instant::now()));
+            let Some((due, p)) = self.packets.pop_front() else {
+                return Ok(None);
+            };
+            std::thread::sleep((start + due).saturating_duration_since(Instant::now()));
+            if p.kind == Kind::Video {
                 self.handed.lock().unwrap().push(Instant::now());
-                self.cur = chunk;
-                self.pos = 0;
             }
-            let n = out.len().min(self.cur.len() - self.pos);
-            out[..n].copy_from_slice(&self.cur[self.pos..self.pos + n]);
-            self.pos += n;
-            Ok(n)
+            Ok(Some(p))
         }
     }
 
-    /// Raw RGBA at 60 fps (paced), with 800 samples of PCM per frame.
-    /// Chunk 0 is the stream header, chunk `i + 1` game frame `i` (its
-    /// video and audio record, both at pts `5 s + i * 16.667 ms`).
+    /// Raw RGBA at 60 fps (paced), with 800 samples of PCM per frame,
+    /// both at pts `5 s + i * 16.667 ms`.
     pub(crate) fn raw_stream(frames: u64, w: u32, h: u32) -> Paced {
-        let mut chunks = std::collections::VecDeque::new();
-        let mut head = Vec::new();
-        slrw::write_magic(&mut head).unwrap();
-        chunks.push_back((Duration::ZERO, head));
-        for i in 0..frames {
-            let pts = 5_000_000 + i * 16_667;
-            let mut s = Vec::new();
-            slrw::write_packet(&mut s, Kind::Video, pts, &rgba_bars(w, h, i)).unwrap();
-            slrw::write_packet(&mut s, Kind::Audio, pts, &[1u8; 800 * 4]).unwrap();
-            chunks.push_back((Duration::from_micros(i * 16_667), s));
+        let packets = (0..frames)
+            .flat_map(|i| {
+                let due = Duration::from_micros(i * 16_667);
+                let pts = 5_000_000 + i * 16_667;
+                [
+                    (due, Packet::new(Kind::Video, pts, rgba_bars(w, h, i))),
+                    (due, Packet::new(Kind::Audio, pts, vec![1u8; 800 * 4])),
+                ]
+            })
+            .collect();
+        Paced {
+            packets,
+            start: None,
+            handed: Arc::default(),
         }
-        let mut end = Vec::new();
-        slrw::write_packet(&mut end, Kind::End, 0, &[]).unwrap();
-        chunks.push_back((Duration::from_micros(frames * 16_667), end));
-        Paced::new(chunks)
     }
 
     #[test]
-    fn raw_slrw_encodes() {
+    fn raw_frames_encode() {
         let (w, h) = (100, 60);
         let opts = BuiltinOptions {
             video_in: RawVideoSpec {
@@ -903,11 +819,10 @@ pub(crate) mod tests {
             audio: Some(RawAudioSpec {
                 sample_rate: 48_000,
                 channels: 2,
-                sample_fmt: "s16le".into(),
             }),
             threads: 1,
         };
-        let mut input = BuiltinInput::open_slrw(raw_stream(30, w, h), opts, never()).unwrap();
+        let mut input = BuiltinInput::open(Box::new(raw_stream(30, w, h)), opts, never()).unwrap();
         let info = input.info().clone();
         assert_eq!((info.video.width, info.video.height), (64, 38));
         assert_eq!(info.video.fps, Ratio::integer(30));
@@ -920,15 +835,15 @@ pub(crate) mod tests {
             .iter()
             .filter(|f| f.track == TrackKind::Video)
             .collect();
-        // Every record is accounted for: read, then dropped before the
+        // Every frame is accounted for: read, then dropped before the
         // first next_frame call, cut for the frame rate, dropped while the
         // encoder was busy (how many depends on machine load), or encoded.
         let c = input.counts();
         assert_eq!(c.frames, 30, "{c:?}");
         assert_eq!(c.early + c.rate + c.busy + c.encoded, 30, "{c:?}");
         assert_eq!(video.len() as u64, c.encoded, "{c:?}");
-        // Media time starts with the first record after the gate opened:
-        // this frame, or the audio of the record whose video came just
+        // Media time starts with the first packet after the gate opened:
+        // this frame, or the sound of the frame that came just
         // before (one game frame, 1500 ticks, earlier).
         assert!(video[0].keyframe, "{c:?}");
         assert!([0, 1500].contains(&video[0].pts), "{} {c:?}", video[0].pts);
@@ -942,9 +857,9 @@ pub(crate) mod tests {
         );
         assert!(c.rate <= c.encoded, "{c:?}");
         assert!(c.busy > 0 || c.encoded - c.rate <= 1, "{c:?}");
-        // Audio is never dropped for the encoder: 800 samples per record
-        // from the first record after the gate opened (the gate may open
-        // between a record's video and its audio), in 352-sample frames.
+        // Audio is never dropped for the encoder: 800 samples per frame
+        // from the first packet after the gate opened (the gate may open
+        // between a frame and its sound), in 352-sample frames.
         let pcm = frames
             .iter()
             .filter(|f| f.track == TrackKind::Audio)
@@ -954,12 +869,11 @@ pub(crate) mod tests {
             (kept * 800 / 352..=(kept + 1) * 800 / 352).contains(&pcm),
             "{pcm} {c:?}"
         );
-        assert!(input.request_keyframe());
         Box::new(input).finish(true).unwrap();
     }
 
     #[test]
-    fn rejects_bad_records() {
+    fn rejects_bad_packets() {
         let opts = |pix: &str| BuiltinOptions {
             video_in: RawVideoSpec {
                 size: Size {
@@ -981,30 +895,28 @@ pub(crate) mod tests {
             audio: None,
             threads: 1,
         };
-        let e = BuiltinInput::open_slrw(io::Cursor::new(Vec::new()), opts("yuyv422"), never())
+        let e = BuiltinInput::open(Box::new(Nothing), opts("yuyv422"), never())
             .err()
             .unwrap();
         assert!(e.to_string().contains("cannot read"), "{e}");
         // Errors in the stream surface from next_frame.
-        let first = |s: Vec<u8>, pix: &str| {
-            let mut i = BuiltinInput::open_slrw(io::Cursor::new(s), opts(pix), never()).unwrap();
+        let first = |p: Vec<Packet>, pix: &str| {
+            let source = Paced {
+                packets: p.into_iter().map(|p| (Duration::ZERO, p)).collect(),
+                start: None,
+                handed: Arc::default(),
+            };
+            let mut i = BuiltinInput::open(Box::new(source), opts(pix), never()).unwrap();
             i.next_frame().map(|f| f.is_some())
         };
         // A short frame.
-        let mut s = Vec::new();
-        slrw::write_magic(&mut s).unwrap();
-        slrw::write_packet(&mut s, Kind::Video, 0, &[0; 100]).unwrap();
-        assert!(first(s, "rgba").is_err());
-        // Encoded records in raw mode.
-        let mut s = Vec::new();
-        slrw::write_magic(&mut s).unwrap();
-        slrw::write_h264(&mut s, 0, true, false, &[0, 0, 0, 1, 0x65]).unwrap();
-        let e = first(s, "rgba").unwrap_err();
-        assert!(e.to_string().contains("raw mode"), "{e}");
+        assert!(first(vec![Packet::new(Kind::Video, 0, vec![0; 100])], "rgba").is_err());
+        // Encoded frames in raw mode.
+        let au = Packet::new(Kind::H264 { annex_b: false }, 0, vec![0, 0, 0, 1, 0x65]);
+        let e = first(vec![au], "rgba").unwrap_err();
+        assert!(e.to_string().contains("raw frames"), "{e}");
         // Ends before any frame: just the end.
-        let mut s = Vec::new();
-        slrw::write_magic(&mut s).unwrap();
-        assert!(!first(s, "nv12").unwrap());
+        assert!(!first(Vec::new(), "nv12").unwrap());
     }
 
     /// How late a frame may reach the session: it can wait for the
@@ -1021,7 +933,7 @@ pub(crate) mod tests {
     /// `next_frame` was queued up (that would add the start-up time to the
     /// latency) and that frames then come within [`latency_bound`] of
     /// their pts on the clock that starts with it. `first` is the first
-    /// video pts. `game`: the raw SLRW stream's handed-out chunk times
+    /// video pts. `game`: when the program's frames were handed out
     /// ([`raw_stream`] layout); without it the source is the test pattern,
     /// which only starts generating when the session pulls. Returns the
     /// input's counts.
@@ -1075,20 +987,18 @@ pub(crate) mod tests {
             Some(handed) => {
                 // The game sends in real time whether or not anyone reads,
                 // and the reader can lag behind it (a loaded machine), so
-                // timing alone cannot tell queued-up records from caught-up
-                // ones. Instead: media time starts with a record read
-                // while the gate opened. Records of a chunk are read after
-                // it is handed out and before the next one is, so the
-                // origin is at or after the last chunk handed out before
-                // `go` and at or before the first one handed out after
-                // `opened`.
+                // timing alone cannot tell queued-up packets from caught-up
+                // ones. Instead: media time starts with a packet read while
+                // the gate opened, so the origin is at or after the last
+                // frame handed out before `go` and at or before the first
+                // one handed out after `opened`.
                 let handed = handed.lock().unwrap().clone();
                 let opened = opened.unwrap();
                 // The first video kept is the first one after the gate
-                // (frame `c.early`); the origin is its record or the audio
-                // record before it.
+                // (frame `c.early`); the origin is that packet or the sound
+                // before it.
                 let origin = c.early - video[0].1 / 1500;
-                let chunk = origin as usize + 1;
+                let first = origin as usize;
                 let before = handed.iter().rposition(|&t| t < go).unwrap_or(0);
                 let after = handed
                     .iter()
@@ -1099,10 +1009,10 @@ pub(crate) mod tests {
                         - go.saturating_duration_since(t).as_secs_f64() * 1000.0
                 };
                 assert!(
-                    (before..=after).contains(&chunk),
+                    (before..=after).contains(&first),
                     "media time starts at game frame {origin}, handed out at {:.1} ms; \
-                     chunks {before} and {after} at {:.1} and {:.1} ms (gate open at {:.1}) {c:?}",
-                    ms(handed[chunk]),
+                     frames {before} and {after} at {:.1} and {:.1} ms (gate open at {:.1}) {c:?}",
+                    ms(handed[first]),
                     ms(handed[before]),
                     handed.get(after).map_or(f64::NAN, |&t| ms(t)),
                     ms(opened),
@@ -1117,7 +1027,7 @@ pub(crate) mod tests {
                         "game frame {}: pts {pts}",
                         origin + n
                     );
-                    let sent = handed[chunk + n as usize];
+                    let sent = handed[first + n as usize];
                     assert!(
                         at >= sent,
                         "game frame {} out {:?} before it was sent",
@@ -1157,7 +1067,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn raw_slrw_starts_with_the_session() {
+    fn raw_frames_start_with_the_session() {
         let opts = BuiltinOptions {
             video_in: RawVideoSpec {
                 size: Size {
@@ -1182,8 +1092,8 @@ pub(crate) mod tests {
         // 0.8 s of game frames, starting right away.
         let game = raw_stream(48, 64, 36);
         let handed = game.handed.clone();
-        let input = BuiltinInput::open_slrw(game, opts, never()).unwrap();
-        // Media time starts with this frame, or with the audio record of
+        let input = BuiltinInput::open(Box::new(game), opts, never()).unwrap();
+        // Media time starts with this frame, or with the sound of
         // the game frame before it (16.7 ms, 1500 ticks).
         let c = assert_on_schedule(input, 20, 1500, Some(&handed));
         // What the game sent in the 300 ms before was read and dropped.

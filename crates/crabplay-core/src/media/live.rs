@@ -1,0 +1,1460 @@
+//! Live raw frames (a screen share) encoded by ffmpeg, keeping up with the
+//! screen whatever the computer and the network do.
+//!
+//! A live encode has no slack: when the encoder or the network is slower
+//! than the screen for a while (a laptop that throttles when it gets warm,
+//! Wi-Fi that got worse), anything that queues frames turns the shortfall
+//! into a delay that only grows. So nothing here queues:
+//!
+//! - The source thread puts each frame into a slot that holds one; a newer
+//!   frame replaces it. The encoder gets the slot's frame only while fewer
+//!   than [`IN_FLIGHT`] frames are inside ffmpeg.
+//! - ffmpeg gives exactly one access unit per frame, so the n-th one has
+//!   the n-th frame's capture time. No clock but the source's is involved.
+//! - Sound does not pass through ffmpeg: a busy encoder cannot delay it.
+//! - An encoder that cannot keep up is replaced by a cheaper one
+//!   ([`Engine::cheaper`]), and one that sends more than the network
+//!   carries by one with a lower bitrate ([`Rate`]). The replacement
+//!   starts (and proves that it works) beside the running encoder, which
+//!   then finishes its frames; the stream goes on with a keyframe.
+
+use std::collections::VecDeque;
+use std::ffi::OsString;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{ChildStdin, ChildStdout};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use crate::error::{Error, Result};
+use crate::log::Level;
+use crate::media::ffmpeg::{self, Process};
+use crate::media::h264::{self, AvcConfig};
+use crate::media::input::{Input, PcmTrack, Stop, STOP_POLL};
+use crate::media::packet::{Buffer, Kind, PacketSource};
+use crate::opts::{RawAudioSpec, RawVideoSpec};
+use crate::types::{
+    EncodedFrame, Encoder, StreamInfo, TrackKind, VideoCodec, VideoInfo, VideoPlan,
+    VIDEO_CLOCK_RATE,
+};
+use crate::util::ratio::Ratio;
+
+/// Frames inside ffmpeg at once: enough for its threads to work in
+/// parallel, few enough that a slow encoder adds little delay.
+const IN_FLIGHT: usize = 3;
+/// How long an encoder may take to give its first access unit.
+const START_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a replaced encoder may take to finish its last frames.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+/// Encoded frames and sound waiting for the session.
+const OUT_QUEUE: usize = 512;
+/// The encoder is judged over windows this long.
+const LOAD_WINDOW: Duration = Duration::from_secs(2);
+
+/// What a live encode starts from.
+pub struct LiveOptions {
+    pub ffmpeg: PathBuf,
+    /// The encoders this ffmpeg has.
+    pub probe: ffmpeg::Probe,
+    pub video_in: RawVideoSpec,
+    pub video_out: VideoPlan,
+    pub audio: Option<RawAudioSpec>,
+}
+
+// ---------------------------------------------------------------------------
+// Encoders
+
+/// The x264 presets, from the default to the cheapest.
+const PRESETS: [&str; 3] = ["veryfast", "superfast", "ultrafast"];
+
+/// One way to encode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Engine {
+    /// The GPU through VA-API: it also scales and converts, so the CPU
+    /// only copies the frame. `low_power`: the only entry point some Intel
+    /// GPUs have.
+    Vaapi { device: PathBuf, low_power: bool },
+    /// Another hardware encoder ffmpeg feeds from system memory.
+    Hardware(Encoder),
+    /// libx264 with this one of [`PRESETS`].
+    X264(usize),
+}
+
+impl std::fmt::Display for Engine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Engine::Vaapi { device, low_power } => {
+                let mode = if *low_power { ", low power" } else { "" };
+                write!(f, "h264_vaapi ({}{mode})", device.display())
+            }
+            Engine::Hardware(e) => {
+                f.write_str(ffmpeg::encoder_name(*e, VideoCodec::H264).unwrap_or("?"))
+            }
+            Engine::X264(p) => write!(f, "libx264 {}", PRESETS[*p]),
+        }
+    }
+}
+
+impl Engine {
+    /// What to try for `wanted`, best first. A listed hardware encoder may
+    /// still not work here; starting it tells.
+    fn candidates(wanted: Encoder, probe: &ffmpeg::Probe, gpus: &[PathBuf]) -> Vec<Engine> {
+        let has =
+            |e| ffmpeg::encoder_name(e, VideoCodec::H264).is_some_and(|n| probe.has_encoder(n));
+        let mut out = Vec::new();
+        let any = wanted == Encoder::Auto;
+        if (any || wanted == Encoder::Vaapi) && has(Encoder::Vaapi) {
+            for device in gpus {
+                out.extend([false, true].map(|low_power| Engine::Vaapi {
+                    device: device.clone(),
+                    low_power,
+                }));
+            }
+        }
+        // Without the driver ffmpeg says so but does not exit.
+        if any && has(Encoder::Nvenc) && Path::new("/dev/nvidiactl").exists() {
+            out.push(Engine::Hardware(Encoder::Nvenc));
+        }
+        if !matches!(
+            wanted,
+            Encoder::Auto | Encoder::Vaapi | Encoder::X264 | Encoder::Builtin
+        ) && has(wanted)
+        {
+            out.push(Engine::Hardware(wanted));
+        }
+        if has(Encoder::X264) {
+            out.push(Engine::X264(0));
+        }
+        out
+    }
+
+    /// One that needs less of the CPU, if there is one.
+    fn cheaper(&self) -> Option<Engine> {
+        match self {
+            Engine::X264(p) if p + 1 < PRESETS.len() => Some(Engine::X264(p + 1)),
+            _ => None,
+        }
+    }
+
+    fn is_hardware(&self) -> bool {
+        !matches!(self, Engine::X264(_))
+    }
+}
+
+/// Whether this ffmpeg can encode live frames at all.
+pub fn available(wanted: Encoder, probe: &ffmpeg::Probe) -> bool {
+    !Engine::candidates(wanted, probe, &gpus()).is_empty()
+}
+
+/// The GPUs' render nodes.
+fn gpus() -> Vec<PathBuf> {
+    let mut nodes: Vec<PathBuf> = std::fs::read_dir("/dev/dri")
+        .into_iter()
+        .flatten()
+        .filter_map(|e| Some(e.ok()?.path()))
+        .filter(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("renderD"))
+        })
+        .collect();
+    nodes.sort();
+    nodes
+}
+
+/// ffmpeg's arguments: raw frames on stdin, FLV on stdout.
+fn arguments(engine: &Engine, input: &RawVideoSpec, out: &VideoPlan, kbps: u32) -> Vec<OsString> {
+    let (w, h) = (out.width, out.height);
+    let (iw, ih) = (input.size.width, input.size.height);
+    let fps = out.fps.to_string();
+    let gop = out.gop.max(1).to_string();
+    let rate = format!("{kbps}k");
+    // About two frames, which keeps their sizes even.
+    let buffer = u64::from(kbps) * 2 * u64::from(out.fps.den) / u64::from(out.fps.num.max(1));
+    let buffer = format!("{}k", buffer.max(1));
+    // The converters default to BT.601, which receivers do not expect of
+    // HD: say (and tag) BT.709.
+    const COLORS: &str = "out_color_matrix=bt709:out_range=tv";
+
+    let mut a: Vec<OsString> = Vec::new();
+    let mut add = |args: &[&str]| a.extend(args.iter().map(OsString::from));
+    add(&["-hide_banner", "-nostats", "-loglevel", "warning"]);
+    if let Engine::Vaapi { device, .. } = engine {
+        add(&["-vaapi_device", &device.to_string_lossy()]);
+    }
+    add(&["-probesize", "32", "-analyzeduration", "0"]);
+    add(&["-thread_queue_size", "1", "-f", "rawvideo"]);
+    add(&["-pixel_format", &input.pix_fmt]);
+    add(&["-video_size", &format!("{iw}x{ih}"), "-framerate", &fps]);
+    add(&["-i", "pipe:0", "-an"]);
+
+    let filter = match engine {
+        Engine::Vaapi { .. } => {
+            // The GPU scales; bars go around the frame before that.
+            let (pw, ph) = padded(iw, ih, w, h);
+            let pad = if (pw, ph) == (iw, ih) {
+                String::new()
+            } else {
+                format!("pad={pw}:{ph}:(ow-iw)/2:(oh-ih)/2,")
+            };
+            format!("{pad}hwupload,scale_vaapi=w={w}:h={h}:format=nv12:{COLORS}")
+        }
+        _ => {
+            let format = if engine.is_hardware() {
+                "nv12"
+            } else {
+                "yuv420p"
+            };
+            format!(
+                "scale={w}:{h}:force_original_aspect_ratio=decrease:flags=bilinear:{COLORS},\
+                 pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,format={format}"
+            )
+        }
+    };
+    add(&["-vf", &filter, "-fps_mode", "passthrough"]);
+    add(&["-colorspace", "bt709", "-color_primaries", "bt709"]);
+    add(&["-color_trc", "bt709", "-color_range", "tv"]);
+    match engine {
+        Engine::Vaapi { low_power, .. } => {
+            add(&["-c:v", "h264_vaapi", "-async_depth", "1"]);
+            if *low_power {
+                add(&["-low_power", "1"]);
+            }
+        }
+        Engine::X264(p) => {
+            add(&["-c:v", "libx264", "-preset", PRESETS[*p]]);
+            add(&["-tune", "zerolatency", "-profile:v", "high"]);
+            add(&["-sc_threshold", "0", "-forced-idr", "1"]);
+        }
+        Engine::Hardware(e) => {
+            add(&[
+                "-c:v",
+                ffmpeg::encoder_name(*e, VideoCodec::H264).unwrap_or("?"),
+            ]);
+            match e {
+                Encoder::Nvenc => {
+                    add(&["-preset", "p1", "-tune", "ull", "-zerolatency", "1"]);
+                    add(&["-rc", "cbr", "-delay", "0", "-forced-idr", "1"]);
+                }
+                Encoder::Qsv => {
+                    add(&["-preset", "veryfast", "-async_depth", "1"]);
+                    add(&["-forced_idr", "1"]);
+                }
+                _ => {}
+            }
+        }
+    }
+    add(&["-bf", "0", "-g", &gop]);
+    add(&["-b:v", &rate, "-maxrate", &rate, "-bufsize", &buffer]);
+    // Frame 0 only warms the encoder up; the stream starts with frame 1.
+    add(&["-force_key_frames", "expr:lt(n,2)"]);
+    // FLV writes every frame at once; Matroska keeps each one until the
+    // next is there.
+    add(&["-f", "flv", "-flvflags", "no_duration_filesize"]);
+    add(&["-flush_packets", "1", "pipe:1"]);
+    a
+}
+
+/// The smallest size of `w`:`h`'s shape around `iw`x`ih` (even).
+fn padded(iw: u32, ih: u32, w: u32, h: u32) -> (u32, u32) {
+    let (iw64, ih64, w64, h64) = (iw as u64, ih as u64, w as u64, h as u64);
+    let even = |x: u64| (x.div_ceil(2) * 2) as u32;
+    // Rounding of the output size to even pixels is not worth bars.
+    let close = |a: u32, b: u32| a.abs_diff(b) <= 4;
+    let (pw, ph) = if iw64 * h64 >= ih64 * w64 {
+        (iw, even((iw64 * h64).div_ceil(w64)))
+    } else {
+        (even((ih64 * w64).div_ceil(h64)), ih)
+    };
+    if close(pw, iw) && close(ph, ih) {
+        (iw, ih)
+    } else {
+        (pw, ph)
+    }
+}
+
+/// What the encoder's threads and its owner share.
+#[derive(Default)]
+struct Lane {
+    /// Capture times of the frames inside ffmpeg, oldest first.
+    flight: VecDeque<u64>,
+    /// The first access unit came, with this configuration.
+    ready: Option<VideoInfo>,
+    /// The output ended.
+    ended: bool,
+    error: Option<Error>,
+}
+
+/// A running ffmpeg with its writer and reader threads. Killed on drop.
+struct Running {
+    engine: Engine,
+    kbps: u32,
+    lane: Arc<Mutex<Lane>>,
+    process: Process,
+    /// Frames for the writer thread; `None` once closed.
+    frames: Option<SyncSender<Arc<Buffer>>>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl Running {
+    /// Starts `engine` and waits until it encoded a (black) frame.
+    fn start(opts: &LiveOptions, engine: Engine, kbps: u32, live: &Live) -> Result<Running> {
+        let args = arguments(&engine, &opts.video_in, &opts.video_out, kbps);
+        let bytes = opts.video_in.frame_size()?;
+        let t0 = Instant::now();
+        // What a hardware encoder says when it does not work here is not
+        // the user's concern.
+        let level = if engine.is_hardware() {
+            Level::Debug
+        } else {
+            Level::Warn
+        };
+        let (mut process, stdin) = Process::spawn_fed(&opts.ffmpeg, &args, level)?;
+        let stdout = process
+            .take_stdout()
+            .ok_or_else(|| Error::process("ffmpeg stdout not piped"))?;
+        let lane = Arc::new(Mutex::new(Lane::default()));
+        let (tx, rx) = mpsc::sync_channel(IN_FLIGHT + 1);
+        let mut me = Running {
+            engine,
+            kbps,
+            lane: lane.clone(),
+            process,
+            frames: Some(tx),
+            threads: Vec::new(),
+        };
+        me.spawn("live-writer", move || write_frames(stdin, &rx))?;
+        let (shared, fps) = (live.clone(), opts.video_out.fps);
+        me.spawn("live-reader", move || {
+            let error = read_frames(stdout, fps, &lane, &shared).err();
+            let mut l = lock(&lane);
+            l.ended = true;
+            l.error = error;
+            drop(l);
+            shared.wake();
+        })?;
+        me.send(0, Arc::new(vec![0; bytes].into()));
+        let mut st = live.lock();
+        loop {
+            {
+                let l = lock(&me.lane);
+                if l.ended {
+                    break;
+                }
+                if l.ready.is_some() {
+                    debug!(
+                        "live: {} at {kbps} kbit/s ready after {} ms",
+                        me.engine,
+                        t0.elapsed().as_millis()
+                    );
+                    drop(l);
+                    drop(st);
+                    return Ok(me);
+                }
+            }
+            if t0.elapsed() > START_TIMEOUT || st.closed {
+                break;
+            }
+            st = live.wait(st);
+        }
+        drop(st);
+        let failure = me.failure();
+        Err(failure.unwrap_or_else(|| {
+            Error::process(format!("ffmpeg ({}) encoded nothing", me.engine))
+                .with_code("encoder-failed")
+        }))
+    }
+
+    fn spawn(&mut self, name: &str, f: impl FnOnce() + Send + 'static) -> Result<()> {
+        let t = std::thread::Builder::new()
+            .name(name.into())
+            .spawn(f)
+            .map_err(|e| Error::io(format!("spawn {name}"), e))?;
+        self.threads.push(t);
+        Ok(())
+    }
+
+    /// Whether another frame may go in.
+    fn has_room(&self) -> bool {
+        lock(&self.lane).flight.len() < IN_FLIGHT
+    }
+
+    fn ended(&self) -> bool {
+        lock(&self.lane).ended
+    }
+
+    fn info(&self) -> Option<VideoInfo> {
+        lock(&self.lane).ready.clone()
+    }
+
+    /// Why it ended by itself.
+    fn failure(&mut self) -> Option<Error> {
+        self.process
+            .failure()
+            .or_else(|| lock(&self.lane).error.take())
+    }
+
+    fn send(&mut self, pts_us: u64, frame: Arc<Buffer>) {
+        lock(&self.lane).flight.push_back(pts_us);
+        if let Some(tx) = &self.frames {
+            // Never full (`has_room`); closed when ffmpeg died, which the
+            // reader reports.
+            let _ = tx.try_send(frame);
+        }
+    }
+
+    /// Ends the input and waits until every frame inside came out.
+    fn drain(&mut self, live: &Live) {
+        self.frames = None;
+        let until = Instant::now() + DRAIN_TIMEOUT;
+        let mut st = live.lock();
+        while !self.ended() && !st.closed && Instant::now() < until {
+            st = live.wait(st);
+        }
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.frames = None;
+        self.process.kill();
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+    }
+}
+
+fn write_frames(mut stdin: ChildStdin, frames: &Receiver<Arc<Buffer>>) {
+    use std::io::Write;
+    // A frame through the default 64 KiB pipe is over a hundred switches
+    // between the processes.
+    #[cfg(target_os = "linux")]
+    let _ = rustix::pipe::fcntl_setpipe_size(&stdin, 1 << 20);
+    while let Ok(f) = frames.recv() {
+        if let Err(e) = stdin.write_all(&f) {
+            debug!("live: ffmpeg stopped reading: {e}");
+            return;
+        }
+    }
+}
+
+/// Reads the first video codec configuration and then the access units of
+/// ffmpeg's FLV (Adobe Flash Video File Format Specification 10.1, E.2-E.4).
+struct FlvReader<R> {
+    input: R,
+}
+
+enum FlvPacket {
+    /// An `avcC` record.
+    Config(Vec<u8>),
+    /// An access unit with 4-byte NAL lengths.
+    Frame(Vec<u8>),
+}
+
+impl<R: Read> FlvReader<R> {
+    fn new(mut input: R) -> Result<FlvReader<R>> {
+        let mut header = [0; 13];
+        read_exact(&mut input, &mut header)?;
+        if &header[..3] != b"FLV" {
+            return Err(Error::malformed("ffmpeg wrote no FLV"));
+        }
+        Ok(FlvReader { input })
+    }
+
+    /// The next H.264 packet; `None` at the end.
+    fn next(&mut self) -> Result<Option<FlvPacket>> {
+        loop {
+            // Type, size (3), timestamp (4), stream (3).
+            let mut tag = [0; 11];
+            if self.input.read(&mut tag[..1]).map_err(read_error)? == 0 {
+                return Ok(None);
+            }
+            read_exact(&mut self.input, &mut tag[1..])?;
+            let size = u32::from_be_bytes([0, tag[1], tag[2], tag[3]]) as usize;
+            // The payload and the size of the whole tag.
+            let mut data = vec![0; size + 4];
+            read_exact(&mut self.input, &mut data)?;
+            data.truncate(size);
+            const VIDEO: u8 = 9;
+            const H264: u8 = 7;
+            if tag[0] != VIDEO || size < 5 || data[0] & 0x0f != H264 {
+                continue;
+            }
+            // Codec, packet type, composition time (3).
+            let kind = data[1];
+            data.drain(..5);
+            match kind {
+                0 => return Ok(Some(FlvPacket::Config(data))),
+                1 if !data.is_empty() => return Ok(Some(FlvPacket::Frame(data))),
+                _ => {}
+            }
+        }
+    }
+}
+
+fn read_error(e: std::io::Error) -> Error {
+    Error::io("read from ffmpeg", e)
+}
+
+fn read_exact(input: &mut impl Read, buf: &mut [u8]) -> Result<()> {
+    input.read_exact(buf).map_err(read_error)
+}
+
+/// What the sinks need to know of an encoder's output.
+fn video_info(avcc: Vec<u8>, fps: Ratio) -> Result<VideoInfo> {
+    let cfg = AvcConfig::parse(&avcc)?;
+    let sps = cfg
+        .sps
+        .first()
+        .ok_or_else(|| Error::malformed("ffmpeg: avcC without SPS"))?;
+    let sps = h264::parse_sps(sps)?;
+    if cfg.length_size != 4 {
+        return Err(Error::unsupported(
+            "ffmpeg: NAL lengths of other than 4 bytes",
+        ));
+    }
+    Ok(VideoInfo {
+        codec: VideoCodec::H264,
+        width: sps.width,
+        height: sps.height,
+        fps,
+        avcc,
+    })
+}
+
+fn read_frames(stdout: ChildStdout, fps: Ratio, lane: &Mutex<Lane>, live: &Live) -> Result<()> {
+    let mut reader = FlvReader::new(std::io::BufReader::with_capacity(256 << 10, stdout))?;
+    let mut info = None;
+    let mut parameters = Vec::new();
+    while let Some(packet) = reader.next()? {
+        let data = match packet {
+            FlvPacket::Config(avcc) => {
+                let i = video_info(avcc, fps)?;
+                parameters = parameter_sets(&i)?;
+                info = Some(i);
+                continue;
+            }
+            FlvPacket::Frame(data) => data,
+        };
+        let keyframe = h264::is_idr(&data, 4)?;
+        let (warm, pts_us) = {
+            let mut l = lock(lane);
+            let warm = l.ready.is_none();
+            if warm {
+                if !keyframe || info.is_none() {
+                    return Err(Error::protocol("ffmpeg did not start with a keyframe"));
+                }
+                l.ready = info.take();
+            }
+            (warm, l.flight.pop_front())
+        };
+        let pts_us =
+            pts_us.ok_or_else(|| Error::protocol("ffmpeg gave more frames than it got"))?;
+        if !warm {
+            // Every keyframe carries the parameter sets: the next
+            // encoder's may differ, and receivers may join any time.
+            let data: Arc<[u8]> = if keyframe {
+                [&parameters[..], &data[..]].concat().into()
+            } else {
+                data.into()
+            };
+            live.encoded(data.len());
+            let sent = live.out.send(Ok(EncodedFrame {
+                track: TrackKind::Video,
+                pts: us_to_ticks(pts_us),
+                keyframe,
+                data,
+            }));
+            if sent.is_err() {
+                return Ok(());
+            }
+        }
+        live.wake();
+    }
+    Ok(())
+}
+
+fn us_to_ticks(us: u64) -> u64 {
+    (us as u128 * VIDEO_CLOCK_RATE as u128 / 1_000_000) as u64
+}
+
+/// The stream's SPS and PPS as length-prefixed NAL units.
+fn parameter_sets(info: &VideoInfo) -> Result<Vec<u8>> {
+    let cfg = AvcConfig::parse(&info.avcc)?;
+    let mut out = Vec::new();
+    for nal in cfg.sps.iter().chain(&cfg.pps) {
+        out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+        out.extend_from_slice(nal);
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// The bitrate
+
+/// The bitrate the network takes: down soon after frames start to wait for
+/// it, up again carefully.
+#[derive(Debug)]
+struct Rate {
+    max: u32,
+    min: u32,
+    kbps: u32,
+    changed: Instant,
+    raised: Option<Instant>,
+    /// The network has been keeping up since then.
+    clear_since: Option<Instant>,
+    /// How long it has to keep up before a raise; doubled when one failed.
+    patience: Duration,
+}
+
+impl Rate {
+    /// Frames that wait this long for the network mean congestion.
+    const CONGESTED: Duration = Duration::from_millis(100);
+    const CLEAR: Duration = Duration::from_millis(30);
+    /// Between two changes (a lower rate needs time to show).
+    const HOLD: Duration = Duration::from_secs(2);
+    const PATIENCE: Duration = Duration::from_secs(10);
+    const MAX_PATIENCE: Duration = Duration::from_secs(160);
+
+    fn new(max: u32, now: Instant) -> Rate {
+        Rate {
+            max,
+            min: (max / 10).max(500).min(max),
+            kbps: max,
+            changed: now,
+            raised: None,
+            clear_since: None,
+            patience: Self::PATIENCE,
+        }
+    }
+
+    /// The new bitrate, when it should change: `waiting` is how long the
+    /// frames wait for the network, `sent_kbps` what the encoder made.
+    fn update(&mut self, now: Instant, waiting: Duration, sent_kbps: u32) -> Option<u32> {
+        if waiting > Self::CLEAR {
+            self.clear_since = None;
+        }
+        if now.saturating_duration_since(self.changed) < Self::HOLD {
+            return None;
+        }
+        let kbps = if waiting >= Self::CONGESTED {
+            if self
+                .raised
+                .take()
+                .is_some_and(|t| now.duration_since(t) < Self::PATIENCE)
+            {
+                self.patience = (self.patience * 2).min(Self::MAX_PATIENCE);
+            }
+            // A quiet picture can be below the target already.
+            (self.kbps.min(sent_kbps.max(self.min)) as f64 * 0.65) as u32
+        } else if waiting <= Self::CLEAR {
+            let since = *self.clear_since.get_or_insert(now);
+            // A higher limit changes nothing for a picture that does not
+            // use this one.
+            if now.duration_since(since) < self.patience || sent_kbps < self.kbps / 2 {
+                return None;
+            }
+            self.raised = Some(now);
+            (self.kbps as f64 * 1.35) as u32
+        } else {
+            return None;
+        };
+        let kbps = kbps.clamp(self.min, self.max);
+        if kbps == self.kbps {
+            return None;
+        }
+        self.kbps = kbps;
+        self.changed = now;
+        self.clear_since = None;
+        Some(kbps)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The input
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[derive(Default)]
+struct State {
+    /// The newest frame not encoded yet, with its capture time.
+    slot: Option<(u64, Arc<Buffer>)>,
+    /// The session takes frames.
+    go: bool,
+    /// The source has ended.
+    source_ended: bool,
+    /// The input is being dropped.
+    closed: bool,
+    /// How long the last frames waited for the network.
+    waiting: Duration,
+    /// Since the last look: frames offered, frames replaced in the slot,
+    /// bytes encoded.
+    offered: u32,
+    replaced: u32,
+    bytes: usize,
+}
+
+/// What the input's threads share.
+#[derive(Clone)]
+struct Live {
+    state: Arc<(Mutex<State>, Condvar)>,
+    out: SyncSender<Result<EncodedFrame>>,
+}
+
+impl Live {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        lock(&self.state.0)
+    }
+
+    fn wait<'a>(&self, st: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
+        self.state
+            .1
+            .wait_timeout(st, STOP_POLL)
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+    }
+
+    /// Wakes the encoder thread, also for what is not in [`State`].
+    fn wake(&self) {
+        drop(self.lock());
+        self.state.1.notify_all();
+    }
+
+    fn encoded(&self, bytes: usize) {
+        self.lock().bytes += bytes;
+    }
+}
+
+/// Raw frames encoded live, sound beside them (module docs).
+pub struct LiveInput {
+    live: Live,
+    rx: Receiver<Result<EncodedFrame>>,
+    info: StreamInfo,
+    epoch: Option<Instant>,
+    engine: String,
+    hurry: Arc<AtomicBool>,
+    threads: Vec<JoinHandle<()>>,
+    stop: Stop,
+}
+
+impl LiveInput {
+    /// Starts the first encoder that works. `hurry` is set while a
+    /// keyframe is wanted: keyframes come by frame count, so a source that
+    /// sends a still screen rarely should send it faster.
+    pub fn open(
+        source: Box<dyn PacketSource>,
+        opts: LiveOptions,
+        hurry: Arc<AtomicBool>,
+        stop: Stop,
+    ) -> Result<LiveInput> {
+        let (out, rx) = mpsc::sync_channel(OUT_QUEUE);
+        let live = Live {
+            state: Arc::default(),
+            out,
+        };
+        let kbps = opts.video_out.bitrate_kbps;
+        let mut error = None;
+        let mut encoder = None;
+        for engine in Engine::candidates(opts.video_out.encoder, &opts.probe, &gpus()) {
+            if stop.requested() {
+                return Err(Error::closed("stopped"));
+            }
+            match Running::start(&opts, engine.clone(), kbps, &live) {
+                Ok(e) => {
+                    encoder = Some(e);
+                    break;
+                }
+                Err(e) => {
+                    debug!("live: {engine} does not work here: {e}");
+                    error = Some(e);
+                }
+            }
+        }
+        let encoder = encoder.ok_or_else(|| {
+            error.unwrap_or_else(|| Error::unsupported("ffmpeg has no H.264 encoder we know"))
+        })?;
+        info!("encoding with {}", encoder.engine);
+        let video = encoder
+            .info()
+            .ok_or_else(|| Error::process("the encoder has no configuration"))?;
+        let audio = opts.audio.clone().map(PcmTrack::new);
+        let mut me = LiveInput {
+            live: live.clone(),
+            rx,
+            info: StreamInfo {
+                video,
+                audio: audio.as_ref().map(PcmTrack::info),
+            },
+            epoch: source.epoch(),
+            engine: encoder.engine.to_string(),
+            hurry,
+            threads: Vec::new(),
+            stop,
+        };
+        let gap = 0.8e6 / opts.video_out.fps.as_f64().max(1.0);
+        let shared = live.clone();
+        me.spawn("live-source", move || {
+            read_source(source, audio, gap as u64, &shared)
+        })?;
+        me.spawn("live-encoder", move || {
+            Supervisor::new(opts, live, encoder).run()
+        })?;
+        Ok(me)
+    }
+
+    fn spawn(&mut self, name: &str, f: impl FnOnce() + Send + 'static) -> Result<()> {
+        let t = std::thread::Builder::new()
+            .name(name.into())
+            .spawn(f)
+            .map_err(|e| Error::io(format!("spawn {name}"), e))?;
+        self.threads.push(t);
+        Ok(())
+    }
+}
+
+/// The source thread: frames into the slot, sound to the session.
+fn read_source(
+    mut source: Box<dyn PacketSource>,
+    mut audio: Option<PcmTrack>,
+    min_gap_us: u64,
+    live: &Live,
+) {
+    let mut last = None;
+    let mut sound = VecDeque::new();
+    loop {
+        let packet = source.next_packet();
+        let mut st = live.lock();
+        if st.closed {
+            return;
+        }
+        let p = match packet {
+            Ok(Some(p)) => p,
+            Ok(None) => {
+                st.source_ended = true;
+                break;
+            }
+            Err(e) => {
+                st.source_ended = true;
+                drop(st);
+                let _ = live.out.send(Err(Error::io("capture", e)));
+                break;
+            }
+        };
+        if !st.go {
+            continue;
+        }
+        match p.kind {
+            Kind::Video => {
+                if last.is_some_and(|l| p.pts_us < l + min_gap_us) {
+                    continue;
+                }
+                last = Some(p.pts_us);
+                st.offered += 1;
+                if st.slot.replace((p.pts_us, p.payload)).is_some() {
+                    st.replaced += 1;
+                }
+                drop(st);
+                live.state.1.notify_all();
+            }
+            Kind::Audio => {
+                drop(st);
+                let Some(track) = &mut audio else { continue };
+                if let Err(e) = track.push(&p, 0, &mut sound) {
+                    let _ = live.out.send(Err(e));
+                    break;
+                }
+                for f in sound.drain(..) {
+                    if let Err(TrySendError::Disconnected(_)) = live.out.try_send(Ok(f)) {
+                        return;
+                    }
+                }
+            }
+            k => warn!("live: ignoring a {k:?} packet among raw frames"),
+        }
+    }
+    live.wake();
+}
+
+enum Next {
+    Frame(u64, Arc<Buffer>),
+    /// The replacement encoder started, or did not.
+    Replacement(Result<Running>),
+    /// The running encoder ended by itself.
+    Died,
+    /// The source ended and everything is encoded.
+    Finished,
+    Closed,
+}
+
+/// The encoder thread: feeds the running encoder and replaces it.
+struct Supervisor {
+    opts: Arc<LiveOptions>,
+    live: Live,
+    running: Running,
+    replacement: Option<Receiver<Result<Running>>>,
+    rate: Rate,
+    window: Instant,
+    overloaded: u32,
+}
+
+impl Supervisor {
+    fn new(opts: LiveOptions, live: Live, running: Running) -> Supervisor {
+        let now = Instant::now();
+        Supervisor {
+            rate: Rate::new(opts.video_out.bitrate_kbps, now),
+            opts: Arc::new(opts),
+            live,
+            running,
+            replacement: None,
+            window: now,
+            overloaded: 0,
+        }
+    }
+
+    fn run(mut self) {
+        loop {
+            match self.next() {
+                Next::Closed => return,
+                Next::Frame(pts_us, frame) => self.running.send(pts_us, frame),
+                Next::Replacement(Ok(new)) => {
+                    self.running.drain(&self.live);
+                    self.running = new;
+                    self.look_afresh();
+                }
+                Next::Replacement(Err(e)) => {
+                    debug!("live: keeping the encoder: {e}");
+                    self.rate.kbps = self.running.kbps;
+                    self.look_afresh();
+                }
+                Next::Finished => {
+                    self.running.drain(&self.live);
+                    return;
+                }
+                Next::Died => {
+                    let error = self.running.failure();
+                    if let Err(e) = self.recover(error) {
+                        let _ = self.live.out.send(Err(e));
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// A hardware encoder that stops working (the driver was reset, the
+    /// computer slept) is not the end: x264 takes over.
+    fn recover(&mut self, error: Option<Error>) -> Result<()> {
+        let error = error.unwrap_or_else(|| Error::process("ffmpeg ended"));
+        let x264 = Engine::X264(0);
+        if !self.running.engine.is_hardware() || !available(Encoder::X264, &self.opts.probe) {
+            return Err(error);
+        }
+        warn!(
+            "{} failed ({error}); going on with {x264}",
+            self.running.engine
+        );
+        self.replacement = None;
+        self.running = Running::start(&self.opts, x264, self.rate.kbps, &self.live)?;
+        self.look_afresh();
+        Ok(())
+    }
+
+    fn next(&mut self) -> Next {
+        let live = self.live.clone();
+        let mut st = live.lock();
+        loop {
+            if st.closed {
+                return Next::Closed;
+            }
+            if self.running.ended() {
+                return Next::Died;
+            }
+            if let Some(rx) = &self.replacement {
+                let r = match rx.try_recv() {
+                    Ok(r) => Some(r),
+                    Err(mpsc::TryRecvError::Empty) => None,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        Some(Err(Error::process("the encoder's start was interrupted")))
+                    }
+                };
+                if let Some(r) = r {
+                    self.replacement = None;
+                    return Next::Replacement(r);
+                }
+            }
+            if self.running.has_room() {
+                if let Some((pts_us, frame)) = st.slot.take() {
+                    return Next::Frame(pts_us, frame);
+                }
+            }
+            if st.source_ended && st.slot.is_none() {
+                return Next::Finished;
+            }
+            self.look(&mut st);
+            st = live.wait(st);
+        }
+    }
+
+    fn look_afresh(&mut self) {
+        let mut st = self.live.lock();
+        (st.offered, st.replaced, st.bytes) = (0, 0, 0);
+        self.window = Instant::now();
+        self.overloaded = 0;
+    }
+
+    /// Whether the encoder keeps up with the screen and the network with
+    /// the encoder; starts a replacement if not.
+    fn look(&mut self, st: &mut State) {
+        let now = Instant::now();
+        let elapsed = now - self.window;
+        // Congestion does not wait for the window.
+        let urgent = st.waiting >= Rate::CONGESTED && elapsed >= Duration::from_millis(500);
+        if self.replacement.is_some() || (elapsed < LOAD_WINDOW && !urgent) {
+            return;
+        }
+        let sent_kbps = (st.bytes as f64 * 8.0 / 1000.0 / elapsed.as_secs_f64()) as u32;
+        let (offered, replaced) = (st.offered, st.replaced);
+        let mut engine = self.running.engine.clone();
+        if elapsed >= LOAD_WINDOW {
+            trace!("live: {offered} frames, {replaced} not encoded, {sent_kbps} kbit/s");
+            (st.offered, st.replaced, st.bytes) = (0, 0, 0);
+            self.window = now;
+            let behind = offered >= 20 && replaced * 8 > offered;
+            self.overloaded = if behind { self.overloaded + 1 } else { 0 };
+            // Twice in a row: one bad window may be a program starting.
+            if self.overloaded >= 2 {
+                self.overloaded = 0;
+                if let Some(e) = engine.cheaper() {
+                    info!(
+                        "the encoder keeps up with only {} of {offered} frames; changing to {e}",
+                        offered - replaced
+                    );
+                    engine = e;
+                }
+            }
+        }
+        let from = self.rate.kbps;
+        if let Some(kbps) = self.rate.update(now, st.waiting, sent_kbps) {
+            info!("bitrate {from} -> {kbps} kbit/s");
+        }
+        if engine != self.running.engine || self.rate.kbps != self.running.kbps {
+            self.replace(engine);
+        }
+    }
+
+    fn replace(&mut self, engine: Engine) {
+        let (tx, rx) = mpsc::channel();
+        let (opts, live, kbps) = (self.opts.clone(), self.live.clone(), self.rate.kbps);
+        let spawned = std::thread::Builder::new()
+            .name("live-replacement".into())
+            .spawn(move || {
+                let _ = tx.send(Running::start(&opts, engine, kbps, &live));
+                live.wake();
+            });
+        match spawned {
+            Ok(_) => self.replacement = Some(rx),
+            Err(e) => debug!("live: cannot start another encoder: {e}"),
+        }
+    }
+}
+
+impl Input for LiveInput {
+    fn info(&self) -> &StreamInfo {
+        &self.info
+    }
+
+    fn epoch(&self) -> Option<Instant> {
+        self.epoch
+    }
+
+    fn next_frame(&mut self) -> Result<Option<EncodedFrame>> {
+        self.live.lock().go = true;
+        loop {
+            if self.stop.requested() {
+                return Ok(None);
+            }
+            match self.rx.recv_timeout(STOP_POLL) {
+                Ok(r) => return r.map(Some),
+                Err(RecvTimeoutError::Timeout) => {
+                    if self.threads.iter().all(JoinHandle::is_finished) {
+                        // `live` holds a sender: the channel never closes.
+                        return self.rx.try_recv().ok().transpose();
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => return Ok(None),
+            }
+        }
+    }
+
+    fn want_keyframe(&mut self, wanted: bool) {
+        self.hurry.store(wanted, Ordering::Relaxed);
+    }
+
+    fn network_wait(&mut self, waiting: Duration) {
+        self.live.lock().waiting = waiting;
+    }
+
+    fn describe(&self) -> String {
+        format!("live ({})", self.engine)
+    }
+
+    fn finish(self: Box<Self>, _clean_eof: bool) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for LiveInput {
+    fn drop(&mut self) {
+        self.live.lock().closed = true;
+        self.live.wake();
+        // Unblocks a reader thread waiting for room.
+        while self.rx.try_recv().is_ok() {}
+        let deadline = Instant::now() + Duration::from_secs(3);
+        for t in self.threads.drain(..) {
+            crate::util::thread::join_until(t, deadline);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::media::ffmpeg::tests::real_ffmpeg;
+    use crate::media::packet::Packet;
+    use crate::opts::Size;
+
+    fn probe(encoders: &[&str]) -> ffmpeg::Probe {
+        ffmpeg::Probe {
+            encoders: encoders.iter().map(|e| e.to_string()).collect(),
+            ..ffmpeg::Probe::default()
+        }
+    }
+
+    #[test]
+    fn hardware_is_tried_before_software() {
+        let gpu = PathBuf::from("/dev/dri/renderD128");
+        let gpus = [gpu.clone()];
+        let vaapi = |low_power| Engine::Vaapi {
+            device: gpu.clone(),
+            low_power,
+        };
+        let all = probe(&["libx264", "h264_vaapi"]);
+        let x264 = Engine::X264(0);
+        assert_eq!(
+            Engine::candidates(Encoder::Auto, &all, &gpus),
+            [vaapi(false), vaapi(true), x264.clone()]
+        );
+        assert_eq!(Engine::candidates(Encoder::Auto, &all, &[]), [x264.clone()]);
+        assert_eq!(
+            Engine::candidates(Encoder::X264, &all, &gpus),
+            [x264.clone()]
+        );
+        let old = probe(&["mpeg4"]);
+        assert!(Engine::candidates(Encoder::Auto, &old, &gpus).is_empty());
+        assert_eq!(x264.cheaper(), Some(Engine::X264(1)));
+        assert_eq!(Engine::X264(PRESETS.len() - 1).cheaper(), None);
+        assert_eq!(vaapi(true).cheaper(), None);
+    }
+
+    #[test]
+    fn bars_only_where_the_shape_differs() {
+        assert_eq!(padded(1920, 1080, 1920, 1080), (1920, 1080));
+        assert_eq!(padded(3840, 2160, 1920, 1080), (3840, 2160));
+        // 16:10 into 16:9: bars at the sides; a tall window, too.
+        assert_eq!(padded(2880, 1800, 1920, 1080), (3200, 1800));
+        assert_eq!(padded(3440, 1440, 1920, 1080), (3440, 1936));
+        // Rounded sizes are close enough.
+        assert_eq!(padded(1366, 768, 1920, 1080), (1366, 768));
+    }
+
+    /// Runs `rate` against a network of `capacity(second)` kbit/s for a
+    /// picture that fills whatever bitrate it gets; returns the bitrate at
+    /// the end of every second.
+    fn simulate(rate: &mut Rate, seconds: u32, capacity: impl Fn(u32) -> u32) -> Vec<u32> {
+        let t0 = rate.changed;
+        let mut waiting_kbit = 0.0;
+        let mut out = Vec::new();
+        for tick in 0..seconds * 10 {
+            let now = t0 + Duration::from_millis(100) * tick;
+            let room = f64::from(capacity(tick / 10));
+            waiting_kbit = f64::max(0.0, waiting_kbit + (f64::from(rate.kbps) - room) / 10.0);
+            let waiting = Duration::from_secs_f64((waiting_kbit / room).min(1.0));
+            rate.update(now, waiting, rate.kbps);
+            if tick % 10 == 9 {
+                out.push(rate.kbps);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_bitrate_follows_the_network() {
+        let mut rate = Rate::new(12_000, Instant::now());
+        // Fine, then a third of what is needed, then fine again.
+        let kbps = simulate(&mut rate, 120, |s| match s {
+            10..=39 => 4_000,
+            _ => 30_000,
+        });
+        assert!(kbps[..10].iter().all(|&k| k == 12_000), "{kbps:?}");
+        assert!(kbps[18..39].iter().all(|&k| k <= 5_500), "{kbps:?}");
+        assert!(kbps[30] < 4_100, "{kbps:?}");
+        assert_eq!(kbps[119], 12_000, "{kbps:?}");
+        // Never below the floor, whatever happens.
+        let kbps = simulate(&mut Rate::new(12_000, Instant::now()), 60, |_| 100);
+        assert_eq!(kbps[59], 1_200);
+    }
+
+    #[test]
+    fn raises_that_fail_become_rare() {
+        let mut rate = Rate::new(12_000, Instant::now());
+        let kbps = simulate(&mut rate, 600, |_| 5_000);
+        let raises = |k: &[u32]| k.windows(2).filter(|w| w[1] > w[0]).count();
+        assert!(raises(&kbps[300..]) <= 5, "{kbps:?}");
+        assert!(raises(&kbps) >= 2, "{kbps:?}");
+    }
+
+    #[test]
+    fn a_quiet_picture_does_not_raise_the_bitrate() {
+        let t0 = Instant::now();
+        let mut rate = Rate::new(10_000, t0);
+        let at = |s| t0 + Duration::from_secs(s);
+        assert_eq!(
+            rate.update(at(5), Duration::from_millis(200), 8_000),
+            Some(5_200)
+        );
+        for s in 6..60 {
+            assert_eq!(rate.update(at(s), Duration::ZERO, 300), None);
+        }
+        assert_eq!(rate.update(at(60), Duration::ZERO, 5_000), Some(7_020));
+    }
+
+    #[test]
+    fn flv() {
+        let mut file = b"FLV\x01\x01\x00\x00\x00\x09\x00\x00\x00\x00".to_vec();
+        let mut tag = |kind: u8, data: &[u8]| {
+            file.push(kind);
+            file.extend_from_slice(&(data.len() as u32).to_be_bytes()[1..]);
+            file.extend_from_slice(&[0; 7]);
+            file.extend_from_slice(data);
+            file.extend_from_slice(&(data.len() as u32 + 11).to_be_bytes());
+        };
+        tag(18, b"onMetaData");
+        tag(9, &[0x17, 0, 0, 0, 0, 1, 2, 3]);
+        tag(9, &[0x17, 1, 0, 0, 0, 4, 5]);
+        tag(9, &[0x17, 2, 0, 0, 0]); // the end of the sequence
+        let mut r = FlvReader::new(&file[..]).unwrap();
+        assert!(matches!(r.next().unwrap(), Some(FlvPacket::Config(c)) if c == [1, 2, 3]));
+        assert!(matches!(r.next().unwrap(), Some(FlvPacket::Frame(f)) if f == [4, 5]));
+        assert!(r.next().unwrap().is_none());
+        // Cut short: an error, not a frame.
+        let mut r = FlvReader::new(&file[..file.len() - 25]).unwrap();
+        while let Ok(Some(_)) = r.next() {}
+        assert!(FlvReader::new(&b"RIFFxxxxxxxxxxxxx"[..]).is_err());
+    }
+
+    const SIZE: Size = Size {
+        width: 160,
+        height: 90,
+    };
+
+    /// Frames of moving noise and 10 ms pieces of sound, in real time.
+    struct Screen {
+        epoch: Instant,
+        frames: u64,
+        sounds: u64,
+        end: u64,
+    }
+
+    impl PacketSource for Screen {
+        fn epoch(&self) -> Option<Instant> {
+            Some(self.epoch)
+        }
+
+        fn next_packet(&mut self) -> std::io::Result<Option<Packet>> {
+            let (video, audio) = (self.frames * 33_333, self.sounds * 10_000);
+            let due = self.epoch + Duration::from_micros(video.min(audio));
+            std::thread::sleep(due.saturating_duration_since(Instant::now()));
+            if self.frames >= self.end {
+                return Ok(None);
+            }
+            if audio <= video {
+                self.sounds += 1;
+                return Ok(Some(Packet::new(Kind::Audio, audio, vec![1; 441 * 4])));
+            }
+            self.frames += 1;
+            let mut x = self.frames as u32;
+            let pixels: Vec<u8> = std::iter::repeat_with(|| {
+                x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (x >> 24) as u8
+            })
+            .take((SIZE.width * SIZE.height * 4) as usize)
+            .collect();
+            Ok(Some(Packet::new(Kind::Video, video, pixels)))
+        }
+    }
+
+    fn open(ffmpeg: PathBuf, probe: ffmpeg::Probe, encoder: Encoder, end: u64) -> LiveInput {
+        let fps = Ratio::integer(30);
+        let opts = LiveOptions {
+            ffmpeg,
+            probe,
+            video_in: RawVideoSpec {
+                size: SIZE,
+                fps,
+                pix_fmt: "bgr0".into(),
+            },
+            video_out: VideoPlan {
+                codec: VideoCodec::H264,
+                encoder,
+                width: SIZE.width,
+                height: SIZE.height,
+                fps,
+                bitrate_kbps: 2_000,
+                gop: 15,
+            },
+            audio: Some(RawAudioSpec {
+                sample_rate: 44_100,
+                channels: 2,
+            }),
+        };
+        let screen = Screen {
+            epoch: Instant::now(),
+            frames: 0,
+            sounds: 0,
+            end,
+        };
+        LiveInput::open(Box::new(screen), opts, Arc::default(), Stop::new()).unwrap()
+    }
+
+    /// Everything until the end; `each` sees every frame.
+    fn collect(
+        mut input: LiveInput,
+        mut each: impl FnMut(&mut LiveInput, &EncodedFrame),
+    ) -> (Vec<EncodedFrame>, Vec<EncodedFrame>) {
+        let (mut video, mut audio) = (Vec::new(), Vec::new());
+        while let Some(f) = input.next_frame().unwrap() {
+            each(&mut input, &f);
+            match f.track {
+                TrackKind::Video => video.push(f),
+                TrackKind::Audio => audio.push(f),
+            }
+        }
+        assert!(video[0].keyframe);
+        assert!(
+            video.windows(2).all(|w| w[1].pts > w[0].pts),
+            "video goes back in time"
+        );
+        assert!(
+            audio.windows(2).all(|w| w[1].pts == w[0].pts + 352),
+            "the sound has gaps"
+        );
+        (video, audio)
+    }
+
+    fn parameter_sets_of(f: &EncodedFrame) -> Vec<Vec<u8>> {
+        h264::avcc_nals(&f.data, 4)
+            .map(|n| n.unwrap().to_vec())
+            .filter(|n| matches!(n[0] & 0x1f, 7 | 8))
+            .collect()
+    }
+
+    #[test]
+    fn frames_keep_their_capture_times() {
+        let Some((bin, probe)) = real_ffmpeg() else {
+            return;
+        };
+        let input = open(bin, probe, Encoder::X264, 45);
+        assert_eq!(input.info().video.width, SIZE.width);
+        let epoch = input.epoch().unwrap();
+        let mut latest = Duration::ZERO;
+        let (video, audio) = collect(input, |_, f| {
+            if f.track == TrackKind::Video {
+                let at = epoch + Duration::from_micros(f.pts * 100 / 9);
+                latest = latest.max(at.elapsed());
+            }
+        });
+        // Every pts is one the screen gave.
+        for f in &video {
+            let us = f.pts as f64 * 100.0 / 9.0;
+            let n = (us / 33_333.0).round();
+            assert!((us - n * 33_333.0).abs() < 20.0, "{us}");
+        }
+        assert!(video.len() > 15, "{}", video.len());
+        assert!(audio.len() > 60, "{}", audio.len());
+        assert!(video
+            .iter()
+            .filter(|f| f.keyframe)
+            .all(|f| parameter_sets_of(f).len() == 2));
+        assert!(latest < Duration::from_secs(1), "{latest:?}");
+    }
+
+    #[test]
+    fn a_congested_network_gets_a_lower_bitrate_without_a_break() {
+        let Some((bin, probe)) = real_ffmpeg() else {
+            return;
+        };
+        let input = open(bin, probe, Encoder::X264, 200);
+        let mut n = 0;
+        let mut sizes = [(0, 0); 2];
+        let (video, _) = collect(input, |input, f| {
+            // Congested until the bitrate went down.
+            let now = lock(&input.live.state.0).waiting;
+            n += u32::from(f.track == TrackKind::Video);
+            let waiting = if (60..100).contains(&n) { 150 } else { 0 };
+            if now.as_millis() != waiting {
+                input.network_wait(Duration::from_millis(waiting as u64));
+            }
+            if f.track == TrackKind::Video {
+                let s = &mut sizes[usize::from(n > 130)];
+                *s = (s.0 + f.data.len(), s.1 + 1);
+            }
+        });
+        let gap = video.windows(2).map(|w| w[1].pts - w[0].pts).max();
+        assert!(gap.unwrap() < 90 * 400, "{gap:?}");
+        let mean = sizes.map(|(bytes, n)| bytes / n.max(1));
+        assert!(mean[1] * 10 < mean[0] * 8, "{mean:?}");
+    }
+
+    /// A hardware encoder that works for a second and then dies.
+    #[test]
+    fn x264_takes_over_from_a_broken_hardware_encoder() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some((bin, mut probe)) = real_ffmpeg() else {
+            return;
+        };
+        probe.encoders.insert("h264_qsv".into());
+        let dir = std::env::temp_dir().join(format!("crabplay-live-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("ffmpeg");
+        let script = format!(
+            "#!/bin/sh\ncase \"$*\" in\n*h264_qsv*)\n  exec timeout 1.2 {bin} -loglevel error \
+             -f rawvideo -pixel_format bgr0 -video_size 160x90 -framerate 30 -i pipe:0 \
+             -vf format=yuv420p -fps_mode passthrough -c:v libx264 -tune zerolatency \
+             -forced-idr 1 -force_key_frames 'expr:lt(n,2)' -f flv -flush_packets 1 pipe:1;;\n\
+             *) exec {bin} \"$@\";;\nesac\n",
+            bin = bin.display()
+        );
+        std::fs::write(&fake, script).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let input = open(fake, probe, Encoder::Qsv, 90);
+        assert!(
+            input.describe().contains("h264_qsv"),
+            "{}",
+            input.describe()
+        );
+        let (video, _) = collect(input, |_, _| {});
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(video.last().unwrap().pts > 90_000 * 5 / 2, "it stopped");
+        let mut configs: Vec<_> = video
+            .iter()
+            .filter(|f| f.keyframe)
+            .map(parameter_sets_of)
+            .collect();
+        configs.dedup();
+        assert_eq!(configs.len(), 2);
+    }
+}

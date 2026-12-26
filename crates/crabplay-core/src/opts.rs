@@ -5,6 +5,8 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::Duration;
 
+#[cfg(feature = "ffmpeg")]
+use crate::error::{Error, Result};
 use crate::types::Encoder;
 use crate::util::ratio::Ratio;
 
@@ -15,9 +17,9 @@ pub enum InputSpec {
     Path(OsString),
     /// Audio with a generated title card.
     Audio(OsString),
-    /// The program's own frames, as SLRW on the session's [`GameIo`]
-    /// (`crate::session::GameIo`).
-    Stdin,
+    /// The program's own frames: the session's
+    /// [`Frames`](crate::session::Frames).
+    Frames,
     /// Raw ffmpeg input arguments (screen capture, custom inputs).
     FfmpegArgs(Vec<OsString>),
     /// The built-in test pattern.
@@ -39,24 +41,27 @@ pub struct RawVideoSpec {
     pub pix_fmt: String,
 }
 
-/// The program's raw audio: interleaved PCM at a rate and channel count
-/// (`sample_fmt` is an ffmpeg name, always `s16le` today).
+/// The [`RawVideoSpec::pix_fmt`] of H.264 the program encoded itself.
+pub const H264_PIX_FMT: &str = "h264";
+
+impl RawVideoSpec {
+    /// Bytes of one packed raw frame.
+    #[cfg(feature = "ffmpeg")]
+    pub fn frame_size(&self) -> Result<usize> {
+        let pixels = self.size.width as usize * self.size.height as usize;
+        match self.pix_fmt.as_str() {
+            "bgr0" | "bgra" | "rgb0" | "rgba" => Ok(pixels * 4),
+            "bgr24" | "rgb24" => Ok(pixels * 3),
+            f => Err(Error::unsupported(format!("live {f} frames"))),
+        }
+    }
+}
+
+/// The program's raw audio: interleaved s16le PCM.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawAudioSpec {
     pub sample_rate: u32,
     pub channels: u8,
-    pub sample_fmt: String,
-}
-
-impl RawAudioSpec {
-    /// Interleaved s16le PCM.
-    pub fn s16le(sample_rate: u32, channels: u8) -> RawAudioSpec {
-        RawAudioSpec {
-            sample_rate,
-            channels,
-            sample_fmt: "s16le".into(),
-        }
-    }
 }
 
 /// One session: the input, where it goes, and how it is encoded.

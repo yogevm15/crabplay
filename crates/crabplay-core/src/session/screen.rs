@@ -1,9 +1,9 @@
 //! Screen sharing: a session whose input is the screen or a window.
 //!
 //! - **portal** (Linux on Wayland, with the `portal` feature): the
-//!   desktop's ScreenCast portal and PipeWire (`media::portal`), frames as
-//!   raw SLRW input to [`play`], which encodes them with ffmpeg (or the
-//!   built-in encoder).
+//!   desktop's ScreenCast portal and PipeWire (`media::portal`); [`play`]
+//!   encodes the frames with ffmpeg (`media::live`) or, without one, the
+//!   built-in encoder.
 //! - **ffmpeg** (elsewhere): [`play`] with ffmpeg input arguments for this
 //!   OS (`media::screencap`: x11grab, ddagrab/gdigrab, avfoundation).
 
@@ -38,10 +38,10 @@ fn capture_fps(fps: Ratio) -> u32 {
 }
 
 /// The portal engine: frames from the desktop's ScreenCast portal over
-/// PipeWire (and the output's sound) as raw SLRW input to [`play`].
+/// PipeWire, and the output's sound.
 #[cfg(all(target_os = "linux", feature = "portal"))]
 fn screen_portal(target: ScreenTarget, opts: PlayOptions, ctx: &Ctx) -> Result<()> {
-    use crate::media::portal::{self, PortalCapture, PortalReader};
+    use crate::media::portal::{self, PortalCapture, PortalSource};
     use crate::opts::RawVideoSpec;
     /// The compositor sends frames at the display's rate: 60 by default.
     const PORTAL_FPS: Ratio = Ratio::integer(60);
@@ -68,26 +68,27 @@ fn screen_portal(target: ScreenTarget, opts: PlayOptions, ctx: &Ctx) -> Result<(
         fps: Ratio::integer(fps_int),
         pix_fmt: cap.format().to_owned(),
     };
-    let raw_audio = audio
-        .as_ref()
-        .map(|_| RawAudioSpec::s16le(portal::AUDIO_RATE, portal::AUDIO_CHANNELS));
-    let reader = PortalReader::new(cap, fps_int, audio, ctx.stop.clone());
+    let raw_audio = audio.as_ref().map(|_| RawAudioSpec {
+        sample_rate: portal::AUDIO_RATE,
+        channels: portal::AUDIO_CHANNELS,
+    });
+    let keyframe = Arc::<AtomicBool>::default();
+    let source = PortalSource::new(cap, fps_int, audio, keyframe.clone(), ctx.stop.clone());
     play(
         PlayOptions {
             size: Some(opts.size.unwrap_or(DEFAULT_SIZE)),
             fps: Some(fps),
-            encoder: Encoder::default(),
             no_audio: raw_audio.is_none(),
             looped: false,
             realtime: Some(false),
             raw_video: Some(raw_video),
             raw_audio,
-            input: InputSpec::Stdin,
+            input: InputSpec::Frames,
             ..opts
         },
-        GameIo {
-            stdin: Box::new(reader),
-            stdout: Box::new(std::io::sink()),
+        Frames {
+            source: Box::new(source),
+            keyframe,
         },
         ctx,
     )
@@ -132,7 +133,6 @@ fn screen_ffmpeg(target: ScreenTarget, opts: PlayOptions, ctx: &Ctx) -> Result<(
         PlayOptions {
             size: Some(opts.size.unwrap_or(DEFAULT_SIZE)),
             fps: Some(fps),
-            encoder: Encoder::default(),
             no_audio: opts.no_audio || !input.audio,
             looped: false,
             realtime: Some(false),
@@ -141,7 +141,7 @@ fn screen_ffmpeg(target: ScreenTarget, opts: PlayOptions, ctx: &Ctx) -> Result<(
             input: InputSpec::FfmpegArgs(input.args.into_iter().map(OsString::from).collect()),
             ..opts
         },
-        GameIo::none(),
+        Frames::none(),
         ctx,
     )
 }

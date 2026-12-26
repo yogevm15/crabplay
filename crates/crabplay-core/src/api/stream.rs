@@ -1,13 +1,13 @@
 //! [`Stream`]: a program's own frames and sound, in process.
 //!
-//! The writers turn each call into an SLRW record (docs/slrw.md) on an
-//! in-memory pipe that the session reads as its game input: raw frames go
-//! to the built-in H.264 encoder (keyframes on demand), the program's own
-//! H.264 is passed through. Writing never blocks: a frame the encoder
-//! has no room for is dropped and reported as [`Written::Dropped`].
+//! The writers queue packets that the session reads as its input: raw
+//! frames go to the built-in H.264 encoder (keyframes on demand), the
+//! program's own H.264 is passed through. Writing never blocks: a frame
+//! the encoder has no room for is dropped and reported as
+//! [`Written::Dropped`].
 
 use std::collections::VecDeque;
-use std::io::{self, Read, Write};
+use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -16,9 +16,9 @@ use super::options::{Options, VideoSpec};
 use super::session::{ReceiverInfo, Session, SessionState, Stopper};
 use crate::error::{Error, Result};
 use crate::events::{EndInfo, Event, Started, Stats};
-use crate::media::slrw::{self, Kind};
+use crate::media::packet::{Buffer, Kind, Packet, PacketSource, Pool};
 use crate::opts::InputSpec;
-use crate::session::GameIo;
+use crate::session::Frames;
 
 /// Raw frames (or access units) waiting for the session; more are
 /// dropped. The encoder keeps a queue of its own.
@@ -124,32 +124,22 @@ impl H264 {
 // ---------------------------------------------------------------------------
 // The pipe
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ChunkKind {
-    Video,
-    Audio,
-    Other,
-}
-
 #[derive(Default)]
 struct PipeState {
-    chunks: VecDeque<(ChunkKind, Vec<u8>)>,
-    /// Read position in the front chunk.
-    pos: usize,
+    packets: VecDeque<Packet>,
+    /// Pictures and PCM bytes among them.
     video: usize,
     audio_bytes: usize,
     closed: bool,
-    /// Video records the reader is done with, for the next frames.
-    pool: Vec<Vec<u8>>,
 }
 
-/// Frame buffers kept for reuse.
-const POOL: usize = VIDEO_QUEUE + 2;
-
-/// SLRW bytes from the writers to the session's reader.
+/// Packets from the writers to the session's reader.
+#[derive(Default)]
 struct Pipe {
     state: Mutex<PipeState>,
     cv: Condvar,
+    /// The raw frames' buffers.
+    pool: Pool,
 }
 
 impl Pipe {
@@ -157,17 +147,19 @@ impl Pipe {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn push(&self, kind: ChunkKind, record: Vec<u8>) {
+    fn push(&self, kind: Kind, pts: Duration, payload: impl Into<Buffer>) {
+        let pts_us = u64::try_from(pts.as_micros()).unwrap_or(u64::MAX);
+        let p = Packet::new(kind, pts_us, payload);
         let mut st = self.lock();
         if st.closed {
             return;
         }
         match kind {
-            ChunkKind::Video => st.video += 1,
-            ChunkKind::Audio => st.audio_bytes += record.len(),
-            ChunkKind::Other => {}
+            Kind::Video | Kind::H264 { .. } => st.video += 1,
+            Kind::Audio => st.audio_bytes += p.payload.len(),
+            Kind::H264Config { .. } => {}
         }
-        st.chunks.push_back((kind, record));
+        st.packets.push_back(p);
         drop(st);
         self.cv.notify_all();
     }
@@ -180,70 +172,22 @@ impl Pipe {
 
 struct PipeReader(Arc<Pipe>);
 
-impl Read for PipeReader {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
+impl PacketSource for PipeReader {
+    fn next_packet(&mut self) -> io::Result<Option<Packet>> {
         let mut st = self.0.lock();
         loop {
-            if let Some((kind, chunk)) = st.chunks.front() {
-                let (kind, len) = (*kind, chunk.len());
-                let n = buf.len().min(len - st.pos);
-                buf[..n].copy_from_slice(&chunk[st.pos..st.pos + n]);
-                st.pos += n;
-                if st.pos == len {
-                    let done = st.chunks.pop_front();
-                    st.pos = 0;
-                    if let Some((ChunkKind::Video, v)) = done {
-                        if st.pool.len() < POOL {
-                            st.pool.push(v);
-                        }
-                    }
-                    match kind {
-                        ChunkKind::Video => st.video -= 1,
-                        ChunkKind::Audio => st.audio_bytes -= len,
-                        ChunkKind::Other => {}
-                    }
+            if let Some(p) = st.packets.pop_front() {
+                match p.kind {
+                    Kind::Video | Kind::H264 { .. } => st.video -= 1,
+                    Kind::Audio => st.audio_bytes -= p.payload.len(),
+                    Kind::H264Config { .. } => {}
                 }
-                return Ok(n);
+                return Ok(Some(p));
             }
             if st.closed {
-                return Ok(0);
+                return Ok(None);
             }
             st = self.0.cv.wait(st).unwrap_or_else(|e| e.into_inner());
-        }
-    }
-}
-
-pub(crate) fn record(kind: Kind, pts: Duration, payload_len: usize) -> Vec<u8> {
-    let mut r = Vec::with_capacity(13 + payload_len);
-    r.extend_from_slice(&header(kind, pts, payload_len));
-    r
-}
-
-fn header(kind: Kind, pts: Duration, payload_len: usize) -> [u8; 13] {
-    let mut h = [0u8; 13];
-    h[0] = kind.code();
-    h[1..9].copy_from_slice(&(pts.as_micros().min(u64::MAX as u128) as u64).to_le_bytes());
-    h[9..13].copy_from_slice(&(payload_len as u32).to_le_bytes());
-    h
-}
-
-impl Pipe {
-    /// A video record of `payload_len` bytes (zeroed header), from the
-    /// pool when one is free.
-    fn video_buffer(&self, payload_len: usize) -> Vec<u8> {
-        let mut v = self.lock().pool.pop().unwrap_or_default();
-        v.clear();
-        v.resize(13 + payload_len, 0);
-        v
-    }
-
-    fn recycle(&self, v: Vec<u8>) {
-        let mut st = self.lock();
-        if st.pool.len() < POOL {
-            st.pool.push(v);
         }
     }
 }
@@ -251,14 +195,12 @@ impl Pipe {
 /// A raw frame to fill in place (a GPU readback writing straight into
 /// it skips a copy): from [`Stream::frame_buffer`], queued with
 /// [`Stream::submit`]. Derefs to the frame's packed bytes.
-pub struct FrameBuffer {
-    record: Vec<u8>,
-}
+pub struct FrameBuffer(Buffer);
 
 impl std::fmt::Debug for FrameBuffer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FrameBuffer")
-            .field("len", &(self.record.len() - 13))
+            .field("len", &self.0.len())
             .finish()
     }
 }
@@ -267,29 +209,13 @@ impl std::ops::Deref for FrameBuffer {
     type Target = [u8];
 
     fn deref(&self) -> &[u8] {
-        &self.record[13..]
+        &self.0
     }
 }
 
 impl std::ops::DerefMut for FrameBuffer {
     fn deref_mut(&mut self) -> &mut [u8] {
-        &mut self.record[13..]
-    }
-}
-
-/// The keyframe requests the encoded input writes (`keyframe\n` lines).
-struct KeyframeFlag(Arc<AtomicBool>);
-
-impl Write for KeyframeFlag {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if buf.contains(&b'\n') {
-            self.0.store(true, Ordering::Release);
-        }
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+        &mut self.0
     }
 }
 
@@ -372,18 +298,7 @@ impl Stream {
                 return Err(Error::usage("the audio rate and channels must be positive"));
             }
         }
-        let pipe = Arc::new(Pipe {
-            state: Mutex::new(PipeState::default()),
-            cv: Condvar::new(),
-        });
-        let mut magic = slrw::MAGIC.to_vec();
-        if video.format.is_none() {
-            // Keyframe requests on: they become take_keyframe_request().
-            let mut r = record(Kind::Control, Duration::ZERO, 4);
-            r.extend_from_slice(&slrw::CONTROL_KEYFRAME_REQUESTS.to_le_bytes());
-            magic.extend_from_slice(&r);
-        }
-        pipe.push(ChunkKind::Other, magic);
+        let pipe = Arc::<Pipe>::default();
         let keyframe = Arc::new(AtomicBool::new(false));
         // The session gets 44.1 kHz stereo whatever the program writes.
         let convert = options
@@ -394,18 +309,18 @@ impl Stream {
         if session_options.audio.is_some() {
             session_options.audio = Some((AIRPLAY_RATE, 2));
         }
-        let mut opts = session_options.play_options(InputSpec::Stdin);
+        let mut opts = session_options.play_options(InputSpec::Frames);
         if video.format.is_some() {
             // In process, the encoder is ours: keyframes on demand.
             opts.encoder = crate::types::Encoder::Builtin;
         }
         opts.threads = options.encoder_threads;
-        let io = GameIo {
-            stdin: Box::new(PipeReader(pipe.clone())),
-            stdout: Box::new(KeyframeFlag(keyframe.clone())),
+        let frames = Frames {
+            source: Box::new(PipeReader(pipe.clone())),
+            keyframe: keyframe.clone(),
         };
         let session = Session::spawn(
-            move |ctx| crate::session::play(opts, io, ctx),
+            move |ctx| crate::session::play(opts, frames, ctx),
             options.ctx(),
             super::callback(&options),
         )?;
@@ -476,10 +391,9 @@ impl Stream {
         if !self.accept_video(pts) {
             return Ok(Written::Dropped);
         }
-        let mut r = self.pipe.video_buffer(frame.len());
-        r[..13].copy_from_slice(&header(Kind::Video, pts, frame.len()));
-        r[13..].copy_from_slice(frame);
-        self.pipe.push(ChunkKind::Video, r);
+        let mut buffer = self.pipe.pool.get(frame.len());
+        buffer.copy_from_slice(frame);
+        self.pipe.push(Kind::Video, pts, buffer);
         self.last_video = Some(pts);
         Ok(Written::Queued)
     }
@@ -493,7 +407,8 @@ impl Stream {
         if !self.accept_video(pts) {
             return Ok(Written::Dropped);
         }
-        let mut r = record(Kind::Video, pts, self.frame_size);
+        let mut buffer = self.pipe.pool.get(self.frame_size);
+        let mut out = &mut buffer[..];
         let planes = format.planes(self.video.width as usize, self.video.height as usize);
         let sources = [
             Some((frame.data, frame.stride)),
@@ -517,10 +432,12 @@ impl Stream {
             }
             for y in 0..rows {
                 let src = if frame.bottom_up { rows - 1 - y } else { y };
-                r.extend_from_slice(&data[src * stride..src * stride + row]);
+                let (to, rest) = out.split_at_mut(row);
+                to.copy_from_slice(&data[src * stride..src * stride + row]);
+                out = rest;
             }
         }
-        self.pipe.push(ChunkKind::Video, r);
+        self.pipe.push(Kind::Video, pts, buffer);
         self.last_video = Some(pts);
         Ok(Written::Queued)
     }
@@ -529,9 +446,7 @@ impl Stream {
     /// and [`submit`](Stream::submit): no copy of the frame on the
     /// caller's thread.
     pub fn frame_buffer(&mut self) -> FrameBuffer {
-        FrameBuffer {
-            record: self.pipe.video_buffer(self.frame_size),
-        }
+        FrameBuffer(self.pipe.pool.get(self.frame_size))
     }
 
     /// Queues a filled [`FrameBuffer`] (or drops it, like
@@ -540,16 +455,13 @@ impl Stream {
         if self.video.format.is_none() {
             return Err(Error::usage("this stream takes H.264 (write_h264)"));
         }
-        let mut r = buffer.record;
-        if r.len() != 13 + self.frame_size {
+        if buffer.len() != self.frame_size {
             return Err(Error::usage("a frame buffer of another stream"));
         }
         if !self.accept_video(pts) {
-            self.pipe.recycle(r);
             return Ok(Written::Dropped);
         }
-        r[..13].copy_from_slice(&header(Kind::Video, pts, self.frame_size));
-        self.pipe.push(ChunkKind::Video, r);
+        self.pipe.push(Kind::Video, pts, buffer.0);
         self.last_video = Some(pts);
         Ok(Written::Queued)
     }
@@ -644,13 +556,8 @@ impl Stream {
             return Ok(Written::Dropped);
         }
         self.need_idr = false;
-        let mut r = record(Kind::H264, h.pts, au.len() + 1);
-        r.push(
-            if h.keyframe { slrw::H264_KEYFRAME } else { 0 }
-                | if h.annex_b { slrw::H264_ANNEX_B } else { 0 },
-        );
-        r.extend_from_slice(au);
-        self.pipe.push(ChunkKind::Video, r);
+        let kind = Kind::H264 { annex_b: h.annex_b };
+        self.pipe.push(kind, h.pts, au.to_vec());
         Ok(Written::Queued)
     }
 
@@ -660,13 +567,12 @@ impl Stream {
         if self.video.format.is_some() {
             return Err(Error::usage("this stream takes raw frames (write_video)"));
         }
-        let mut r = record(Kind::H264Config, Duration::ZERO, config.len() + 1);
-        r.push(match format {
-            ConfigFormat::Avcc => slrw::CONFIG_AVCC,
-            ConfigFormat::AnnexB => slrw::CONFIG_ANNEX_B,
-        });
-        r.extend_from_slice(config);
-        self.pipe.push(ChunkKind::Other, r);
+        let annex_b = format == ConfigFormat::AnnexB;
+        self.pipe.push(
+            Kind::H264Config { annex_b },
+            Duration::ZERO,
+            config.to_vec(),
+        );
         Ok(())
     }
 
@@ -724,8 +630,6 @@ impl Stream {
 
     /// Ends the stream: what is queued plays out, then teardown.
     pub fn finish(mut self) -> Result<EndInfo> {
-        self.pipe
-            .push(ChunkKind::Other, record(Kind::End, Duration::ZERO, 0));
         self.pipe.close();
         self.session.take().map_or_else(
             || Err(Error::closed("the stream was stopped")),
@@ -847,11 +751,8 @@ fn push_audio(
         trace!("stream: audio queue full; dropped {n} samples");
         return;
     }
-    let mut r = record(Kind::Audio, pts, n * 2);
-    for s in samples {
-        r.extend_from_slice(&s.to_le_bytes());
-    }
-    pipe.push(ChunkKind::Audio, r);
+    let pcm: Vec<u8> = samples.flat_map(i16::to_le_bytes).collect();
+    pipe.push(Kind::Audio, pts, pcm);
 }
 
 /// Writes audio from another thread (a sound card callback): cloneable,

@@ -56,11 +56,26 @@ struct Anchor {
 #[derive(Debug, Default)]
 pub struct MediaClock {
     anchor: Mutex<Option<Anchor>>,
+    /// The anchor never moves.
+    fixed: bool,
 }
 
 impl MediaClock {
     pub fn new() -> MediaClock {
         MediaClock::default()
+    }
+
+    /// A clock whose media time 0 is `epoch`, for timestamps that are
+    /// capture times: how late a frame arrives says nothing about when it
+    /// is due.
+    pub fn fixed(epoch: Instant) -> MediaClock {
+        MediaClock {
+            anchor: Mutex::new(Some(Anchor {
+                at: epoch,
+                media: Duration::ZERO,
+            })),
+            fixed: true,
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<Anchor>> {
@@ -109,7 +124,7 @@ impl MediaClock {
             late <= tol.late.as_nanos() as i128 && -late <= tol.early.as_nanos() as i128
         };
         match (self.lateness(pts, rate, now), self.instant_for(pts, rate)) {
-            (Some(late), Some(t)) if ok(late) => t,
+            (Some(late), Some(t)) if self.fixed || ok(late) => t,
             (late, _) => {
                 if let Some(late) = late {
                     debug!(
@@ -286,6 +301,20 @@ fn instant_for(a: Anchor, media: Duration) -> Instant {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Capture times are what they are: neither a slow encoder nor a sound
+    /// card running fast moves the timeline.
+    #[test]
+    fn a_fixed_clock_never_moves() {
+        let epoch = Instant::now();
+        let c = MediaClock::fixed(epoch);
+        let s = Duration::from_secs;
+        for (pts, now) in [(90_000, 1), (180_000, 9), (270_000, 3), (900_000, 4)] {
+            let due = epoch + s(pts / 90_000);
+            let at = c.schedule(pts, 90_000, epoch + s(now), Tolerance::DEFAULT);
+            assert_eq!(at, due);
+        }
+    }
 
     #[test]
     fn anchors_on_first_frame() {

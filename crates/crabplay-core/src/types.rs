@@ -197,6 +197,12 @@ pub trait Sink: Send {
     /// fanout then drops video for this sink until the next keyframe.
     fn wants_keyframe(&self) -> bool;
 
+    /// How long the frame that has waited longest for the network has
+    /// waited.
+    fn backlog(&self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
+
     /// Tears the session down so the TV leaves mirroring mode. Must be safe
     /// to call more than once.
     fn stop(&mut self) -> Result<()>;

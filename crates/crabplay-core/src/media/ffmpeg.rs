@@ -9,9 +9,8 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader};
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
@@ -194,25 +193,6 @@ pub fn resolve_encoder(requested: Encoder, codec: VideoCodec, probe: &Probe) -> 
     }))
 }
 
-/// Raw game video arriving on a localhost TCP port (PLAN §5.2).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RawVideoInput {
-    pub width: u32,
-    pub height: u32,
-    pub fps: Ratio,
-    pub pix_fmt: String,
-    pub addr: SocketAddr,
-}
-
-/// Raw game audio arriving on a localhost TCP port.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RawAudioInput {
-    pub sample_rate: u32,
-    pub channels: u8,
-    pub sample_fmt: String,
-    pub addr: SocketAddr,
-}
-
 /// Where ffmpeg reads from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
@@ -232,11 +212,6 @@ pub enum Source {
     /// `testsrc2` plus a beeping sine; `clock` burns in the wallclock with
     /// `drawtext` when ffmpeg has it.
     TestPattern { clock: bool },
-    /// SLRW raw input forwarded over localhost TCP (see `rawin`).
-    Raw {
-        video: Option<RawVideoInput>,
-        audio: Option<RawAudioInput>,
-    },
 }
 
 pub use crate::media::source::TrackSpec;
@@ -278,26 +253,6 @@ struct InputMaps {
 /// `-fflags +nobuffer`: it makes ffmpeg drop the packets it read while
 /// probing (half the frames of a short file in tests).
 const LOW_DELAY_INPUT: [&str; 2] = ["-flags", "low_delay"];
-/// Raw game video: the game paces it; frames are stamped with their
-/// arrival time, so dropped frames leave gaps instead of shifting the
-/// timeline. Raw audio is timed by its sample count instead (arrival
-/// times of TCP reads would jitter).
-///
-/// `-probesize 32`: the format is given, so there is nothing to probe.
-/// ffmpeg 7.1 otherwise reads the raw audio socket for about a second
-/// while opening it; the video read meanwhile stalls, and its frames, all
-/// stamped on arrival in one burst, are dropped as duplicates (3 of 30
-/// frames survived on Debian 13's ffmpeg 7.1; ffmpeg 8 is unaffected).
-const RAW_VIDEO_INPUT: [&str; 6] = [
-    "-use_wallclock_as_timestamps",
-    "1",
-    "-probesize",
-    "32",
-    "-thread_queue_size",
-    "64",
-];
-const RAW_AUDIO_INPUT: [&str; 4] = ["-probesize", "32", "-thread_queue_size", "64"];
-
 /// `-re` for the next input, without ffmpeg's default initial burst
 /// (`-readrate_initial_burst`, 0.5 s since ffmpeg 6.1): a burst arrives
 /// faster than real time and overruns the sinks' in-flight windows. ffmpeg
@@ -421,41 +376,6 @@ fn push_inputs(
                 video_fps: None,
             })
         }
-        Source::Raw { video, audio } => {
-            let Some(v) = video else {
-                return Err(Error::unsupported("raw input needs video (--raw-video)"));
-            };
-            a.extend(LOW_DELAY_INPUT)
-                .extend(RAW_VIDEO_INPUT)
-                .extend(["-f", "rawvideo", "-pixel_format"])
-                .push(&v.pix_fmt)
-                .push("-video_size")
-                .push(format!("{}x{}", v.width, v.height))
-                .push("-framerate")
-                .push(v.fps.to_string())
-                .push("-i")
-                .push(format!("tcp://{}", v.addr));
-            let audio_map = match audio {
-                Some(au) => {
-                    a.extend(RAW_AUDIO_INPUT)
-                        .push("-f")
-                        .push(&au.sample_fmt)
-                        .push("-sample_rate")
-                        .push(au.sample_rate.to_string())
-                        .push("-ch_layout")
-                        .push(layout_name(au.channels))
-                        .push("-i")
-                        .push(format!("tcp://{}", au.addr));
-                    Some("1:a:0".into())
-                }
-                None => None,
-            };
-            Ok(InputMaps {
-                video: "0:v:0".into(),
-                audio: audio_map,
-                video_fps: Some(v.fps),
-            })
-        }
     }
 }
 
@@ -471,9 +391,8 @@ fn layout_name(channels: u8) -> String {
 }
 
 /// The `-vf` chain: letterbox into the target size, fixed fps. `fps` is
-/// `None` when the input already runs at the plan's rate (raw game input):
-/// the fps filter holds one frame back to decide, which costs a frame of
-/// latency.
+/// `None` when the input already runs at the plan's rate: the fps filter
+/// holds one frame back to decide, which costs a frame of latency.
 fn video_filter(w: u32, h: u32, fps: Option<Ratio>, encoder: Encoder) -> String {
     let mut f = format!(
         "scale={w}:{h}:force_original_aspect_ratio=decrease,\
@@ -686,6 +605,26 @@ impl Process {
     /// Like [`Process::spawn`], logging stderr lines at `level` (use
     /// `Debug` with `-loglevel info`).
     pub fn spawn_logging(ffmpeg: &Path, args: &[OsString], level: Level) -> Result<Process> {
+        Ok(Process::start(ffmpeg, args, level, Stdio::null())?.0)
+    }
+
+    /// Like [`Process::spawn_logging`], with a pipe to its stdin.
+    pub fn spawn_fed(
+        ffmpeg: &Path,
+        args: &[OsString],
+        level: Level,
+    ) -> Result<(Process, ChildStdin)> {
+        let (process, stdin) = Process::start(ffmpeg, args, level, Stdio::piped())?;
+        let stdin = stdin.ok_or_else(|| Error::process("ffmpeg stdin not piped"))?;
+        Ok((process, stdin))
+    }
+
+    fn start(
+        ffmpeg: &Path,
+        args: &[OsString],
+        level: Level,
+        stdin: Stdio,
+    ) -> Result<(Process, Option<ChildStdin>)> {
         debug!(
             "spawn {} {}",
             ffmpeg.display(),
@@ -696,11 +635,12 @@ impl Process {
         );
         let mut child = Command::new(ffmpeg)
             .args(args)
-            .stdin(Stdio::null())
+            .stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| Error::io(format!("start {}", ffmpeg.display()), e))?;
+        let stdin = child.stdin.take();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let tail = Arc::new(Mutex::new(VecDeque::new()));
@@ -721,13 +661,14 @@ impl Process {
             }
             None => None,
         };
-        Ok(Process {
+        let process = Process {
             child,
             stdout,
             pump,
             tail,
             program: ffmpeg.display().to_string(),
-        })
+        };
+        Ok((process, stdin))
     }
 
     /// The Matroska stream. Can be taken once.
@@ -1007,35 +948,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn raw_and_copy_invocations() {
-        let src = Source::Raw {
-            video: Some(RawVideoInput {
-                width: 640,
-                height: 360,
-                fps: Ratio::integer(30),
-                pix_fmt: "rgba".into(),
-                addr: "127.0.0.1:5000".parse().unwrap(),
-            }),
-            audio: Some(RawAudioInput {
-                sample_rate: 48_000,
-                channels: 2,
-                sample_fmt: "s16le".into(),
-                addr: "127.0.0.1:5001".parse().unwrap(),
-            }),
-        };
-        let mut p = plan();
-        p.video.encoder = Encoder::VideoToolbox;
-        let s = joined(&build(&src, &p, &probe(), "warning").unwrap());
-        assert!(s.contains(
-            "-f rawvideo -pixel_format rgba -video_size 640x360 -framerate 30 -i tcp://127.0.0.1:5000"
-        ));
-        assert!(s.contains("-f s16le -sample_rate 48000 -ch_layout stereo -i tcp://127.0.0.1:5001"));
-        assert!(s.contains("-map 1:a:0 -ar:a:0 44100"));
-        assert!(s.contains("-c:v h264_videotoolbox"));
-        assert!(s.contains("-realtime 1"));
-        // Raw input already runs at the plan's rate: no fps filter delay.
-        assert!(s.contains("setsar=1,format=nv12 "), "{s}");
-
+    fn capture_invocations() {
         let args = Source::Args(vec!["-f".into(), "lavfi".into()]);
         assert!(build(&args, &plan(), &probe(), "warning").is_err());
 

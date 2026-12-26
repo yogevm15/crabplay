@@ -43,6 +43,8 @@ pub struct VideoPacket {
     pub payload: Vec<u8>,
     /// The session (0, then 1 after a [`FakeMirror::vanish`], ...).
     pub session: usize,
+    /// When the whole packet had arrived.
+    pub arrived: Instant,
 }
 
 #[derive(Debug, Default)]
@@ -88,6 +90,9 @@ pub struct Behaviour {
     pub deaf_after_ptp: Option<Duration>,
     /// Accept the data connection but never read from it.
     pub stall_data: bool,
+    /// Read the data connection at most this fast, in bytes per second
+    /// (0: no limit), with a receive buffer like a TV's: a weak network.
+    pub data_rate: Option<Arc<AtomicUsize>>,
     /// Legacy profile with these FairPlay keys (`K`, `eiv`): plaintext
     /// events, AES-CTR video, AES-CBC audio.
     pub legacy: Option<([u8; 16], [u8; 16])>,
@@ -140,6 +145,7 @@ impl Default for Behaviour {
             no_setup_timing_headers: false,
             deaf_after_ptp: None,
             stall_data: false,
+            data_rate: None,
             legacy: None,
             raw_pairing: None,
             legacy_no_fairplay: false,
@@ -526,6 +532,11 @@ fn data_server(ctx: &Arc<Ctx>, stream_id: u64, shk: [u8; 16]) -> u16 {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
     let ctx = ctx.clone();
+    if ctx.behaviour.data_rate.is_some() {
+        socket2::SockRef::from(&l)
+            .set_recv_buffer_size(128 << 10)
+            .unwrap();
+    }
     let generation = ctx.generation.load(Ordering::Acquire);
     thread::spawn(move || {
         let Ok((mut s, _)) = l.accept() else { return };
@@ -546,8 +557,16 @@ fn data_server(ctx: &Arc<Ctx>, stream_id: u64, shk: [u8; 16]) -> u16 {
         let mut counter = 0u64;
         let mut n = 0usize;
         let mut buf = Vec::new();
-        let mut chunk = [0u8; 65536];
+        let mut chunk = [0u8; 16384];
+        // When the simulated network can take the next bytes.
+        let mut free_at = Instant::now();
         loop {
+            if let Some(rate) = &ctx.behaviour.data_rate {
+                if rate.load(Ordering::Relaxed) > 0 {
+                    thread::sleep(free_at.saturating_duration_since(Instant::now()));
+                }
+                free_at = free_at.max(Instant::now() - Duration::from_millis(5));
+            }
             if ctx.gone(generation) {
                 // Dark: hold the connection without reading (no EOF),
                 // until the sender closes it or a while passed.
@@ -567,7 +586,15 @@ fn data_server(ctx: &Arc<Ctx>, stream_id: u64, shk: [u8; 16]) -> u16 {
             }
             match s.read(&mut chunk) {
                 Ok(0) => return,
-                Ok(k) => buf.extend_from_slice(&chunk[..k]),
+                Ok(k) => {
+                    buf.extend_from_slice(&chunk[..k]);
+                    if let Some(rate) = &ctx.behaviour.data_rate {
+                        let rate = rate.load(Ordering::Relaxed);
+                        if rate > 0 {
+                            free_at += Duration::from_secs_f64(k as f64 / rate as f64);
+                        }
+                    }
+                }
                 Err(_) => continue,
             }
             while buf.len() >= 128 {
@@ -595,6 +622,7 @@ fn data_server(ctx: &Arc<Ctx>, stream_id: u64, shk: [u8; 16]) -> u16 {
                     timeline: u64::from_le_bytes(header[40..48].try_into().unwrap()),
                     payload,
                     session: generation,
+                    arrived: Instant::now(),
                 });
                 n += 1;
             }

@@ -19,7 +19,7 @@ use crate::error::{Error, Result};
 use crate::events::{Event, Paired, PinRequest, Unpaired};
 use crate::net::discover::DeviceInfo;
 use crate::opts::{InputSpec, PlayOptions, ScreenTarget};
-use crate::session::GameIo;
+use crate::session::Frames;
 
 /// The session callback of `options`, if any.
 fn callback(options: &Options) -> Option<session::Callback> {
@@ -362,10 +362,10 @@ pub fn stream(options: Options) -> Result<Stream> {
     }
 }
 
-/// Starts a session that plays `opts` (its frames from `io`).
-fn spawn(options: &Options, opts: PlayOptions, io: GameIo) -> Result<Session> {
+/// Starts a session that plays `opts` (its frames from `frames`).
+fn spawn(options: &Options, opts: PlayOptions, frames: Frames) -> Result<Session> {
     Session::spawn(
-        move |ctx| crate::session::play(opts, io, ctx),
+        move |ctx| crate::session::play(opts, frames, ctx),
         options.ctx(),
         callback(options),
     )
@@ -375,7 +375,7 @@ fn spawn(options: &Options, opts: PlayOptions, io: GameIo) -> Result<Session> {
 /// they are connected.
 pub fn play(input: Input, options: Options) -> Result<Session> {
     start_session(&options, |o| {
-        spawn(o, o.play_options(input.spec()), GameIo::none())
+        spawn(o, o.play_options(input.spec()), Frames::none())
     })
 }
 
@@ -384,7 +384,7 @@ pub fn play(input: Input, options: Options) -> Result<Session> {
 /// connected.
 pub fn test_pattern(options: Options) -> Result<Session> {
     start_session(&options, |o| {
-        spawn(o, o.play_options(InputSpec::TestPattern), GameIo::none())
+        spawn(o, o.play_options(InputSpec::TestPattern), Frames::none())
     })
 }
 
@@ -404,7 +404,7 @@ pub fn play_audio(path: impl AsRef<std::path::Path>, options: Options) -> Result
         spawn(
             o,
             o.play_options(InputSpec::Audio(path.as_os_str().to_owned())),
-            GameIo::none(),
+            Frames::none(),
         )
     })
 }

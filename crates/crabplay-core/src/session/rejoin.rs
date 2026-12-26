@@ -385,6 +385,13 @@ impl Sink for Rejoining {
         }
     }
 
+    fn backlog(&self) -> Duration {
+        match &self.state {
+            State::Live { sink, .. } => sink.backlog(),
+            State::Away { .. } | State::Gone => Duration::ZERO,
+        }
+    }
+
     fn stop(&mut self) -> Result<()> {
         match std::mem::replace(&mut self.state, State::Gone) {
             State::Live { mut sink, .. } => sink.stop(),
