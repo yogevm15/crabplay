@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Goes through the app on a new emulator and shares its screen with a receiver.
+"""Opens the app's screens on a new emulator and shares its screen with a receiver.
 
     smoke.py app-release.apk 10.0.2.2:7001 pictures
 
@@ -19,6 +19,7 @@ DUMP = "/data/local/tmp/ui.xml"
 PATIENCE = 120
 # On a new emulator other apps can be this slow; the app itself must not.
 SLOW = " isn't responding"
+NEARBY = "Look for Miracast devices nearby"
 
 
 def adb(*args):
@@ -59,6 +60,14 @@ def wait_for(text, tapping=None, typing=None):
     sys.exit(f"{text!r} did not appear, but {sorted(found)}")
 
 
+def scroll_to_end():
+    """For lists of a few screens."""
+    width, height = map(int, re.findall(r"\d+", shell("wm size"))[:2])
+    x = width // 2
+    for _ in range(5):
+        shell(f"input swipe {x} {height * 11 // 20} {x} {height // 4} 200")
+
+
 def main(apk, receiver, pictures):
     def picture(name):
         Path(pictures, f"{name}.png").write_bytes(adb("exec-out", "screencap", "-p"))
@@ -71,6 +80,24 @@ def main(apk, receiver, pictures):
 
     wait_for("Connect by address")
     picture("home")
+
+    wait_for("Resolution", tapping="Settings")
+    picture("settings")
+    scroll_to_end()
+    # Most are that.
+    wait_for("MIT", tapping="Open-source licences")
+    picture("licences")
+    wait_for("Share screen", tapping="Back")
+
+    # Not every emulator has Wi-Fi Direct.
+    scroll_to_end()
+    if any(text == NEARBY for text, _, _ in on_screen()):
+        wait_for("Miracast devices nearby", tapping=NEARBY)
+        picture("nearby")
+        shell("input keyevent KEYCODE_BACK")
+        # With something in the way, the app does not look for them.
+        wait_for(NEARBY)
+
     wait_for("Add", tapping="Connect by address")
     wait_for(receiver, typing=receiver)
     picture("address")
