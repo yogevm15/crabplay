@@ -41,6 +41,7 @@ mod scene {
     use crabplay_core::{PlayState, Playback, Protocol, ScreenSource, Shareable};
     use crabplay_windows::app::Message;
     use crabplay_windows::model::{tiles, Ffmpeg, Page, Prompt, State, What};
+    use crabplay_windows::player::Player;
     use crabplay_windows::receiver::{Note, Receiver};
     use crabplay_windows::settings::{Place, Settings};
     use crabplay_windows::ui::{self, Links};
@@ -160,17 +161,22 @@ mod scene {
                     println!("skip {forward}{}", if held { " held" } else { "" });
                 }
                 Message::Drag(to) => {
-                    let mouse = system::mouse_down();
-                    println!("drag{}", if mouse { " with the mouse" } else { "" });
-                    state.control(|player, _| player.drag(Duration::from_secs_f64(to)));
+                    let mouse_down = system::mouse_down();
+                    state.control(|player, _| {
+                        match (mouse_down, player.touched) {
+                            (true, _) => println!("drag with the mouse"),
+                            (_, true) => println!("drag with a finger"),
+                            _ => println!("drag"),
+                        }
+                        player.drag(Duration::from_secs_f64(to));
+                    });
                 }
-                Message::Touching(on) => state.control(|player, _| {
-                    if std::mem::replace(&mut player.touched, on) != on {
-                        println!("touching {on}");
-                    }
-                }),
+                Message::Touching(on) => state.control(|player, _| player.touched = on),
                 Message::Session(msg) => state.handle(msg),
-                Message::Release => println!("release"),
+                Message::Release => {
+                    println!("release");
+                    state.control(Player::release);
+                }
                 _ => {}
             }
         }

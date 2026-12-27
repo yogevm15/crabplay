@@ -124,6 +124,7 @@ impl Player {
 
     /// The slider was released, or the key that moved it.
     pub fn release(&mut self, remote: &Remote) {
+        self.touched = false;
         if let Some(wish) = self.wish.as_mut().filter(|w| !w.sent) {
             remote.seek(wish.to);
             (wish.sent, wish.age) = (true, 0);
@@ -196,7 +197,9 @@ mod tests {
             assert!(!sent(&p));
             assert_eq!(p.position(), secs(50));
         }
-        p.touched = false;
+        p.release(&remote);
+        assert!(sent(&p) && !p.touched);
+        p.drag(secs(60));
         p.tick(false, &remote);
         p.tick(false, &remote);
         assert!(!sent(&p));

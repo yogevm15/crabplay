@@ -38,7 +38,11 @@ public static void FingerDown(int from, int to, int y) {
 public static void FingerUp(int x, int y) { Inject(0x40000, x, y); }
 "@
 $ui = [System.Windows.Automation.AutomationElement]
-trap { Get-Content "$config/log.txt", "$config/said.txt" -ErrorAction Ignore; break }
+trap {
+    [Win.Input]::mouse_event(4, 0, 0, 0, 0)
+    Get-Content "$config/log.txt", "$config/said.txt" -ErrorAction Ignore
+    break
+}
 
 # A receiver that takes connections and never answers, and one that is off.
 $silent = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
@@ -226,8 +230,8 @@ if ($States) {
     $down, $up = 2, 4
     foreach ($x in 0.6, 0.7, 0.8) {
         [System.Windows.Forms.Cursor]::Position = [System.Drawing.Point]::new([int]($slider.X + $x * $slider.Width), $y)
-        Start-Sleep -Milliseconds 300
         if ($x -eq 0.6) { [Win.Input]::mouse_event($down, 0, 0, 0, 0) }
+        Start-Sleep -Milliseconds 300
     }
     Test-Did "drag with the mouse"
     [Win.Input]::mouse_event($up, 0, 0, 0, 0)
@@ -274,7 +278,9 @@ if ($States) {
     $from, $to = [int]($slider.X + 0.5 * $slider.Width), [int]($slider.X + 0.8 * $slider.Width)
     [Win.Input]::FingerDown($from, $to, $y)
     [Win.Input]::FingerUp($to, $y)
-    Test-Did "touching true, drag, release, touching false"
+    Test-Did "drag with a finger, release"
+    (Find "Position" ([System.Windows.Automation.RangeValuePattern])).SetValue(3000)
+    Test-Did "drag"
     Stop-Process $app
 }
 "It works."
