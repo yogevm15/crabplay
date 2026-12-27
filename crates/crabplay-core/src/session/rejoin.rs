@@ -23,7 +23,8 @@
 //! ended the session itself ([`SinkStatus::Finished`]: the user stopped
 //! mirroring, the receiver closed the stream) is not reconnected, and
 //! neither is a sink that failed for another reason (bad media, a protocol
-//! error).
+//! error). One that was taken over or switched off while it was away has
+//! ended the session, too ([`Wish::again`]).
 //!
 //! Logs (INFO): "lost X (reason); reconnecting…", "X back after N s",
 //! "gave up on X after N s".
@@ -189,6 +190,8 @@ enum Outcome {
     GaveUp(Error),
     /// It answered but cannot take the running stream.
     Incompatible(Error),
+    /// It answered but shows something else now, or was switched off.
+    Taken,
 }
 
 enum State {
@@ -271,14 +274,15 @@ impl Rejoining {
         };
     }
 
-    /// Takes the worker's outcome, if there is one. `Err` once it gave up.
-    fn poll(&mut self) -> Result<()> {
+    /// Takes the worker's outcome, if there is one; returns whether the
+    /// receiver has ended the session. `Err` once the worker gave up.
+    fn poll(&mut self) -> Result<bool> {
         let State::Away { since, outcome, .. } = &self.state else {
-            return Ok(());
+            return Ok(false);
         };
         let secs = since.elapsed().as_secs_f64();
         match outcome.try_recv() {
-            Err(TryRecvError::Empty) => Ok(()),
+            Err(TryRecvError::Empty) => Ok(false),
             Ok(Outcome::Back(sink)) => {
                 info!("{} back after {secs:.1} s", self.name);
                 self.job
@@ -289,7 +293,11 @@ impl Rejoining {
                     sink,
                     need_key: true,
                 };
-                Ok(())
+                Ok(false)
+            }
+            Ok(Outcome::Taken) => {
+                self.state = State::Gone;
+                Ok(true)
             }
             Ok(Outcome::GaveUp(e)) => {
                 info!("gave up on {} after {secs:.1} s", self.name);
@@ -386,7 +394,9 @@ impl Sink for Rejoining {
     }
 
     fn push(&mut self, frame: &EncodedFrame) -> Result<SinkStatus> {
-        self.poll()?;
+        if self.poll()? {
+            return Ok(SinkStatus::Finished);
+        }
         let video = frame.track == TrackKind::Video;
         let r = match &mut self.state {
             State::Live { sink, need_key } => {
@@ -496,6 +506,11 @@ impl Worker {
                     let _ = self.outcome.send(Outcome::Incompatible(e));
                     return;
                 }
+                Attempt::Failed(e) if e.code() == Some("taken") => {
+                    debug!("{}: not again: {e}", job.name);
+                    let _ = self.outcome.send(Outcome::Taken);
+                    return;
+                }
                 Attempt::Failed(e) => {
                     debug!("{}: reconnecting: {e}", job.name);
                     self.last = e;
@@ -565,6 +580,7 @@ mod tests {
     use super::*;
     use crate::types::{Profile, VideoCodec};
     use crate::util::ratio::Ratio;
+    use std::sync::atomic::AtomicU32;
 
     #[test]
     fn backoff_doubles_up_to_the_cap() {
@@ -712,6 +728,15 @@ mod tests {
         }
     }
 
+    fn keyframe(pts: u64) -> EncodedFrame {
+        EncodedFrame {
+            track: TrackKind::Video,
+            pts,
+            keyframe: true,
+            data: vec![0, 0, 0, 2, 0x65, 0x88].into(),
+        }
+    }
+
     /// A phone's picture is taller than the TV asks for. The TV takes it
     /// again after it was away, and the counts go on.
     #[test]
@@ -737,13 +762,7 @@ mod tests {
         let mut reach = |session| loop {
             assert!(t0.elapsed() < Duration::from_secs(30), "session {session}");
             pts += 3000;
-            let idr = EncodedFrame {
-                track: TrackKind::Video,
-                pts,
-                keyframe: true,
-                data: vec![0, 0, 0, 2, 0x65, 0x88].into(),
-            };
-            sink.push(&idr).unwrap();
+            sink.push(&keyframe(pts)).unwrap();
             if fake.rec().video.iter().any(|p| p.session == session) {
                 return sink.video_progress().sent;
             }
@@ -757,6 +776,32 @@ mod tests {
         sink.stop().unwrap();
         let received = fake.rec().video.iter().filter(|p| p.kind == 0).count();
         assert!(sink.video_progress().sent >= received as u64);
+    }
+
+    /// Somebody uses the receiver for something else by the time it is back:
+    /// it is left alone, and the session is over.
+    #[test]
+    fn a_receiver_that_was_taken_over_is_left_alone() {
+        let fake = Arc::new(FakeMirror::start(Behaviour::default()));
+        let target = Target::airplay(fake.addr, None);
+        let mut rejoin = rejoin_to(&fake, Duration::from_secs(30));
+        let first = (rejoin.connect)(&target, &WISH);
+        let attempts = Arc::new(AtomicU32::new(0));
+        let count = attempts.clone();
+        rejoin.connect = Arc::new(move |_, wish| {
+            assert!(wish.again);
+            count.fetch_add(1, Ordering::Relaxed);
+            Err(Error::closed("another app").with_code("taken"))
+        });
+        let mut sink = wrap(&target, first, &rejoin, &WISH).unwrap();
+        sink.start(&video_info(320, 180), None).unwrap();
+        fake.vanish();
+        let t0 = Instant::now();
+        while sink.push(&keyframe(0)).unwrap() != SinkStatus::Finished {
+            assert!(t0.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
     }
 
     #[test]

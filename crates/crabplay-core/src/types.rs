@@ -79,7 +79,8 @@ pub struct Wish {
     /// not only what it asks for.
     pub explicit_size: bool,
     /// The receiver was lost and is connected again. It may have been switched
-    /// off or taken over meanwhile, and then it stays that way.
+    /// off or taken over meanwhile, and then it stays that way: connecting
+    /// fails with the code `taken`, which ends the session.
     pub again: bool,
 }
 
