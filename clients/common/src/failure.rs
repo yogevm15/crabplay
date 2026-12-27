@@ -53,6 +53,7 @@ impl Reason {
             (Some("capture-unavailable"), _) => Reason::NoCapture,
             (Some("capture-failed"), _) => Reason::CaptureLost,
             (Some("no-receiver" | "unreachable"), _) => Reason::NoAnswer,
+            (Some("connection-lost"), _) => Reason::ConnectionLost,
             (Some("pairing-required"), _) => Reason::PairingLost,
             (Some("fairplay-required"), _) => Reason::ReceiverUnsupported,
             (_, ErrorKind::Auth) => Reason::PairingFailed,
@@ -152,6 +153,17 @@ mod tests {
         assert_eq!(f.reason, Reason::NoAnswer);
         assert_eq!(f.title, "Living Room does not answer");
         assert!(f.detail.contains("refused"));
+    }
+
+    #[test]
+    fn a_receiver_lost_while_playing_is_a_lost_connection() {
+        // Whatever kind of error the last try to reconnect ended with.
+        for kind in [ErrorKind::Protocol, ErrorKind::Auth, ErrorKind::Io] {
+            let e = Error::new(kind, "x")
+                .with_code("connection-lost")
+                .with_device("Living Room");
+            assert_eq!(Reason::of(&e), Some(Reason::ConnectionLost));
+        }
     }
 
     #[test]

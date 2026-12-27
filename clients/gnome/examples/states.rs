@@ -434,6 +434,8 @@ fn shots() -> Vec<Shot> {
     add("session-cancelling", &one, cancelling, None, NORMAL);
     let pairing = phase(session(movie(), &[]), Phase::Pairing { slow: true });
     add("session-pairing-slowly", &one, pairing, None, NORMAL);
+    let pairing = phase(session(Media::Screen, &[]), Phase::Pairing { slow: true });
+    add("session-pairing-slowly-screen", &one, pairing, None, NARROW);
 
     let over = |reason, detail: &str| {
         let failure = Failure {

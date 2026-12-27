@@ -15,9 +15,10 @@ import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 
 /**
- * Draws a decoder's pictures ([input]) turned upright and fitted onto an
- * encoder's surface: an encoder neither rotates nor scales what a decoder
- * writes to it. Made, used and closed on one thread.
+ * Draws the pictures of a decoder or the screen ([input]) turned upright and
+ * fitted onto an encoder's surface: an encoder neither rotates nor scales what
+ * it is given, and gets no pictures while the source is still. Made, used and
+ * closed on one thread.
  */
 class VideoCanvas(
     output: Surface,
@@ -26,7 +27,7 @@ class VideoCanvas(
     videoWidth: Int,
     videoHeight: Int,
     /** Degrees clockwise that turn the video upright. */
-    rotation: Int,
+    rotation: Int = 0,
 ) : AutoCloseable {
     private val display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
     private var context = EGL14.EGL_NO_CONTEXT
@@ -40,13 +41,14 @@ class VideoCanvas(
     private val crop = FloatArray(16)
     private val matrix = FloatArray(16)
     private var matrixLocation = 0
+    private var shownNs = 0L
     /** The unit square as a triangle strip. OpenGL reads it at every draw, but does not keep it alive. */
     private val corners = ByteBuffer.allocateDirect(8 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer().apply {
         put(floatArrayOf(0f, 0f, 1f, 0f, 0f, 1f, 1f, 1f))
         position(0)
     }
 
-    /** Where the decoder writes. */
+    /** Where the pictures come from. */
     val input get() = surface!!
 
     init {
@@ -65,6 +67,7 @@ class VideoCanvas(
             val id = IntArray(1)
             GLES20.glGenTextures(1, id, 0)
             texture = SurfaceTexture(id[0]).apply {
+                setDefaultBufferSize(videoWidth, videoHeight)
                 setOnFrameAvailableListener({ arrived.release() }, Handler(callbacks.looper))
             }
             surface = Surface(texture)
@@ -126,15 +129,34 @@ class VideoCanvas(
 
     /** Draws the picture the decoder just released, to be shown at [timeNs]. */
     fun draw(timeNs: Long) {
-        val texture = texture!!
         if (!arrived.tryAcquire(1, TimeUnit.SECONDS)) return
-        texture.updateTexImage() // also binds it
-        texture.getTransformMatrix(crop)
+        texture!!.updateTexImage() // also binds it
+        show(timeNs)
+    }
+
+    /** Draws the last picture again, or black before the first. */
+    fun drawAgain() = show(System.nanoTime())
+
+    /**
+     * Draws the screen's next picture, with the time it was taken, or the last
+     * one again if none comes for [patienceMs].
+     */
+    fun drawNext(patienceMs: Long) {
+        if (!arrived.tryAcquire(patienceMs, TimeUnit.MILLISECONDS)) return drawAgain()
+        // More than one: the encoder was busy, and only the newest still counts.
+        repeat(1 + arrived.drainPermits()) { texture!!.updateTexImage() }
+        show(texture!!.timestamp)
+    }
+
+    private fun show(timeNs: Long) {
+        // An encoder drops what is not newer than the picture before, which may be a repeated one.
+        shownNs = maxOf(timeNs, shownNs + 1_000)
+        texture!!.getTransformMatrix(crop)
         Matrix.multiplyMM(matrix, 0, crop, 0, turn, 0)
         GLES20.glUniformMatrix4fv(matrixLocation, 1, false, matrix, 0)
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
-        EGLExt.eglPresentationTimeANDROID(display, window, timeNs)
+        EGLExt.eglPresentationTimeANDROID(display, window, shownNs)
         check(EGL14.eglSwapBuffers(display, window)) { "eglSwapBuffers" }
     }
 

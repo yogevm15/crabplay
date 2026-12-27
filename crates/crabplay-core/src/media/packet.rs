@@ -52,7 +52,7 @@ pub trait PacketSource: Send {
 
     /// The instant of `pts_us == 0`, when the source stamps packets with
     /// the time they were captured.
-    #[cfg_attr(not(feature = "portal"), allow(dead_code))]
+    #[cfg_attr(not(feature = "ffmpeg"), allow(dead_code))]
     fn epoch(&self) -> Option<Instant> {
         None
     }

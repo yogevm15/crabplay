@@ -14,7 +14,9 @@ use crabplay_core::{Device, Discovery, Encoder, Options, ScreenSource, Stopper};
 use gtk::{gio, glib};
 
 use crate::i18n::{self, gettext, gettext_with};
-use crate::model::{self, explain, Home, Media, Phase, Receiver, Session};
+use crate::model::{
+    self, explain, Home, Media, Phase, Receiver, Session, MUSIC_TYPES, VIDEO_TYPES,
+};
 use crate::settings::{Added, Settings};
 use crate::ui::{self, dialogs, Window, ACTIONS};
 use crate::APP_ID;
@@ -156,10 +158,12 @@ impl App {
 
         self.add_action("share-screen", |app| app.start(Media::Screen));
         self.add_action("play-video", |app| {
-            app.choose_file(&gettext("Play a Video"), "video/*")
+            let (title, files) = (gettext("Play a Video"), gettext("Videos"));
+            app.choose_file(&title, &files, &VIDEO_TYPES, Media::Video);
         });
         self.add_action("play-music", |app| {
-            app.choose_file(&gettext("Play Music"), "audio/*")
+            let (title, files) = (gettext("Play Music"), gettext("Music"));
+            app.choose_file(&title, &files, &MUSIC_TYPES, Media::Music);
         });
         self.add_action("play-file", |app| {
             let file = app.home.borrow().file.clone();
@@ -328,19 +332,20 @@ impl App {
         }
     }
 
+    /// The receiver that the search found at an address the user added.
+    fn found_at(&self, address: &str) -> Option<Receiver> {
+        let devices = self.devices.borrow();
+        let mut there = devices.iter().filter(|d| is_at(d, address));
+        there.find_map(Receiver::found)
+    }
+
     /// An address the user added is of no use once its receiver is found.
     fn forget_found_addresses(&self) {
-        let devices = self.devices.borrow();
-        let settings = self.settings.borrow();
-        let found: Vec<(String, String)> = devices
-            .iter()
-            .filter(|d| d.plays_video())
-            .flat_map(|d| settings.added.iter().map(move |a| (&a.address, d)))
-            .filter(|(address, device)| is_at(device, address))
-            .map(|(address, device)| (address.clone(), device.name.clone()))
-            .collect();
-        drop(settings);
-        for (address, name) in found {
+        let added = self.settings.borrow().added.clone();
+        for Added { address, .. } in added {
+            let Some(Receiver { name, .. }) = self.found_at(&address) else {
+                continue;
+            };
             let mut home = self.home.borrow_mut();
             if home.chosen.as_ref() == Some(&address) {
                 home.chosen = Some(name.clone());
@@ -399,21 +404,37 @@ impl App {
 
     // Files.
 
-    fn choose_file(self: &Rc<Self>, title: &str, mime: &str) {
-        let filter = gtk::FileFilter::new();
-        filter.add_mime_type(mime);
+    /// Plays a file as what the user wants it to be, whatever its type says:
+    /// a video's can be music as well.
+    fn choose_file(
+        self: &Rc<Self>,
+        title: &str,
+        files: &str,
+        types: &[&str],
+        media: fn(PathBuf) -> Media,
+    ) {
+        let filters = gio::ListStore::new::<gtk::FileFilter>();
+        let known = gtk::FileFilter::new();
+        known.set_name(Some(files));
+        types.iter().for_each(|mime| known.add_mime_type(mime));
+        filters.append(&known);
+        // For those whose type the desktop does not know.
+        let all = gtk::FileFilter::new();
+        all.set_name(Some(&gettext("All Files")));
+        all.add_pattern("*");
+        filters.append(&all);
         let dialog = gtk::FileDialog::builder()
             .title(title)
-            .default_filter(&filter)
+            .filters(&filters)
             .build();
         let app = self.clone();
         // The list may change while the user looks for the file.
         let receiver = self.home.borrow().selected().cloned();
         dialog.open(Some(&self.ui.window), gio::Cancellable::NONE, move |file| {
             // An error is the user closing the dialog.
-            let media = file.ok().and_then(|f| app.media(&f));
-            if let (Some(media), Some(receiver)) = (media, receiver) {
-                app.start_on(media, receiver);
+            let path = file.ok().and_then(|f| app.path(&f));
+            if let (Some(path), Some(receiver)) = (path, receiver) {
+                app.start_on(media(path), receiver);
             }
         });
     }
@@ -435,13 +456,19 @@ impl App {
         }
     }
 
-    /// What is in `file`; says so if it cannot be played.
-    fn media(&self, file: &gio::File) -> Option<Media> {
-        let Some(path) = file.path() else {
+    /// Where `file` is; says so if it cannot be played from there.
+    fn path(&self, file: &gio::File) -> Option<PathBuf> {
+        let path = file.path();
+        if path.is_none() {
             self.ui
                 .toast(&gettext("Only files on this computer can be played"));
-            return None;
-        };
+        }
+        path
+    }
+
+    /// What is in `file`; says so if it cannot be played.
+    fn media(&self, file: &gio::File) -> Option<Media> {
+        let path = self.path(file)?;
         let mime = file
             .query_info(
                 gio::FILE_ATTRIBUTE_STANDARD_CONTENT_TYPE,
@@ -479,6 +506,9 @@ impl App {
         if self.running.borrow().is_some() {
             return;
         }
+        // It may have been found since the user chose its address.
+        let found = receiver.address.as_deref().and_then(|a| self.found_at(a));
+        let receiver = found.unwrap_or(receiver);
         self.home.borrow_mut().chosen = Some(receiver.id().to_owned());
         self.remember(|s| s.receiver = Some(receiver.id().to_owned()));
 

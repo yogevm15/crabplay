@@ -55,9 +55,13 @@ fn pair_wanted(
     mut on_pin: impl FnMut(&PinRequest) -> Option<String>,
 ) -> Result<Paired> {
     let ctx = options.ctx();
-    crate::airplay::pair::pair(target, None, &ctx, &mut |req| {
+    let paired = crate::airplay::pair::pair(target, None, &ctx, &mut |req| {
         on_pin(req).ok_or_else(|| Error::usage("no PIN entered").with_code("pin-missing"))
-    })
+    })?;
+    if let Some(mut on_event) = callback(options) {
+        on_event(&Event::Paired(paired.clone()));
+    }
+    Ok(paired)
 }
 
 /// The largest picture and frame rate an AirPlay receiver takes when
@@ -324,10 +328,10 @@ pub fn play_audio(path: impl AsRef<std::path::Path>, options: Options) -> Result
         return Err(Error::usage("audio playback requires audio"));
     }
     if !path.is_file() && !path.to_string_lossy().contains("://") {
-        return Err(Error::not_found(format!(
-            "{}: no such file",
-            path.display()
-        )));
+        return Err(
+            Error::not_found(format!("{}: no such file", path.display()))
+                .with_code("input-not-found"),
+        );
     }
     start_session(&options, |o| {
         spawn(

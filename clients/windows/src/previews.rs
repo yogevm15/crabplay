@@ -23,7 +23,7 @@ pub type Picture = Arc<[u8]>;
 pub enum News {
     /// All there is now.
     List(Vec<Shareable>),
-    Picture(ScreenSource, Picture),
+    Picture(Shareable, Picture),
 }
 
 /// Watches what can be shared until it is dropped.
@@ -69,14 +69,18 @@ impl Lister {
 
 fn draw(list: Vec<Shareable>, done: &mut HashSet<String>, tell: &impl Fn(News)) {
     for shareable in list {
-        let source = shareable.source();
-        let key = format!("{source:?}");
+        // A screen's place, too: another one may be the first one now. But
+        // not a window's title.
+        let key = match &shareable {
+            Shareable::Screen { .. } => format!("{shareable:?}"),
+            _ => format!("{:?}", shareable.source()),
+        };
         if done.contains(&key) {
             continue;
         }
         if let Some(picture) = preview(&shareable) {
             done.insert(key);
-            tell(News::Picture(source.clone(), picture));
+            tell(News::Picture(shareable, picture));
         }
     }
 }

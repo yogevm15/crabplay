@@ -332,6 +332,17 @@ fn ask_pin(vm: &JavaVM, source: &GlobalRef) -> Result<Option<String>> {
     Ok(Some(env.get_string(&JString::from(pin))?.into()))
 }
 
+#[no_mangle]
+pub extern "system" fn Java_io_github_crabplay_Native_streamStarted(
+    _: JNIEnv,
+    _: JClass,
+    id: jlong,
+) -> jboolean {
+    with_stream(id, |s| s.started().is_some())
+        .unwrap_or(false)
+        .into()
+}
+
 /// The bytes of a direct buffer that `offset` and `size` select.
 fn direct<'a>(
     env: &mut JNIEnv,

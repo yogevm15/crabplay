@@ -59,6 +59,8 @@ object Native {
         stream: Long, receiver: String, width: Int, height: Int, fps: Int,
         latencyMs: Int, audioRate: Int, audioChannels: Int, pin: PinSource,
     )
+    /** Whether the receiver is set up, a while after it is connected; what it was sent before is lost. */
+    @JvmStatic external fun streamStarted(stream: Long): Boolean
     /** The encoder's SPS and PPS (Annex B). */
     @JvmStatic external fun streamConfig(stream: Long, config: ByteBuffer, offset: Int, size: Int)
     /**

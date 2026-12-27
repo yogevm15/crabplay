@@ -5,12 +5,15 @@ A Kotlin app (Jetpack Compose, Material 3) on the Rust core through JNI
 
 - **Share screen**: MediaProjection into a hardware H.264 encoder
   (MediaCodec, no B-frames, low latency), always as a 16:9 picture, so the
-  phone can be turned; the sound other apps play is captured with
-  AudioPlaybackCapture, which needs the microphone permission.
+  phone can be turned; a still screen is sent again ten times a second, so
+  that a receiver always has a picture to start with; the sound other apps
+  play is captured with AudioPlaybackCapture, which needs the microphone
+  permission.
 - **Play video**: decoded with MediaCodec, drawn upright and fitted into the
   encoder's picture with OpenGL (any codec the phone decodes; re-encoding
   also removes B-frames, which AirPlay mirroring cannot carry), audio
-  decoded to PCM.
+  decoded to PCM. It starts once the receiver is ready for pictures. A phone
+  too slow for it skips pictures; the sound goes on.
 - **Play music**: decoded to PCM; the picture is a drawn title card with a
   progress bar.
 - Files shared from other apps ("Share" → CrabPlay) ask which receiver,

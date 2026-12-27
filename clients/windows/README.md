@@ -11,6 +11,10 @@ A WinUI 3 app in Rust ([windows-reactor](https://docs.rs/windows-reactor)) on
 - **Play a video** and **play music**: anything ffmpeg plays. A file can also
   be dropped onto the window. Music gets a title card on the TV.
 
+The graphics card encodes the video (NVENC, Quick Sync, AMF, or whatever its
+driver offers Windows) when a short trial shows that it works, else the
+processor does (x264). The settings can turn that off.
+
 Receivers are found automatically, or added by their IP address. One that
 needs a PIN is paired the first time.
 

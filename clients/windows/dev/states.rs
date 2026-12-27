@@ -227,7 +227,7 @@ mod scene {
                 s.offer(offered());
                 for of in &found {
                     if let Some(picture) = previews::preview(of) {
-                        s.picture(of.source(), picture);
+                        s.picture(of, picture);
                     }
                 }
                 if name == "share-closed" {
