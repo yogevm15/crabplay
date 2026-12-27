@@ -28,6 +28,7 @@ use serde_json::json;
 
 use super::channel::is_timeout;
 use super::flight::{Frame, Track};
+use super::live::LiveSink;
 use super::offer::{self, Answer, Stream};
 use super::proto::namespace;
 use super::rtcp;
@@ -36,7 +37,7 @@ use super::session::{Session, STEP};
 use super::sound::{self, Timeline};
 use crate::crypto::ring::random_array;
 use crate::ctx::Ctx;
-use crate::error::{Error, Result};
+use crate::error::{Error, ErrorKind, Result};
 use crate::media::clock::{SessionClock, SinkClock, Tolerance};
 use crate::media::h264::AvcConfig;
 use crate::media::opus;
@@ -64,8 +65,8 @@ const SILENCE: Duration = Duration::from_secs(10);
 /// The playout delays in ms, from the one for a good network on. Receivers
 /// were seen to work with far less, and Chrome uses 200.
 const DELAYS: [u32; 3] = [120, 200, 400];
-/// The least and the most that is asked for.
-const DELAY_RANGE: (u32, u32) = (20, 4000);
+/// The least that is asked for.
+const MIN_DELAY: u32 = 20;
 /// The key in the [`Memory`] for the delay that a receiver needs.
 const DELAY: &str = "cast.delay";
 
@@ -87,20 +88,24 @@ pub fn connect(target: &Target, wish: &Wish, ctx: &Ctx) -> Result<Box<dyn Sink>>
         let e = Error::closed("the receiver was switched off, or shows something else");
         return Err(e.with_code("taken"));
     }
-    match CastSink::connect(&mut session, target, wish, ctx) {
+    let e = match CastSink::connect(&mut session, target, wish, ctx) {
         Ok(mut sink) => {
             let shared = sink.shared.clone();
             let control = move || follow(session, &shared);
             sink.threads.push(spawn("cast-control", control)?);
-            Ok(Box::new(sink))
+            return Ok(Box::new(sink));
         }
-        Err(e) => {
-            if let Err(e) = session.stop_app() {
-                debug!("cast: {}: {e}", target.label());
-            }
-            Err(e)
-        }
+        Err(e) => e,
+    };
+    if e.kind() == ErrorKind::Unsupported {
+        info!("cast: {}: {e}", target.label());
+        session.end_running(MIRRORING)?;
+        return Ok(Box::new(LiveSink::connect(session, target, wish.audio)?));
     }
+    if let Err(e) = session.stop_app() {
+        debug!("cast: {}: {e}", target.label());
+    }
+    Err(e)
 }
 
 /// Runs the app, and agrees with it on the streams to send.
@@ -496,7 +501,7 @@ impl CastSink {
             ids: ids.unwrap_or_default(),
         };
         let delay_ms = wish.latency_ms.unwrap_or_else(|| memory.load());
-        let delay_ms = delay_ms.clamp(DELAY_RANGE.0, DELAY_RANGE.1);
+        let delay_ms = delay_ms.max(MIN_DELAY);
         let (answer, streams) = agree(session, wish.audio, delay_ms)?;
         let modes = answer.modes();
         let largest = modes.first();
@@ -710,7 +715,6 @@ impl Drop for CastSink {
 mod tests {
     use super::*;
     use crate::cast::fake::FakeCast;
-    use crate::error::ErrorKind;
     use crate::media::clock::MediaClock;
     use crate::session::contract::{self, Arrival, Screen};
     use crate::types::{Mode, VideoCodec, PCM_FRAME};
@@ -1007,11 +1011,35 @@ mod tests {
 
     #[test]
     fn an_app_that_closes_at_once_is_launched_again() {
-        for (closes, works) in [(2, true), (3, false)] {
+        // Then the player for files shows the screen.
+        for (closes, app) in [(2, MIRRORING), (3, "CC1AD845")] {
             let tv = FakeCast::default();
             tv.state().closes = closes;
-            assert_eq!(tv.connect(&wish()).is_ok(), works);
+            let sink = tv.connect(&wish()).unwrap();
+            assert_eq!(tv.state().runs(), Some(app));
+            drop(sink);
+            assert_eq!(tv.state().runs(), None);
         }
+    }
+
+    #[test]
+    fn a_receiver_that_does_not_take_the_picture_plays_a_film_of_it() {
+        let tv = FakeCast::default();
+        tv.state().refuses_picture = true;
+        let sink = tv.connect(&wish()).unwrap();
+        assert_eq!(tv.state().runs(), Some("CC1AD845"));
+        assert_eq!(sink.capabilities().min_latency_ms, Some(1000));
+        // But it is not asked again when its viewer said no.
+        drop(sink);
+        tv.state().log.clear();
+        tv.state().launch_says = Some(json!({
+            "type": "LAUNCH_ERROR",
+            "reason": "CANCELLED",
+            "extendedError": "USER_NOT_ALLOWED",
+        }));
+        let e = tv.connect(&wish()).err().unwrap();
+        assert_eq!(e.code(), Some("refused"));
+        assert_eq!(tv.state().log, ["LAUNCH 0F5096E8"]);
     }
 
     #[test]

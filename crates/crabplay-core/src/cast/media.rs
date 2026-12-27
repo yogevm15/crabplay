@@ -26,7 +26,7 @@ use crate::storage::{clean, Memory};
 use crate::types::{PlayState, Playback, Player};
 
 /// Google's app that plays any URL.
-const DEFAULT_MEDIA_RECEIVER: &str = "CC1AD845";
+pub const DEFAULT_MEDIA_RECEIVER: &str = "CC1AD845";
 
 /// How long a file may take to play before it counts as refused, or the
 /// receiver as cut off from this computer if it did not ask for the file.
@@ -85,10 +85,10 @@ struct CastPlayer {
 
 /// How a file plays, as the receiver said last.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct Media {
+pub struct Media {
     /// Its number: every file that is loaded gets another one.
-    session: i64,
-    state: PlayState,
+    pub session: i64,
+    pub state: PlayState,
     /// Waiting for data, since then.
     waits: Option<Instant>,
     position: Duration,
@@ -99,7 +99,7 @@ struct Media {
 }
 
 impl Media {
-    fn new(session: i64) -> Media {
+    pub fn new(session: i64) -> Media {
         Media {
             session,
             state: PlayState::Buffering,
@@ -112,7 +112,7 @@ impl Media {
     }
 
     /// Takes in what a `MEDIA_STATUS` says about it.
-    fn update(&mut self, status: &Value) -> Result<()> {
+    pub fn update(&mut self, status: &Value) -> Result<()> {
         let seconds = |v: &Value| Duration::try_from_secs_f64(v.as_f64()?).ok();
         self.position = seconds(&status["currentTime"]).unwrap_or(self.position);
         self.at = Instant::now();
@@ -143,7 +143,7 @@ impl Media {
         Ok(())
     }
 
-    fn playback(&self) -> Playback {
+    pub fn playback(&self) -> Playback {
         let moves = self.state == PlayState::Playing && self.waits.is_none();
         let since = if moves {
             self.at.elapsed()
@@ -265,7 +265,7 @@ enum Outcome {
     Closed,
 }
 
-fn blocked() -> Error {
+pub fn blocked() -> Error {
     let e = Error::unsupported(
         "the receiver cannot fetch the file from this computer; \
          if there is a firewall, allow CrabPlay in it",

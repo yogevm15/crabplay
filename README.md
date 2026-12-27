@@ -1,9 +1,10 @@
 # crabplay
 
 Mirrors your screen, videos and music to AirPlay receivers (Apple TV, LG,
-Samsung and Sonos TVs, UxPlay) from Linux, Windows and Android. On Linux and
-Windows, videos and music also play on Google Cast receivers: Chromecasts,
-Android TVs, speakers and groups of them. Written in Rust.
+Samsung and Sonos TVs, UxPlay) and Google Cast receivers (Chromecasts, Android
+TVs) from Linux, Windows and Android. On Linux and Windows, Cast receivers,
+speakers and groups of them too, play videos and music by themselves. Written
+in Rust.
 
 | Path | What |
 |---|---|

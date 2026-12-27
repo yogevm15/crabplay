@@ -1,9 +1,10 @@
-//! The mirroring app of [`FakeCast`](super::fake::FakeCast): it takes both
-//! streams as openscreen's receiver does, over a network that tests can make
-//! as bad as they like.
+//! How [`FakeCast`](super::fake::FakeCast) shows a screen, over a network that
+//! tests can make as bad as they like. Its mirroring app takes both streams as
+//! openscreen's receiver does, and its player an MP4 file without an end.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::net::UdpSocket;
+use std::io::{Read, Write};
+use std::net::{TcpStream, UdpSocket};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -12,6 +13,7 @@ use serde_json::{json, Value};
 use super::fake::Shared;
 use super::offer::Stream;
 use super::{rtcp, rtp};
+use crate::media::h264::is_idr;
 use crate::media::opus;
 use crate::session::contract::Arrival;
 use crate::types::TrackKind;
@@ -414,5 +416,130 @@ impl Incoming {
             &complete,
             video && shared.lock().shown.picture_lost,
         ))
+    }
+}
+
+/// Plays the film without an end that a LOAD is about, as long as it is the
+/// one to play.
+pub fn play_film(shared: &Arc<Shared>, media: &Value) {
+    let url = media["contentId"].as_str().unwrap().to_owned();
+    assert_eq!(media["contentType"], "video/mp4");
+    let shared = shared.clone();
+    std::thread::spawn(move || {
+        let watched = shared.clone();
+        if std::thread::spawn(move || film(&shared, &url))
+            .join()
+            .is_err()
+        {
+            watched.complain("see the panic above".into());
+        }
+    });
+}
+
+fn film(shared: &Shared, url: &str) {
+    let (host, path) = url
+        .strip_prefix("http://")
+        .unwrap()
+        .split_once('/')
+        .unwrap();
+    let app = shared.lock().session();
+    let mut socket = TcpStream::connect(host).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_millis(20)))
+        .unwrap();
+    let small = socket2::SockRef::from(&socket).set_recv_buffer_size(32 << 10);
+    small.unwrap();
+    write!(socket, "GET /{path} HTTP/1.1\r\n\r\n").unwrap();
+    let mut data = Vec::new();
+    let mut head = None;
+    // The track and time of the fragment that comes, and when 0 was.
+    let mut fragment = (0, 0);
+    let mut zero = None;
+    let mut buf = [0; 16 << 10];
+    loop {
+        let rate = {
+            let state = shared.lock();
+            if shared.stop.requested() || state.vanished || state.session() != app {
+                return;
+            }
+            state.network.rate
+        };
+        let room = if rate > 0 {
+            (rate / 50).clamp(1, buf.len())
+        } else {
+            buf.len()
+        };
+        match socket.read(&mut buf[..room]) {
+            Ok(0) => return,
+            Ok(n) => data.extend(&buf[..n]),
+            Err(e) if super::channel::is_timeout(&e) => {}
+            Err(_) => return,
+        }
+        if rate > 0 {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if head.is_none() {
+            let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") else {
+                continue;
+            };
+            let text = String::from_utf8(data.drain(..end + 4).collect()).unwrap();
+            assert!(text.starts_with("HTTP/1.1 200 "), "{text}");
+            assert!(text.contains("Content-Type: video/mp4\r\n"), "{text}");
+            assert!(!text.contains("\nContent-Length:"), "{text}");
+            head = Some(text);
+        }
+        while let Some(size) = data
+            .first_chunk()
+            .map(|len| u32::from_be_bytes(*len) as usize)
+        {
+            let Some(part) = data.get(..size) else { break };
+            let after = |name: &[u8; 4]| {
+                let at = part.windows(4).position(|w| w == name).unwrap() + 8;
+                &part[at..]
+            };
+            match &part[4..8] {
+                b"moof" => {
+                    let time = u64::from_be_bytes(after(b"tfdt")[..8].try_into().unwrap());
+                    fragment = (after(b"tfhd")[3], time);
+                }
+                b"mdat" => {
+                    let mut state = shared.lock();
+                    let first = zero.is_none();
+                    let (track, time) = fragment;
+                    let time = match track {
+                        1 => crate::util::time::ticks_to_duration(time, 90_000),
+                        _ => crate::util::time::ticks_to_duration(time, 48_000),
+                    };
+                    let now = Instant::now();
+                    let zero = *zero.get_or_insert(now - time);
+                    match track {
+                        1 => {
+                            let keyframe = is_idr(&part[8..], 4).unwrap();
+                            assert!(!first || keyframe, "no key frame");
+                            state.shown.pictures.push(Arrival {
+                                at: now,
+                                // A second or so later.
+                                due: zero + time + Duration::from_secs(1),
+                                bytes: size,
+                            });
+                        }
+                        // Silence takes next to nothing.
+                        2 if size > 40 => {
+                            state.shown.sound += Duration::from_secs(1024) / 48_000;
+                        }
+                        _ => {}
+                    }
+                    if first {
+                        // It collects a little before it begins.
+                        state.play_live(time.saturating_sub(Duration::from_secs(2)));
+                    }
+                }
+                _ => {}
+            }
+            if let Some((file, _)) = &mut shared.lock().shown.recorded {
+                file.extend(part);
+            }
+            data.drain(..size);
+        }
     }
 }

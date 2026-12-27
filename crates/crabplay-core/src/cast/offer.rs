@@ -18,8 +18,8 @@ use crate::util::hex;
 
 /// What a receiver that says nothing about itself gets: all of them decode
 /// it, and it is what Chrome sends.
-const FPS: u32 = 30;
-const MAX_KBPS: u32 = 5_000;
+pub const FPS: u32 = 30;
+pub const MAX_KBPS: u32 = 5_000;
 /// For one that asks for more pictures a second.
 const MAX_FPS: u32 = 60;
 const MAX_KBPS_AT_60: u32 = 8_000;
@@ -173,16 +173,21 @@ impl Answer {
 
     /// The pictures to send, the largest first.
     pub fn modes(&self) -> Vec<Mode> {
-        let fits = |&&(w, h): &&(u32, u32)| w <= self.max_size.0 && h <= self.max_size.1;
-        let sizes = SIZES.iter().filter(fits);
-        let rates = RATES.iter().filter(|&&fps| fps <= self.max_fps);
-        sizes
-            .flat_map(|&(width, height)| {
-                let mode = move |&fps| Mode { width, height, fps };
-                rates.clone().map(mode)
-            })
-            .collect()
+        modes(self.max_size, self.max_fps)
     }
+}
+
+/// The pictures of at most this size and rate, the largest first.
+pub fn modes(max_size: (u32, u32), max_fps: u32) -> Vec<Mode> {
+    let sizes = SIZES
+        .iter()
+        .filter(|(w, h)| *w <= max_size.0 && *h <= max_size.1);
+    sizes
+        .flat_map(|&(width, height)| {
+            let rates = RATES.iter().filter(move |&&fps| fps <= max_fps);
+            rates.map(move |&fps| Mode { width, height, fps })
+        })
+        .collect()
 }
 
 /// A frame rate: a number, or a text such as `60` or `30000/1001`.

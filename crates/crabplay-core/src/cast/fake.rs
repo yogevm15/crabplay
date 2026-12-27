@@ -105,12 +105,13 @@ struct Media {
     position: Duration,
     at: Instant,
     duration: Duration,
+    rate: f64,
 }
 
 impl Media {
     fn position(&self) -> Duration {
         let since = match self.state {
-            "PLAYING" => self.at.elapsed(),
+            "PLAYING" => self.at.elapsed().mul_f64(self.rate),
             _ => Duration::ZERO,
         };
         (self.position + since).min(self.duration)
@@ -135,6 +136,15 @@ impl State {
         self.receiver_news += 1;
     }
 
+    /// The film that has no end begins to play, at this position.
+    pub fn play_live(&mut self, position: Duration) {
+        if let Some(media) = &mut self.media {
+            (media.position, media.at) = (position, Instant::now());
+            media.state = "PLAYING";
+            self.media_news += 1;
+        }
+    }
+
     /// Another sender has the app play something.
     pub fn play_other(&mut self) {
         self.loads += 1;
@@ -145,6 +155,7 @@ impl State {
             position: Duration::from_secs(1000),
             at: Instant::now(),
             duration: Duration::from_secs(5000),
+            rate: 1.0,
         });
         self.media_news += 1;
     }
@@ -194,7 +205,7 @@ impl State {
                 "playerState": media.state,
                 "currentTime": media.position().as_secs_f64(),
                 "supportedMediaCommands": 274_447,
-                "playbackRate": 1,
+                "playbackRate": media.rate,
             });
             if let Some(reason) = media.reason {
                 status["idleReason"] = reason.into();
@@ -638,12 +649,38 @@ impl Connection {
             if state.hesitates || state.closing.is_some() {
                 return Ok(());
             }
+            if payload["media"]["streamType"] == "LIVE" {
+                let refused = state.blocked || state.refuses.contains(&"video/mp4");
+                state.loads += 1;
+                state.media = Some(Media {
+                    id: state.loads,
+                    state: if refused { "IDLE" } else { "BUFFERING" },
+                    reason: refused.then_some("ERROR"),
+                    position: Duration::ZERO,
+                    at: Instant::now(),
+                    duration: Duration::from_secs(1 << 30),
+                    rate: 1.0,
+                });
+                let answer = match refused {
+                    true => json!({"type": "LOAD_FAILED", "requestId": request}),
+                    false => state.media_status(request),
+                };
+                drop(state);
+                if !refused {
+                    fake_mirror::play_film(&shared, &payload["media"]);
+                }
+                return self.send(&transport, namespace::MEDIA, &answer);
+            }
             drop(state);
             let answer = load(&shared, request, payload);
             return self.send(&transport, namespace::MEDIA, &answer);
         }
         if kind != "GET_STATUS" {
-            state.log.push(kind.into());
+            let rate = payload["playbackRate"].as_f64();
+            state.log.push(match rate {
+                Some(rate) => format!("{kind} {rate}"),
+                None => kind.into(),
+            });
             let session = payload["mediaSessionId"].as_i64();
             let ours = state.media.as_mut().filter(|m| Some(m.id) == session);
             let Some(media) = ours.filter(|m| m.state != "IDLE") else {
@@ -654,6 +691,10 @@ impl Connection {
             match kind {
                 "PLAY" => media.set("PLAYING"),
                 "PAUSE" => media.set("PAUSED"),
+                "SET_PLAYBACK_RATE" => {
+                    media.set("PLAYING");
+                    media.rate = rate.unwrap();
+                }
                 "SEEK" => {
                     media.position = secs(&payload["currentTime"]);
                     media.at = Instant::now();
@@ -716,6 +757,7 @@ fn load(shared: &Shared, request: u64, payload: &Value) -> Value {
         position: secs(&payload["currentTime"]),
         at: Instant::now(),
         duration: secs(&media["duration"]),
+        rate: 1.0,
     });
     state.media_news += 1;
     state.media_status(request)

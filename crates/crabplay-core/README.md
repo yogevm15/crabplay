@@ -1,9 +1,9 @@
 # crabplay-core
 
-An AirPlay screen-mirroring **sender** in Rust: find receivers (mDNS), pair
-(HAP, with a PIN when the TV asks; legacy pairing and FairPlay for older
-receivers with the `fairplay` feature), and stream H.264 video with audio,
-from a synchronous Rust API.
+A screen-mirroring **sender** for AirPlay and Google Cast in Rust: find
+receivers (mDNS), pair with AirPlay ones (HAP, with a PIN when the TV asks;
+legacy pairing and FairPlay for older receivers with the `fairplay` feature),
+and stream H.264 video with audio, from a synchronous Rust API.
 
 What it sends:
 
@@ -16,8 +16,8 @@ What it sends:
 - **A program's own frames**: raw pixels (built-in or ffmpeg H.264 encoder)
   or H.264 it encoded itself, e.g. with a hardware encoder ([`stream`]).
 
-Audio given in any rate or channel count is converted to AirPlay's 44.1 kHz
-stereo.
+Audio given in any rate or channel count is converted to what the receiver
+takes.
 
 ```rust,no_run
 use std::time::Duration;
