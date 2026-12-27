@@ -13,10 +13,11 @@ pub struct Receiver {
     pub name: String,
     /// What to know before choosing it.
     pub note: Option<Note>,
-    /// A speaker.
-    pub music_only: bool,
-    /// Every way to send it something.
-    pub methods: Vec<Protocol>,
+    /// Shown to tell it from another one of the same name.
+    pub address: Option<String>,
+    /// How each of [`KINDS`] can be sent to it, the best first. Empty for all:
+    /// it did not say.
+    pub ways: [Vec<Protocol>; 3],
     /// The one the user wants; `None`: the best.
     pub method: Option<Protocol>,
     /// The user gave its address, and can take it back.
@@ -39,8 +40,6 @@ pub enum Note {
     Using(Protocol),
     /// It was chosen or added, and does not answer.
     Away,
-    /// Its address: another one has the same name.
-    At(String),
 }
 
 impl Note {
@@ -53,7 +52,6 @@ impl Note {
             Note::ScreenBehind => t().screen_behind.to_owned(),
             Note::Using(protocol) => with(t().using, &protocol.to_string()),
             Note::Away => t().not_there_now.to_owned(),
-            Note::At(address) => address.clone(),
         }
     }
 }
@@ -90,8 +88,8 @@ impl Receiver {
             ids: vec![id.to_owned()],
             name: name.to_owned(),
             note,
-            music_only: false,
-            methods: Vec::new(),
+            address: None,
+            ways: Default::default(),
             method: None,
             added: false,
             device: None,
@@ -102,23 +100,17 @@ impl Receiver {
     /// sound of AirPlay.
     pub fn found(device: Device) -> Option<Receiver> {
         let ways = KINDS.map(|kind| device.protocols(kind));
-        let mut methods: Vec<Protocol> = Vec::new();
-        for way in ways.iter().flatten() {
-            if !methods.contains(way) {
-                methods.push(*way);
-            }
-        }
-        if methods.is_empty() {
+        if ways.iter().all(Vec::is_empty) {
             return None;
         }
-        let method = device.chosen().filter(|m| methods.contains(m));
+        let can = |method: &Protocol| ways.iter().any(|w| w.contains(method));
+        let method = device.chosen().filter(can);
         Some(Receiver {
             ids: device.ids(),
             name: device.name.clone(),
             note: note(&ways, &KINDS.map(|kind| device.needs(kind)), method),
-            // What takes a picture takes music with a title card.
-            music_only: ways[0].is_empty() && ways[1].is_empty(),
-            methods,
+            address: None,
+            ways,
             method,
             added: false,
             device: Some(Box::new(device)),
@@ -188,18 +180,89 @@ impl Receiver {
         }
     }
 
+    /// A speaker. What takes a picture takes music with a title card.
+    pub fn music_only(&self) -> bool {
+        let [screen, video, audio] = &self.ways;
+        screen.is_empty() && video.is_empty() && !audio.is_empty()
+    }
+
     pub fn takes(&self, kind: Kind) -> bool {
-        !self.music_only || kind == Kind::Audio
+        !self.music_only() || kind == Kind::Audio
+    }
+
+    /// Every way to send it something.
+    pub fn methods(&self) -> Vec<Protocol> {
+        let mut methods: Vec<Protocol> = Vec::new();
+        for way in self.ways.iter().flatten() {
+            if !methods.contains(way) {
+                methods.push(*way);
+            }
+        }
+        methods
+    }
+
+    fn ways_for(&self, kind: Kind) -> &[Protocol] {
+        let ways = KINDS.iter().zip(&self.ways).find(|(k, _)| **k == kind);
+        ways.map_or(&[], |(_, ways)| ways)
+    }
+
+    /// The method the user chose, if it can do that.
+    pub fn chosen_for(&self, kind: Kind) -> Option<Protocol> {
+        self.method.filter(|m| self.ways_for(kind).contains(m))
+    }
+
+    /// Whether it may have to connect to this computer to get `kind`: Windows
+    /// asks the user whether it may.
+    pub fn calls_back(&self, kind: Kind) -> bool {
+        let calls = |way: &Protocol| match way {
+            Protocol::Dlna | Protocol::Miracast => true,
+            Protocol::Cast => kind != Kind::Screen,
+            Protocol::AirPlay => false,
+        };
+        match self.chosen_for(kind) {
+            Some(method) => calls(&method),
+            None => self.ways_for(kind).iter().any(calls),
+        }
+    }
+
+    /// Whether a picture of `kind` is shown seconds late, and only after a
+    /// while.
+    pub fn is_behind(&self, kind: Kind) -> bool {
+        let best = self.ways_for(kind).first().copied();
+        self.chosen_for(kind).or(best) == Some(Protocol::Dlna)
+    }
+
+    /// What to know before choosing it, in one line.
+    pub fn about(&self) -> Option<String> {
+        let note = self.note.as_ref().map(Note::text);
+        // First, because what does not fit is cut off at the end.
+        let parts: Vec<String> = self.address.clone().into_iter().chain(note).collect();
+        (!parts.is_empty()).then(|| parts.join(" \u{b7} "))
+    }
+
+    /// What speaks for a method, and against it; `None`: the best one.
+    pub fn trade_off(&self, method: Option<Protocol>) -> &'static str {
+        match method {
+            None => t().automatic_about,
+            Some(_) if self.music_only() => t().speaker_about,
+            Some(Protocol::AirPlay) => t().airplay_about,
+            Some(Protocol::Cast) => t().cast_about,
+            Some(Protocol::Miracast) => t().miracast_about,
+            Some(Protocol::Dlna) => t().dlna_about,
+        }
+    }
+
+    /// The address it is at, as far as known.
+    pub fn is_at(&self) -> Option<String> {
+        let device = self.device.as_ref();
+        let known = device.and_then(|d| d.addresses.first());
+        let given = self.added.then(|| self.id().to_owned());
+        known.map(|a| a.to_string()).or(given)
     }
 
     /// Whether `address`, as the user typed it, is where it is.
     pub fn has(&self, address: &str) -> bool {
         self.device.as_ref().is_some_and(|d| d.is_at(address))
-    }
-
-    /// Whether it shows the screen seconds late, and only after a while.
-    pub fn is_behind(&self) -> bool {
-        self.note == Some(Note::ScreenBehind) || self.method == Some(Protocol::Dlna)
     }
 
     /// One that was added is asked again: it may speak something else by now.
@@ -260,5 +323,71 @@ mod tests {
         ] {
             assert_eq!(note(&ways, &needs, method), expected, "{ways:?} {method:?}");
         }
+    }
+
+    fn with(ways: [&[Protocol]; 3], method: Option<Protocol>) -> Receiver {
+        Receiver {
+            ways: ways.map(<[_]>::to_vec),
+            method,
+            ..Receiver::new("1", "TV", None)
+        }
+    }
+
+    #[test]
+    fn what_depends_on_the_way() {
+        use Protocol::{AirPlay, Cast, Dlna, Miracast};
+        // Whether the firewall matters, and whether the picture comes late:
+        // for the screen, and for videos.
+        for (screen, video, method, calls_back, behind) in [
+            (&[AirPlay][..], &[AirPlay][..], None, [false; 2], [false; 2]),
+            (&[Cast], &[Cast], None, [false, true], [false; 2]),
+            (&[Miracast], &[Miracast], None, [true; 2], [false; 2]),
+            (&[Dlna], &[Dlna], None, [true; 2], [true; 2]),
+            // It may come to the second one.
+            (&[AirPlay, Dlna], &[Dlna], None, [true; 2], [false, true]),
+            (
+                &[AirPlay, Dlna],
+                &[Dlna, AirPlay],
+                Some(AirPlay),
+                [false; 2],
+                [false; 2],
+            ),
+            (&[AirPlay, Dlna], &[Dlna], Some(Dlna), [true; 2], [true; 2]),
+            // One that cannot do it does not count.
+            (
+                &[AirPlay],
+                &[Dlna],
+                Some(Dlna),
+                [false, true],
+                [false, true],
+            ),
+            (&[], &[], None, [false; 2], [false; 2]),
+        ] {
+            let tv = with([screen, video, video], method);
+            let kinds = [Kind::Screen, Kind::Video];
+            let is = (
+                kinds.map(|k| tv.calls_back(k)),
+                kinds.map(|k| tv.is_behind(k)),
+            );
+            assert_eq!(is, (calls_back, behind), "{screen:?} {video:?} {method:?}");
+        }
+    }
+
+    #[test]
+    fn a_speaker_is_no_tv() {
+        use Protocol::{Cast, Dlna};
+        let speaker = with([&[], &[], &[Cast, Dlna]], None);
+        assert!(speaker.music_only());
+        assert_eq!(speaker.methods(), [Cast, Dlna]);
+        for method in [None, Some(Cast), Some(Dlna)] {
+            let about = speaker.trade_off(method);
+            assert!(
+                !about.contains("TV") && !about.contains("screen"),
+                "{about}"
+            );
+        }
+        let tv = with([&[Cast], &[Cast, Dlna], &[Cast, Dlna]], None);
+        assert!(!tv.music_only());
+        assert!(tv.trade_off(Some(Dlna)).contains("screen"));
     }
 }

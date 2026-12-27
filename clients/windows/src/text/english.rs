@@ -31,6 +31,7 @@ pub const ENGLISH: Texts = Texts {
     cast_about: "No PIN. The TV plays files by itself.",
     miracast_about: "Little delay. The TV may ask you to allow it.",
     dlna_about: "The TV plays files by itself. The screen is several seconds behind.",
+    speaker_about: "It plays the music by itself.",
 
     nearby: "Look for Miracast devices nearby",
     nearby_about: "For TVs not on your network. Opens casting in Windows.",
@@ -68,8 +69,10 @@ pub const ENGLISH: Texts = Texts {
 
     connecting: "Connecting to {}",
     waiting: "Waiting for {} to respond",
-    waiting_long: "Some TVs take a while. If Windows asks whether CrabPlay may use your network, \
-                   choose Allow: the TV has to reach this PC.",
+    waiting_reach: "If Windows asks whether CrabPlay may use your network, choose Allow: {} has \
+                    to reach this PC.",
+    waiting_long: "This can take a while. If Windows asks whether CrabPlay may use your network, \
+                   choose Allow: {} has to reach this PC.",
     allow: "Allow CrabPlay on your TV",
     allow_long:
         "Allow CrabPlay on your TV. If Windows asks whether CrabPlay may use your network, \
@@ -86,7 +89,8 @@ pub const ENGLISH: Texts = Texts {
     connection_lost: "The connection was lost. CrabPlay continues when it's back.",
     behind: "About {} seconds behind",
     behind_one: "About 1 second behind",
-    picture_soon: "It takes some seconds until {} shows the picture",
+    picture_soon: "It takes some seconds until {} shows the picture. If Windows asks about your \
+                   network, choose Allow.",
     position: "Position",
     pause: "Pause",
     play: "Play",
@@ -122,7 +126,9 @@ pub const ENGLISH: Texts = Texts {
     dismiss: "Dismiss",
     copy: "Copy",
     firewall_settings: "Firewall settings",
-    try_automatic: "You chose {} for it. Automatic may work better.",
+    you_chose: "You chose {} for it. Automatic may work better.",
+    try_automatic: "Try Automatic",
+    another_file: "Choose another file",
     receiver_left: "{} ended the session",
     receiver_left_hint: "Someone stopped it there, or something else is playing on it now.",
     no_answer: "{} isn't responding",
@@ -138,7 +144,8 @@ pub const ENGLISH: Texts = Texts {
     refused: "{} didn't allow it",
     refused_hint: "Try again, and allow CrabPlay when the TV asks.",
     blocked: "{} cannot reach this computer",
-    blocked_hint: "Allow CrabPlay in Windows Firewall, on private networks, then try again.",
+    blocked_hint: "Allow CrabPlay in Windows Firewall for the network you're using, then try \
+                   again.",
     taken: "Something else started playing on {}",
     taken_hint: "Start again to play this there instead.",
     not_playable: "{} can't play this file",
@@ -155,7 +162,7 @@ pub const ENGLISH: Texts = Texts {
     capture_lost: "Sharing didn't work",
     capture_lost_hint: "Windows doesn't send the picture. Try again, or share something else.",
     file_missing: "The file isn't there anymore",
-    file_missing_hint: "It was moved or deleted. Choose it again.",
+    file_missing_hint: "It was moved or deleted.",
     no_video: "This file has no video",
     no_video_hint: "If it's music, choose Play music.",
     other: "Something went wrong",
@@ -177,7 +184,7 @@ pub const ENGLISH: Texts = Texts {
     graphics_card_about: "Keeps this PC fast. Turn it off if the picture looks wrong.",
     sound: "Sound",
     send_sound: "Send the sound of videos",
-    send_sound_about: "A shared screen is always silent. Its sound stays on this PC.",
+    send_sound_about: "Without it, videos can't be paused. A shared screen is always silent.",
     about: "About",
     website: "Website",
 };

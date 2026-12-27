@@ -6,8 +6,8 @@ use windows_reactor::*;
 use super::parts::*;
 use super::{Links, Send};
 use crate::app::Message;
-use crate::model::{Ffmpeg, Look, Notice, State};
-use crate::receiver::{Note, Receiver};
+use crate::model::{Ffmpeg, Look, Notice, Remedy, State};
+use crate::receiver::Receiver;
 use crate::text::{t, with};
 
 const FFMPEG: &str = "https://ffmpeg.org/download.html#build-windows";
@@ -113,8 +113,7 @@ fn top(state: &State, links: &Links, send: &Send) -> Grid {
 fn receivers(state: &State, send: &Send) -> View {
     let width = item_width(state, f64::INFINITY);
     let items = state.receivers.iter().map(|r| {
-        let note = r.note.as_ref().map(Note::text);
-        let spoken = [Some(r.name.clone()), note].into_iter().flatten();
+        let spoken = [Some(r.name.clone()), r.about()].into_iter().flatten();
         keyed(
             r.id(),
             GridViewItem::new()
@@ -144,16 +143,16 @@ fn receivers(state: &State, send: &Send) -> View {
 
 /// Whether there is a choice of how to reach it.
 fn several(r: &Receiver) -> bool {
-    r.methods.len() > 1
+    r.methods().len() > 1
 }
 
 /// Every row has room for a note: those of a grid view are as high as the first
 /// one.
 fn receiver(r: &Receiver, look: Look, width: f64, send: &Send) -> View {
-    let icon = if r.music_only { SPEAKER } else { SCREEN };
+    let icon = if r.music_only() { SPEAKER } else { SCREEN };
     let mut words: Vec<View> = vec![line(body(&r.name)).tooltip(&*r.name)];
-    if let Some(note) = &r.note {
-        words.push(line(quiet(note.text(), 12.0, look)).into());
+    if let Some(about) = r.about() {
+        words.push(line(quiet(&about, 12.0, look)).tooltip(about));
     }
     let mut buttons: Vec<View> = Vec::new();
     if several(r) {
@@ -192,10 +191,8 @@ fn receiver(r: &Receiver, look: Look, width: f64, send: &Send) -> View {
 fn options(r: &Receiver, look: Look, send: &Send) -> View {
     let ask = with(t().how_to_connect, &r.name);
     let choice = |method: Option<Protocol>| {
-        let (name, about) = match method {
-            None => (t().automatic_best.to_owned(), t().automatic_about),
-            Some(p) => (p.to_string(), trade_off(p)),
-        };
+        let name = method.map_or(t().automatic_best.to_owned(), |m| m.to_string());
+        let about = r.trade_off(method);
         let (id, send) = (r.id().to_owned(), send.clone());
         RadioButton::new()
             .group_name(r.id())
@@ -207,8 +204,8 @@ fn options(r: &Receiver, look: Look, send: &Send) -> View {
             .content(column(1.0, (body(&name), quiet(about, 12.0, look))))
             .into()
     };
-    let methods = r.methods.iter().map(|m| choice(Some(*m)));
-    let choices: Vec<View> = [choice(None)].into_iter().chain(methods).collect();
+    let methods = r.methods().into_iter().map(Some);
+    let choices: Vec<View> = [None].into_iter().chain(methods).map(choice).collect();
     let choices = column(12.0, (strong(&ask), column(8.0, choices))).max_width(300.0);
     Button::new()
         .style(ButtonStyle::Subtle)
@@ -220,16 +217,6 @@ fn options(r: &Receiver, look: Look, send: &Send) -> View {
             Flyout::rich(Border::new().content(choices))
                 .placement(FlyoutPlacement::BottomEdgeAlignedRight),
         )
-}
-
-/// What speaks for a method, and against it.
-fn trade_off(method: Protocol) -> &'static str {
-    match method {
-        Protocol::AirPlay => t().airplay_about,
-        Protocol::Cast => t().cast_about,
-        Protocol::Miracast => t().miracast_about,
-        Protocol::Dlna => t().dlna_about,
-    }
 }
 
 /// The way to Windows' own wireless displays: it lets no program send to those
@@ -407,30 +394,44 @@ fn failed(notice: &Notice, look: Look, links: &Links, send: &Send) -> View {
     } else {
         t().start_again
     };
-    let first = Button::new().element_ref(&links.start.control);
-    let first = match notice.can_retry() {
-        true => first
-            .on_click(send.callback(|()| Message::Retry))
-            .content(again),
-        false => first
-            .on_click(send.callback(|()| Message::Dismiss))
-            .content(t().dismiss),
+    let button = |label: &str, message: fn() -> Message| {
+        Button::new()
+            .on_click(send.callback(move |()| message()))
+            .content(label)
     };
-    let mut buttons: Vec<View> = vec![first.into()];
-    if !notice.detail.is_empty() {
-        buttons.push(toggle(notice.details, send).into());
+    let mut buttons: Vec<Button> = notice
+        .remedies
+        .iter()
+        .map(|remedy| match remedy {
+            Remedy::Again => button(again, || Message::Retry),
+            Remedy::Automatic => button(t().try_automatic, || Message::TryAutomatic),
+            Remedy::AnotherFile => button(t().another_file, || Message::AnotherFile),
+        })
+        .collect();
+    if buttons.is_empty() {
+        buttons.push(button(t().dismiss, || Message::Dismiss));
     }
-    let mut actions = row(8.0, buttons);
+    let first = buttons.remove(0).element_ref(&links.start.control);
+    let mut buttons: Vec<View> = [first].into_iter().chain(buttons).map(Into::into).collect();
+    // The text of a link begins where the sentence does.
+    let below = Thickness::new(-11.0, 0.0, 0.0, 0.0);
+    let mut lines: Vec<View> = Vec::new();
     if notice.blocked {
-        // In a row they do not fit into a narrow window.
         let settings = HyperlinkButton::new()
             .navigate_uri(FIREWALL)
             .expect("a valid address")
-            // Its text begins where the sentence does.
-            .margin(Thickness::new(-11.0, 0.0, 0.0, 0.0))
+            .margin(below)
             .content(t().firewall_settings);
-        actions = column(4.0, (settings, actions));
+        lines.push(settings.into());
     }
+    let mut toggle = (!notice.detail.is_empty()).then(|| toggle(notice.details, send));
+    // Three in a row do not fit into a narrow window.
+    if buttons.len() == 1 {
+        buttons.extend(toggle.take().map(View::from));
+    }
+    lines.push(row(8.0, buttons).into());
+    lines.extend(toggle.map(|t| t.margin(below).into()));
+    let actions = column(4.0, lines);
     let tone = if notice.error {
         Tone::Critical
     } else {

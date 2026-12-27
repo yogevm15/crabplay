@@ -24,6 +24,14 @@ const PATIENCE: u32 = 8;
 /// The same for a receiver that takes long to answer.
 const CONNECT_PATIENCE: u32 = 8;
 
+/// The same for one that has to connect to this computer. It gives up some
+/// seconds later, and Windows may be asking the user whether it may.
+const FIREWALL_PATIENCE: u32 = 3;
+
+/// How long a receiver that is behind may take to show the picture. By then
+/// it is known how far, or never will be.
+const BEGINS: Duration = Duration::from_secs(20);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
     Home,
@@ -70,6 +78,8 @@ pub struct State {
     pictures: Vec<(ScreenSource, Option<Area>, Arc<[u8]>)>,
     /// Replaces the pages while there is one.
     pub session: Option<Session>,
+    /// The mouse button is held, maybe on the slider.
+    pub mouse_down: bool,
     pub notice: Option<Notice>,
     pub prompt: Option<Prompt>,
 }
@@ -295,12 +305,12 @@ impl Session {
 
     /// How it goes, or what it waits for.
     pub fn status(&self) -> String {
-        let long = self.waiting >= CONNECT_PATIENCE;
         let text = match self.phase {
-            Phase::Connecting => match (self.asks, long) {
+            Phase::Connecting => match (self.asks, self.may_be_cut_off()) {
                 (true, true) => t().allow_long,
                 (true, false) => t().allow,
-                (false, true) => t().waiting_long,
+                (false, true) if self.waiting >= CONNECT_PATIENCE => t().waiting_long,
+                (false, true) => t().waiting_reach,
                 (false, false) => t().waiting,
             },
             Phase::Reconnecting => t().connection_lost,
@@ -316,13 +326,26 @@ impl Session {
         with(text, &self.to.name)
     }
 
+    /// Whether it takes long enough to connect that Windows' firewall may be
+    /// why.
+    fn may_be_cut_off(&self) -> bool {
+        let patience = match self.to.calls_back(self.what.kind()) {
+            true => FIREWALL_PATIENCE,
+            false => CONNECT_PATIENCE,
+        };
+        self.waiting >= patience
+    }
+
     /// How far the picture is behind, when that is much.
     fn delay(&self) -> Option<String> {
+        let begins = self.rates.elapsed_ms < BEGINS.as_millis() as u64;
         match self.behind.map(|by| by.as_secs_f64().round() as u64) {
             Some(seconds @ 2..) => Some(with(t().behind, &seconds.to_string())),
             Some(_) => Some(t().behind_one.to_owned()),
             // It is not known yet, nor is there a picture.
-            None if self.to.is_behind() => Some(with(t().picture_soon, &self.to.name)),
+            None if begins && self.to.is_behind(self.what.kind()) => {
+                Some(with(t().picture_soon, &self.to.name))
+            }
             None => None,
         }
     }
@@ -331,20 +354,22 @@ impl Session {
     /// well.
     pub fn needs_a_look(&self) -> bool {
         match self.phase {
-            Phase::Connecting => self.asks || self.waiting >= CONNECT_PATIENCE,
+            Phase::Connecting => self.asks || self.may_be_cut_off(),
             Phase::Playing => self.troubled() || self.delay().is_some(),
             Phase::Reconnecting | Phase::Stopping => self.troubled(),
         }
     }
 
-    /// The file that the receiver plays, while it listens.
+    /// The file that the receiver plays, while it can be controlled. After a
+    /// loss, the receiver hears it when the connection is back.
     pub fn playing(&self) -> Option<&Player> {
-        let listens = self.phase == Phase::Playing;
+        let listens = self.phase != Phase::Stopping;
         self.player.as_ref().filter(|_| listens)
     }
 
     fn control(&mut self, act: impl FnOnce(&mut Player, &Remote)) {
-        if let (Phase::Playing, Some(player)) = (self.phase, &mut self.player) {
+        let listens = self.phase != Phase::Stopping;
+        if let Some(player) = self.player.as_mut().filter(|_| listens) {
             act(player, &self.remote);
         }
     }
@@ -385,6 +410,8 @@ impl Health {
 pub struct Notice {
     pub title: String,
     pub hint: String,
+    /// What may help, the best first.
+    pub remedies: Vec<Remedy>,
     /// The receiver cannot reach this computer.
     pub blocked: bool,
     /// The technical message, if there is one.
@@ -397,11 +424,12 @@ pub struct Notice {
     pub details: bool,
 }
 
-impl Notice {
-    /// Whether it may work the next time.
-    pub fn can_retry(&self) -> bool {
-        self.to.takes(self.what.kind())
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Remedy {
+    Again,
+    /// With the best method, not the one that the user chose.
+    Automatic,
+    AnotherFile,
 }
 
 /// Whether it may work when the receiver is reached in another way.
@@ -411,6 +439,12 @@ fn may_be_the_method(reason: Reason) -> bool {
         reason,
         Blocked | NoAnswer | NotPlayable | PairingFailed | ReceiverUnsupported
     )
+}
+
+/// Whether it is the file that has to change.
+fn is_the_file(reason: Reason) -> bool {
+    use Reason::{FileMissing, NoVideo, NotPlayable};
+    matches!(reason, FileMissing | NoVideo | NotPlayable)
 }
 
 /// What happened, and what the user can do about it.
@@ -523,6 +557,7 @@ impl State {
             chosen_tile: None,
             pictures: Vec::new(),
             session: None,
+            mouse_down: false,
             notice: None,
             prompt: None,
         };
@@ -537,7 +572,10 @@ impl State {
             if s.phase == Phase::Connecting && self.prompt.is_none() {
                 s.waiting += 1;
             }
-            s.control(Player::tick);
+            // A lost receiver has all the time to do what it was told.
+            if s.phase == Phase::Playing {
+                s.control(|player, remote| player.tick(self.mouse_down, remote));
+            }
             return;
         }
         self.searching = count(self.found.is_empty(), self.searching);
@@ -664,10 +702,7 @@ impl State {
             .map(|r| list.iter().filter(|o| o.name == r.name).count() > 1)
             .collect();
         for (r, twin) in list.iter_mut().zip(twins) {
-            let address = r.device.as_ref().and_then(|d| d.addresses.first());
-            if let (true, None, Some(address)) = (twin, &r.note, address) {
-                r.note = Some(Note::At(address.to_string()));
-            }
+            r.address = r.is_at().filter(|_| twin);
         }
         list.sort_by_cached_key(|r| {
             let useless = r.note == Some(Note::NeedsPassword);
@@ -738,7 +773,7 @@ impl State {
         let why = match chosen.note {
             Some(Note::Away) if !chosen.usable() => t().away_why,
             Some(Note::NeedsPassword) => t().password_why,
-            _ if chosen.music_only => t().music_only_why,
+            _ if chosen.music_only() => t().music_only_why,
             _ => return None,
         };
         Some(with(why, &chosen.name))
@@ -876,6 +911,7 @@ impl State {
         self.notice = Some(Notice {
             title: with(t().music_only_why, &to.name),
             hint: t().choose_tv.to_owned(),
+            remedies: Vec::new(),
             blocked: false,
             detail: String::new(),
             error: false,
@@ -883,6 +919,22 @@ impl State {
             to,
             details: false,
         });
+    }
+
+    /// What was not sent, and the receiver as it is by now.
+    pub fn failed(&self) -> Option<(What, Receiver)> {
+        let notice = self.notice.as_ref()?;
+        let mut receivers = self.receivers.iter();
+        let latest = receivers.find(|r| r.is_any(&notice.to.ids));
+        Some((notice.what.clone(), latest.unwrap_or(&notice.to).clone()))
+    }
+
+    /// The kind of file to choose instead of one that failed, and where to:
+    /// the user may have chosen another receiver, too.
+    pub fn instead(&self) -> Option<(Kind, Receiver)> {
+        let (what, to) = self.failed()?;
+        let chosen = self.ready_for(what.kind()).cloned();
+        Some((what.kind(), chosen.unwrap_or(to)))
     }
 
     pub fn stopping(&mut self) {
@@ -923,12 +975,21 @@ impl State {
                     None => return,
                 };
                 let mut hint = hint.to_owned();
-                if let (Some(true), Some(method)) = (reason.map(may_be_the_method), to.method) {
-                    hint = format!("{hint} {}", with(t().try_automatic, &method.to_string()));
+                let mut remedies = Vec::new();
+                let method = to.chosen_for(what.kind());
+                if let (Some(true), Some(method)) = (reason.map(may_be_the_method), method) {
+                    hint = format!("{hint} {}", with(t().you_chose, &method.to_string()));
+                    remedies.push(Remedy::Automatic);
+                }
+                if !reason.is_some_and(is_the_file) {
+                    remedies.push(Remedy::Again);
+                } else if remedies.is_empty() {
+                    remedies.push(Remedy::AnotherFile);
                 }
                 self.notice = Some(Notice {
                     title,
                     hint,
+                    remedies,
                     blocked: reason == Some(Reason::Blocked),
                     detail: failure.map_or(String::new(), |f| f.detail),
                     error,
@@ -1065,6 +1126,33 @@ mod tests {
     }
 
     #[test]
+    fn receivers_of_the_same_name_never_look_the_same() {
+        let mut s = State::new(Settings::default(), Ffmpeg::Ready);
+        for (address, name) in [
+            ("10.0.0.7", "TV"),
+            ("10.0.0.8", "TV"),
+            ("10.0.0.9", "Attic"),
+        ] {
+            s.add(address);
+            s.answered(
+                address,
+                Some(Receiver::new(address, name, Some(Note::NeedsPin))),
+            );
+        }
+        let about: Vec<_> = s.receivers.iter().filter_map(Receiver::about).collect();
+        assert_eq!(
+            about,
+            [
+                "Needs a PIN",
+                "10.0.0.7 \u{b7} Needs a PIN",
+                "10.0.0.8 \u{b7} Needs a PIN",
+            ]
+        );
+        s.forget("10.0.0.8");
+        assert_eq!(s.receivers[1].about().as_deref(), Some("Needs a PIN"));
+    }
+
+    #[test]
     fn a_receiver_is_found_by_what_it_was_remembered_by() {
         // An older version saved the device id.
         let ids = ["airplay:Bedroom", "cast:123", "AA:BB:CC:00:00:0A"];
@@ -1130,7 +1218,7 @@ mod tests {
     #[test]
     fn a_speaker_only_gets_music() {
         let mut speaker = receiver("Shelf");
-        speaker.music_only = true;
+        speaker.ways = [vec![], vec![], vec![Protocol::Cast]];
         let mut s = State::new(Settings::default(), Ffmpeg::Ready);
         s.show(vec![speaker.clone()]);
         assert!(s.ready_for(Kind::Screen).is_none());
@@ -1139,7 +1227,8 @@ mod tests {
         assert_eq!(s.limit().unwrap(), "Shelf only plays music");
         s.refuse(What::file("a.mp4".into()), speaker);
         let notice = s.notice.as_ref().unwrap();
-        assert!(!notice.can_retry() && says(&s).starts_with("Shelf only plays music. Choose"));
+        assert!(notice.remedies.is_empty());
+        assert!(says(&s).starts_with("Shelf only plays music. Choose"));
         s.show(vec![receiver("Shelf")]);
         assert!(s.limit().is_none());
     }
@@ -1256,9 +1345,12 @@ mod tests {
         let said = s.announcement().unwrap();
         assert!(said.important && said.text.starts_with("TV isn't responding. Make sure"));
         // Trying again clears it.
-        let n = s.notice.take().unwrap();
-        assert!(n.what == what && n.error && n.detail == "d");
-        s.begin(n.what, n.to);
+        let n = s.notice.as_ref().unwrap();
+        assert!(n.error && n.detail == "d");
+        assert_eq!(n.remedies, [Remedy::Again]);
+        let (again, tv) = s.failed().unwrap();
+        assert_eq!(again, what);
+        s.begin(again, tv);
         assert!(s.notice.is_none());
         s.handle(failure(Reason::ReceiverLeft));
         assert!(!s.notice.as_ref().unwrap().error);
@@ -1292,6 +1384,17 @@ mod tests {
         assert!(pin.recv().is_err(), "closing it gives up");
     }
 
+    /// A TV that is reached by these protocols, the best first.
+    fn reached_by(ways: &[Protocol]) -> Receiver {
+        let mut tv = receiver("TV");
+        tv.ways = [(); 3].map(|()| ways.to_vec());
+        tv
+    }
+
+    fn status(s: &State) -> String {
+        s.session.as_ref().unwrap().status()
+    }
+
     fn sent(s: &mut State, what: What) {
         let tv = s.ready().unwrap().clone();
         s.begin(what, tv);
@@ -1299,7 +1402,6 @@ mod tests {
 
     #[test]
     fn a_tv_that_asks_and_one_that_is_slow() {
-        let status = |s: &State| s.session.as_ref().unwrap().status();
         let mut s = state(&["TV"], None);
         sent(&mut s, What::Video("a.mp4".into()));
         assert_eq!(status(&s), "Waiting for TV to respond");
@@ -1310,20 +1412,53 @@ mod tests {
         wait(&mut s);
         assert!(status(&s).starts_with("Allow CrabPlay on your TV. If Windows asks"));
         let _pin = ask(&mut s);
-        assert!(status(&s).starts_with("Some TVs take a while. If Windows asks"));
+        assert!(status(&s).starts_with("This can take a while. If Windows asks"));
         s.handle(Msg::Playing);
         assert_eq!(status(&s), "Running smoothly");
     }
 
     #[test]
+    fn the_firewall_is_named_while_there_is_time_to_allow_it() {
+        let screen = What::Screen(ScreenSource::Display(1), "Entire screen".into());
+        for (way, what, soon) in [
+            (Protocol::Dlna, What::Video("a.mp4".into()), true),
+            (Protocol::Cast, What::Video("a.mp4".into()), true),
+            (Protocol::Cast, screen.clone(), false),
+            (Protocol::AirPlay, screen, false),
+        ] {
+            let mut s = State::new(Settings::default(), Ffmpeg::Ready);
+            s.show(vec![reached_by(&[way])]);
+            sent(&mut s, what);
+            (1..FIREWALL_PATIENCE).for_each(|_| s.tick());
+            assert_eq!(status(&s), "Waiting for TV to respond");
+            s.tick();
+            let named = status(&s).starts_with("If Windows asks");
+            assert_eq!(named, soon, "{way}");
+            assert_eq!(s.session.as_ref().unwrap().needs_a_look(), soon);
+        }
+    }
+
+    #[test]
     fn a_picture_that_is_behind() {
-        let status = |s: &State| s.session.as_ref().unwrap().status();
-        let mut s = state(&["TV"], None);
+        let mut s = State::new(Settings::default(), Ffmpeg::Ready);
+        s.show(vec![reached_by(&[Protocol::AirPlay, Protocol::Dlna])]);
         s.choose_method("id of TV", Some(Protocol::Dlna));
         let screen = What::Screen(ScreenSource::Display(1), "Entire screen".into());
         sent(&mut s, screen);
         s.handle(Msg::Playing);
+        assert!(status(&s).contains("until TV shows the picture. If Windows asks"));
+        // Some never say how far they are.
+        let after = |ms| {
+            Msg::Rates(Rates {
+                elapsed_ms: ms,
+                fps: 30.0,
+                ..Rates::default()
+            })
+        };
+        s.handle(after(19_000));
         assert!(status(&s).contains("until TV shows the picture"));
+        s.handle(after(20_000));
+        assert_eq!(status(&s), "Running smoothly");
         for (ms, expected) in [
             (3300, "About 3 seconds behind"),
             (1200, "About 1 second behind"),
@@ -1348,10 +1483,7 @@ mod tests {
         s.handle(Msg::Playing);
         s.handle(news(PlayState::Buffering));
         assert_eq!(says(&s), "Playing on TV");
-        assert_eq!(
-            s.session.as_ref().unwrap().status(),
-            "TV is loading the file"
-        );
+        assert_eq!(status(&s), "TV is loading the file");
         s.handle(news(PlayState::Paused));
         assert_eq!(says(&s), "Paused on TV");
         let position = |s: &State| {
@@ -1363,27 +1495,87 @@ mod tests {
                 .unwrap()
                 .position()
         };
-        s.control(|player, remote| player.skip(true, remote));
+        s.control(|player, _| player.skip(true));
         assert_eq!(position(&s), Duration::from_secs(30));
-        // Nobody hears it now.
+        // What the user does now is kept until the connection is back.
         s.handle(Msg::Reconnecting);
-        s.control(|player, remote| player.skip(true, remote));
-        assert_eq!(position(&s), Duration::from_secs(30));
-        assert!(s.session.as_ref().unwrap().playing().is_none());
+        s.control(|player, remote| {
+            player.play_or_pause(remote);
+            player.skip(true);
+            player.release(remote);
+        });
+        (0..20).for_each(|_| s.tick());
+        assert_eq!(position(&s), Duration::from_secs(60));
+        s.handle(Msg::Playing);
+        assert_eq!(says(&s), "Playing on TV");
+        s.stopping();
+        s.control(|player, _| player.skip(true));
+        assert_eq!(position(&s), Duration::from_secs(60));
     }
 
     #[test]
     fn a_method_that_fails_has_an_alternative() {
-        let mut s = state(&["TV"], None);
-        s.choose_method("id of TV", Some(Protocol::Cast));
-        sent(&mut s, What::Video("a.mp4".into()));
+        let mut s = State::new(Settings::default(), Ffmpeg::Ready);
+        s.show(vec![reached_by(&[Protocol::AirPlay, Protocol::Dlna])]);
+        s.choose_method("id of TV", Some(Protocol::Dlna));
+        let screen = What::Screen(ScreenSource::Display(1), "Entire screen".into());
+        sent(&mut s, screen);
         s.handle(failure(Reason::Blocked));
-        let notice = s.notice.unwrap();
-        assert!(notice.blocked && notice.can_retry());
-        assert!(!may_be_the_method(Reason::FileMissing));
-        assert!(notice
-            .hint
-            .ends_with("You chose Google Cast for it. Automatic may work better."));
+        let notice = s.notice.as_ref().unwrap();
+        assert!(notice.blocked);
+        assert_eq!(notice.remedies, [Remedy::Automatic, Remedy::Again]);
+        let advice = "You chose DLNA for it. Automatic may work better.";
+        assert!(notice.hint.ends_with(advice));
+        // The user does that, in one way or the other.
+        s.choose_method("id of TV", None);
+        let (what, to) = s.failed().unwrap();
+        s.begin(what, to);
+        s.handle(Msg::Playing);
+        assert_eq!(status(&s), "Running smoothly");
+        s.handle(failure(Reason::Blocked));
+        let notice = s.notice.as_ref().unwrap();
+        assert!(!notice.hint.contains("You chose"));
+        assert_eq!(notice.remedies, [Remedy::Again]);
+    }
+
+    #[test]
+    fn a_method_that_was_not_used_is_not_to_blame() {
+        let mut tv = reached_by(&[Protocol::Cast]);
+        // It has this one for music only.
+        tv.ways[2].push(Protocol::Dlna);
+        tv.method = Some(Protocol::Dlna);
+        let mut s = State::new(Settings::default(), Ffmpeg::Ready);
+        s.show(vec![tv]);
+        sent(&mut s, What::Video("a.mp4".into()));
+        s.handle(failure(Reason::NoAnswer));
+        assert_eq!(s.notice.unwrap().remedies, [Remedy::Again]);
+    }
+
+    #[test]
+    fn another_file_goes_where_the_user_wants_it() {
+        let mut s = State::new(Settings::default(), Ffmpeg::Ready);
+        s.show(vec![reached_by(&[Protocol::Cast]), receiver("Attic")]);
+        s.choose(1);
+        for reason in [Reason::NotPlayable, Reason::FileMissing, Reason::NoVideo] {
+            sent(&mut s, What::Video("a.mp4".into()));
+            s.handle(failure(reason));
+            let remedies = &s.notice.as_ref().unwrap().remedies;
+            assert_eq!(remedies[..], [Remedy::AnotherFile]);
+        }
+        let to = |s: &State| s.instead().map(|(kind, to)| (kind, to.name));
+        assert_eq!(to(&s), Some((Kind::Video, "TV".into())));
+        // It does not answer right now, but may when it is tried.
+        s.show(vec![receiver("Attic")]);
+        assert_eq!(to(&s), Some((Kind::Video, "TV".into())));
+        s.choose(0);
+        assert_eq!(to(&s), Some((Kind::Video, "Attic".into())));
+        // The same file with another method is worth a try, but not twice.
+        s.show(vec![reached_by(&[Protocol::Cast]), receiver("Attic")]);
+        s.choose_method("id of TV", Some(Protocol::Cast));
+        s.choose(1);
+        sent(&mut s, What::Video("a.mp4".into()));
+        s.handle(failure(Reason::NotPlayable));
+        assert_eq!(s.notice.unwrap().remedies, [Remedy::Automatic]);
     }
 
     #[test]

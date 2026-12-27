@@ -274,9 +274,10 @@ where
                 (VirtualKey::ESCAPE, _) if back => Message::Go(Page::Home),
                 (VirtualKey::ENTER, Some(kind)) => Message::send(kind),
                 // The slider's own steps are for nobody: a second each.
-                (VirtualKey::LEFT | VirtualKey::RIGHT, _) if seeks => {
-                    Message::Skip((key.key == VirtualKey::RIGHT) != text::right_to_left())
-                }
+                (VirtualKey::LEFT | VirtualKey::RIGHT, _) if seeks => Message::Skip {
+                    forward: (key.key == VirtualKey::RIGHT) != text::right_to_left(),
+                    held: key.status.was_down,
+                },
                 _ => return false,
             };
             to.send(message)
@@ -286,7 +287,17 @@ where
         let to = send.clone();
         // Buttons keep the key for themselves.
         root = root.on_key_up(RoutedCallback::new(move |key: KeyEventInfo| {
-            key.key == VirtualKey::SPACE && to.send(Message::PlayOrPause)
+            to.send(match key.key {
+                VirtualKey::SPACE => Message::PlayOrPause,
+                // Those that move the slider.
+                VirtualKey::LEFT
+                | VirtualKey::RIGHT
+                | VirtualKey::UP
+                | VirtualKey::DOWN
+                | VirtualKey::HOME
+                | VirtualKey::END => Message::Release,
+                _ => return false,
+            })
         }));
     }
     if let Some(to) = state.ready() {

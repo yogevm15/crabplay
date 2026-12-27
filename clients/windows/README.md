@@ -33,10 +33,12 @@ It needs ffmpeg (6 or newer). Without it, the app offers to install it (with
 `winget install Gyan.FFmpeg.Essentials`). Or put `ffmpeg.exe` and `ffprobe.exe`
 of any build next to `crabplay-windows.exe` or on `PATH`.
 
-Windows may ask the first time whether CrabPlay may use the network: allow it on
-private networks. TVs connect back to this PC to get a file, or the screen with
-DLNA and Miracast. Whoever said no can allow it in Windows Security, "Firewall &
-network protection", "Allow an app through firewall".
+Windows may ask the first time whether CrabPlay may use the network: allow it.
+TVs connect back to this PC to get a file, or the screen with DLNA and Miracast.
+Whoever said no can allow it in Windows Security, "Firewall & network
+protection", "Allow an app through firewall". It has to be allowed for the kind
+of network the PC is on, which the first of these pages calls active: Windows
+takes many home networks for public ones.
 
 Settings and pairings are in `%APPDATA%\crabplay`.
 

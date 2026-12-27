@@ -57,6 +57,7 @@ mod scene {
         "away",
         "many",
         "notes",
+        "twins",
         "speaker",
         "methods",
         "nearby-failed",
@@ -70,6 +71,7 @@ mod scene {
         "share",
         "share-closed",
         "connecting",
+        "connecting-firewall",
         "connecting-long",
         "allow",
         "allow-long",
@@ -83,6 +85,7 @@ mod scene {
         "player-music",
         "player-plain",
         "player-reconnecting",
+        "player-loss",
         "sharing-details",
         "sharing-soon",
         "sharing-behind",
@@ -95,6 +98,8 @@ mod scene {
         "blocked",
         "taken",
         "not-playable",
+        "method-failed",
+        "method-blocked",
         "only-music",
         "ended-by-receiver",
         "settings",
@@ -122,6 +127,15 @@ mod scene {
             });
             let mut styles = Styles::new(text::right_to_left()).expect("set the styles");
             styles.for_pin(matches!(state.prompt, Some(Prompt::Pin { .. })));
+            // For `try.ps1`: the connection is lost for a while.
+            if name == "player-loss" {
+                for (seconds, msg) in [(3, Msg::Reconnecting), (9, Msg::Playing)] {
+                    cx.spawn_background(move |_| {
+                        std::thread::sleep(Duration::from_secs(seconds));
+                        Message::Session(msg)
+                    });
+                }
+            }
             if text::right_to_left() {
                 let _ = cx.run_window(|w| Message::Opened(system::Window::new(w.as_raw())));
             }
@@ -142,11 +156,20 @@ mod scene {
                 // For `try.ps1`.
                 Message::ChooseMethod(_, method) => println!("choose {method:?}"),
                 Message::PlayOrPause => println!("play or pause"),
-                Message::Skip(forward) => println!("skip {forward}"),
+                Message::Skip { forward, held } => {
+                    println!("skip {forward}{}", if held { " held" } else { "" });
+                }
                 Message::Drag(to) => {
-                    println!("drag");
+                    let mouse = system::mouse_down();
+                    println!("drag{}", if mouse { " with the mouse" } else { "" });
                     state.control(|player, _| player.drag(Duration::from_secs_f64(to)));
                 }
+                Message::Touching(on) => state.control(|player, _| {
+                    if std::mem::replace(&mut player.touched, on) != on {
+                        println!("touching {on}");
+                    }
+                }),
+                Message::Session(msg) => state.handle(msg),
                 Message::Release => println!("release"),
                 _ => {}
             }
@@ -161,6 +184,13 @@ mod scene {
         Receiver::new(name, name, note)
     }
 
+    /// One that takes everything by these protocols, the best first.
+    fn reached_by(name: &str, ways: &[Protocol]) -> Receiver {
+        let mut receiver = receiver(name, None);
+        receiver.ways = [(); 3].map(|()| ways.to_vec());
+        receiver
+    }
+
     /// How a film or a piece of music plays by itself.
     fn playback(state: PlayState, seekable: bool) -> Msg {
         let mut now = Playback::default();
@@ -173,13 +203,12 @@ mod scene {
 
     /// What a home may have, each with something to know.
     fn all_notes() -> Vec<Receiver> {
+        use Protocol::{AirPlay, Cast, Dlna, Miracast};
         let mut speaker = receiver("Kitchen speaker", Some(Note::MusicOnly));
-        speaker.music_only = true;
-        let mut projector = receiver("Projector", Some(Note::Using(Protocol::Miracast)));
-        projector.methods = vec![Protocol::AirPlay, Protocol::Miracast, Protocol::Dlna];
-        projector.method = Some(Protocol::Miracast);
-        let mut living = receiver("Living Room", None);
-        living.methods = vec![Protocol::Cast, Protocol::AirPlay, Protocol::Dlna];
+        speaker.ways[2] = vec![Cast, Dlna];
+        let mut projector = reached_by("Projector", &[AirPlay, Miracast, Dlna]);
+        projector.choose(Some(Miracast));
+        let living = reached_by("Living Room", &[Cast, AirPlay, Dlna]);
         vec![
             receiver("Bedroom", Some(Note::NeedsPin)),
             receiver("Den", Some(Note::ScreenBehind)),
@@ -246,7 +275,11 @@ mod scene {
         let rates = |dropped| {
             Msg::Rates(Rates {
                 lowered: name == "lowered",
-                elapsed_ms: 754_000,
+                elapsed_ms: if name == "sharing-soon" {
+                    3_000
+                } else {
+                    754_000
+                },
                 fps: 60.0 - dropped as f64,
                 mbit_per_s: 8.14,
                 dropped,
@@ -308,6 +341,10 @@ mod scene {
                 }
             }
             "connecting" => run(&mut s, video(), vec![]),
+            "connecting-firewall" => {
+                s.begin(video(), reached_by("Living Room", &[Protocol::Cast]));
+                (0..3).for_each(|_| s.tick());
+            }
             "connecting-long" => {
                 run(&mut s, video(), vec![]);
                 (0..9).for_each(|_| s.tick());
@@ -336,7 +373,8 @@ mod scene {
             }
             "playing" => run(&mut s, video(), vec![Msg::Playing, rates(0)]),
             "music" => run(&mut s, music(), vec![Msg::Playing, rates(0)]),
-            "player" | "player-paused" | "player-loading" | "player-music" | "player-plain" => {
+            "player" | "player-loss" | "player-paused" | "player-loading" | "player-music"
+            | "player-plain" => {
                 let state = match name {
                     "player-paused" => PlayState::Paused,
                     "player-loading" => PlayState::Buffering,
@@ -359,9 +397,7 @@ mod scene {
                 ],
             ),
             "sharing-soon" | "sharing-behind" => {
-                let mut to = tv.clone();
-                to.method = Some(Protocol::Dlna);
-                s.begin(screen(), to);
+                s.begin(screen(), reached_by("Living Room", &[Protocol::Dlna]));
                 s.handle(Msg::Playing);
                 s.handle(rates(0));
                 if name == "sharing-behind" {
@@ -391,19 +427,27 @@ mod scene {
                 );
                 s.notice.as_mut().unwrap().details = true;
             }
-            "refused" | "blocked" | "taken" | "not-playable" => {
-                let mut to = tv.clone();
-                let reason = match name {
-                    "refused" => Reason::Refused,
-                    "blocked" => Reason::Blocked,
-                    "taken" => Reason::Taken,
-                    _ => {
-                        to.method = Some(Protocol::Dlna);
-                        Reason::NotPlayable
-                    }
-                };
+            "refused" | "blocked" | "taken" | "not-playable" | "method-failed"
+            | "method-blocked" => {
+                let mut to = reached_by("Living Room", &[Protocol::AirPlay, Protocol::Dlna]);
+                if name.starts_with("method") {
+                    to.choose(Some(Protocol::Dlna));
+                }
+                s.show(vec![receiver("Kitchen", None), to.clone()]);
                 s.begin(video(), to);
-                s.handle(Msg::Ended(Some(failure(reason))));
+                s.handle(Msg::Ended(Some(failure(match name {
+                    "refused" => Reason::Refused,
+                    "blocked" | "method-blocked" => Reason::Blocked,
+                    "taken" => Reason::Taken,
+                    _ => Reason::NotPlayable,
+                }))));
+            }
+            "twins" => {
+                for address in ["192.168.1.31", "192.168.1.32"] {
+                    s.add(address);
+                    let tv = receiver("[TV] Samsung", Some(Note::ScreenBehind));
+                    s.answered(address, Some(tv));
+                }
             }
             "only-music" => {
                 let speaker = s.receiver("Kitchen speaker").unwrap().clone();

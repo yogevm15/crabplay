@@ -26,7 +26,9 @@ use windows::Win32::System::Registry::{
     RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ,
 };
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
-use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, GetDoubleClickTime, VK_LBUTTON, VK_RBUTTON,
+};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
     FileOpenDialog, IFileOpenDialog, ShellExecuteW, FOS_FORCEFILESYSTEM, SIGDN_FILESYSPATH,
@@ -176,6 +178,14 @@ unsafe fn show_file_dialog(owner: Window, kind: FileKind) -> Result<PathBuf> {
 pub fn double_click_time() -> Duration {
     // SAFETY: only reads a setting.
     Duration::from_millis(unsafe { GetDoubleClickTime() }.into())
+}
+
+/// Whether a button of the mouse is held: the main one may be either.
+pub fn mouse_down() -> bool {
+    [VK_LBUTTON, VK_RBUTTON]
+        .iter()
+        // SAFETY: only asks; the highest bit says that it is down.
+        .any(|key| unsafe { GetAsyncKeyState(key.0.into()) } < 0)
 }
 
 pub fn copy_text(owner: Window, text: &str) {

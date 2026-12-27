@@ -8,6 +8,34 @@ Add-Type -Namespace Win -Name Input -MemberDefinition @"
 [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool SetForegroundWindow(System.IntPtr w);
 [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern System.IntPtr GetForegroundWindow();
 [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern void mouse_event(uint flags, int x, int y, uint data, System.UIntPtr extra);
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern void keybd_event(byte key, byte scan, uint flags, System.UIntPtr extra);
+
+[System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+struct Contact {
+    public uint Type, Id, Frame, Flags; public System.IntPtr Device, Window;
+    public int X, Y, XFine, YFine, XRaw, YRaw, XFineRaw, YFineRaw;
+    public uint Time, History; public int Data; public uint Keys; public ulong Counter; public int Change;
+    public uint TouchFlags, TouchMask;
+    public int Left, Top, Right, Bottom, LeftRaw, TopRaw, RightRaw, BottomRaw;
+    public uint Orientation, Pressure;
+}
+[System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)] static extern bool InitializeTouchInjection(uint most, uint mode);
+[System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)] static extern bool InjectTouchInput(uint count, ref Contact contact);
+static void Inject(uint flags, int x, int y) {
+    var c = new Contact { Type = 2, Flags = flags, X = x, Y = y };
+    if (!InjectTouchInput(1, ref c)) throw new System.ComponentModel.Win32Exception();
+}
+// A finger goes from one place to the other within a second and stays there for
+// as long. Windows takes one that says nothing for one that is gone.
+public static void FingerDown(int from, int to, int y) {
+    if (!InitializeTouchInjection(1, 3)) throw new System.ComponentModel.Win32Exception();
+    Inject(0x10006, from, y);
+    for (int i = 1; i <= 80; i++) {
+        System.Threading.Thread.Sleep(25);
+        Inject(0x20006, from + (to - from) * System.Math.Min(i, 40) / 40, y);
+    }
+}
+public static void FingerUp(int x, int y) { Inject(0x40000, x, y); }
 "@
 $ui = [System.Windows.Automation.AutomationElement]
 trap { Get-Content "$config/log.txt", "$config/said.txt" -ErrorAction Ignore; break }
@@ -183,7 +211,16 @@ if ($States) {
     [System.Windows.Forms.SendKeys]::SendWait(" ")
     Test-Did "play or pause"
     [System.Windows.Forms.SendKeys]::SendWait("{RIGHT}{LEFT}")
-    Test-Did "skip true, skip false"
+    Test-Did "skip true, release, skip false, release"
+    # A key that is held down only moves the slider until it is released.
+    $rightKey = 0x27
+    foreach ($i in 1..4) { [Win.Input]::keybd_event($rightKey, 0, 1, 0); Start-Sleep -Milliseconds 50 }
+    Test-Did "skip true, skip true held"
+    [Win.Input]::keybd_event($rightKey, 0, 3, 0)
+    Test-Did "release"
+    # As Narrator and voice access do it.
+    (Find "Position" ([System.Windows.Automation.RangeValuePattern])).SetValue(3000)
+    Test-Did "drag"
     $slider = (Find "Position").Current.BoundingRectangle
     $y = [int]($slider.Y + $slider.Height / 2)
     $down, $up = 2, 4
@@ -192,14 +229,27 @@ if ($States) {
         if ($x -eq 0.6) { [Win.Input]::mouse_event($down, 0, 0, 0, 0) }
         Start-Sleep -Milliseconds 300
     }
-    Test-Did "drag"
+    Test-Did "drag with the mouse"
     [Win.Input]::mouse_event($up, 0, 0, 0, 0)
     Test-Did "release"
     # The slider has the keyboard now.
     [System.Windows.Forms.SendKeys]::SendWait(" ")
     Test-Did "play or pause"
     [System.Windows.Forms.SendKeys]::SendWait("{LEFT}")
-    Test-Did "skip false"
+    Test-Did "skip false, release"
+    Stop-Process $app
+    $app.WaitForExit()
+
+    # A lost connection must not move the keyboard to what ends the film.
+    $script:seen = 0
+    Start-State "player-loss"
+    Test-Focus "Pause"
+    [void](Find "Reconnecting to Living Room")
+    Test-Focus "Pause"
+    [System.Windows.Forms.SendKeys]::SendWait(" ")
+    Test-Did "play or pause"
+    [void](Find "Playing on Living Room")
+    Test-Focus "Pause"
     Stop-Process $app
     $app.WaitForExit()
 
@@ -213,6 +263,18 @@ if ($States) {
     Test-Focus "Google Cast. No PIN. The TV plays files by itself."
     [System.Windows.Forms.SendKeys]::SendWait(" ")
     Test-Did "choose Some(Cast)"
+    Stop-Process $app
+    $app.WaitForExit()
+
+    # The slider again, with a finger.
+    $script:seen = 0
+    Start-State "player"
+    $slider = (Find "Position").Current.BoundingRectangle
+    $y = [int]($slider.Y + $slider.Height / 2)
+    $from, $to = [int]($slider.X + 0.5 * $slider.Width), [int]($slider.X + 0.8 * $slider.Width)
+    [Win.Input]::FingerDown($from, $to, $y)
+    [Win.Input]::FingerUp($to, $y)
+    Test-Did "touching true, drag, release, touching false"
     Stop-Process $app
 }
 "It works."

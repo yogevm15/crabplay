@@ -14,6 +14,10 @@ pub struct Player {
     now: Playback,
     /// Shown instead of its position while there is one.
     wish: Option<Wish>,
+    /// Shown instead of its state.
+    turn: Option<Turn>,
+    /// A finger is on the slider.
+    pub touched: bool,
 }
 
 /// Where the user wants the file to go on.
@@ -25,9 +29,21 @@ struct Wish {
     age: u32,
 }
 
+/// The receiver was told to play or to pause.
+struct Turn {
+    playing: bool,
+    /// Seconds since then.
+    age: u32,
+}
+
 impl Player {
     pub fn new(now: Playback) -> Player {
-        Player { now, wish: None }
+        Player {
+            now,
+            wish: None,
+            turn: None,
+            touched: false,
+        }
     }
 
     /// What the receiver says. It takes a moment to get where it was sent, and
@@ -37,26 +53,39 @@ impl Player {
         self.now = now;
         self.wish
             .take_if(|w| w.sent && now.position.abs_diff(w.to) <= NEAR);
+        self.turn.take_if(|t| match now.state {
+            PlayState::Playing => t.playing,
+            PlayState::Paused => !t.playing,
+            _ => false,
+        });
     }
 
-    /// A second passed.
-    pub fn tick(&mut self, remote: &Remote) {
+    /// A second passed. `mouse_down`: the slider may be in its hold.
+    pub fn tick(&mut self, mouse_down: bool, remote: &Remote) {
         /// Until the slider counts as released that something else than a
         /// pointer moved, like a screen reader.
         const REST: u32 = 3;
-        /// For a receiver that does not go there.
+        /// For a receiver that does not do what it was told.
         const PATIENCE: u32 = 10;
+        if let Some(turn) = &mut self.turn {
+            turn.age += 1;
+        }
+        self.turn.take_if(|t| t.age >= PATIENCE);
+        let held = mouse_down || self.touched;
         let Some(wish) = &mut self.wish else { return };
         wish.age += 1;
-        if !wish.sent && wish.age >= REST {
-            self.release(remote);
-        } else if wish.sent && wish.age >= PATIENCE {
-            self.wish = None;
+        match wish.sent {
+            true if wish.age >= PATIENCE => self.wish = None,
+            false if held => wish.age = 0,
+            false if wish.age >= REST => self.release(remote),
+            _ => {}
         }
     }
 
+    /// Whether it is paused, or will be in a moment.
     pub fn paused(&self) -> bool {
-        self.now.state == PlayState::Paused
+        let is = self.now.state == PlayState::Paused;
+        self.turn.as_ref().map_or(is, |t| !t.playing)
     }
 
     /// Whether the receiver loads the file, or a later part of it.
@@ -77,11 +106,14 @@ impl Player {
         self.now.seekable && self.length().is_some()
     }
 
-    pub fn play_or_pause(&self, remote: &Remote) {
-        remote.set_playing(self.paused());
+    pub fn play_or_pause(&mut self, remote: &Remote) {
+        let playing = self.paused();
+        remote.set_playing(playing);
+        self.turn = Some(Turn { playing, age: 0 });
     }
 
-    /// The slider was moved, and may still be.
+    /// The slider was moved, and may still be: only [`release`](Self::release)
+    /// tells the receiver.
     pub fn drag(&mut self, to: Duration) {
         self.wish = Some(Wish {
             to,
@@ -90,7 +122,7 @@ impl Player {
         });
     }
 
-    /// The slider was released.
+    /// The slider was released, or the key that moved it.
     pub fn release(&mut self, remote: &Remote) {
         if let Some(wish) = self.wish.as_mut().filter(|w| !w.sent) {
             remote.seek(wish.to);
@@ -98,8 +130,8 @@ impl Player {
         }
     }
 
-    /// Goes some way from where it is, or was sent.
-    pub fn skip(&mut self, forward: bool, remote: &Remote) {
+    /// Drags it some way from where it is, or was sent.
+    pub fn skip(&mut self, forward: bool) {
         let Some(end) = self.length().filter(|_| self.seekable()) else {
             return;
         };
@@ -108,7 +140,6 @@ impl Player {
             true => (from + FORWARD).min(end),
             false => from.saturating_sub(BACK),
         });
-        self.release(remote);
     }
 }
 
@@ -149,47 +180,87 @@ mod tests {
         assert!(p.wish.is_none());
     }
 
+    fn sent(p: &Player) -> bool {
+        p.wish.as_ref().unwrap().sent
+    }
+
     #[test]
-    fn a_slider_that_rests_was_released() {
+    fn a_slider_that_rests_was_released_unless_it_is_held() {
         let remote = Remote::new();
         let mut p = Player::new(at(10));
         p.drag(secs(50));
-        p.tick(&remote);
-        p.tick(&remote);
-        assert!(!p.wish.as_ref().unwrap().sent);
-        p.tick(&remote);
-        assert!(p.wish.as_ref().unwrap().sent);
+        for (mouse_down, touched) in [(true, false), (false, true)] {
+            p.touched = touched;
+            (0..5).for_each(|_| p.tick(mouse_down, &remote));
+            p.update(at(16));
+            assert!(!sent(&p));
+            assert_eq!(p.position(), secs(50));
+        }
+        p.touched = false;
+        p.tick(false, &remote);
+        p.tick(false, &remote);
+        assert!(!sent(&p));
+        p.tick(false, &remote);
+        assert!(sent(&p));
         // The receiver does not go there.
-        (0..10).for_each(|_| p.tick(&remote));
-        assert_eq!(p.position(), secs(10));
+        (0..10).for_each(|_| p.tick(false, &remote));
+        assert_eq!(p.position(), secs(16));
     }
 
     #[test]
     fn skipping_adds_up_and_ends_with_the_film() {
         let remote = Remote::new();
         let mut p = Player::new(at(15));
-        p.skip(true, &remote);
+        // A key that is held down moves it on without telling the receiver.
+        p.skip(true);
+        p.release(&remote);
         p.update(at(16));
-        p.skip(true, &remote);
+        p.skip(true);
         assert_eq!(p.position(), secs(75));
-        p.skip(true, &remote);
+        assert!(!sent(&p));
+        p.skip(true);
         assert_eq!(p.position(), secs(100));
-        p.skip(false, &remote);
+        p.skip(false);
         assert_eq!(p.position(), secs(90));
+        p.release(&remote);
+        assert!(sent(&p));
         let mut p = Player::new(at(3));
-        p.skip(false, &remote);
+        p.skip(false);
         assert_eq!(p.position(), secs(0));
     }
 
     #[test]
-    fn only_what_has_an_end_can_be_moved() {
+    fn pause_shows_before_the_receiver_does_it() {
         let remote = Remote::new();
+        let mut p = Player::new(at(10));
+        p.play_or_pause(&remote);
+        assert!(p.paused());
+        p.update(at(11));
+        assert!(p.paused());
+        // Pressed twice, it plays on.
+        p.play_or_pause(&remote);
+        assert!(!p.paused());
+        p.play_or_pause(&remote);
+        let mut paused = at(11);
+        paused.state = PlayState::Paused;
+        p.update(paused);
+        // Somebody let it play on at the TV.
+        p.update(at(12));
+        assert!(!p.paused());
+        // The receiver does not do it.
+        p.play_or_pause(&remote);
+        (0..10).for_each(|_| p.tick(false, &remote));
+        assert!(!p.paused());
+    }
+
+    #[test]
+    fn only_what_has_an_end_can_be_moved() {
         for (duration, seekable) in [(None, true), (Some(secs(0)), true), (Some(secs(9)), false)] {
             let mut now = at(5);
             (now.duration, now.seekable) = (duration, seekable);
             let mut p = Player::new(now);
             assert!(!p.seekable());
-            p.skip(true, &remote);
+            p.skip(true);
             assert_eq!(p.position(), secs(5));
         }
     }
