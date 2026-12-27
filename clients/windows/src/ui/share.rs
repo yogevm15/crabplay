@@ -42,8 +42,10 @@ pub fn view(state: &State, links: &Links, send: &Send) -> View {
         .horizontal_alignment(HorizontalAlignment::Stretch)
         .min_height(48.0)
         .on_click(send.callback(|()| Message::Share));
-    let sound = quiet(t().sound_stays_here, 12.0, state.look);
-    let below = column(12.0, (sound.text_alignment(TextAlignment::Center), share));
+    // Why it cannot be shared (any more), or what else to know.
+    let note = state.limit().unwrap_or(t().sound_stays_here.to_owned());
+    let note = quiet(note, 12.0, state.look).text_alignment(TextAlignment::Center);
+    let below = column(12.0, (note, share));
     page_with_buttons(column(8.0, parts), below, state, links)
 }
 
