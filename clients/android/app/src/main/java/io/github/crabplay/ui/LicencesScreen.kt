@@ -47,7 +47,7 @@ fun LicencesScreen(onBack: () -> Unit) {
         ) {
             itemsIndexed(files, key = { _, file -> file }) { i, file ->
                 val (what, licence) =
-                    if (file == NOTICE) listOf(stringResource(R.string.notices), stringResource(R.string.notices_text)) else file.split(", ")
+                    if (file == NOTICE) listOf(stringResource(R.string.notices), stringResource(R.string.notices_text)) else file.removeSuffix(".txt").split(", ")
                 val isOpen = file == open
                 SegmentedListItem(
                     { open = file.takeUnless { isOpen } }, ListItemDefaults.segmentedShapes(i, files.size),
@@ -77,7 +77,7 @@ private fun LicenceText(text: String, modifier: Modifier) {
 }
 
 /** Where parts of it come from. */
-private const val NOTICE = "NOTICE"
+private const val NOTICE = "NOTICE.txt"
 
 /** Puts lines that were broken for a wide screen together: those that are long, and not a list or a title. */
 fun unwrapped(text: String) = text.trim('\n')

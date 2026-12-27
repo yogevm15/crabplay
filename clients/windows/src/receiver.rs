@@ -1,6 +1,7 @@
 //! A TV or a speaker as the window shows it: what it takes, how it is reached,
 //! and what to know before it is chosen.
 
+use crabplay_client::Answer;
 use crabplay_core::{Device, Kind, Need, Options, Protocol};
 
 use crate::settings::Added;
@@ -31,8 +32,6 @@ pub enum Note {
     NeedsPin,
     /// Only for the screen.
     ScreenNeedsPin,
-    /// The core cannot give one.
-    NeedsPassword,
     MusicOnly,
     /// Its screen is far behind, whatever the method.
     ScreenBehind,
@@ -47,7 +46,6 @@ impl Note {
         match self {
             Note::NeedsPin => t().needs_pin.to_owned(),
             Note::ScreenNeedsPin => t().screen_needs_pin.to_owned(),
-            Note::NeedsPassword => t().needs_password.to_owned(),
             Note::MusicOnly => t().music_only.to_owned(),
             Note::ScreenBehind => t().screen_behind.to_owned(),
             Note::Using(protocol) => with(t().using, &protocol.to_string()),
@@ -62,13 +60,9 @@ pub const KINDS: [Kind; 3] = [Kind::Screen, Kind::Video, Kind::Audio];
 /// best first, and asks for `needs` before.
 fn note(ways: &[Vec<Protocol>], needs: &[Option<Need>], method: Option<Protocol>) -> Option<Note> {
     let (screen, video) = (&ways[0], &ways[1]);
-    let asks = |need| needs.iter().map(move |n| *n == Some(need));
-    let mut possible = ways.iter().map(|w| !w.is_empty()).zip(asks(Need::Password));
-    if possible.all(|(possible, password)| password || !possible) {
-        Some(Note::NeedsPassword)
-    } else if screen.is_empty() && video.is_empty() {
+    if screen.is_empty() && video.is_empty() {
         Some(Note::MusicOnly)
-    } else if asks(Need::Pin).any(|pin| pin) {
+    } else if needs.contains(&Some(Need::Pin)) {
         let files = needs[1] == Some(Need::Pin) || video.is_empty();
         Some(match files {
             true => Note::NeedsPin,
@@ -128,13 +122,14 @@ impl Receiver {
         Receiver::found(device).unwrap_or(silent)
     }
 
-    /// The one at an address that the user gave, which answered or not.
-    pub fn at(added: &Added, answer: Option<&Option<Receiver>>) -> Receiver {
-        let mut receiver = match answer {
-            Some(Some(r)) => r.clone(),
-            _ => Receiver::new(&added.address, &added.address, None),
+    /// The one at an address that the user gave, with the `answer` from there if
+    /// it was asked.
+    pub fn at(added: &Added, answer: Option<&Answer<Receiver>>) -> Receiver {
+        let mut receiver = match answer.and_then(Answer::last) {
+            Some(r) => r.clone(),
+            None => Receiver::new(&added.address, &added.address, None),
         };
-        if let Some(None) = answer {
+        if answer.is_some_and(Answer::is_away) {
             receiver.note = Some(Note::Away);
         }
         if let Some(name) = &added.name {
@@ -173,11 +168,7 @@ impl Receiver {
     /// Whether something can be sent to it now. One that was added by its
     /// address is not looked for: trying tells.
     pub fn usable(&self) -> bool {
-        match self.note {
-            Some(Note::NeedsPassword) => false,
-            Some(Note::Away) => self.added,
-            _ => true,
-        }
+        self.added || self.note != Some(Note::Away)
     }
 
     /// A speaker. What takes a picture takes music with a title card.
@@ -274,7 +265,7 @@ mod tests {
     #[test]
     fn what_to_know_before() {
         use Protocol::{AirPlay, Cast, Dlna, Miracast};
-        let (pin, password) = (Some(Need::Pin), Some(Need::Password));
+        let pin = Some(Need::Pin);
         // For the screen, videos and music.
         let all = |way: &[Protocol]| [way.to_vec(), way.to_vec(), way.to_vec()];
         let screen = |way: &[Protocol]| [way.to_vec(), vec![Dlna], vec![Dlna]];
@@ -288,12 +279,6 @@ mod tests {
                 Some(Note::ScreenNeedsPin),
             ),
             (screen(&[Miracast, Dlna]), [None; 3], None, None),
-            (
-                all(&[AirPlay]),
-                [password; 3],
-                None,
-                Some(Note::NeedsPassword),
-            ),
             (all(&[Dlna]), [None; 3], None, Some(Note::ScreenBehind)),
             (
                 [vec![], vec![], vec![Cast]],

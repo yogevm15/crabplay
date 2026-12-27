@@ -48,18 +48,16 @@ class Preferences(context: Context) {
         get() = store.getStringSet("receiverIds", null) ?: setOfNotNull(store.getString("receiver", null))
         set(value) = store.edit { putStringSet("receiverIds", value) }
 
-    /** A receiver's address typed in, for networks where searching does not work. */
-    var address: String?
-        get() = store.getString("address", null)
+    /**
+     * The addresses of receivers typed in, for networks where searching does not work, and the name of what answered
+     * there the last time; older versions saved one.
+     */
+    var addresses: Map<String, String?>
+        get() = (store.getStringSet("addresses", null) ?: setOfNotNull(store.getString("address", null))).sorted()
+            .associate { it.substringBefore(' ') to it.substringAfter(' ', "").ifEmpty { null } }
         set(value) = store.edit {
-            putString("address", value)
-            remove("addressName")
+            putStringSet("addresses", value.map { (address, name) -> listOfNotNull(address, name).joinToString(" ") }.toSet())
         }
-
-    /** What answered at [address] the last time. */
-    var addressName: String?
-        get() = store.getString("addressName", null)
-        set(value) = store.edit { putString("addressName", value) }
 
     /** The Wi-Fi Direct addresses of receivers that only join a group of the phone's own. */
     var groupOwners: Set<String>

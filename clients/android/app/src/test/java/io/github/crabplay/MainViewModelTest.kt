@@ -92,7 +92,7 @@ class MainViewModelTest {
     fun `a choice that was not kept is not shown`() {
         val address = "127.0.0.1:${ServerSocket(0).use { it.localPort }}"
         val model = MainViewModel(app, SavedStateHandle())
-        model.setAddress(address)
+        model.addAddress(address)
         val home = await(model) { home -> home.receivers.any { it.id == address } }
         val kept = model.choose(home.receivers.single { it.id == address }, Protocol.CAST)
         await(model) { ShadowToast.shownToastCount() > 0 && it.receivers.none { tv -> tv.chosen != null } }
@@ -103,17 +103,19 @@ class MainViewModelTest {
     @Test
     fun `an address that does not answer stays, under the name that it had`() {
         val address = "127.0.0.1:${ServerSocket(0).use { it.localPort }}"
-        with(Preferences(app)) {
-            this.address = address
-            addressName = "Projector"
-        }
+        Preferences(app).addresses = mapOf(address to "Projector")
         val model = MainViewModel(app, SavedStateHandle())
         val home = await(model) { home -> home.receivers.any { it.missing } }
         val projector = home.receivers.single { it.id == address }
         assertEquals("Projector", projector.name)
         assertTrue(projector.can(Kind.SCREEN))
-        model.setAddress(null)
-        await(model) { home -> home.receivers.none { it.id == address } }
-        assertEquals(null, Preferences(app).addressName)
+        // Another one does not take its place.
+        val other = "127.0.0.2:9"
+        model.addAddress(other)
+        await(model) { home -> home.selected?.id == other && home.receivers.any { it.id == address } }
+        assertEquals(mapOf(address to "Projector", other to null), Preferences(app).addresses)
+        model.removeAddress(address)
+        await(model) { home -> home.receivers.filter { it.added }.map { it.id } == listOf(other) }
+        assertEquals(setOf(other), Preferences(app).addresses.keys)
     }
 }

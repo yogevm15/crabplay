@@ -109,7 +109,6 @@ texts! {
     needs_pin
     /// Only to share the screen.
     screen_needs_pin
-    needs_password
     music_only
     /// It takes the screen, but shows it seconds later.
     screen_behind
@@ -140,7 +139,6 @@ texts! {
 
     // What to play. `{}`: the name of a receiver.
     music_only_why
-    password_why
     away_why
     choose_tv
     share_screen

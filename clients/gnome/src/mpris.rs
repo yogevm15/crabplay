@@ -146,7 +146,7 @@ fn action(
     method: &str,
     arguments: &Variant,
 ) -> Option<(&'static str, Option<Variant>)> {
-    let paused = playback(session).state == PlayState::Paused;
+    let paused = session.state() == Some(PlayState::Paused);
     let to = |micros: i64| {
         let seconds = micros.max(0) as f64 / 1e6;
         Some(("win.seek", Some(seconds.to_variant())))
@@ -173,8 +173,8 @@ fn property(session: &Session, name: &str) -> Variant {
     match name {
         "Identity" => "CrabPlay".to_variant(),
         "DesktopEntry" => APP_ID.to_variant(),
-        "PlaybackStatus" => match playback.state {
-            PlayState::Paused => "Paused".to_variant(),
+        "PlaybackStatus" => match session.state() {
+            Some(PlayState::Paused) => "Paused".to_variant(),
             _ => "Playing".to_variant(),
         },
         "Metadata" => {

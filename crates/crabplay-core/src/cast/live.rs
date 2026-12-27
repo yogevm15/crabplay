@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 
-use super::media::{blocked, Media, DEFAULT_MEDIA_RECEIVER};
+use super::media::{Media, DEFAULT_MEDIA_RECEIVER};
 use super::mirror::{spawn, Ending};
 use super::offer;
 use super::proto::namespace;
@@ -467,7 +467,7 @@ impl Control {
 
     fn load_again(&mut self) -> Result<()> {
         if !self.server.asked() {
-            return Err(blocked());
+            return Err(self.server.shelf().blocked());
         }
         if self.plays.is_some_and(|t| t.elapsed() > ALL_WELL) {
             self.loads = 0;

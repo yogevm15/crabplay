@@ -247,7 +247,7 @@ mod scene {
                     "Büro im Dachgeschoss, hinten links neben dem Fenster zum Hof",
                     None,
                 ),
-                ("Conference room 3.14", Some(Note::NeedsPassword)),
+                ("Conference room 3.14", None),
                 ("Garage", None),
                 ("Kitchen", None),
                 ("Living Room", None),
@@ -305,8 +305,6 @@ mod scene {
         };
         let failure = |reason| Failure {
             reason,
-            title: String::new(),
-            hint: String::new(),
             detail: "connect to 192.168.1.20:7000: A connection attempt failed because the \
                      connected party did not properly respond after a period of time (os error \
                      10060)"
@@ -493,8 +491,6 @@ mod scene {
                 video(),
                 vec![Msg::Ended(Some(Failure {
                     reason: Reason::ReceiverLeft,
-                    title: String::new(),
-                    hint: String::new(),
                     detail: String::new(),
                 }))],
             ),

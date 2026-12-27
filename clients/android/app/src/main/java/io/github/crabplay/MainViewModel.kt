@@ -13,6 +13,7 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -31,9 +32,11 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.runningFold
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -66,13 +69,12 @@ class MainViewModel(app: Application, private val saved: SavedStateHandle) : And
 
     private val media = saved.getStateFlow<Media?>(MEDIA, null)
     private val chosen = MutableStateFlow(preferences.receiver)
-    private val typed = MutableStateFlow(preferences.address)
+    private val addresses = MutableStateFlow(preferences.addresses)
     /** What the user chose since the app started, by [Receiver.id]: the search says it only later. */
     private val methods = MutableStateFlow(emptyMap<String, Protocol?>())
     private val chosenOptions = MutableStateFlow(preferences.options)
 
     val options: StateFlow<Options> = chosenOptions
-    val address: StateFlow<String?> = typed
 
     /** The permissions to explain before Android asks for them. */
     var explained by mutableStateOf(emptySet<String>())
@@ -98,30 +100,32 @@ class MainViewModel(app: Application, private val saved: SavedStateHandle) : And
 
     /** Goes up with every change to another network. */
     private val moves = MutableStateFlow(0)
-    /** What answered at the typed address since the app started, on this network. */
-    @Volatile private var answer: Receiver? = null
+    /** What answered at the typed addresses since the app started, on this network. */
+    private val answers = ConcurrentHashMap<String, Receiver>()
 
-    /** The receiver at the typed address. */
-    private val added = combine(looks, typed, moves, ::Triple).flatMapLatest { (looks, address) ->
+    /** The receivers at the typed addresses. */
+    private val added = combine(
+        looks, addresses.map { it.keys }.distinctUntilChanged(), moves, ::Triple,
+    ).flatMapLatest { (looks, typed) ->
         when {
             !looks -> emptyFlow()
-            address == null -> flowOf(null)
-            else -> {
-                val known = answer?.takeIf { it.id == address }
-                watch(known, Receiver(address, preferences.addressName ?: address)) {
-                    ask(address)?.also { answer = it }
-                }.flowOn(Dispatchers.IO)
-            }
+            typed.isEmpty() -> flowOf(emptyList())
+            else -> combine(typed.map(::receiverAt)) { it.asList() }.flowOn(Dispatchers.IO)
         }
+    }
+
+    private fun receiverAt(address: String): Flow<Receiver> {
+        val unknown = Receiver(address, addresses.value[address] ?: address, added = true)
+        return watch(answers[address], unknown) { ask(address)?.also { answers[address] = it } }
     }
 
     /** Null: nothing answers there. */
     private fun ask(address: String): Receiver? = try {
         val found = Native.probe(address)
-        // The user may have typed another one meanwhile.
-        if (typed.value == address) preferences.addressName = found.name
+        // The user may have removed it meanwhile.
+        changeAddresses { if (address in it) it + (address to found.name) else it }
         // Its own id says nothing about where it is.
-        found.copy(id = address, otherIds = found.ids.toList())
+        found.copy(id = address, otherIds = found.ids.toList(), added = true)
     } catch (e: CodedException) {
         Log.i(Session.TAG, "no receiver at $address: ${e.message}")
         null
@@ -129,15 +133,10 @@ class MainViewModel(app: Application, private val saved: SavedStateHandle) : And
 
     /** All receivers, and whether the search has gone on for a while. */
     private val around = combine(found, added, played, methods) { found, added, played, methods ->
-        // It may be found by now.
-        val same = added?.let { found.receivers.find { it.matches(added.ids) } }
-        val receivers = when {
-            added == null -> found.receivers
-            same == null -> found.receivers + added
-            else -> found.receivers.map { if (it == same) it.copy(otherIds = it.otherIds + added.id) else it }
-        }
+        // Some may be found by now.
+        val known = found.receivers.map { it.copy(otherIds = it.otherIds + added.filter { a -> it.matches(a.ids) }.map(Receiver::id)) }
         found.copy(
-            receivers = receivers.map {
+            receivers = (known + added.filter { a -> known.none { it.matches(a.ids) } }).map {
                 it.copy(
                     needs = if (it.matches(played)) it.needs.filterValues { need -> need != Need.PIN } else it.needs,
                     chosen = if (it.id in methods) methods[it.id] else it.chosen,
@@ -147,15 +146,15 @@ class MainViewModel(app: Application, private val saved: SavedStateHandle) : And
     }
 
     val home: StateFlow<Home> = combine(around, chosen, media, wifiDirect.state) { around, chosen, media, nearby ->
-        val usable = around.receivers.filterNot { it.isLocked }
+        val receivers = around.receivers
         val lastUsed = preferences.receiver
         Home(
-            receivers = around.receivers,
-            selected = usable.find { it.matches(chosen) } ?: usable.singleOrNull(),
+            receivers = receivers,
+            selected = receivers.find { it.matches(chosen) } ?: receivers.singleOrNull(),
             lastUsed = lastUsed,
             late = around.late,
             media = media,
-            obvious = usable.singleOrNull { media == null || it.can(media.kind) }
+            obvious = receivers.singleOrNull { media == null || it.can(media.kind) }
                 ?.takeIf { it.matches(lastUsed) && !it.missing },
             nearby = nearby,
         )
@@ -195,7 +194,7 @@ class MainViewModel(app: Application, private val saved: SavedStateHandle) : And
                 // Another network has other receivers, maybe of the same name.
                 Native.forgetReceivers()
                 if (since != 0L) {
-                    answer = null
+                    answers.clear()
                     moves.update { it + 1 }
                 }
                 searched = network
@@ -236,11 +235,20 @@ class MainViewModel(app: Application, private val saved: SavedStateHandle) : And
         wifiDirect.want(on)
     }
 
-    /** Lists the receiver at [address] as well (null: no longer) and selects it. */
-    fun setAddress(address: String?) {
-        preferences.address = address
-        typed.value = address
-        address?.let { chosen.value = setOf(it) }
+    /** Lists the receiver at [address] as well, and selects it. */
+    fun addAddress(address: String) {
+        changeAddresses { if (address in it) it else it + (address to null) }
+        chosen.value = setOf(address)
+    }
+
+    fun removeAddress(address: String) {
+        changeAddresses { it - address }
+        answers.remove(address)
+    }
+
+    /** Also keeps it for the next time. */
+    private fun changeAddresses(change: (Map<String, String?>) -> Map<String, String?>) {
+        preferences.addresses = addresses.updateAndGet(change)
     }
 
     fun setOptions(options: Options) {

@@ -126,7 +126,7 @@ impl Player {
 
     pub fn show(&self, session: &Session) {
         let playback = session.playback.unwrap_or_default();
-        let paused = playback.state == PlayState::Paused;
+        let paused = session.state() == Some(PlayState::Paused);
         let (icon, label) = if paused {
             ("media-playback-start-symbolic", gettext("Play"))
         } else {

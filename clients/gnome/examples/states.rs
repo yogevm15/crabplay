@@ -14,11 +14,9 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use adw::prelude::*;
-use crabplay_client::{Failure, Msg, Rates, Reason};
+use crabplay_client::{Answer, Failure, Msg, Rates, Reason};
 use crabplay_core::{Kind, Need, PlayState, Playback, Protocol};
-use crabplay_gnome::model::{
-    self, Answer, Home, Limit, Media, Nearby, Phase, Receiver, Session, Way,
-};
+use crabplay_gnome::model::{self, Home, Limit, Media, Nearby, Phase, Receiver, Session, Way};
 use crabplay_gnome::settings::{Added, Settings};
 use crabplay_gnome::ui::{self, dialogs, Window, ACTIONS};
 use gtk::{gdk, gio, glib, gsk};
@@ -652,8 +650,6 @@ fn shots() -> Vec<Shot> {
     let end = |session, reason, detail: &str| {
         let failure = Failure {
             reason,
-            title: String::new(),
-            hint: String::new(),
             detail: detail.into(),
         };
         phase(session, Phase::Over(failure))

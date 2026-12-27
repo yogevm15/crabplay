@@ -1,12 +1,13 @@
 //! What the window shows, and how that changes. No window and no network
 //! here: [`State`] is told what happened.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
-use crabplay_client::{clock, Failure, Job, Msg, Rates, Reason};
+use crabplay_client::{clock, Answer, Job, Msg, Rates, Reason};
 use crabplay_core::{Device, Kind, Options, Protocol, Remote, ScreenSource, Shareable};
 
 use crate::player::Player;
@@ -57,8 +58,8 @@ pub struct State {
     /// Those to choose from: the found ones, the added ones, and the chosen
     /// one even when it is away.
     pub receivers: Vec<Receiver>,
-    /// What answered at the added addresses; `None`: nothing does.
-    answers: Vec<(String, Option<Receiver>)>,
+    /// What came of asking at the added addresses.
+    answers: HashMap<String, Answer<Receiver>>,
     /// The methods chosen since discovery looked last.
     methods: Vec<(String, Option<Protocol>)>,
     pub chosen: Option<Receiver>,
@@ -482,10 +483,10 @@ pub enum Remedy {
 
 /// Whether it may work when the receiver is reached in another way.
 fn may_be_the_method(reason: Reason) -> bool {
-    use Reason::{Blocked, NoAnswer, NotPlayable, PairingFailed, ReceiverUnsupported};
+    use Reason::*;
     matches!(
         reason,
-        Blocked | NoAnswer | NotPlayable | PairingFailed | ReceiverUnsupported
+        Blocked | NoAnswer | NotPlayable | PairingFailed | PinMissing | ReceiverUnsupported
     )
 }
 
@@ -503,6 +504,7 @@ fn explain(reason: Reason, receiver: &str) -> (String, &'static str) {
         Reason::NoAnswer => (t.no_answer, t.no_answer_hint),
         Reason::ConnectionLost => (t.connection_over, t.connection_over_hint),
         Reason::PairingFailed => (t.pairing_failed, t.pairing_failed_hint),
+        Reason::PinMissing => (t.pin_late, t.pin_late_hint),
         Reason::PairingLost => (t.pairing_lost, t.pairing_lost_hint),
         Reason::Refused => (t.refused, t.refused_hint),
         Reason::Blocked => (t.blocked, t.blocked_hint),
@@ -592,7 +594,7 @@ impl State {
             settings,
             found: Vec::new(),
             receivers: Vec::new(),
-            answers: Vec::new(),
+            answers: HashMap::new(),
             methods: Vec::new(),
             chosen: None,
             searching: 0,
@@ -714,11 +716,8 @@ impl State {
         let mut list = self.found.clone();
         for a in &self.settings.added {
             let known = self.found.iter().find(|r| r.has(&a.address));
-            let its = known.cloned().unwrap_or_else(|| {
-                let mut answers = self.answers.iter();
-                let answer = answers.find(|(address, _)| *address == a.address);
-                Receiver::at(a, answer.map(|(_, r)| r))
-            });
+            let asked = || Receiver::at(a, self.answers.get(&a.address));
+            let its = known.cloned().unwrap_or_else(asked);
             // Chosen by its address before discovery found it, or found by
             // discovery that lost it.
             let same = |c: &Receiver| c.is(&a.address) || c.has(&a.address);
@@ -752,10 +751,7 @@ impl State {
         for (r, twin) in list.iter_mut().zip(twins) {
             r.address = r.is_at().filter(|_| twin);
         }
-        list.sort_by_cached_key(|r| {
-            let useless = r.note == Some(Note::NeedsPassword);
-            (useless, r.name.to_lowercase(), r.ids.clone())
-        });
+        list.sort_by_cached_key(|r| (r.name.to_lowercase(), r.ids.clone()));
         self.receivers = list;
         if self.chosen.is_none() {
             self.chosen = self.obvious().cloned();
@@ -820,7 +816,6 @@ impl State {
         let chosen = self.chosen.as_ref()?;
         let why = match chosen.note {
             Some(Note::Away) if !chosen.usable() => t().away_why,
-            Some(Note::NeedsPassword) => t().password_why,
             _ if chosen.music_only() => t().music_only_why,
             _ => return None,
         };
@@ -857,21 +852,24 @@ impl State {
         if let (Some(a), Some(r)) = (added.find(|a| a.address == address), &answer) {
             a.name = Some(r.name.clone());
         }
-        self.answers.retain(|(of, _)| of != address);
-        self.answers.push((address.to_owned(), answer));
+        let answers = self.answers.entry(address.to_owned());
+        answers.or_default().update(answer);
         self.list();
     }
 
-    /// The added addresses where nothing is known to be.
-    pub fn unanswered(&self) -> Vec<String> {
-        let rows = self.receivers.iter();
-        rows.filter(|r| r.added && r.device.is_none())
+    /// The added addresses to ask: where nobody has answered, or `all` of them.
+    pub fn to_ask(&self, all: bool) -> Vec<String> {
+        let settled = |id: &str| self.answers.get(id).is_some_and(Answer::is_settled);
+        let added = self.receivers.iter().filter(|r| r.added);
+        added
             .map(|r| r.id().to_owned())
+            .filter(|id| all || !settled(id))
             .collect()
     }
 
     pub fn forget(&mut self, address: &str) {
         self.settings.added.retain(|a| a.address != address);
+        self.answers.remove(address);
         self.chosen = self.chosen.take().filter(|c| !c.is(address));
         self.list();
     }
@@ -1010,31 +1008,22 @@ impl State {
         let stopping = session.phase == Phase::Stopping;
         match msg {
             Msg::Ended(failure) => {
-                // Without a word while the dialog was open: too late.
-                let late = matches!(self.prompt, Some(Prompt::Pin { .. }));
                 self.prompt = None;
-                let Some(session) = self.session.take() else {
+                let (Some(session), Some(failure)) = (self.session.take(), failure) else {
                     return;
                 };
+                let reason = failure.reason;
                 let place = session.place();
                 let Session { what, to, .. } = session;
-                let theirs = [Reason::ReceiverLeft, Reason::Taken];
-                let error = |f: &Failure| !theirs.contains(&f.reason);
-                let error = failure.as_ref().is_none_or(error);
-                let reason = failure.as_ref().map(|f| f.reason);
-                let (title, hint) = match reason {
-                    Some(reason) => explain(reason, &to.name),
-                    None if late => (t().pin_late.to_owned(), t().pin_late_hint),
-                    None => return,
-                };
+                let (title, hint) = explain(reason, &to.name);
                 let mut hint = hint.to_owned();
                 let mut remedies = Vec::new();
                 let method = to.chosen_for(what.kind());
-                if let (Some(true), Some(method)) = (reason.map(may_be_the_method), method) {
+                if let (true, Some(method)) = (may_be_the_method(reason), method) {
                     hint = format!("{hint} {}", with(t().you_chose, &method.to_string()));
                     remedies.push(Remedy::Automatic);
                 }
-                if !reason.is_some_and(is_the_file) {
+                if !is_the_file(reason) {
                     remedies.push(Remedy::Again);
                 } else if remedies.is_empty() {
                     remedies.push(Remedy::AnotherFile);
@@ -1043,9 +1032,9 @@ impl State {
                     title,
                     hint,
                     remedies,
-                    blocked: reason == Some(Reason::Blocked),
-                    detail: failure.map_or(String::new(), |f| f.detail),
-                    error,
+                    blocked: reason == Reason::Blocked,
+                    detail: failure.detail,
+                    error: !matches!(reason, Reason::ReceiverLeft | Reason::Taken),
                     what,
                     to,
                     place,
@@ -1101,6 +1090,7 @@ pub fn item_width(width: f64, min: f64, gap: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use crabplay_client::Failure;
     use crabplay_core::{PlayState, Playback};
 
     use super::*;
@@ -1291,19 +1281,6 @@ mod tests {
     }
 
     #[test]
-    fn receivers_that_cannot_work_are_not_chosen() {
-        let mut s = State::new(Settings::default(), Ffmpeg::Ready);
-        let locked = Receiver::new("1", "Attic", Some(Note::NeedsPassword));
-        s.show(vec![locked.clone()]);
-        assert!(s.chosen.is_none());
-        s.show(vec![locked, receiver("Bedroom")]);
-        assert_eq!(listed(&s), ["Bedroom", "Attic"]);
-        assert_eq!(chosen(&s), Some("Bedroom"));
-        s.choose(1);
-        assert!(s.ready().is_none());
-    }
-
-    #[test]
     fn an_added_receiver_does_not_end_the_search() {
         let mut s = State::new(Settings::default(), Ffmpeg::Ready);
         s.prompt = Some(Prompt::Address {
@@ -1315,7 +1292,7 @@ mod tests {
         assert!(s.is_searching());
         wait(&mut s);
         assert!(s.needs_help());
-        assert_eq!(s.unanswered(), ["10.0.0.7"]);
+        assert_eq!(s.to_ask(false), ["10.0.0.7"]);
         // It is off, but may be on again when something is sent.
         s.answered("10.0.0.7", None);
         assert_eq!(s.ready().unwrap().note, Some(Note::Away));
@@ -1323,6 +1300,17 @@ mod tests {
         assert_eq!(chosen(&s), Some("Office"));
         assert_eq!(s.receivers[0].note, None);
         assert!(s.receivers[0].added);
+        assert!(s.to_ask(false).is_empty());
+        assert_eq!(s.to_ask(true), ["10.0.0.7"]);
+        // It is switched off, unless only one answer was lost.
+        for note in [None, Some(Note::Away)] {
+            s.answered("10.0.0.7", None);
+            let office = &s.receivers[0];
+            assert_eq!((office.name.as_str(), &office.note), ("Office", &note));
+            assert_eq!(s.to_ask(false), ["10.0.0.7"]);
+        }
+        s.answered("10.0.0.7", Some(receiver("Office")));
+        assert_eq!(s.receivers[0].note, None);
         s.add("10.0.0.7");
         assert_eq!(s.settings.added.len(), 1);
         // Its name is known at once in the next run.
@@ -1375,8 +1363,6 @@ mod tests {
     fn failure(reason: Reason) -> Msg {
         Msg::Ended(Some(Failure {
             reason,
-            title: String::new(),
-            hint: String::new(),
             detail: "d".into(),
         }))
     }
@@ -1740,7 +1726,7 @@ mod tests {
         let tv = s.ready().unwrap().clone();
         s.begin(What::Video("a.mp4".into()), tv, Duration::ZERO);
         let _pin = ask(&mut s);
-        s.handle(Msg::Ended(None));
+        s.handle(failure(Reason::PinMissing));
         assert!(s.prompt.is_none());
         assert_eq!(s.notice.unwrap().title, t().pin_late);
     }

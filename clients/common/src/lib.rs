@@ -1,6 +1,7 @@
 //! What the desktop clients share: a [`Job`] runs on a worker thread and
 //! reports to the UI as [`Msg`]s. The [`RateMeter`] is the command line's too.
 
+mod answer;
 mod failure;
 mod stats;
 
@@ -15,6 +16,7 @@ use crabplay_core::{
     Stopper,
 };
 
+pub use answer::Answer;
 pub use failure::{Failure, Reason};
 pub use stats::{clock, RateMeter, Rates};
 
@@ -45,24 +47,11 @@ pub enum Job {
     Screen(ScreenSource),
 }
 
-impl Job {
-    /// What the UI says while it runs.
-    pub fn title(&self) -> String {
-        match self {
-            Job::Video(p) | Job::Audio(p) => {
-                let name = p.file_name().unwrap_or(p.as_os_str());
-                format!("Playing {}", name.to_string_lossy())
-            }
-            Job::Screen(_) => "Sharing the screen".to_owned(),
-        }
-    }
-}
-
 /// From a running job to the UI.
 #[derive(Debug)]
 pub enum Msg {
     /// The receiver of this name shows a PIN. Answer on the sender; dropping
-    /// it gives up. Comes again, with a new PIN, when the answer was wrong.
+    /// it stops the job. Comes again, with a new PIN, when the answer was wrong.
     Pin(String, mpsc::Sender<String>),
     /// The PIN was right; the job goes on.
     Paired,
@@ -126,11 +115,16 @@ pub fn start(
     // The later requests come with an address instead of the name.
     let receiver = Arc::<OnceLock<PinRequest>>::default();
     let asking = receiver.clone();
+    let given_up = control.stopper.clone();
     let ask = move |req: &PinRequest| {
         let (answer, pin) = mpsc::channel();
         let name = &asking.get_or_init(|| req.clone()).name;
         pins(Msg::Pin(name.clone(), answer));
-        let pin = pin.recv_timeout(PIN_WAIT).ok();
+        let pin = pin.recv_timeout(PIN_WAIT);
+        if pin == Err(mpsc::RecvTimeoutError::Disconnected) {
+            given_up.stop();
+        }
+        let pin = pin.ok();
         answered.store(pin.is_some(), Ordering::Relaxed);
         pin
     };
@@ -361,11 +355,5 @@ mod tests {
         ));
         assert_eq!(end(&rx), None);
         assert_eq!(starts.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn titles() {
-        let title = Job::Video("/films/Tom & Jerry.mkv".into()).title();
-        assert_eq!(title, "Playing Tom & Jerry.mkv");
     }
 }

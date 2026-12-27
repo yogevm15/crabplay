@@ -71,9 +71,8 @@ class MainActivity : ComponentActivity() {
             val state by Controller.state.collectAsStateWithLifecycle()
             val home by model.home.collectAsStateWithLifecycle()
             val options by model.options.collectAsStateWithLifecycle()
-            val address by model.address.collectAsStateWithLifecycle()
             CrabPlayTheme {
-                App(state, home, options, address, soundBlocked = options.sound && !hearsApps, model.explained, actions)
+                App(state, home, options, soundBlocked = options.sound && !hearsApps, model.explained, actions)
             }
         }
     }
@@ -155,7 +154,8 @@ class MainActivity : ComponentActivity() {
         override fun choose(receiver: Receiver, method: Protocol?) {
             model.choose(receiver, method)
         }
-        override fun setAddress(address: String?) = model.setAddress(address)
+        override fun addAddress(address: String) = model.addAddress(address)
+        override fun removeAddress(address: String) = model.removeAddress(address)
         override fun start(job: Job) = ask(job)
 
         override fun startAutomatically(job: Job) {

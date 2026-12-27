@@ -40,8 +40,9 @@ receiver does not play as it is as a picture.
 What to expect:
 
 - With Google Cast files, Miracast and DLNA, the receiver connects to this
-  computer: a firewall has to let it in (Miracast uses TCP port 7236, the others
-  one that changes). crabplay says so when that seems to be the reason.
+  computer: a firewall has to let it in, at TCP port 7236 (`sudo ufw allow
+  7236/tcp`, for example). crabplay says so when that seems to be the reason, and
+  names the port: it is another one while something else uses this one.
 - Google Cast, Miracast and DLNA are new, and were only tried with receivers that
   are programs, such as Google's own, Kodi and gmediarender. Real TVs may differ.
 - A receiver whose connection is lost is looked for again for two minutes. A film
@@ -65,8 +66,12 @@ newer), for the current user:
 
 ```sh
 tar -xzf crabplay-*-linux-x86_64.tar.gz --strip-components=1 -C ~/.local
+sed -i "s|^Exec=|&$HOME/.local/bin/|" ~/.local/share/applications/io.github.crabplay.Gnome.desktop
 update-desktop-database ~/.local/share/applications
 ```
+
+With that path, the desktop finds the app at once. The command `crabplay` may need
+a new login, if there was no `~/.local/bin` before.
 
 All but the Android app need ffmpeg (6 or newer).
 

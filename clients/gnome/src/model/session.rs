@@ -10,7 +10,7 @@ use super::{Media, Receiver};
 use crate::i18n::{gettext, gettext_with, ngettext_with};
 use crate::settings::Settings;
 
-/// How much news of a position may ignore a seek: it was refused then.
+/// How much news of a file may ignore what the user wants: it was refused then.
 const PATIENCE: u32 = 10;
 
 /// How long a DLNA receiver may take to show the picture, in seconds. It has
@@ -38,6 +38,7 @@ pub struct Session {
     /// How it goes with a file that the receiver plays by itself.
     pub playback: Option<Playback>,
     seek: Option<Seek>,
+    turn: Option<Turn>,
     /// What may be in the way of [`playback`](Session::playback).
     pub limit: Option<Limit>,
     /// The receiver may be asking its viewer whether to allow this.
@@ -74,6 +75,14 @@ struct Seek {
     to: Duration,
     /// How often it was somewhere else since.
     elsewhere: u32,
+}
+
+/// To pause or to play on, which the receiver has not done yet.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Turn {
+    pause: bool,
+    /// How often it had not since.
+    missed: u32,
 }
 
 /// An option that has films sent as a picture, although the receiver could
@@ -129,6 +138,7 @@ impl Session {
             rates: None,
             playback: None,
             seek: None,
+            turn: None,
             limit: None,
             asks: false,
             asked: false,
@@ -225,6 +235,25 @@ impl Session {
         })
     }
 
+    /// What the receiver does with a file that it plays by itself, or will do
+    /// once it has followed.
+    pub fn state(&self) -> Option<PlayState> {
+        let now = self.playback?.state;
+        Some(match self.turn {
+            Some(Turn { pause: true, .. }) => PlayState::Paused,
+            Some(_) if now == PlayState::Paused => PlayState::Playing,
+            _ => now,
+        })
+    }
+
+    /// Notes that the receiver is told to pause, or to play on if it is
+    /// paused; returns whether it is to play.
+    pub fn play_or_pause(&mut self) -> bool {
+        let pause = self.state() != Some(PlayState::Paused);
+        self.turn = Some(Turn { pause, missed: 0 });
+        !pause
+    }
+
     /// Where the file is, or will be once the receiver has followed.
     pub fn position(&self) -> Duration {
         if let Some(seek) = &self.seek {
@@ -301,6 +330,7 @@ impl Session {
                 _ => {
                     self.playback = Some(*now);
                     self.seek.take_if(|seek| !seek.waits(now));
+                    self.turn.take_if(|turn| !turn.waits(now));
                 }
             },
             Msg::Behind(by) => self.behind = Some(*by),
@@ -315,6 +345,7 @@ impl Session {
         let methods = [
             Reason::NoAnswer,
             Reason::PairingFailed,
+            Reason::PinMissing,
             Reason::Blocked,
             Reason::NotPlayable,
             Reason::WifiDirectFailed,
@@ -364,7 +395,9 @@ impl Session {
             Reason::PairingFailed => {
                 gettext("After several wrong PINs, wait a few minutes before you try again.")
             }
-            Reason::PairingLost => gettext("Try again, and enter the PIN it shows."),
+            Reason::PinMissing | Reason::PairingLost => {
+                gettext("Try again, and enter the PIN it shows.")
+            }
             Reason::Refused => gettext("Try again, and allow CrabPlay when the TV asks."),
             Reason::Blocked => self.unblock(),
             Reason::Taken => gettext("Try again to play this there instead."),
@@ -396,13 +429,10 @@ impl Session {
         if self.asked {
             steps.push(gettext("Allow CrabPlay on the TV if it asks."));
         }
-        steps.push(match self.method() {
-            // The details say so if it was another one.
-            Some(Protocol::Miracast) => gettext(
-                "Allow CrabPlay (TCP port 7236) in the firewall of this computer, then try again.",
-            ),
-            _ => gettext("Allow CrabPlay in the firewall of this computer, then try again."),
-        });
+        // The details say so if it was another port.
+        steps.push(gettext(
+            "Allow CrabPlay (TCP port 7236) in the firewall of this computer, then try again.",
+        ));
         if self.receiver.way(self.media.kind()).need != Some(Need::WifiDirect) {
             steps.push(gettext("Both have to be on the same network."));
         }
@@ -419,12 +449,26 @@ impl Seek {
     }
 }
 
+impl Turn {
+    /// Whether the receiver has still to do it.
+    fn waits(&mut self, now: &Playback) -> bool {
+        self.missed += 1;
+        let done = match now.state {
+            PlayState::Playing => !self.pause,
+            PlayState::Paused => self.pause,
+            state => state != PlayState::Buffering,
+        };
+        !done && self.missed < PATIENCE
+    }
+}
+
 fn title(reason: Reason, receiver: &str) -> String {
     match reason {
         Reason::ReceiverLeft => gettext_with("{} Ended the Session", receiver),
         Reason::NoAnswer => gettext_with("{} Does Not Answer", receiver),
         Reason::ConnectionLost => gettext("Connection Lost"),
         Reason::PairingFailed => gettext("Pairing Failed"),
+        Reason::PinMissing => gettext("No PIN Was Entered"),
         Reason::PairingLost => gettext_with("{} Wants to Pair Again", receiver),
         Reason::Refused => gettext_with("{} Did Not Allow It", receiver),
         Reason::Blocked => gettext_with("{} Cannot Reach This Computer", receiver),
@@ -610,18 +654,15 @@ mod tests {
         let mut s = session();
         let hint = |s: &Session| s.explain(Reason::Blocked).1;
         assert!(!hint(&s).contains("on the TV"));
+        assert!(hint(&s).contains("7236"));
         assert!(hint(&s).contains("same network"));
         // It still counts once the connection was tried.
         s.receiver = receiver("TV", &[Protocol::Miracast]);
         s.update(&Msg::Asks);
         s.update(&Msg::Playing);
         assert!(hint(&s).starts_with("Allow CrabPlay on the TV"));
-        assert!(hint(&s).contains("7236"));
         s.receiver.screen.need = Some(Need::WifiDirect);
         assert!(!hint(&s).contains("same network"));
-        // Another method worked.
-        s.update(&Msg::Connected(Protocol::Cast));
-        assert!(!hint(&s).contains("7236"));
     }
 
     /// Before it plays.
@@ -769,6 +810,34 @@ mod tests {
         assert_eq!(s.position(), secs(98));
         s.update(&at(20));
         assert_eq!(s.position(), secs(20));
+    }
+
+    #[test]
+    fn pause_shows_before_the_receiver_does_it() {
+        let mut s = session();
+        assert_eq!(s.state(), None);
+        s.update(&at(20));
+        assert!(!s.play_or_pause());
+        s.update(&at(21));
+        assert_eq!(s.state(), Some(PlayState::Paused));
+        // Pressed twice, it plays on.
+        assert!(s.play_or_pause());
+        assert_eq!(s.state(), Some(PlayState::Playing));
+        s.play_or_pause();
+        let mut paused = Playback::default();
+        paused.state = PlayState::Paused;
+        s.update(&Msg::Playback(paused));
+        // Somebody let it play on at the TV.
+        s.update(&at(22));
+        assert_eq!(s.state(), Some(PlayState::Playing));
+        // The receiver does not do it.
+        s.play_or_pause();
+        for position in 23..32 {
+            s.update(&at(position));
+            assert_eq!(s.state(), Some(PlayState::Paused));
+        }
+        s.update(&at(32));
+        assert_eq!(s.state(), Some(PlayState::Playing));
     }
 
     #[test]

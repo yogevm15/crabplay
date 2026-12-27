@@ -21,12 +21,13 @@ pub const RESOLUTIONS: Choices<Option<(u32, u32)>> = &[
 pub const FRAME_RATES: Choices<u32> =
     &[(|_| "30 fps", 30), (|_| "60 fps", 60), (|_| "120 fps", 120)];
 
-/// Milliseconds. `None`: what works for the receiver.
+/// Milliseconds. `None`: what works for the receiver, which can be 750, so the
+/// long ones are longer.
 pub const DELAYS: Choices<Option<u32>> = &[
     (|t| t.automatic, None),
-    (|t| t.delay_short, Some(80)),
-    (|t| t.delay_long, Some(400)),
-    (|t| t.delay_very_long, Some(1000)),
+    (|t| t.delay_short, Some(100)),
+    (|t| t.delay_long, Some(1000)),
+    (|t| t.delay_very_long, Some(2000)),
 ];
 
 /// The index of `value` in `choices` (a choice an older version saved may be
@@ -127,7 +128,11 @@ impl Settings {
                 }),
                 "resolution" => s.resolution = parse_size(value),
                 "frame-rate" => s.frame_rate = value.parse().unwrap_or(s.frame_rate),
-                "delay-ms" => s.delay = value.parse().ok(),
+                // Older versions had others, shorter than some receivers need.
+                "delay-ms" => {
+                    let known = |ms: &u32| DELAYS.iter().any(|(_, d)| *d == Some(*ms));
+                    s.delay = value.parse().ok().filter(known);
+                }
                 "sound" => s.sound = value.parse().unwrap_or(s.sound),
                 "hardware-encoding" => {
                     s.hardware_encoding = value.parse().unwrap_or(s.hardware_encoding);
@@ -222,7 +227,7 @@ mod tests {
             ],
             resolution: Some((1280, 720)),
             frame_rate: 30,
-            delay: Some(400),
+            delay: Some(1000),
             sound: false,
             hardware_encoding: false,
             place: Some(Place {
@@ -243,6 +248,8 @@ mod tests {
         assert_eq!(Settings::parse(""), Settings::default());
         let text = "frame-rate=fast\nresolution=big\ndelay-ms=-5\nsound=maybe\nwindow=1 2\nx\n";
         assert_eq!(Settings::parse(text), Settings::default());
+        // A choice that is gone.
+        assert_eq!(Settings::parse("delay-ms=400").delay, None);
         // The window library refuses these.
         for bad in ["0 0 0 10 normal", "2147483647 0 10 10 normal"] {
             assert_eq!(parse_place(bad), None);
@@ -260,7 +267,7 @@ mod tests {
 
     #[test]
     fn unknown_choices_show_the_first() {
-        assert_eq!(index_of(DELAYS, &Some(400)), 2);
+        assert_eq!(index_of(DELAYS, &Some(1000)), 2);
         assert_eq!(index_of(DELAYS, &Some(123)), 0);
     }
 }

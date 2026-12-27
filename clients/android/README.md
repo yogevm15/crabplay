@@ -59,14 +59,15 @@ real; try changes on a phone.
 - `MainViewModel` finds receivers and remembers choices; `MainActivity` asks
   Android for permissions, files and the screen.
 - The licences in the settings are the repository's `NOTICE` and licence files,
-  and those of the crates that `crabplay-ffi` links, which the build collects.
+  and those of the crates that `crabplay-ffi` links, which `clients/licences.py`
+  collects, as it does for the other releases.
 - `Native` is the Rust side. Errors come with a code; `Texts.kt` has the
   words for it. All timestamps are `System.nanoTime()`.
 
 ## Build
 
-Needs the Android SDK (platform 37.1) with the NDK, a JDK 21, CMake, Rust with
-the Android targets and `cargo-ndk`:
+Needs the Android SDK (platform 37.1) with the NDK, a JDK 21, CMake, Python 3, Rust
+with the Android targets and `cargo-ndk`:
 
 ```sh
 rustup target add aarch64-linux-android x86_64-linux-android

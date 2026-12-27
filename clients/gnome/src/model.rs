@@ -6,6 +6,7 @@ mod session;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+use crabplay_client::Answer;
 use crabplay_core::{Device, Kind, Need, Protocol};
 
 use crate::i18n::{gettext, gettext_with};
@@ -95,36 +96,6 @@ pub struct Receiver {
     pub device: Option<Device>,
 }
 
-/// What came of asking at an address that the user added.
-#[derive(Debug, Clone, Default)]
-pub struct Answer {
-    /// Who answered last.
-    device: Option<Device>,
-    /// How often in a row nobody did.
-    missed: u32,
-}
-
-impl Answer {
-    /// Takes the next one: `None` if nobody answered.
-    pub fn update(&mut self, device: Option<Device>) {
-        self.missed = match device {
-            Some(_) => 0,
-            None => self.missed + 1,
-        };
-        self.device = device.or(self.device.take());
-    }
-
-    /// Somebody answered, and did so the last time.
-    pub fn is_settled(&self) -> bool {
-        self.device.is_some() && self.missed == 0
-    }
-
-    /// A single answer gets lost now and then.
-    fn is_away(&self) -> bool {
-        self.missed > u32::from(self.device.is_some())
-    }
-}
-
 impl Receiver {
     /// `None` if it takes nothing.
     pub fn found(device: &Device) -> Option<Receiver> {
@@ -146,8 +117,8 @@ impl Receiver {
     }
 
     /// One the user added, with the `answer` from its address if it was asked.
-    fn added(added: &Added, answer: Option<&Answer>) -> Receiver {
-        let device = answer.and_then(|a| a.device.as_ref());
+    fn added(added: &Added, answer: Option<&Answer<Device>>) -> Receiver {
+        let device = answer.and_then(Answer::last);
         let found = device.and_then(Receiver::found).unwrap_or_default();
         let ids = std::iter::once(added.address.clone()).chain(found.ids);
         let name = added.name.as_deref();
@@ -213,9 +184,8 @@ impl Receiver {
 
     /// The one thing to know before choosing it, for `file` if there is one.
     pub fn hint(&self, file: Option<&Media>) -> Option<String> {
-        // Some announce that they show a PIN as a password.
-        let pin = |kind| matches!(self.way(kind).need, Some(Need::Pin | Need::Password));
-        let direct = |kind| self.way(kind).need == Some(Need::WifiDirect);
+        let needs = |kind, need| self.way(kind).need == Some(need);
+        let pin = |kind| needs(kind, Need::Pin);
         let kind = file.map_or(Kind::Screen, Media::kind);
         if self.away {
             Some(gettext("Not found right now"))
@@ -227,7 +197,7 @@ impl Receiver {
             Some(gettext("Needs a PIN for the screen"))
         } else if let Some(chosen) = self.choice() {
             Some(gettext_with("Using {}", &chosen.to_string()))
-        } else if direct(kind) {
+        } else if needs(kind, Need::WifiDirect) {
             Some(gettext("Nearby, not on your network"))
         } else if file.is_none() && self.method(Kind::Screen) == Some(Protocol::Dlna) {
             Some(gettext("Screen several seconds behind"))
@@ -261,7 +231,7 @@ pub fn name_at<'a>(device: &'a Device, address: &str) -> Option<&'a str> {
 pub fn receivers(
     found: &[Device],
     added: &[Added],
-    answers: &HashMap<String, Answer>,
+    answers: &HashMap<String, Answer<Device>>,
 ) -> Vec<Receiver> {
     let found = found.iter().filter_map(Receiver::found);
     let added = added
@@ -534,7 +504,7 @@ pub(crate) mod tests {
             address: "10.0.0.7".into(),
             name: Some("Office".into()),
         };
-        let mut answers = HashMap::<String, Answer>::new();
+        let mut answers = HashMap::<String, Answer<Device>>::new();
         let list = |answers: &HashMap<_, _>| {
             let mut list = receivers(&[], std::slice::from_ref(&added), answers);
             list.swap_remove(0)
@@ -628,7 +598,7 @@ pub(crate) mod tests {
         let mut tv = receiver("TV", &[AirPlay]);
         tv.screen.need = Some(Need::Pin);
         assert_eq!(hints(&tv), ["Needs a PIN for the screen", ""]);
-        tv.video.need = Some(Need::Password);
+        tv.video.need = Some(Need::Pin);
         assert_eq!(hints(&tv), ["Needs a PIN"; 2]);
 
         let mut tv = receiver("TV", &[AirPlay, Dlna]);

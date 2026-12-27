@@ -272,8 +272,7 @@ impl Running {
         let receiver = &session.receiver.name;
         self.receiver.set_label(&gettext_with("On {}", receiver));
 
-        let playing = session.playback.map(|p| p.state);
-        let (sign, health) = match (&session.phase, playing) {
+        let (sign, health) = match (&session.phase, session.state()) {
             _ if session.asks() => (Sign::Busy, gettext("Allow CrabPlay on your TV")),
             (Phase::Connecting, _) => (Sign::Busy, gettext("Connecting…")),
             (Phase::Pairing { .. }, _) => (Sign::Busy, gettext("Pairing…")),

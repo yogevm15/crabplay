@@ -45,8 +45,8 @@ jobs:
           install -Dm644 -t "$NAME/share/applications" clients/gnome/data/*.desktop
           install -Dm644 -t "$NAME/share/metainfo" clients/gnome/data/*.metainfo.xml
           cp -r clients/gnome/data/icons "$NAME/share"
-          install -Dm644 -t "$NAME/share/doc/crabplay" \
-            LICENSE NOTICE crates/crabplay-fairplay/LICENSE-* crates/crabplay-core/LICENSES/*
+          python3 clients/licences.py "$NAME/share/doc/crabplay" \
+            -p crabplay-cli -p crabplay-gnome --target x86_64-unknown-linux-gnu
           "$NAME/bin/crabplay" --help
           if ldd "$NAME/bin/crabplay-gnome" | grep "not found"; then exit 1; fi
           tar -czf "$NAME.tar.gz" "$NAME"
@@ -72,11 +72,10 @@ jobs:
       - run: |
           pwsh -File clients/windows/package.ps1 "$NAME"
           pwsh -File clients/windows/dev/try.ps1 "$NAME"
-          mkdir "$NAME/licenses"
+          python clients/licences.py "$NAME/licenses" \
+            -p crabplay-cli -p crabplay-windows --target x86_64-pc-windows-msvc
           cp target/release/crabplay.exe "$NAME"
           cp clients/windows/README.md "$NAME/README.txt"
-          cp LICENSE NOTICE crates/crabplay-fairplay/LICENSE-* crates/crabplay-core/LICENSES/* \
-            "$NAME/licenses"
           "$NAME/crabplay.exe" --help
           7z a "$NAME.zip" "$NAME"
       - uses: actions/upload-artifact@v4

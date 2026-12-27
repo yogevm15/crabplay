@@ -64,7 +64,8 @@ class AppTest {
     private val actions = object : AppActions {
         override fun select(receiver: Receiver) { home = home.copy(selected = receiver) }
         override fun choose(receiver: Receiver, method: Protocol?) { done += receiver.id to method }
-        override fun setAddress(address: String?) { done += address }
+        override fun addAddress(address: String) { done += address }
+        override fun removeAddress(address: String) { done += "remove $address" }
         override fun start(job: Job) { done += job }
         override fun startAutomatically(job: Job) { done += "automatic" to job }
         override fun setMedia(media: Media?) { home = home.copy(media = media) }
@@ -99,7 +100,7 @@ class AppTest {
     }
 
     private fun show() = rule.setContent {
-        CrabPlayTheme { App(state, home, options, address = null, soundBlocked = false, explained = emptySet(), actions) }
+        CrabPlayTheme { App(state, home, options, soundBlocked = false, explained = emptySet(), actions) }
     }
 
     private fun click(text: String) = rule.onNodeWithText(text).performClick()
@@ -167,6 +168,25 @@ class AppTest {
     }
 
     @Test
+    fun `a receiver that was added can be removed, also when it does not answer`() {
+        val projector = Receiver("192.168.1.34", "Projector", added = true, missing = true)
+        home = Home(listOf(TV, projector), selected = projector)
+        show()
+        rule.onNodeWithContentDescription("Options for Projector").performClick()
+        rule.onAllNodesWithText("Automatic (recommended)").assertCountEquals(0)
+        click("Remove")
+        // Not one that the search has found.
+        val ways = Kind.entries.associateWith { listOf(Protocol.AIRPLAY, Protocol.DLNA) }
+        home = Home(listOf(TV.copy(protocols = ways), projector.copy(protocols = ways, missing = false)))
+        rule.onNodeWithContentDescription("How to connect to Projector").performClick()
+        rule.onNodeWithText("Automatic (recommended)").assertExists()
+        click("Remove")
+        rule.onNodeWithContentDescription("How to connect to Living Room").performClick()
+        rule.onAllNodesWithText("Remove").assertCountEquals(0)
+        assertEquals(List(2) { "remove 192.168.1.34" }, done)
+    }
+
+    @Test
     fun `a shared file asks where to`() {
         val film = Media(Kind.VIDEO, title = "Norway")
         home = Home(listOf(TV, BED), selected = TV, media = film)
@@ -227,7 +247,6 @@ class AppTest {
             Triple(airplay.copy(needs = mapOf(Kind.SCREEN to Need.PIN)), null, "Needs a PIN for the screen"),
             Triple(airplay.copy(needs = mapOf(Kind.SCREEN to Need.PIN)), Kind.SCREEN, "Needs a PIN"),
             Triple(airplay.copy(needs = mapOf(Kind.SCREEN to Need.PIN)), Kind.VIDEO, null),
-            Triple(airplay.copy(needs = allNeed(Need.PASSWORD)), null, "Password-protected, not supported"),
             Triple(BEAMER, null, "Nearby, not on your network"),
         )) {
             assertEquals("$receiver for $kind", note, resources.note(receiver, kind))
@@ -306,6 +325,21 @@ class AppTest {
         rule.onNodeWithText("Connection lost. Reconnecting…").assertExists()
         click("Stop")
         assertEquals(listOf("stop", "stop"), done)
+    }
+
+    @Test
+    fun `the time of a film stands still while the receiver is away`() {
+        val film = Job(Media(Kind.VIDEO, title = "Norway"), TV)
+        val minuteAgo = SystemClock.elapsedRealtime() - 60_000
+        val playing = Phase.Playing(minuteAgo, Health.RECONNECTING, durationMs = 180_000, seenMs = 42_000)
+        state = State.Running(film, playing)
+        show()
+        rule.onNodeWithText("00:42 / 03:00").assertIsDisplayed()
+        state = State.Running(film, playing.copy(health = Health.SMOOTH))
+        rule.onNodeWithText("01:00 / 03:00").assertIsDisplayed()
+        // The screen goes on.
+        state = State.Running(SCREEN, playing.copy(durationMs = null))
+        rule.onNodeWithText("01:00").assertIsDisplayed()
     }
 
     @Test
@@ -590,7 +624,7 @@ class AppTest {
         rule.onNodeWithContentDescription("Settings").performClick()
         rule.onNodeWithText("Open-source licences").performScrollTo().performClick()
         val list = rule.onNode(hasScrollAction())
-        val files = rule.activity.assets.list("licences")!!.toList() - "NOTICE"
+        val files = rule.activity.assets.list("licences")!!.map { it.removeSuffix(".txt") } - "NOTICE"
         // From the repository, and from what cargo has downloaded.
         val some = listOf("opus, BSD-3-Clause", "crabplay-fairplay, LGPL-3.0 (with GPL-3.0)", "ring, Apache-2.0 AND ISC", "bytes, MIT")
         assertTrue("$files", files.containsAll(some))

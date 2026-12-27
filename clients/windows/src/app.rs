@@ -25,6 +25,9 @@ const CLOSE_WAIT: Duration = Duration::from_secs(5);
 /// Seconds until the added addresses are asked again that did not answer.
 const ASK_AGAIN: u32 = 15;
 
+/// One that did is asked whether it is still there every so many times.
+const ASK_SETTLED: u32 = 4;
+
 const VIDEO: FileKind = FileKind {
     title: |t| t.play_video,
     name: |t| t.videos,
@@ -129,6 +132,7 @@ struct App {
     picking: bool,
     /// Seconds since addresses were asked.
     asked: u32,
+    round: u32,
     timer: Option<ComponentTimer>,
 }
 
@@ -167,7 +171,8 @@ impl App {
         state.mouse_down = system::mouse_down();
         state.tick();
         if self.asked >= ASK_AGAIN {
-            self.ask(self.state.unanswered(), cx);
+            self.round = (self.round + 1) % ASK_SETTLED;
+            self.ask(self.state.to_ask(self.round == 0), cx);
         }
         self.wait_a_second(cx);
     }
@@ -296,7 +301,7 @@ impl App {
             if let Some(discovery) = &self.discovery {
                 discovery.resume();
             }
-            self.ask(self.state.unanswered(), cx);
+            self.ask(self.state.to_ask(false), cx);
         }
         self.state.handle(msg);
         // The window is often behind others by now, above all while it
@@ -335,9 +340,10 @@ impl Component for App {
             lister: None,
             picking: false,
             asked: 0,
+            round: 0,
             timer: None,
         };
-        app.ask(app.state.unanswered(), cx);
+        app.ask(app.state.to_ask(false), cx);
         app.wait_a_second(cx);
         app
     }

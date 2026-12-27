@@ -120,15 +120,6 @@ impl Device {
         Error::unsupported(format!("{} does not play this: {why}", self.name))
     }
 
-    /// The error of a renderer that cannot fetch anything.
-    fn blocked(&self) -> Error {
-        let what = format!(
-            "{} cannot reach this computer: allow CrabPlay in the firewall",
-            self.name
-        );
-        Error::unsupported(what).with_code("blocked")
-    }
-
     /// Has it play what `didl` describes, from `shelf`. Whether it really does
     /// is for [`confirm`](Self::confirm) to find out.
     pub fn play(&self, didl: &Didl<'_>, shelf: &Shelf) -> Result<()> {
@@ -136,9 +127,9 @@ impl Device {
         // It read the first bytes, or tried to.
         let blocked = !shelf.asked();
         result.map_err(|failure| match failure {
-            Failure::Fault(716) if blocked => self.blocked(),
+            Failure::Fault(716) if blocked => shelf.blocked(),
             Failure::Broken(e) if e.code() == Some(UNREACHABLE) => e,
-            Failure::Broken(e) if e.kind() == ErrorKind::Timeout && blocked => self.blocked(),
+            Failure::Broken(e) if e.kind() == ErrorKind::Timeout && blocked => shelf.blocked(),
             Failure::Broken(e) if e.kind() == ErrorKind::Timeout => self.refused(e),
             Failure::Broken(e) => e,
             fault => self.refused(fault),
@@ -232,7 +223,7 @@ impl Device {
                 _ => BEGIN,
             };
             if !asked && waited > FETCH {
-                return Err(self.blocked());
+                return Err(offered.shelf.blocked());
             } else if !fetched && waited > FETCH {
                 return Err(self.refused("it did not fetch it"));
             } else if look.failed && waited > POLL

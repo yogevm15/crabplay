@@ -58,7 +58,6 @@
 
     <!-- What else to know about a receiver: one short line under its name. -->
     <string name="missing">Not found right now</string>
-    <string name="needs_password">Password-protected, not supported</string>
     <string name="music_only">Music only</string>
     <string name="needs_pin">Needs a PIN</string>
     <string name="screen_needs_pin">Needs a PIN for the screen</string>
@@ -77,6 +76,8 @@
 
     <!-- How to connect to a receiver that knows several ways -->
     <string name="how_to_connect">How to connect to %1$s</string>
+    <!-- The same for one that knows a single way, but can be removed. -->
+    <string name="options_for">Options for %1$s</string>
     <string name="choice_not_kept">The choice could not be saved. Turn on %1$s first.</string>
     <string name="automatic">Automatic (recommended)</string>
     <string name="automatic_text">Uses what works best.</string>
@@ -225,14 +226,14 @@
     <string name="settings">Settings</string>
     <string name="picture">Picture</string>
     <string name="resolution">Resolution</string>
-    <string name="resolution_text">720p is less sharp, but better for slow Wi-Fi.</string>
+    <string name="resolution_text">720p is less sharp, but better for slow Wi-Fi. Larger videos can’t be paused then.</string>
     <string name="lines">%1$dp</string>
     <string name="frame_rate">Frame rate for screen sharing</string>
     <string name="frame_rate_text">60 fps is smoother. 30 fps is easier on the battery and slow Wi-Fi.</string>
     <string name="frames">%1$d fps</string>
     <string name="sound">Sound</string>
     <string name="send_sound">Send sound</string>
-    <string name="send_sound_text">Your screen and videos play with sound on the receiver.</string>
+    <string name="send_sound_text">Your screen and videos play with sound on the receiver. Without it, videos can’t be paused.</string>
     <string name="send_sound_blocked">To send sound while sharing your screen, allow the microphone permission.</string>
     <string name="delay">Delay between phone and receiver</string>
     <string name="delay_automatic">Automatic</string>

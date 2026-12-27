@@ -69,7 +69,6 @@ fun Resources.note(receiver: Receiver, kind: Kind?): String? {
     val kinds = kind?.let(::setOf) ?: receiver.protocols.keys
     return when {
         receiver.missing -> getString(R.string.missing)
-        receiver.isLocked -> getString(R.string.needs_password)
         forMusic && kind != Kind.AUDIO -> getString(R.string.music_only)
         kind != null && !receiver.can(kind) -> getString(
             when (kind) {

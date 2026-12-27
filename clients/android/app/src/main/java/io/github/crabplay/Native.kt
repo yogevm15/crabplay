@@ -19,8 +19,6 @@ enum class Protocol(val id: String, val title: String) {
 enum class Need(val id: String) {
     /** The TV will show a PIN: it is not paired yet. */
     PIN("pin"),
-    /** The core cannot give one. */
-    PASSWORD("password"),
     /** It is not on the network: only [WifiDirect] gets there. */
     WIFI_DIRECT("wifi-direct"),
 }
@@ -40,6 +38,8 @@ data class Receiver(
     val chosen: Protocol? = null,
     /** What may have been saved for it before [id] was known, or by an older version. */
     val otherIds: List<String> = emptyList(),
+    /** The search has not found it: [id] is the address that the user gave. */
+    val added: Boolean = false,
     /** The user gave its address, but nothing answers there now. */
     val missing: Boolean = false,
 ) : Parcelable {
@@ -57,9 +57,6 @@ data class Receiver(
 
     /** What [kind] is sent with first; null: not known. */
     fun method(kind: Kind) = protocols[kind]?.let { ways -> chosen?.takeIf { it in ways } ?: ways.first() }
-
-    /** It wants a password, whatever is sent. */
-    val isLocked get() = protocols.isNotEmpty() && protocols.keys.all { needs[it] == Need.PASSWORD }
 
     companion object {
         /** Called by the core. [protocols], separated by commas, and [needs] are those of each [Kind]. */
