@@ -8,6 +8,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
@@ -58,8 +59,13 @@ class WifiDirectTest {
         var picky: Int? = 0
         val intents = mutableListOf<Int?>()
         @Volatile var group: Group? = null
+        @Volatile var searching = false
 
+        override suspend fun stopDiscovery() {
+            searching = false
+        }
         override suspend fun discover(): Boolean {
+            searching = true
             if (around.isEmpty()) around = listOf(tv, Peer("02:00:00:00:00:02", "In use", isFree = false))
             return true
         }
@@ -135,8 +141,19 @@ class WifiDirectTest {
         assertEquals("127.0.0.1", link.open(MAC, 7236).address)
         search.cancelAndJoin()
         assertEquals(7236, shell.port)
+        assertTrue("a session may be joining a receiver", radio.searching)
         link.close()
         assertNull(shell.port)
+    }
+
+    @Test
+    fun `leaves the Wi-Fi alone when the search ends`() = runBlocking {
+        val wifiDirect = wifiDirect()
+        wifiDirect.want(true)
+        val search = launch { wifiDirect.search {} }
+        withTimeout(10_000) { while (!radio.searching) delay(20) }
+        search.cancelAndJoin()
+        assertFalse(radio.searching)
     }
 
     @Test

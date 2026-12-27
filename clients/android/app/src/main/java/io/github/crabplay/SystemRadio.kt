@@ -72,6 +72,10 @@ class SystemRadio(private val context: Context) : Radio {
 
     override suspend fun discover() = done { manager!!.discoverPeers(channel(), it) }
 
+    override suspend fun stopDiscovery() {
+        done { manager!!.stopPeerDiscovery(channel(), it) }
+    }
+
     override suspend fun peers(): List<Peer> = suspendCancellableCoroutine { waiting ->
         manager!!.requestPeers(channel()) { found ->
             waiting.resume(found?.deviceList.orEmpty().filter(::isReceiver).map(::Peer))

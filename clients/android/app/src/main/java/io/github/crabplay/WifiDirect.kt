@@ -90,6 +90,7 @@ interface Radio {
 
     /** Searches for two minutes, or until it connects. False: Android refuses. */
     suspend fun discover(): Boolean
+    suspend fun stopDiscovery()
     /** All Miracast receivers found. */
     suspend fun peers(): List<Peer>
     /** Invites a receiver. [ownerIntent] says how much the phone wants to own the group, 0 to 15. False: Android refuses. */
@@ -174,8 +175,8 @@ class WifiDirect(
             report(emptyList())
             if (!wanted) return@collectLatest
             val me = Any()
+            var asked: TimeSource.Monotonic.ValueTimeMark? = null
             try {
-                var asked: TimeSource.Monotonic.ValueTimeMark? = null
                 while (true) {
                     refresh()
                     if (state.value.findObstacle != null) {
@@ -193,7 +194,14 @@ class WifiDirect(
                     delay(LOOK_AGAIN)
                 }
             } finally {
-                withContext(NonCancellable) { silence(me) }
+                withContext(NonCancellable) {
+                    silence(me)
+                    // Android would search on, on the Wi-Fi that a stream may need now. But not while a session,
+                    // which announces itself first, may be joining a receiver: that would fail.
+                    announcing.withLock {
+                        if (asked != null && announcers.isEmpty()) radio.stopDiscovery()
+                    }
+                }
             }
         }
 
