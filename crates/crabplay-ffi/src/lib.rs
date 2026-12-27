@@ -575,7 +575,7 @@ fn take_exception(env: &mut JNIEnv) -> Option<(Option<&'static str>, String)> {
 
 /// Whether the connection to the receiver is lost and being restored.
 fn is_lost(s: &Stream) -> bool {
-    s.receivers().iter().any(|r| r.state == ReceiverState::Lost)
+    s.receivers().iter().any(|r| r.lost)
 }
 
 #[no_mangle]
