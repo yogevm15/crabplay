@@ -11,7 +11,7 @@ use std::time::Duration;
 use adw::prelude::*;
 use crabplay_client::{Failure, Job, Msg};
 use crabplay_core::{
-    choose_protocol, probe, Device, Discovery, Encoder, Kind, Options, PlayState, Protocol, Remote,
+    choose_protocol, probe, Device, Discovery, Encoder, Kind, Options, Protocol, Remote,
     ScreenSource, Search, Stopper, WifiDirect,
 };
 use gtk::{gio, glib};
@@ -842,13 +842,12 @@ impl App {
     }
 
     fn play_or_pause(self: &Rc<Self>) {
-        let playback = self.session.borrow().as_ref().and_then(|s| s.playback);
-        if let (Some(running), Some(playback)) = (&*self.running.borrow(), playback) {
-            // The receiver says when it has done so.
-            running
-                .remote
-                .set_playing(playback.state == PlayState::Paused);
+        if let (Some(running), Some(session)) =
+            (&*self.running.borrow(), &mut *self.session.borrow_mut())
+        {
+            running.remote.set_playing(session.play_or_pause());
         }
+        self.show();
     }
 
     /// Where the file is that plays.

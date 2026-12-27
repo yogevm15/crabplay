@@ -10,7 +10,7 @@ use super::{Media, Receiver};
 use crate::i18n::{gettext, gettext_with, ngettext_with};
 use crate::settings::Settings;
 
-/// How much news of a position may ignore a seek: it was refused then.
+/// How much news of a file may ignore what the user wants: it was refused then.
 const PATIENCE: u32 = 10;
 
 /// How long a DLNA receiver may take to show the picture, in seconds. It has
@@ -38,6 +38,7 @@ pub struct Session {
     /// How it goes with a file that the receiver plays by itself.
     pub playback: Option<Playback>,
     seek: Option<Seek>,
+    turn: Option<Turn>,
     /// What may be in the way of [`playback`](Session::playback).
     pub limit: Option<Limit>,
     /// The receiver may be asking its viewer whether to allow this.
@@ -74,6 +75,14 @@ struct Seek {
     to: Duration,
     /// How often it was somewhere else since.
     elsewhere: u32,
+}
+
+/// To pause or to play on, which the receiver has not done yet.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Turn {
+    pause: bool,
+    /// How often it had not since.
+    missed: u32,
 }
 
 /// An option that has films sent as a picture, although the receiver could
@@ -129,6 +138,7 @@ impl Session {
             rates: None,
             playback: None,
             seek: None,
+            turn: None,
             limit: None,
             asks: false,
             asked: false,
@@ -225,6 +235,25 @@ impl Session {
         })
     }
 
+    /// What the receiver does with a file that it plays by itself, or will do
+    /// once it has followed.
+    pub fn state(&self) -> Option<PlayState> {
+        let now = self.playback?.state;
+        Some(match self.turn {
+            Some(Turn { pause: true, .. }) => PlayState::Paused,
+            Some(_) if now == PlayState::Paused => PlayState::Playing,
+            _ => now,
+        })
+    }
+
+    /// Notes that the receiver is told to pause, or to play on if it is
+    /// paused; returns whether it is to play.
+    pub fn play_or_pause(&mut self) -> bool {
+        let pause = self.state() != Some(PlayState::Paused);
+        self.turn = Some(Turn { pause, missed: 0 });
+        !pause
+    }
+
     /// Where the file is, or will be once the receiver has followed.
     pub fn position(&self) -> Duration {
         if let Some(seek) = &self.seek {
@@ -301,6 +330,7 @@ impl Session {
                 _ => {
                     self.playback = Some(*now);
                     self.seek.take_if(|seek| !seek.waits(now));
+                    self.turn.take_if(|turn| !turn.waits(now));
                 }
             },
             Msg::Behind(by) => self.behind = Some(*by),
@@ -416,6 +446,19 @@ impl Seek {
         self.elsewhere += 1;
         let made = now.position.abs_diff(self.to) <= now.position.abs_diff(self.from);
         now.seekable && !made && self.elsewhere < PATIENCE
+    }
+}
+
+impl Turn {
+    /// Whether the receiver has still to do it.
+    fn waits(&mut self, now: &Playback) -> bool {
+        self.missed += 1;
+        let done = match now.state {
+            PlayState::Playing => !self.pause,
+            PlayState::Paused => self.pause,
+            state => state != PlayState::Buffering,
+        };
+        !done && self.missed < PATIENCE
     }
 }
 
@@ -767,6 +810,34 @@ mod tests {
         assert_eq!(s.position(), secs(98));
         s.update(&at(20));
         assert_eq!(s.position(), secs(20));
+    }
+
+    #[test]
+    fn pause_shows_before_the_receiver_does_it() {
+        let mut s = session();
+        assert_eq!(s.state(), None);
+        s.update(&at(20));
+        assert!(!s.play_or_pause());
+        s.update(&at(21));
+        assert_eq!(s.state(), Some(PlayState::Paused));
+        // Pressed twice, it plays on.
+        assert!(s.play_or_pause());
+        assert_eq!(s.state(), Some(PlayState::Playing));
+        s.play_or_pause();
+        let mut paused = Playback::default();
+        paused.state = PlayState::Paused;
+        s.update(&Msg::Playback(paused));
+        // Somebody let it play on at the TV.
+        s.update(&at(22));
+        assert_eq!(s.state(), Some(PlayState::Playing));
+        // The receiver does not do it.
+        s.play_or_pause();
+        for position in 23..32 {
+            s.update(&at(position));
+            assert_eq!(s.state(), Some(PlayState::Paused));
+        }
+        s.update(&at(32));
+        assert_eq!(s.state(), Some(PlayState::Playing));
     }
 
     #[test]
