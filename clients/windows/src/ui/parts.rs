@@ -2,7 +2,8 @@
 
 use windows_reactor::*;
 
-use crate::model::{self, State};
+use super::Links;
+use crate::model::{self, Look, State};
 
 // Glyphs of Segoe Fluent Icons, which Windows 10 has as Segoe MDL2 Assets.
 pub const SCREEN: &str = "\u{E7F4}";
@@ -15,6 +16,7 @@ pub const ERROR: &str = "\u{E783}";
 pub const WARNING: &str = "\u{E7BA}";
 pub const INFO: &str = "\u{E946}";
 pub const WINDOW: &str = "\u{E737}";
+pub const DONE: &str = "\u{E930}";
 
 /// The widest a column of text and controls gets.
 pub const COLUMN: f64 = 560.0;
@@ -34,7 +36,7 @@ pub const OVERHANG: Thickness = Thickness {
 /// How wide the items of a grid view are that fill the column, each at least
 /// `min` wide unless there is only one in a row.
 pub fn item_width(state: &State, min: f64) -> f64 {
-    let column = state.width.clamp(super::SMALLEST.0, COLUMN);
+    let column = state.size.0.clamp(super::SMALLEST.0, COLUMN);
     model::item_width(column - 2.0 * MARGIN, min, GAP)
 }
 
@@ -53,15 +55,28 @@ pub fn strong(s: impl AsRef<str>) -> TextBlock {
     text(s, 14.0).font_weight(FontWeight::SEMI_BOLD)
 }
 
-/// Text of less importance.
-pub fn quiet(s: impl AsRef<str>, size: f64) -> TextBlock {
-    text(s, size).opacity(0.7)
+/// Text of less importance; as clear as the rest in a contrast theme.
+pub fn quiet(s: impl AsRef<str>, size: f64, look: Look) -> TextBlock {
+    text(s, size).opacity(if look.high_contrast { 1.0 } else { 0.7 })
+}
+
+/// In one line, with the whole text in a tooltip.
+pub fn line(t: TextBlock) -> TextBlock {
+    t.text_wrapping(TextWrapping::NoWrap)
+        .text_trimming(TextTrimming::CharacterEllipsis)
+        .vertical_alignment(VerticalAlignment::Center)
 }
 
 pub fn heading(s: impl AsRef<str>, size: f64) -> TextBlock {
     text(s, size)
         .font_weight(FontWeight::SEMI_BOLD)
         .automation_heading_level(AutomationHeadingLevel::Level1)
+}
+
+/// How far down an icon of 16 pixels has to be to stand beside a line of
+/// text.
+pub fn beside(look: Look) -> f64 {
+    ((look.line(14.0) - 16.0) / 2.0).round()
 }
 
 /// A margin above only.
@@ -101,8 +116,39 @@ pub fn card(content: impl Into<View>) -> Border {
         .content(content)
 }
 
+/// How serious something is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    Plain,
+    Caution,
+    Critical,
+}
+
+/// The colour of an icon that says so. Those for a caution are Windows' own,
+/// which the library has no names for.
+pub fn tone_color(tone: Tone, look: Look) -> Brush {
+    match tone {
+        Tone::Critical => ThemeBrush::SystemCritical.into(),
+        Tone::Caution if look.high_contrast => ThemeBrush::PrimaryText.into(),
+        Tone::Caution if look.dark => Color::rgb(0xFC, 0xE1, 0x00).into(),
+        Tone::Caution => Color::rgb(0x9D, 0x5D, 0x00).into(),
+        Tone::Plain => ThemeBrush::PrimaryText.into(),
+    }
+}
+
+/// The background that goes with it.
+pub fn tone_background(tone: Tone, look: Look) -> Brush {
+    match tone {
+        Tone::Critical => ThemeBrush::SystemCriticalBackground.into(),
+        Tone::Caution if look.high_contrast => ThemeBrush::CardBackground.into(),
+        Tone::Caution if look.dark => Color::rgb(0x43, 0x35, 0x19).into(),
+        Tone::Caution => Color::rgb(0xFF, 0xF4, 0xCE).into(),
+        Tone::Plain => ThemeBrush::CardBackground.into(),
+    }
+}
+
 /// Content in a column in the middle.
-pub fn centered(content: impl Into<View>) -> Border {
+fn centered(content: impl Into<View>) -> Border {
     Border::new()
         .max_width(COLUMN)
         .padding(Thickness::new(MARGIN, 8.0, MARGIN, MARGIN))
@@ -110,8 +156,31 @@ pub fn centered(content: impl Into<View>) -> Border {
 }
 
 /// A page that scrolls.
-pub fn page(content: impl Into<View>) -> ScrollViewer {
-    // The grid, because a scroll viewer does not center what has a maximum
+pub fn page(content: impl Into<View>, links: &Links) -> ScrollView {
+    // The grid, because a scroll view does not center what has a maximum
     // width.
-    ScrollViewer::new().content(Grid::new().children((centered(content),)))
+    ScrollView::new()
+        .element_ref(&links.list.view)
+        .content(Grid::new().children((centered(content),)))
+}
+
+/// A page with its buttons below, which stay in place. A line parts them
+/// while something is hidden behind it.
+pub fn page_with_buttons(
+    content: impl Into<View>,
+    buttons: impl Into<View>,
+    state: &State,
+    links: &Links,
+) -> View {
+    let line = if state.more_below { 1.0 } else { 0.0 };
+    let buttons = Border::new()
+        .grid_row(1)
+        .border_brush(ThemeBrush::CardStroke)
+        .border_thickness(Thickness::new(0.0, line, 0.0, 0.0))
+        .padding(Thickness::new(0.0, 9.0 - line, 0.0, 0.0))
+        .content(centered(buttons));
+    Grid::new()
+        .rows([GridLength::STAR, GridLength::Auto])
+        .children((page(content, links), buttons))
+        .into()
 }

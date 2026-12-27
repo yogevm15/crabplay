@@ -17,10 +17,16 @@ path = "src/main.rs"
 [[bin]]
 name = "crabplay-windows-states"
 path = "dev/states.rs"
-required-features = ["states"]
+required-features = ["dev"]
+
+# Hears what screen readers would, for the test of the package. Not shipped.
+[[bin]]
+name = "crabplay-windows-listen"
+path = "dev/listen.rs"
+required-features = ["dev"]
 
 [features]
-states = []
+dev = []
 
 [dependencies]
 crabplay-client = { path = "../common" }
@@ -30,7 +36,11 @@ crabplay-core = { path = "../../crates/crabplay-core", features = ["fairplay"] }
 # A preview: its API changes between versions, and the setup crate's runtime
 # has to match.
 windows-reactor = "=0.101.0"
+windows-core = "0.101"
 windows = { version = "0.101", features = [
+    "Foundation_Collections",
+    "UI_ViewManagement",
+    "Win32_Globalization",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Storage_Xps",
@@ -39,6 +49,8 @@ windows = { version = "0.101", features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Ole",
+    "Win32_System_Registry",
+    "Win32_UI_Accessibility",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",

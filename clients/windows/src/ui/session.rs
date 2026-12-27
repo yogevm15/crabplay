@@ -3,100 +3,127 @@
 use windows_reactor::*;
 
 use super::parts::*;
-use super::Send;
+use super::{Links, Send};
 use crate::app::Message;
-use crate::model::{Phase, Session, What};
+use crate::model::{Phase, Session, State, What};
+use crate::text::{decimal, t, with};
 
-pub fn view(session: &Session, start: &ElementRef, send: &Send) -> View {
-    let busy = session.phase != Phase::Playing;
+pub fn view(session: &Session, state: &State, links: &Links, send: &Send) -> View {
     let center = |t: TextBlock| t.text_alignment(TextAlignment::Center);
-    let status = if session.slow() {
-        body(session.status())
-    } else {
-        quiet(session.status(), 14.0)
-    };
-    // Keyed: the button keeps the keyboard when the clock appears.
-    let mut parts = vec![
-        keyed("picture", picture(&session.what, busy)),
-        keyed(
-            "headline",
-            center(heading(session.headline(), 20.0))
-                .margin(above(24.0))
-                .automation_live_setting(AutomationLiveSetting::Polite),
-        ),
-        keyed(
-            "title",
-            center(body(session.what.title()))
-                .max_lines(2)
-                .text_trimming(TextTrimming::CharacterEllipsis)
-                .margin(above(4.0)),
-        ),
-        keyed(
-            "status",
-            center(status)
-                .margin(above(4.0))
-                .automation_live_setting(AutomationLiveSetting::Polite),
-        ),
-        keyed("stop", stop(session, start, send)),
+    let waiting = session.phase != Phase::Playing;
+    // Everything has its place from the start, also what comes later:
+    // nothing may move while it plays.
+    let clock = text(session.rates.clock(), 28.0).opacity(match session.rates.elapsed_ms {
+        0 => 0.0,
+        _ => 1.0,
+    });
+    let mut parts: Vec<View> = vec![
+        picture(&session.what, waiting),
+        center(heading(session.headline(), 20.0))
+            .margin(above(20.0))
+            .into(),
+        center(body(session.what.title()))
+            .max_lines(2)
+            .text_trimming(TextTrimming::CharacterEllipsis)
+            .margin(above(4.0))
+            .tooltip(session.what.title()),
+        center(clock).margin(above(12.0)).into(),
+        status(session, state),
     ];
-    if session.rates.elapsed_ms > 0 {
-        let clock = center(text(session.rates.clock(), 28.0)).margin(above(16.0));
-        parts.insert(3, keyed("clock", clock));
-    }
     if session.phase != Phase::Connecting {
-        parts.push(keyed("details", details(session, send)));
+        parts.push(details(session, state, send));
     }
     let parts = StackPanel::new()
-        .keyed_children(parts)
-        .vertical_alignment(VerticalAlignment::Center);
-    page(parts).into()
+        .children(parts)
+        .margin(above(space_above(state.size.1)));
+    page_with_buttons(parts, stop(session, links, send), state, links)
+}
+
+/// Puts the content a little above the middle of a high window. Not aligned:
+/// it would move whenever its height changes.
+fn space_above(window: f64) -> f64 {
+    /// What the page and the parts around it need without the open details.
+    const NEEDED: f64 = 540.0;
+    ((window - NEEDED) / 3.0).clamp(8.0, 160.0).round()
 }
 
 /// The kind of thing that is sent; a ring turns around it while it has to be
 /// waited for.
-fn picture(what: &What, busy: bool) -> View {
+fn picture(what: &What, waiting: bool) -> View {
+    const SIZE: f64 = 104.0;
     let (icon, name) = match what {
-        What::Video(_) => (VIDEO, "Video"),
-        What::Audio(_) => (MUSIC, "Music"),
-        What::Screen(..) => (SCREEN, "Screen"),
+        What::Video(_) => (VIDEO, t().video),
+        What::Audio(_) => (MUSIC, t().music),
+        What::Screen(..) => (SCREEN, t().screen),
     };
     Grid::new()
-        .width(112.0)
-        .height(112.0)
+        .width(SIZE)
+        .height(SIZE)
         .children((
-            card("").corner_radius(56.0),
+            card("").corner_radius(SIZE / 2.0),
             ProgressRing::new()
-                .width(112.0)
-                .height(112.0)
-                .is_active(busy),
-            glyph(icon, 44.0)
+                .width(SIZE)
+                .height(SIZE)
+                .is_active(waiting),
+            glyph(icon, 40.0)
                 .foreground(ThemeBrush::AccentText)
                 .automation_name(name),
         ))
         .into()
 }
 
-fn stop(session: &Session, start: &ElementRef, send: &Send) -> View {
-    let button = match session.phase {
-        Phase::Connecting => Button::new().content("Cancel"),
-        _ => action(STOP, "Stop").style(ButtonStyle::Accent),
+/// How it goes, in words, on up to two lines that are always kept free.
+fn status(session: &Session, state: &State) -> View {
+    const ICON: f64 = 16.0;
+    const GAP: f64 = 8.0;
+    let words = session.status();
+    let look = state.look;
+    let text = if session.troubled() {
+        body(&words)
+    } else {
+        quiet(&words, 14.0, look)
     };
-    button
-        .element_ref(start)
-        .is_enabled(session.phase != Phase::Stopping)
-        .width(200.0)
-        .min_height(48.0)
-        .margin(above(32.0))
+    let mut parts: Vec<View> = vec![text
+        // A row does not limit what is in it.
+        .max_width(item_width(state, f64::INFINITY) - ICON - GAP)
+        .text_alignment(TextAlignment::Center)
+        .into()];
+    if session.phase == Phase::Playing {
+        let (icon, tone) = match session.troubled() {
+            true => (WARNING, Tone::Caution),
+            false => (DONE, Tone::Plain),
+        };
+        let icon = glyph(icon, ICON)
+            .foreground(tone_color(tone, look))
+            .margin(above(beside(look)))
+            .vertical_alignment(VerticalAlignment::Top);
+        parts.insert(0, icon.into());
+    }
+    row(GAP, parts)
+        .margin(above(4.0))
+        .min_height(2.0 * look.line(14.0))
         .horizontal_alignment(HorizontalAlignment::Center)
-        .on_click(send.callback(|()| Message::Stop))
         .into()
 }
 
-fn details(session: &Session, send: &Send) -> View {
+fn stop(session: &Session, links: &Links, send: &Send) -> Button {
+    let button = match session.phase {
+        Phase::Connecting => Button::new().content(t().cancel),
+        _ => action(STOP, t().stop).style(ButtonStyle::Accent),
+    };
+    button
+        .element_ref(&links.start.control)
+        .is_enabled(session.phase != Phase::Stopping)
+        .min_height(48.0)
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .on_click(send.callback(|()| Message::Stop))
+}
+
+fn details(session: &Session, state: &State, send: &Send) -> View {
     let r = &session.rates;
     let line = |i: i32, name: &str, value: String| -> [View; 2] {
         [
-            quiet(name, 14.0).grid_row(i).into(),
+            quiet(name, 14.0, state.look).grid_row(i).into(),
             body(value)
                 .grid_row(i)
                 .grid_column(1)
@@ -105,17 +132,17 @@ fn details(session: &Session, send: &Send) -> View {
         ]
     };
     let rows = [
-        line(0, "Pictures", format!("{:.0} per second", r.fps)),
-        line(1, "Data", format!("{:.1} Mbit/s", r.mbit_per_s)),
-        line(2, "Skipped", format!("{} in the last second", r.dropped)),
+        line(0, t().frame_rate, with(t().fps, &format!("{:.0}", r.fps))),
+        line(1, t().data_rate, with(t().mbps, &decimal(r.mbit_per_s))),
+        line(2, t().dropped, r.dropped.to_string()),
     ];
     Expander::new()
         .horizontal_alignment(HorizontalAlignment::Stretch)
         .horizontal_content_alignment(HorizontalAlignment::Stretch)
-        .margin(above(32.0))
+        .margin(above(12.0))
         .is_expanded(session.details)
         .on_is_expanded_changed(send.callback(Message::ShowDetails))
-        .header("Details")
+        .header(t().details)
         .content(
             Grid::new()
                 .columns([GridLength::STAR, GridLength::Auto])
