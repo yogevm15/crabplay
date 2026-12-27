@@ -15,7 +15,6 @@ pub const ENGLISH: Texts = Texts {
     cannot_search: "Can't look for TVs and speakers",
     needs_pin: "Needs a PIN",
     screen_needs_pin: "Needs a PIN for the screen",
-    needs_password: "Password not supported",
     music_only: "Music only",
     screen_behind: "Screen several seconds behind",
     using: "Using {}",
@@ -38,7 +37,6 @@ pub const ENGLISH: Texts = Texts {
     nearby_failed: "Windows didn't open it. Press Windows + K.",
 
     music_only_why: "{} only plays music",
-    password_why: "{} asks for a password, which CrabPlay can't enter yet",
     away_why: "{} can't be found right now",
     choose_tv: "Choose a TV for videos and the screen.",
     share_screen: "Share screen",

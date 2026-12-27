@@ -227,7 +227,6 @@ class AppTest {
             Triple(airplay.copy(needs = mapOf(Kind.SCREEN to Need.PIN)), null, "Needs a PIN for the screen"),
             Triple(airplay.copy(needs = mapOf(Kind.SCREEN to Need.PIN)), Kind.SCREEN, "Needs a PIN"),
             Triple(airplay.copy(needs = mapOf(Kind.SCREEN to Need.PIN)), Kind.VIDEO, null),
-            Triple(airplay.copy(needs = allNeed(Need.PASSWORD)), null, "Password-protected, not supported"),
             Triple(BEAMER, null, "Nearby, not on your network"),
         )) {
             assertEquals("$receiver for $kind", note, resources.note(receiver, kind))

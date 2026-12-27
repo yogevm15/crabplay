@@ -27,11 +27,9 @@ pub enum Kind {
 /// What a receiver asks for before it can be used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Need {
-    /// The PIN that it shows when a session starts, once.
+    /// The PIN that it shows when a session starts, once. Some receivers call
+    /// it a password, so one that really has a password asks for it here, too.
     Pin,
-    /// A password, which cannot be given yet. Some receivers announce their
-    /// PIN this way.
-    Password,
     /// A connection by Wi-Fi Direct, which the program has to bring
     /// ([`Options::direct`](crate::Options::direct)): it is not on the network.
     WifiDirect,
@@ -494,6 +492,8 @@ impl Receiver {
     /// `paired`: with AirPlay.
     pub fn protocols(&self, kind: Kind, paired: bool) -> Vec<Protocol> {
         let need = self.needs(Protocol::AirPlay, paired);
+        // It may be a password, which cannot be given.
+        let doubtful = need.is_some() && !self.mirroring().is_some_and(AirPlayTxt::pin_required);
         let mut order = match kind {
             // AirPlay mirrors best, but no PIN is better than a PIN. A
             // renderer is several seconds behind.
@@ -518,8 +518,7 @@ impl Receiver {
                 Protocol::Miracast,
             ],
         };
-        // There is no way to give a password, but it may be a PIN after all.
-        order.sort_by_key(|p| *p == Protocol::AirPlay && need == Some(Need::Password));
+        order.sort_by_key(|p| *p == Protocol::AirPlay && doubtful);
         order
             .into_iter()
             .filter(|p| match p {
@@ -545,8 +544,7 @@ impl Receiver {
         }
         match self.mirroring()? {
             _ if paired || protocol != Protocol::AirPlay => None,
-            txt if txt.pin_required() => Some(Need::Pin),
-            txt => txt.password_required().then_some(Need::Password),
+            txt => (txt.pin_required() || txt.password_required()).then_some(Need::Pin),
         }
     }
 }
@@ -984,7 +982,8 @@ pub(crate) mod tests {
         assert_eq!(need(0, false), None);
         assert_eq!(need(pin, false), Some(Need::Pin));
         assert_eq!(need(pin, true), None);
-        assert_eq!(need(password, false), Some(Need::Password));
+        // That may be a PIN, too.
+        assert_eq!(need(password, false), Some(Need::Pin));
         assert_eq!(need(password, true), None);
         assert_eq!(need(pin | password, false), Some(Need::Pin));
     }

@@ -247,7 +247,7 @@ mod scene {
                     "Büro im Dachgeschoss, hinten links neben dem Fenster zum Hof",
                     None,
                 ),
-                ("Conference room 3.14", Some(Note::NeedsPassword)),
+                ("Conference room 3.14", None),
                 ("Garage", None),
                 ("Kitchen", None),
                 ("Living Room", None),

@@ -58,7 +58,6 @@
 
     <!-- What else to know about a receiver: one short line under its name. -->
     <string name="missing">Not found right now</string>
-    <string name="needs_password">Password-protected, not supported</string>
     <string name="music_only">Music only</string>
     <string name="needs_pin">Needs a PIN</string>
     <string name="screen_needs_pin">Needs a PIN for the screen</string>

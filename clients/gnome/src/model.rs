@@ -213,9 +213,8 @@ impl Receiver {
 
     /// The one thing to know before choosing it, for `file` if there is one.
     pub fn hint(&self, file: Option<&Media>) -> Option<String> {
-        // Some announce that they show a PIN as a password.
-        let pin = |kind| matches!(self.way(kind).need, Some(Need::Pin | Need::Password));
-        let direct = |kind| self.way(kind).need == Some(Need::WifiDirect);
+        let needs = |kind, need| self.way(kind).need == Some(need);
+        let pin = |kind| needs(kind, Need::Pin);
         let kind = file.map_or(Kind::Screen, Media::kind);
         if self.away {
             Some(gettext("Not found right now"))
@@ -227,7 +226,7 @@ impl Receiver {
             Some(gettext("Needs a PIN for the screen"))
         } else if let Some(chosen) = self.choice() {
             Some(gettext_with("Using {}", &chosen.to_string()))
-        } else if direct(kind) {
+        } else if needs(kind, Need::WifiDirect) {
             Some(gettext("Nearby, not on your network"))
         } else if file.is_none() && self.method(Kind::Screen) == Some(Protocol::Dlna) {
             Some(gettext("Screen several seconds behind"))
@@ -628,7 +627,7 @@ pub(crate) mod tests {
         let mut tv = receiver("TV", &[AirPlay]);
         tv.screen.need = Some(Need::Pin);
         assert_eq!(hints(&tv), ["Needs a PIN for the screen", ""]);
-        tv.video.need = Some(Need::Password);
+        tv.video.need = Some(Need::Pin);
         assert_eq!(hints(&tv), ["Needs a PIN"; 2]);
 
         let mut tv = receiver("TV", &[AirPlay, Dlna]);

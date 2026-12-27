@@ -752,10 +752,7 @@ impl State {
         for (r, twin) in list.iter_mut().zip(twins) {
             r.address = r.is_at().filter(|_| twin);
         }
-        list.sort_by_cached_key(|r| {
-            let useless = r.note == Some(Note::NeedsPassword);
-            (useless, r.name.to_lowercase(), r.ids.clone())
-        });
+        list.sort_by_cached_key(|r| (r.name.to_lowercase(), r.ids.clone()));
         self.receivers = list;
         if self.chosen.is_none() {
             self.chosen = self.obvious().cloned();
@@ -820,7 +817,6 @@ impl State {
         let chosen = self.chosen.as_ref()?;
         let why = match chosen.note {
             Some(Note::Away) if !chosen.usable() => t().away_why,
-            Some(Note::NeedsPassword) => t().password_why,
             _ if chosen.music_only() => t().music_only_why,
             _ => return None,
         };
@@ -1288,19 +1284,6 @@ mod tests {
         assert!(says(&s).starts_with("Shelf only plays music. Choose"));
         s.show(vec![receiver("Shelf")]);
         assert!(s.limit().is_none());
-    }
-
-    #[test]
-    fn receivers_that_cannot_work_are_not_chosen() {
-        let mut s = State::new(Settings::default(), Ffmpeg::Ready);
-        let locked = Receiver::new("1", "Attic", Some(Note::NeedsPassword));
-        s.show(vec![locked.clone()]);
-        assert!(s.chosen.is_none());
-        s.show(vec![locked, receiver("Bedroom")]);
-        assert_eq!(listed(&s), ["Bedroom", "Attic"]);
-        assert_eq!(chosen(&s), Some("Bedroom"));
-        s.choose(1);
-        assert!(s.ready().is_none());
     }
 
     #[test]

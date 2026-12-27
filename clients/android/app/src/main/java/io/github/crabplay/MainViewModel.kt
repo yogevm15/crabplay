@@ -147,15 +147,15 @@ class MainViewModel(app: Application, private val saved: SavedStateHandle) : And
     }
 
     val home: StateFlow<Home> = combine(around, chosen, media, wifiDirect.state) { around, chosen, media, nearby ->
-        val usable = around.receivers.filterNot { it.isLocked }
+        val receivers = around.receivers
         val lastUsed = preferences.receiver
         Home(
-            receivers = around.receivers,
-            selected = usable.find { it.matches(chosen) } ?: usable.singleOrNull(),
+            receivers = receivers,
+            selected = receivers.find { it.matches(chosen) } ?: receivers.singleOrNull(),
             lastUsed = lastUsed,
             late = around.late,
             media = media,
-            obvious = usable.singleOrNull { media == null || it.can(media.kind) }
+            obvious = receivers.singleOrNull { media == null || it.can(media.kind) }
                 ?.takeIf { it.matches(lastUsed) && !it.missing },
             nearby = nearby,
         )

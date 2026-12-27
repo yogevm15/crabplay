@@ -261,7 +261,7 @@ private fun ReceiverItem(
             }
         }
     }
-    val enabled = !receiver.isLocked && (picking == null || receiver.can(picking))
+    val enabled = picking == null || receiver.can(picking)
     if (picking != null) {
         SegmentedListItem(
             onClick, shapes, modifier, enabled,

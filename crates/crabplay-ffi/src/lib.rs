@@ -239,7 +239,6 @@ fn receiver<'local>(env: &mut JNIEnv<'local>, d: &Device) -> Result<JObject<'loc
     });
     let needs = KINDS.map(|kind| match d.needs(kind) {
         Some(Need::Pin) => "pin",
-        Some(Need::Password) => "password",
         Some(Need::WifiDirect) => "wifi-direct",
         None => "",
     });
