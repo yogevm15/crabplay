@@ -461,12 +461,7 @@ mod tests {
     use super::*;
     use crate::airplay::fake_mirror::{Behaviour, FakeMirror};
     use crate::airplay::pairing::fake::{Config, FakeReceiver};
-    use crate::cast::fake::FakeCast;
     use crate::events::{ConnectedEvent, EndReason};
-    use crate::net::device::Endpoint;
-    use crate::net::receiver::{Kind, Receiver};
-    use crate::net::target::UNREACHABLE;
-    use crate::types::Protocol;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
@@ -585,7 +580,12 @@ mod tests {
     #[cfg(feature = "h264")]
     #[test]
     fn what_works_is_used_where_the_best_does_not() {
+        use crate::cast::fake::FakeCast;
         use crate::events::ReceiverState;
+        use crate::net::device::Endpoint;
+        use crate::net::receiver::{Kind, Receiver};
+        use crate::net::target::UNREACHABLE;
+        use crate::types::Protocol;
 
         let cast = FakeCast::tv();
         let nobody = ([127, 0, 0, 1], 9).into();
