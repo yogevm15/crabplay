@@ -214,6 +214,8 @@ fn play_file(
             .and_then(|()| player.status(POLL));
         let mut now = match news {
             Ok(playback) => playback,
+            // What gives up then has not lost the receiver.
+            Err(_) if ctx.stop.requested() => break,
             Err(e) if is_loss(&e) && !opts.reconnect.is_zero() => {
                 reconnect(player, e, opts.reconnect, ctx)?;
                 continue;
@@ -689,6 +691,23 @@ mod tests {
         use ReceiverState::*;
         assert_eq!(played.states(), [Connected, Lost, Reconnected, Stopped]);
         assert!(played.playbacks().iter().any(|p| p.position == secs(30)));
+    }
+
+    #[test]
+    fn a_stop_is_no_loss() {
+        let ctx = ctx();
+        let stop = ctx.stop.clone();
+        let played = play(&options(), ctx, move |look, _| {
+            if look == 3 {
+                stop.request();
+                return Err(Error::closed("gave up"));
+            }
+            Ok(())
+        });
+        played.result.as_ref().unwrap();
+        use ReceiverState::*;
+        assert_eq!(played.states(), [Connected, Stopped]);
+        assert_eq!(played.end().0, EndReason::Stopped);
     }
 
     #[test]
