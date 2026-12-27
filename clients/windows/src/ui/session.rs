@@ -207,7 +207,8 @@ fn status(session: &Session, state: &State) -> View {
         .text_alignment(TextAlignment::Center)
         .into()];
     let shows_picture = session.phase == Phase::Playing && session.player.is_none();
-    if shows_picture || session.needs_a_look() {
+    // The ring says enough while it starts, and there are two sentences.
+    if (shows_picture || session.needs_a_look()) && !session.is_starting() {
         let (icon, tone) = match (session.needs_a_look(), session.troubled()) {
             (_, true) => (WARNING, Tone::Caution),
             (true, _) => (INFO, Tone::Plain),

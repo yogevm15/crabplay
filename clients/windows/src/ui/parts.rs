@@ -4,6 +4,7 @@ use windows_reactor::*;
 
 use super::Links;
 use crate::model::{self, Look, State};
+use crate::text::right_to_left;
 
 // Glyphs of Segoe Fluent Icons, which Windows 10 has as Segoe MDL2 Assets.
 pub const SCREEN: &str = "\u{E7F4}";
@@ -105,22 +106,30 @@ pub fn row(spacing: f64, children: impl IntoViews) -> StackPanel {
 /// An arrow above a 10, in the style of the font: that has an icon for 10
 /// seconds back, but forward only one for 30.
 pub fn ten_seconds(forward: bool) -> PathIcon {
-    const SIZE: f64 = 20.0;
-    const BACK: &str = "M3 3 A0.5 0.5 0 0 1 4 3 V7 A0.5 0.5 0 0 1 3 7 Z \
-        M3.5 6.5 H7.5 A0.5 0.5 0 0 1 7.5 7.5 H3.5 A0.5 0.5 0 0 1 3.5 6.5 Z \
-        M3.09 6.72 A8.4 8.4 0 0 1 16.91 6.72 A0.5 0.5 0 0 1 16.09 7.28 \
-        A7.4 7.4 0 0 0 3.91 7.28 Z";
-    const FORWARD: &str = "M16 3 A0.5 0.5 0 0 1 17 3 V7 A0.5 0.5 0 0 1 16 7 Z \
-        M12.5 6.5 H16.5 A0.5 0.5 0 0 1 16.5 7.5 H12.5 A0.5 0.5 0 0 1 12.5 6.5 Z \
-        M3.91 7.28 A0.5 0.5 0 0 1 3.09 6.72 A8.4 8.4 0 0 1 16.91 6.72 L16.09 7.28 \
-        A7.4 7.4 0 0 0 3.91 7.28 Z";
-    const TEN: &str = "M7.4 10.1 A0.5 0.5 0 0 1 8 10.9 L6 12.4 A0.5 0.5 0 0 1 5.4 11.6 Z \
-        M7.2 10.5 A0.5 0.5 0 0 1 8.2 10.5 V16.5 A0.5 0.5 0 0 1 7.2 16.5 Z \
-        M10.2 12.5 A2.2 2.5 0 0 1 14.6 12.5 V14.5 A2.2 2.5 0 0 1 10.2 14.5 Z \
-        M11.2 12.5 V14.5 A1.2 1.5 0 0 0 13.6 14.5 V12.5 A1.2 1.5 0 0 0 11.2 12.5 Z";
+    const SIZE: f64 = 24.0;
+    const BACK: &str =
+        "M3.3 3.4 A0.6 0.6 0 0 1 4.5 3.4 V8.25 A0.6 0.6 0 0 1 3.3 8.25 Z M3.9 7.65 H8.7 A0.6 \
+        0.6 0 0 1 8.7 8.85 H3.9 A0.6 0.6 0 0 1 3.9 7.65 Z M3.41 7.91 A10.48 10.48 0 0 1 \
+        20.59 7.91 A0.6 0.6 0 0 1 19.61 8.59 A9.28 9.28 0 0 0 4.39 8.59 Z";
+    const FORWARD: &str =
+        "M20.7 3.4 A0.6 0.6 0 0 0 19.5 3.4 V8.25 A0.6 0.6 0 0 0 20.7 8.25 Z M20.1 7.65 H15.3 \
+        A0.6 0.6 0 0 0 15.3 8.85 H20.1 A0.6 0.6 0 0 0 20.1 7.65 Z M20.59 7.91 A10.48 10.48 0 \
+        0 0 3.41 7.91 A0.6 0.6 0 0 0 4.39 8.59 A9.28 9.28 0 0 1 19.61 8.59 Z";
+    const TEN: &str =
+        "M8.74 12.12 A0.6 0.6 0 0 1 9.46 13.08 L7.06 14.88 A0.6 0.6 0 0 1 6.34 13.92 Z M8.5 \
+        12.6 A0.6 0.6 0 0 1 9.7 12.6 V20.2 A0.6 0.6 0 0 1 8.5 20.2 Z M12.1 15.1 A2.8 3.1 0 0 \
+        1 17.7 15.1 V17.7 A2.8 3.1 0 0 1 12.1 17.7 Z M13.3 15.1 V17.7 A1.6 1.9 0 0 0 16.5 \
+        17.7 V15.1 A1.6 1.9 0 0 0 13.3 15.1 Z";
+    const MIRRORED_TEN: &str =
+        "M15.26 12.12 A0.6 0.6 0 0 0 14.54 13.08 L16.94 14.88 A0.6 0.6 0 0 0 17.66 13.92 Z \
+        M15.5 12.6 A0.6 0.6 0 0 0 14.3 12.6 V20.2 A0.6 0.6 0 0 0 15.5 20.2 Z M11.9 15.1 A2.8 \
+        3.1 0 0 0 6.3 15.1 V17.7 A2.8 3.1 0 0 0 11.9 17.7 Z M10.7 15.1 V17.7 A1.6 1.9 0 0 1 \
+        7.5 17.7 V15.1 A1.6 1.9 0 0 1 10.7 15.1 Z";
     let arrow = if forward { FORWARD } else { BACK };
+    // Right to left, WinUI mirrors all of it.
+    let ten = if right_to_left() { MIRRORED_TEN } else { TEN };
     // F1: where parts overlap, they add up.
-    let data = format!("F1 {arrow} {TEN}");
+    let data = format!("F1 {arrow} {ten}");
     PathIcon::new().data(data).width(SIZE).height(SIZE)
 }
 

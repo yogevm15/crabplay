@@ -397,8 +397,11 @@ fn failed(notice: &Notice, look: Look, links: &Links, send: &Send) -> View {
         Some(place) => with(t().continue_at, &clock(place)),
         None => again.to_owned(),
     };
+    // Two that long do not fit beside each other into a narrow window.
+    let stacked = notice.place.is_some() && notice.remedies.len() > 1;
     let button = |label: &str, message: fn() -> Message| {
         Button::new()
+            .horizontal_alignment(HorizontalAlignment::Stretch)
             .on_click(send.callback(move |()| message()))
             .content(label)
     };
@@ -415,9 +418,7 @@ fn failed(notice: &Notice, look: Look, links: &Links, send: &Send) -> View {
         buttons.push(button(t().dismiss, || Message::Dismiss));
     }
     let first = buttons.remove(0).element_ref(&links.start.control);
-    let buttons: Vec<View> = [first].into_iter().chain(buttons).map(Into::into).collect();
-    // Two that long do not fit beside each other into a narrow window.
-    let stacked = notice.place.is_some() && buttons.len() > 1;
+    let buttons = [first].into_iter().chain(buttons).map(Into::into).collect();
     let mut hyperlinks: Vec<View> = Vec::new();
     if notice.blocked {
         let settings = HyperlinkButton::new()
@@ -451,7 +452,7 @@ fn failed(notice: &Notice, look: Look, links: &Links, send: &Send) -> View {
 
 /// The buttons of a message, and the links beside or below them: more than two
 /// in a row do not fit into a narrow window. `stacked`: the buttons are below
-/// each other, too.
+/// each other, too, as wide as the widest if they stretch.
 fn to_do(mut buttons: Vec<View>, mut hyperlinks: Vec<View>, stacked: bool) -> StackPanel {
     if !stacked && buttons.len() + hyperlinks.len() <= 2 {
         buttons.append(&mut hyperlinks);
