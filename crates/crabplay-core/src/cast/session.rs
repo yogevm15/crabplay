@@ -5,6 +5,7 @@
 //! `cast/sender/`; Chromium (BSD-3-Clause)
 //! `components/media_router/common/providers/cast/channel/`.
 
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -28,6 +29,8 @@ const LAUNCH: Duration = Duration::from_secs(60);
 const ASK_AGAIN: Duration = Duration::from_millis(500);
 /// How long ending the app may take.
 const STOP: Duration = Duration::from_secs(1);
+/// The same for one that somebody else started, to make room for ours.
+const END_OTHERS: Duration = Duration::from_secs(3);
 /// The longest wait before looking whether the session was stopped.
 pub const STEP: Duration = Duration::from_millis(100);
 
@@ -42,16 +45,21 @@ struct App {
     transport: String,
     /// What a receiver shows when nothing else runs.
     idle: bool,
+    /// What it takes messages about, if the receiver says so.
+    namespaces: Vec<String>,
 }
 
 impl App {
     fn parse(app: &Value) -> Option<App> {
         let text = |name: &str| app[name].as_str().map(str::to_owned);
+        let namespaces = app["namespaces"].as_array().into_iter().flatten();
+        let namespaces = namespaces.filter_map(|n| n["name"].as_str());
         Some(App {
             id: text("appId")?,
             session: text("sessionId")?,
             transport: text("transportId").unwrap_or_default(),
             idle: app["isIdleScreen"].as_bool().unwrap_or(false),
+            namespaces: namespaces.map(str::to_owned).collect(),
         })
     }
 }
@@ -70,6 +78,17 @@ pub struct Session {
     app: Option<App>,
     /// The app that was asked for and does not run yet.
     launching: Option<String>,
+    /// The receiver is switched off, as far as its viewers see.
+    standby: bool,
+}
+
+/// The runs of apps that this program launched, by their numbers: after the
+/// connection was lost, they tell what is left of a session from what somebody
+/// else started.
+static LAUNCHED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn launched() -> MutexGuard<'static, Vec<String>> {
+    LAUNCHED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl Session {
@@ -83,6 +102,7 @@ impl Session {
             running: Vec::new(),
             app: None,
             launching: None,
+            standby: false,
         };
         session.greet(PLATFORM)?;
         let asked = session.ask_status()?;
@@ -133,6 +153,13 @@ impl Session {
         self.send(&app.transport, namespace, request)
     }
 
+    /// Tells the app something that is no numbered request.
+    pub fn tell_app(&self, namespace: &str, message: &Value) -> Result<()> {
+        let app = self.app.as_ref();
+        let app = app.ok_or_else(|| Error::closed("cast: no app runs"))?;
+        self.channel.send(&app.transport, namespace, message)
+    }
+
     /// The next message, if one arrives within `wait`, after taking in what it
     /// says about the receiver.
     pub fn receive(&mut self, wait: Duration) -> Result<Option<Said>> {
@@ -153,7 +180,9 @@ impl Session {
                 self.running.retain(|a| a.transport != message.source);
             }
             (namespace::RECEIVER, "RECEIVER_STATUS") => {
-                let apps = &said.payload["status"]["applications"];
+                let status = &said.payload["status"];
+                self.standby = status["isStandBy"].as_bool().unwrap_or(self.standby);
+                let apps = &status["applications"];
                 // Without the list, either nothing runs or it is only about
                 // something else, such as the volume.
                 match apps.as_array() {
@@ -178,6 +207,21 @@ impl Session {
     /// Whether nothing runs that somebody may have started.
     pub fn is_idle(&self) -> bool {
         self.running.iter().all(|a| a.idle)
+    }
+
+    /// Whether it was switched off, or runs something that this program did
+    /// not start.
+    pub fn is_taken(&self) -> bool {
+        let ours = |a: &App| launched().contains(&a.session);
+        self.standby || !self.running.iter().all(|a| a.idle || ours(a))
+    }
+
+    /// Whether our app takes messages about `namespace`.
+    pub fn app_knows(&self, namespace: &str) -> bool {
+        let app = self.app.as_ref();
+        app.is_some_and(|a| {
+            a.namespaces.is_empty() || a.namespaces.iter().any(|name| name == namespace)
+        })
     }
 
     /// Asks the receiver to run the app `id`, which [`wait_app`](Self::wait_app)
@@ -208,8 +252,10 @@ impl Session {
             self.check_stop()?;
             if let Some(app) = self.find(id) {
                 self.greet(&app.transport)?;
+                if self.launching.take().is_some() {
+                    launched().push(app.session.clone());
+                }
                 self.app = Some(app);
-                self.launching = None;
                 return Ok(());
             }
             if Instant::now() > until {
@@ -266,24 +312,41 @@ impl Session {
     pub fn stop_app(&mut self) -> Result<()> {
         // It may have been asked for only a moment ago.
         if let Some(id) = self.launching.take() {
-            self.wait(|s| s.find(&id).is_some())?;
+            self.wait(STOP, |s| s.find(&id).is_some())?;
             self.app = self.find(&id);
         }
         if !self.has_app() {
             return Ok(());
         }
-        let session = self.app.as_ref().map(|a| a.session.clone());
-        let request = json!({"type": "STOP", "sessionId": session});
-        self.send(PLATFORM, namespace::RECEIVER, request)?;
-        // A receiver that is hung up on too early goes on.
-        self.wait(|s| !s.has_app())?;
+        if let Some(app) = self.app.clone() {
+            // A receiver that is hung up on too early goes on.
+            self.end(&app.session, STOP)?;
+            launched().retain(|session| *session != app.session);
+        }
         let bye = json!({"type": "CLOSE"});
         self.channel.send(PLATFORM, namespace::CONNECTION, &bye)
     }
 
+    /// Ends the app `id` if it runs already, whoever started that.
+    pub fn end_running(&mut self, id: &str) -> Result<()> {
+        let running = self.running.iter().find(|a| a.id == id).cloned();
+        match running {
+            Some(app) => self.end(&app.session, END_OTHERS),
+            None => Ok(()),
+        }
+    }
+
+    /// Ends this run of an app, and waits for that at most as long as said.
+    fn end(&mut self, session: &str, patience: Duration) -> Result<()> {
+        let request = json!({"type": "STOP", "sessionId": session});
+        self.send(PLATFORM, namespace::RECEIVER, request)?;
+        let gone = |s: &Session| s.running.iter().all(|a| a.session != session);
+        self.wait(patience, gone)
+    }
+
     /// Listens to the receiver until `done`, for a while.
-    fn wait(&mut self, done: impl Fn(&Session) -> bool) -> Result<()> {
-        let until = Instant::now() + STOP;
+    fn wait(&mut self, patience: Duration, done: impl Fn(&Session) -> bool) -> Result<()> {
+        let until = Instant::now() + patience;
         while !done(self) && Instant::now() < until {
             self.receive(STEP)?;
         }

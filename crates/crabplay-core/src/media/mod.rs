@@ -29,8 +29,6 @@ pub mod live;
 pub mod mkv;
 #[cfg(feature = "ffmpeg")]
 pub mod nut;
-// Until a sink uses it.
-#[cfg_attr(not(test), expect(dead_code))]
 pub mod opus;
 #[cfg(test)]
 pub mod oracle;

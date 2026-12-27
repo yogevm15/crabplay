@@ -18,6 +18,8 @@ pub mod namespace {
     pub const HEARTBEAT: &str = "urn:x-cast:com.google.cast.tp.heartbeat";
     pub const RECEIVER: &str = "urn:x-cast:com.google.cast.receiver";
     pub const MEDIA: &str = "urn:x-cast:com.google.cast.media";
+    /// The mirroring app's.
+    pub const WEBRTC: &str = "urn:x-cast:com.google.cast.webrtc";
 }
 
 /// The fields of the protocol buffer, and how they are encoded.

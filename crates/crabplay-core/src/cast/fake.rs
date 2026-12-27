@@ -1,11 +1,12 @@
 //! A Google Cast receiver for the tests: the control connection, launching
 //! apps, and a Default Media Receiver that fetches what it is told to play as
-//! a player does. Whatever a real receiver would hold against the sender ends
+//! a player does. The mirroring app is in [`fake_mirror`]. Whatever a real receiver would hold against the sender ends
 //! up in a list that has to be empty when it is dropped.
 
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -13,19 +14,25 @@ use rustls::pki_types::PrivateKeyDer;
 use rustls::{ServerConfig, ServerConnection, StreamOwned, SupportedProtocolVersion};
 use serde_json::{json, Value};
 
+use super::fake_mirror::{self, Network, Shown};
 use super::proto::{namespace, Framer, Message};
 use crate::ctx::Ctx;
 use crate::error::Result;
 use crate::net::receiver::{tests::cast, Receiver};
 use crate::net::target::Target;
-use crate::session::contract::Renderer;
-use crate::types::{Player, Protocol};
+use crate::session::contract::{Arrival, Renderer, Screen};
+use crate::storage::Storage;
+use crate::types::{Player, Protocol, Sink, Wish};
 use crate::util::stop::Stop;
 
 /// How long a sender may be silent, and take for a PONG.
 const SILENCE: Duration = Duration::from_secs(10);
 const PING: Duration = Duration::from_secs(5);
 const TICK: Duration = Duration::from_millis(10);
+/// The app that shows another device's screen.
+const MIRRORING: &str = "0F5096E8";
+/// The one that plays files.
+const PLAYER: &str = "CC1AD845";
 /// How long an app runs that [closes](State::closes).
 const CLOSES_AFTER: Duration = Duration::from_millis(100);
 
@@ -44,13 +51,23 @@ pub struct State {
     /// The app closes this many times when it was just launched.
     pub closes: u32,
     pub vanished: bool,
+    pub standby: bool,
+    /// It lacks one of its apps.
+    pub no_mirroring: bool,
+    pub no_player: bool,
+    /// What it does not take when a screen is offered.
+    pub refuses_profile: bool,
+    pub refuses_picture: bool,
+    pub refuses_sound: bool,
+    /// What it says about the pictures it takes.
+    pub limits: Option<Value>,
+    pub network: Network,
 
     // What it runs.
     app: Option<App>,
     launching: Option<(String, Instant)>,
     closing: Option<Instant>,
     media: Option<Media>,
-    sessions: u32,
     loads: i64,
     /// Counts what everybody is told about.
     receiver_news: u32,
@@ -63,7 +80,10 @@ pub struct State {
     pub log: Vec<String>,
     /// What the player was told to load.
     pub loaded: Vec<Value>,
-    complaints: Vec<String>,
+    pub shown: Shown,
+    /// Of every stream so far.
+    pub keys: Vec<[u8; 16]>,
+    pub complaints: Vec<String>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -105,10 +125,11 @@ impl Media {
 impl State {
     /// Runs an app, whoever wants it.
     pub fn run(&mut self, id: &str) {
-        self.sessions += 1;
+        // They are unique everywhere.
+        static SESSIONS: AtomicU32 = AtomicU32::new(1);
         self.app = Some(App {
             id: id.into(),
-            session: format!("session-{}", self.sessions),
+            session: format!("session-{}", SESSIONS.fetch_add(1, Ordering::Relaxed)),
         });
         self.media = None;
         self.receiver_news += 1;
@@ -128,20 +149,38 @@ impl State {
         self.media_news += 1;
     }
 
+    /// The run of the app.
+    pub fn session(&self) -> Option<String> {
+        self.app.as_ref().map(|a| a.session.clone())
+    }
+
+    /// Its user ends whatever runs.
+    pub fn end(&mut self) {
+        self.app = None;
+        self.receiver_news += 1;
+    }
+
     pub fn runs(&self) -> Option<&str> {
         self.app.as_ref().map(|a| &*a.id)
     }
 
     fn receiver_status(&self, request: u64) -> Value {
-        let mut status = json!({"volume": {"level": 0.5, "muted": false}});
+        let mut status = json!({
+            "volume": {"level": 0.5, "muted": false},
+            "isStandBy": self.standby,
+        });
         if let Some(app) = &self.app {
+            let namespace = match &*app.id {
+                MIRRORING => namespace::WEBRTC,
+                _ => namespace::MEDIA,
+            };
             status["applications"] = json!([{
                 "appId": app.id,
                 "sessionId": app.session,
                 "transportId": app.transport(),
                 "displayName": "An app",
                 "isIdleScreen": app.id == "E8C28D3C",
-                "namespaces": [{"name": namespace::MEDIA}],
+                "namespaces": [{"name": namespace}],
             }]);
         }
         json!({"type": "RECEIVER_STATUS", "requestId": request, "status": status})
@@ -180,8 +219,7 @@ impl State {
         }
         if self.closing.is_some_and(|t| t.elapsed() > CLOSES_AFTER) {
             self.closing = None;
-            self.app = None;
-            self.receiver_news += 1;
+            self.end();
         }
         if let Some(media) = &mut self.media {
             if media.state == "PLAYING" && media.position() == media.duration {
@@ -193,19 +231,19 @@ impl State {
     }
 }
 
-struct Shared {
+pub struct Shared {
     addr: SocketAddr,
     tls: Arc<ServerConfig>,
     state: Mutex<State>,
-    stop: Stop,
+    pub stop: Stop,
 }
 
 impl Shared {
-    fn lock(&self) -> MutexGuard<'_, State> {
+    pub fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn complain(&self, what: String) {
+    pub fn complain(&self, what: String) {
         self.lock().complaints.push(what);
     }
 }
@@ -259,6 +297,14 @@ impl FakeCast {
             }
         });
         FakeCast(shared)
+    }
+
+    /// One that says that it shows 60 pictures a second.
+    pub fn tv() -> FakeCast {
+        let tv = FakeCast::default();
+        let size = json!({"width": 1920, "height": 1080, "frameRate": "60"});
+        tv.state().limits = Some(json!({"video": {"maxDimensions": size}}));
+        tv
     }
 
     pub fn state(&self) -> MutexGuard<'_, State> {
@@ -334,6 +380,32 @@ impl Renderer for FakeCast {
 
     fn hesitate(&self) {
         self.state().hesitates = true;
+    }
+}
+
+impl Screen for FakeCast {
+    fn connect(&self, wish: &Wish) -> Result<Box<dyn Sink>> {
+        super::connect(&self.target(), wish, &Ctx::new(Storage::memory()))
+    }
+
+    fn slow_down(&self, rate: usize) {
+        self.state().network.rate = rate;
+    }
+
+    fn vanish(&self) {
+        self.state().vanished = true;
+    }
+
+    fn leave(&self) {
+        self.state().end();
+    }
+
+    fn pictures(&self) -> Vec<Arrival> {
+        std::mem::take(&mut self.state().shown.pictures)
+    }
+
+    fn sound(&self) -> Duration {
+        self.state().shown.sound
     }
 }
 
@@ -456,7 +528,7 @@ impl Connection {
         let to = &*message.destination;
         let app = self.shared.lock().app.clone();
         if app.is_some_and(|a| a.transport() == to && payload["sessionId"] != a.session)
-            && message.namespace != namespace::CONNECTION
+            && ![namespace::CONNECTION, namespace::WEBRTC].contains(&&*message.namespace)
         {
             let complaint = format!("not for this session: {payload}");
             self.shared.complain(complaint);
@@ -489,6 +561,13 @@ impl Connection {
                 assert!(request > 0, "{payload}");
                 self.answer_media(kind, request, &payload)
             }
+            (namespace::WEBRTC, "OFFER") => {
+                if self.shared.lock().closing.is_some() {
+                    return Ok(());
+                }
+                let answer = fake_mirror::answer(&self.shared, &payload);
+                self.send(to, namespace::WEBRTC, &answer)
+            }
             other => {
                 self.shared.complain(format!("unknown: {other:?}"));
                 Ok(())
@@ -508,6 +587,15 @@ impl Connection {
             "LAUNCH" => {
                 let id = payload["appId"].as_str().unwrap();
                 state.log.push(format!("LAUNCH {id}"));
+                if (id == MIRRORING && state.no_mirroring) || (id == PLAYER && state.no_player) {
+                    let error = json!({
+                        "type": "LAUNCH_ERROR",
+                        "requestId": request,
+                        "reason": "NOT_FOUND",
+                    });
+                    drop(state);
+                    return self.send("receiver-0", namespace::RECEIVER, &error);
+                }
                 if let Some(mut says) = state.launch_says.clone() {
                     says["launchRequestId"] = request.into();
                     says["requestId"] = request.into();

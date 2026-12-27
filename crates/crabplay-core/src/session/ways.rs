@@ -22,6 +22,7 @@ use crate::types::{Player, Protocol, Sink, Wish};
 pub fn connect(t: &Target, wish: &Wish, ctx: &Ctx) -> Result<Box<dyn Sink>> {
     match t.protocol {
         Protocol::AirPlay => crate::airplay::sink::connect_mirror(t, &wish.into(), &ctx.storage),
+        Protocol::Cast => crate::cast::connect(t, wish, ctx),
         other => Err(unsupported(other)),
     }
 }
@@ -43,6 +44,7 @@ pub fn check(t: &Target, ctx: &Ctx) -> Result<()> {
     use crate::airplay::{credentials::Store, pair};
     match t.protocol {
         Protocol::AirPlay => pair::check(t, &mut Store::open(&ctx.storage)?),
+        Protocol::Cast => crate::cast::check(t, ctx),
         other => Err(unsupported(other)),
     }
 }
