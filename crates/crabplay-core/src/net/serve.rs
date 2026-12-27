@@ -768,7 +768,15 @@ mod tests {
         drop(server);
         assert!(start.elapsed() < STOP_WAIT, "{:?}", start.elapsed());
         dropped.try_recv().unwrap();
-        assert!(TcpStream::connect(addr).is_err());
+        // Nobody has the file any more, not even if another test got the port
+        // by now.
+        if let Ok(mut other) = TcpStream::connect(addr) {
+            let _ = other.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = other.write_all(request.as_bytes());
+            let mut answer = Vec::new();
+            let _ = other.read_to_end(&mut answer);
+            assert!(!answer.starts_with(b"HTTP/1.1 200"));
+        }
     }
 
     #[test]
