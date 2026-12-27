@@ -17,12 +17,8 @@ const PATIENCE: u32 = 10;
 /// said by then how far it is behind, or never will.
 const BEGINS: u32 = 15;
 
-/// Nobody minds to see less than that again, or to miss it.
+/// Nobody minds to see less than that again.
 const WORTH: Duration = Duration::from_secs(10);
-
-/// As much of a picture that was sent may never have arrived when the
-/// connection broke off.
-const ON_ITS_WAY: Duration = Duration::from_secs(5);
 
 /// From the start of a job until the user leaves its view.
 #[derive(Debug, Clone, PartialEq)]
@@ -257,28 +253,12 @@ impl Session {
             // It cannot be started anywhere else then.
             Some(p) if !p.seekable || p.state == PlayState::Ended => Duration::ZERO,
             Some(_) => self.position(),
-            None => self.position().saturating_sub(ON_ITS_WAY).max(self.start),
+            None => self.position().max(self.start),
         };
         if at < WORTH {
             return Duration::ZERO;
         }
         at
-    }
-
-    /// Whether the file went on without the receiver since the last `rates`: a
-    /// picture is sent as fast as it plays, also while nobody gets it.
-    pub fn missed(&self, rates: &Rates) -> bool {
-        let before = self.rates.and_then(|r| r.position);
-        let (Some(before), Some(now)) = (before, rates.position) else {
-            return false;
-        };
-        now > before + WORTH
-    }
-
-    /// Whether another session has to go on for this one, which ended without
-    /// a failure: the receiver missed the rest of the file, or a part of it.
-    pub fn goes_on(&self) -> bool {
-        self.phase == Phase::Reconnecting && self.media != Media::Screen
     }
 
     /// Notes that the receiver was told to go on from `to`; returns that place
@@ -311,8 +291,6 @@ impl Session {
                 self.network = Network::default();
             }
             Msg::Reconnecting => self.phase = Phase::Reconnecting,
-            // Where it was before is where to go on.
-            Msg::Rates(rates) if self.missed(rates) => self.phase = Phase::Reconnecting,
             Msg::Rates(rates) => {
                 self.rates = Some(*rates);
                 self.network.update(rates);
@@ -711,43 +689,16 @@ mod tests {
         assert_eq!(s.clock(), "0:50");
         s.update(&sent(Some(secs(52))));
         assert_eq!(s.clock(), "0:52");
-        // Never further back than it began.
-        assert_eq!(s.place(), secs(50));
-        s.update(&sent(Some(secs(60))));
         s.update(&Msg::Reconnecting);
-        assert_eq!(s.clock(), "1:00");
-        assert_eq!(s.place(), secs(55));
+        // The TV was gone before that was noticed.
+        s.update(&sent(Some(secs(51))));
+        assert_eq!(s.clock(), "0:51");
+        assert_eq!(s.place(), secs(51));
         // Without a length it cannot, and only the time is known.
         s = film();
         s.update(&sent(None));
         assert_eq!(s.clock(), "0:02");
         assert_eq!(s.place(), Duration::ZERO);
-    }
-
-    #[test]
-    fn a_film_goes_back_to_what_the_tv_missed() {
-        let mut s = film();
-        s.update(&Msg::Connected(Protocol::AirPlay));
-        s.update(&Msg::Playing);
-        s.update(&sent(Some(secs(60))));
-        s.update(&Msg::Reconnecting);
-        s.update(&Msg::Playing);
-        let mut short = s.clone();
-        short.update(&sent(Some(secs(66))));
-        assert_eq!(short.clock(), "1:06");
-        assert!(!short.goes_on());
-        // The last one of the session that is stopped then comes late.
-        for position in [150, 151] {
-            s.update(&sent(Some(secs(position))));
-            assert!(s.goes_on());
-            assert_eq!(s.place(), secs(55));
-        }
-        s.phase = Phase::Stopping;
-        assert!(!s.goes_on(), "the user stopped it");
-
-        let mut screen = session();
-        screen.update(&Msg::Reconnecting);
-        assert!(!screen.goes_on());
     }
 
     #[test]

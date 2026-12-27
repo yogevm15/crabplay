@@ -9,7 +9,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use adw::prelude::*;
-use crabplay_client::{Failure, Job, Msg, Rates};
+use crabplay_client::{Failure, Job, Msg};
 use crabplay_core::{
     choose_protocol, probe, Device, Discovery, Encoder, Kind, Options, PlayState, Protocol, Remote,
     ScreenSource, Search, Stopper, WifiDirect,
@@ -799,22 +799,11 @@ impl App {
             session.update(&msg);
         }
         match msg {
-            // At its end, another one starts where the receiver was.
-            Msg::Rates(rates) if self.missed(&rates) => {
-                if let Some(running) = &*self.running.borrow() {
-                    running.stopper.stop();
-                }
-            }
             Msg::Pin(_, answer) => self.ask_pin(answer),
             Msg::Ended(failure) => return self.ended(failure),
             _ => {}
         }
         self.show();
-    }
-
-    fn missed(&self, rates: &Rates) -> bool {
-        let session = self.session.borrow();
-        session.as_ref().is_some_and(|s| s.missed(rates))
     }
 
     fn ask_pin(self: &Rc<Self>, answer: mpsc::Sender<String>) {
@@ -906,10 +895,6 @@ impl App {
         let Some(mut session) = self.session.take() else {
             return self.quit_if_closed();
         };
-        if failure.is_none() && session.goes_on() {
-            let place = session.place();
-            return self.start_on(session.media, session.receiver, place);
-        }
         let mut news = None;
         if let Some(failure) = failure {
             let (title, hint) = session.explain(failure.reason);
