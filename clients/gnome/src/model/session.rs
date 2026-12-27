@@ -315,6 +315,7 @@ impl Session {
         let methods = [
             Reason::NoAnswer,
             Reason::PairingFailed,
+            Reason::PinMissing,
             Reason::Blocked,
             Reason::NotPlayable,
             Reason::WifiDirectFailed,
@@ -364,7 +365,9 @@ impl Session {
             Reason::PairingFailed => {
                 gettext("After several wrong PINs, wait a few minutes before you try again.")
             }
-            Reason::PairingLost => gettext("Try again, and enter the PIN it shows."),
+            Reason::PinMissing | Reason::PairingLost => {
+                gettext("Try again, and enter the PIN it shows.")
+            }
             Reason::Refused => gettext("Try again, and allow CrabPlay when the TV asks."),
             Reason::Blocked => self.unblock(),
             Reason::Taken => gettext("Try again to play this there instead."),
@@ -422,6 +425,7 @@ fn title(reason: Reason, receiver: &str) -> String {
         Reason::NoAnswer => gettext_with("{} Does Not Answer", receiver),
         Reason::ConnectionLost => gettext("Connection Lost"),
         Reason::PairingFailed => gettext("Pairing Failed"),
+        Reason::PinMissing => gettext("No PIN Was Entered"),
         Reason::PairingLost => gettext_with("{} Wants to Pair Again", receiver),
         Reason::Refused => gettext_with("{} Did Not Allow It", receiver),
         Reason::Blocked => gettext_with("{} Cannot Reach This Computer", receiver),

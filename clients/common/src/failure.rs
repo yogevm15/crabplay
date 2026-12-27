@@ -21,6 +21,8 @@ pub enum Reason {
     ConnectionLost,
     /// The receiver takes no PIN (now), e.g. after several wrong ones.
     PairingFailed,
+    /// Nobody entered the PIN in time.
+    PinMissing,
     /// The receiver has forgotten the pairing.
     PairingLost,
     /// Somebody said no at the receiver.
@@ -52,7 +54,8 @@ impl Reason {
     /// `None` when there is nothing to tell: the user ended it.
     fn of(e: &Error) -> Option<Reason> {
         Some(match (e.code(), e.kind()) {
-            (Some("stopped" | "cancelled" | "pin-missing"), _) => return None,
+            (Some("stopped" | "cancelled"), _) => return None,
+            (Some("pin-missing"), _) => Reason::PinMissing,
             (Some("ffmpeg-missing"), _) => Reason::FfmpegMissing,
             (Some("input-not-found"), _) => Reason::FileMissing,
             (Some("input-no-video"), _) => Reason::NoVideo,
@@ -101,7 +104,7 @@ mod tests {
 
     #[test]
     fn what_the_user_did_is_no_failure() {
-        for code in ["stopped", "cancelled", "pin-missing"] {
+        for code in ["stopped", "cancelled"] {
             let e = Error::new(ErrorKind::Closed, "x").with_code(code);
             assert_eq!(Failure::of_error(&e), None);
         }
@@ -131,6 +134,7 @@ mod tests {
     #[test]
     fn what_the_user_can_do_something_about() {
         for (code, reason) in [
+            ("pin-missing", Reason::PinMissing),
             ("refused", Reason::Refused),
             ("blocked", Reason::Blocked),
             ("taken", Reason::Taken),

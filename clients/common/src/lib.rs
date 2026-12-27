@@ -49,7 +49,7 @@ pub enum Job {
 #[derive(Debug)]
 pub enum Msg {
     /// The receiver of this name shows a PIN. Answer on the sender; dropping
-    /// it gives up. Comes again, with a new PIN, when the answer was wrong.
+    /// it stops the job. Comes again, with a new PIN, when the answer was wrong.
     Pin(String, mpsc::Sender<String>),
     /// The PIN was right; the job goes on.
     Paired,
@@ -113,11 +113,16 @@ pub fn start(
     // The later requests come with an address instead of the name.
     let receiver = Arc::<OnceLock<PinRequest>>::default();
     let asking = receiver.clone();
+    let given_up = control.stopper.clone();
     let ask = move |req: &PinRequest| {
         let (answer, pin) = mpsc::channel();
         let name = &asking.get_or_init(|| req.clone()).name;
         pins(Msg::Pin(name.clone(), answer));
-        let pin = pin.recv_timeout(PIN_WAIT).ok();
+        let pin = pin.recv_timeout(PIN_WAIT);
+        if pin == Err(mpsc::RecvTimeoutError::Disconnected) {
+            given_up.stop();
+        }
+        let pin = pin.ok();
         answered.store(pin.is_some(), Ordering::Relaxed);
         pin
     };

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
-use crabplay_client::{clock, Failure, Job, Msg, Rates, Reason};
+use crabplay_client::{clock, Job, Msg, Rates, Reason};
 use crabplay_core::{Device, Kind, Options, Protocol, Remote, ScreenSource, Shareable};
 
 use crate::player::Player;
@@ -482,10 +482,10 @@ pub enum Remedy {
 
 /// Whether it may work when the receiver is reached in another way.
 fn may_be_the_method(reason: Reason) -> bool {
-    use Reason::{Blocked, NoAnswer, NotPlayable, PairingFailed, ReceiverUnsupported};
+    use Reason::*;
     matches!(
         reason,
-        Blocked | NoAnswer | NotPlayable | PairingFailed | ReceiverUnsupported
+        Blocked | NoAnswer | NotPlayable | PairingFailed | PinMissing | ReceiverUnsupported
     )
 }
 
@@ -503,6 +503,7 @@ fn explain(reason: Reason, receiver: &str) -> (String, &'static str) {
         Reason::NoAnswer => (t.no_answer, t.no_answer_hint),
         Reason::ConnectionLost => (t.connection_over, t.connection_over_hint),
         Reason::PairingFailed => (t.pairing_failed, t.pairing_failed_hint),
+        Reason::PinMissing => (t.pin_late, t.pin_late_hint),
         Reason::PairingLost => (t.pairing_lost, t.pairing_lost_hint),
         Reason::Refused => (t.refused, t.refused_hint),
         Reason::Blocked => (t.blocked, t.blocked_hint),
@@ -1006,31 +1007,22 @@ impl State {
         let stopping = session.phase == Phase::Stopping;
         match msg {
             Msg::Ended(failure) => {
-                // Without a word while the dialog was open: too late.
-                let late = matches!(self.prompt, Some(Prompt::Pin { .. }));
                 self.prompt = None;
-                let Some(session) = self.session.take() else {
+                let (Some(session), Some(failure)) = (self.session.take(), failure) else {
                     return;
                 };
+                let reason = failure.reason;
                 let place = session.place();
                 let Session { what, to, .. } = session;
-                let theirs = [Reason::ReceiverLeft, Reason::Taken];
-                let error = |f: &Failure| !theirs.contains(&f.reason);
-                let error = failure.as_ref().is_none_or(error);
-                let reason = failure.as_ref().map(|f| f.reason);
-                let (title, hint) = match reason {
-                    Some(reason) => explain(reason, &to.name),
-                    None if late => (t().pin_late.to_owned(), t().pin_late_hint),
-                    None => return,
-                };
+                let (title, hint) = explain(reason, &to.name);
                 let mut hint = hint.to_owned();
                 let mut remedies = Vec::new();
                 let method = to.chosen_for(what.kind());
-                if let (Some(true), Some(method)) = (reason.map(may_be_the_method), method) {
+                if let (true, Some(method)) = (may_be_the_method(reason), method) {
                     hint = format!("{hint} {}", with(t().you_chose, &method.to_string()));
                     remedies.push(Remedy::Automatic);
                 }
-                if !reason.is_some_and(is_the_file) {
+                if !is_the_file(reason) {
                     remedies.push(Remedy::Again);
                 } else if remedies.is_empty() {
                     remedies.push(Remedy::AnotherFile);
@@ -1039,9 +1031,9 @@ impl State {
                     title,
                     hint,
                     remedies,
-                    blocked: reason == Some(Reason::Blocked),
-                    detail: failure.map_or(String::new(), |f| f.detail),
-                    error,
+                    blocked: reason == Reason::Blocked,
+                    detail: failure.detail,
+                    error: !matches!(reason, Reason::ReceiverLeft | Reason::Taken),
                     what,
                     to,
                     place,
@@ -1097,6 +1089,7 @@ pub fn item_width(width: f64, min: f64, gap: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use crabplay_client::Failure;
     use crabplay_core::{PlayState, Playback};
 
     use super::*;
@@ -1721,7 +1714,7 @@ mod tests {
         let tv = s.ready().unwrap().clone();
         s.begin(What::Video("a.mp4".into()), tv, Duration::ZERO);
         let _pin = ask(&mut s);
-        s.handle(Msg::Ended(None));
+        s.handle(failure(Reason::PinMissing));
         assert!(s.prompt.is_none());
         assert_eq!(s.notice.unwrap().title, t().pin_late);
     }
