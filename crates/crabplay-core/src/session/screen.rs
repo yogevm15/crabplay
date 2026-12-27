@@ -98,7 +98,6 @@ fn share(
         PlayOptions {
             no_audio: raw_audio.is_none(),
             looped: false,
-            realtime: Some(false),
             raw_video: Some(video),
             raw_audio,
             input: InputSpec::Frames,

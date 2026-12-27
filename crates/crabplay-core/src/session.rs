@@ -1211,9 +1211,7 @@ fn ffmpeg_source(opts: &PlayOptions, input: &InputInfo) -> Result<Source> {
     Ok(match &opts.input {
         InputSpec::Path(p) => Source::Url {
             url: p.clone(),
-            realtime: opts
-                .realtime
-                .unwrap_or(contents.duration.is_some() || Path::new(p).is_file()),
+            realtime: contents.duration.is_some() || Path::new(p).is_file(),
             start,
             looped: opts.looped,
             mpeg: matches!(&*contents.mime, "video/mp2t" | "video/mpeg"),

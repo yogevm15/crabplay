@@ -59,32 +59,18 @@ impl PixelFormat {
         }
     }
 
-    /// Bytes per pixel of the first plane.
-    pub(crate) fn bytes_per_pixel(self) -> usize {
-        match self {
-            PixelFormat::Rgba | PixelFormat::Bgra | PixelFormat::Rgb0 | PixelFormat::Bgr0 => 4,
-            PixelFormat::Rgb24 | PixelFormat::Bgr24 => 3,
-            PixelFormat::Nv12 | PixelFormat::Yuv420p => 1,
-        }
-    }
-
-    /// The planes: (bytes per row per pixel column numerator, row count)
-    /// as fractions of the frame size, for packing.
-    pub(crate) fn planes(self, width: usize, height: usize) -> Vec<(usize, usize)> {
-        let (cw, ch) = (width.div_ceil(2), height.div_ceil(2));
-        match self {
-            PixelFormat::Nv12 => vec![(width, height), (cw * 2, ch)],
-            PixelFormat::Yuv420p => vec![(width, height), (cw, ch), (cw, ch)],
-            f => vec![(width * f.bytes_per_pixel(), height)],
-        }
-    }
-
     /// Bytes of one packed frame.
     pub fn frame_size(self, width: u32, height: u32) -> usize {
-        self.planes(width as usize, height as usize)
-            .iter()
-            .map(|(row, rows)| row * rows)
-            .sum()
+        let (width, height) = (width as usize, height as usize);
+        match self {
+            PixelFormat::Rgba | PixelFormat::Bgra | PixelFormat::Rgb0 | PixelFormat::Bgr0 => {
+                width * height * 4
+            }
+            PixelFormat::Rgb24 | PixelFormat::Bgr24 => width * height * 3,
+            PixelFormat::Nv12 | PixelFormat::Yuv420p => {
+                width * height + 2 * width.div_ceil(2) * height.div_ceil(2)
+            }
+        }
     }
 }
 
@@ -171,7 +157,6 @@ pub struct Options {
     pub(crate) no_audio: bool,
     pub(crate) start_at: Duration,
     pub(crate) looped: bool,
-    pub(crate) realtime: Option<bool>,
     pub(crate) storage: Option<Storage>,
     pub(crate) on_pin: Option<Arc<Mutex<PinFn>>>,
     pub(crate) on_event: Option<Arc<Mutex<EventFn>>>,
@@ -223,7 +208,6 @@ impl Options {
             no_audio: false,
             start_at: Duration::ZERO,
             looped: false,
-            realtime: None,
             storage: None,
             on_pin: None,
             on_event: None,
@@ -376,13 +360,6 @@ impl Options {
         self
     }
 
-    /// Paces a file at its timestamps (default for files) or reads it as
-    /// fast as it comes (default for live inputs).
-    pub fn realtime(mut self, realtime: bool) -> Self {
-        self.realtime = Some(realtime);
-        self
-    }
-
     /// Where pairings and choices are kept (default: [`Storage::default`]).
     pub fn storage(mut self, storage: Storage) -> Self {
         self.storage = Some(storage);
@@ -493,8 +470,6 @@ impl Options {
             start_at: self.start_at,
             looped: self.looped,
             remote: self.remote.clone(),
-            #[cfg(feature = "ffmpeg")]
-            realtime: self.realtime,
             raw_video,
             raw_audio,
             ffmpeg: self.ffmpeg.clone(),
