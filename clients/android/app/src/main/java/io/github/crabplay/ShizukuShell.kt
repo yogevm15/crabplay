@@ -74,7 +74,7 @@ class ShizukuShell(private val context: Context) : Shell {
             // one, which is told late, would be taken for that of a new one.
             .tag("wfd${services.incrementAndGet()}")
             // To be raised with every change of WfdService: one of an older version is then replaced.
-            .version(1)
+            .version(2)
         private val answer = CompletableDeferred<IWfdService>()
         @Volatile var hasEnded = false
             private set

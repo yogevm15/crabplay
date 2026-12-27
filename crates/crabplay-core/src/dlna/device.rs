@@ -19,6 +19,9 @@ use crate::net::target::{Target, UNREACHABLE};
 use crate::storage::{Memory, Storage};
 use crate::util::stop::Stop;
 
+/// How long questions may go unanswered before it counts as lost: one lost
+/// answer is no news, and it has something to show for a while.
+pub const LOST: Duration = Duration::from_secs(8);
 /// How often it is asked how it stands.
 pub const POLL: Duration = Duration::from_secs(1);
 /// How long it may take to begin with what it got, and how long if it reads

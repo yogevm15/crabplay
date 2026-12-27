@@ -2,10 +2,14 @@
 //!
 //! Every renderer fills its memory before it plays, and nothing in the stream
 //! changes how much it wants: from under a second to ten. But two things can
-//! be done. One that waited for the network once may stay further behind for
-//! good: it gets the stream anew. And what is in its memory can be made less
-//! by leaving something out ([`Stream::trim`](super::live::Stream::trim)).
-//! Some then wait until it is full again; that is tried once and remembered.
+//! be done. What is in its memory can be made less by leaving something out
+//! ([`Stream::trim`](super::live::Stream::trim)). Some then wait until it is
+//! full again; that is tried once and remembered. And it can get the stream
+//! anew, which interrupts the picture.
+//!
+//! One that waited for the network once stays further behind for good: many
+//! just play on, some want more in their memory than before. So it is brought
+//! back to where it was, in the way that suits it.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -21,9 +25,15 @@ pub const POLL: Duration = millis(800);
 const QUESTIONS: usize = 5;
 /// How long a renderer needs to settle after it began.
 const SETTLES: Duration = millis(5000);
-/// More than that further behind than normal is worth an interruption, if it
-/// lasts.
-const GROWN: Duration = millis(2000);
+/// How much further behind than normal is too much, if it lasts: for one that
+/// can be trimmed, for one that has to begin anew, and when it is better to
+/// begin anew in any case.
+const LATE: Duration = millis(700);
+const LATER: Duration = millis(1000);
+const LATEST: Duration = millis(2000);
+/// What is left of that when it is trimmed: a clock is read a little wrong
+/// each time, and the memory must not become less from one time to the next.
+const MARGIN: Duration = millis(200);
 const LASTS: Duration = millis(3000);
 /// How long a clock that counts whole seconds may stand still. One that waits
 /// for more data does so for as long as it takes to begin anew, or longer.
@@ -206,7 +216,7 @@ impl Governor {
         match self.recent.iter().min() {
             Some(&delay) if self.recent.len() == QUESTIONS => {
                 self.delay = Some(delay);
-                self.judge(now, delay)
+                self.judge(now, delay, hung)
             }
             _ => {
                 self.delay = Some(self.delay.map_or(behind, |delay| delay.min(behind)));
@@ -235,9 +245,31 @@ impl Governor {
         }
     }
 
-    fn judge(&mut self, now: Instant, delay: Duration) -> Action {
+    /// Whether something may be left out. One of which that is not known may
+    /// have to begin anew for it.
+    fn may_trim(&self) -> bool {
+        match self.known.trims {
+            Some(works) => works,
+            None => self.reloads.len() < RELOADS,
+        }
+    }
+
+    fn trim(&mut self, now: Instant, delay: Duration, time: Duration) -> Action {
+        if self.known.trims.is_none() {
+            // It takes a while to run dry.
+            self.since = now;
+        }
+        self.before = Some(delay);
+        self.trimmed = true;
+        self.grown = None;
+        self.recent.clear();
+        Action::Trim(time.clamp(LEAST_TRIM, MOST_TRIM))
+    }
+
+    fn judge(&mut self, now: Instant, delay: Duration, hung: bool) -> Action {
         let normal = *self.normal.get_or_insert(delay);
-        if let Some(before) = self.before.take() {
+        // What came of it cannot be told from what the network did.
+        if let Some(before) = self.before.take().filter(|_| !hung) {
             let works = delay + EFFECT <= before;
             self.known.trims = Some(works);
             if !works && self.reloads.is_empty() {
@@ -245,10 +277,16 @@ impl Governor {
                 return self.reload(now);
             }
         }
-        if delay > normal + GROWN {
+        let late = delay.saturating_sub(normal);
+        if late > if self.may_trim() { LATE } else { LATER } {
             let since = *self.grown.get_or_insert(now);
-            if now.saturating_duration_since(since) < LASTS {
+            let much = late > LATEST && self.reloads.len() < RELOADS;
+            if now.saturating_duration_since(since) < LASTS || hung && !much {
+                // It may pass by itself, or be what this network needs.
                 return Action::Nothing;
+            }
+            if self.may_trim() && !much {
+                return self.trim(now, delay, late - MARGIN);
             }
             if !self.proving {
                 return self.reload(now);
@@ -264,28 +302,16 @@ impl Governor {
         }
         self.grown = None;
         self.proving = false;
-        // Not what may pass by itself.
         let normal = self.normal.unwrap_or(delay);
+        // If it runs dry, it has to begin anew.
         let (long, time) = match self.known.trims {
-            Some(true) => {
-                let half = normal.saturating_sub(TRIMMED) / 2;
-                (normal > TRIMMED, half.clamp(LEAST_TRIM, MOST_TRIM))
-            }
-            Some(false) => (false, Duration::ZERO),
-            // If it runs dry, it has to begin anew.
-            None => (normal > LONG && self.reloads.len() < RELOADS, LEAST_TRIM),
+            Some(true) => (TRIMMED, normal.saturating_sub(TRIMMED) / 2),
+            _ => (LONG, LEAST_TRIM),
         };
-        if !long || delay > normal + EFFECT {
+        if !self.may_trim() || hung || normal <= long || delay > normal + EFFECT {
             return Action::Nothing;
         }
-        if self.known.trims.is_none() {
-            // It takes a while to run dry.
-            self.since = now;
-        }
-        self.before = Some(delay);
-        self.trimmed = true;
-        self.recent.clear();
-        Action::Trim(time)
+        self.trim(now, delay, time)
     }
 }
 
@@ -488,6 +514,53 @@ mod tests {
         let mut governor = Governor::new(Known::default(), begun);
         governor.update(begun, Duration::ZERO, millis(3000), false);
         assert_eq!(governor.delay(), None);
+    }
+
+    /// Those with GStreamer play on after a hole, later by what it was longer
+    /// than their memory. Others want more in it than when they began.
+    #[test]
+    fn a_hole_leaves_no_delay() {
+        let known = |trims| Known {
+            delay: Some(millis(1400)),
+            trims,
+        };
+        let trimmed = Renderer::new(3_000, None);
+        let trimmed = trimmed.play(Known::default(), 60, &[]);
+        assert_eq!(trimmed.known.trims, Some(true));
+        for (start, again, known, reloads) in [
+            (1400, None, known(Some(true)), 0),
+            (1400, None, known(None), 0),
+            (3000, None, trimmed.known, 0),
+            (1400, Some(2900), known(Some(false)), 1),
+        ] {
+            let calm = Renderer::new(start, again).play(known, 180, &[]);
+            assert_eq!(calm.reloads, 0, "{calm:?}");
+            for hole in [2.0, 2.5, 3.0] {
+                let holes = [(60.0, hole), (90.0, hole)];
+                let renderer = Renderer::new(start, again);
+                let after = renderer.play(known, 180, &holes);
+                let grown = after.delay.saturating_sub(calm.delay);
+                assert!(grown <= millis(800), "{hole}: {calm:?} {after:?}");
+                assert!(after.reloads <= 2 * reloads, "{hole}: {after:?}");
+                // It does not run dry for it.
+                assert!(after.delay + millis(300) >= calm.delay, "{after:?}");
+                assert_eq!(
+                    after.known.trims.unwrap_or(true),
+                    known.trims != Some(false)
+                );
+            }
+        }
+        // One that was interrupted enough.
+        let holes: Vec<_> = (3..8).map(|n| (f64::from(n) * 30.0, 6.0)).collect();
+        let bad = Renderer::new(1_400, None).play(known(Some(true)), 330, &holes);
+        assert_eq!(bad.reloads, RELOADS as u32, "{bad:?}");
+        assert!(bad.delay <= millis(2200), "{bad:?}");
+        // It becomes no less with every hole.
+        let holes: Vec<_> = (1..60).map(|n| (f64::from(n) * 60.0, 2.5)).collect();
+        let hour = Renderer::new(1_400, None).play(known(Some(true)), 3600, &holes);
+        assert!(hour.delay >= millis(1200), "{hour:?}");
+        assert!(hour.delay <= millis(2200), "{hour:?}");
+        assert_eq!(hour.reloads, 0);
     }
 
     /// Some want back what was taken from them.

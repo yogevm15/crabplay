@@ -65,6 +65,35 @@ pub struct WifiDirect {
     bus: Connection,
     /// The first device that can do it.
     device: OwnedObjectPath,
+    /// How many [`User`]s there are. Locked while the device stops.
+    users: Arc<tokio::sync::Mutex<u32>>,
+}
+
+/// Needs the device, for a search or a connection. NetworkManager goes on
+/// searching when the last one is dropped, so it is told to stop: that would
+/// share the Wi-Fi with the stream that begins. It must not be told so while it
+/// connects, which would fail.
+struct User(WifiDirect);
+
+impl Drop for User {
+    fn drop(&mut self) {
+        let wifi = self.0.clone();
+        let stop = async move {
+            let mut users = wifi.users.lock().await;
+            *users -= 1;
+            if *users > 0 {
+                return;
+            }
+            let stopped = call::<_, ()>(&wifi.bus, &wifi.device, P2P_DEVICE, "StopFind", &());
+            // Newer versions say so when there is no search.
+            if let Err(e) = stopped.await {
+                debug!("Wi-Fi Direct: {e}");
+            }
+        };
+        if let Ok(runtime) = runtime() {
+            runtime.spawn(stop);
+        }
+    }
 }
 
 impl WifiDirect {
@@ -85,7 +114,8 @@ impl WifiDirect {
             for device in devices {
                 // One that was unplugged meanwhile has no type any more.
                 if property(&bus, &device, DEVICE, "DeviceType").await.ok() == Some(WIFI_P2P) {
-                    return Ok(Some(WifiDirect { bus, device }));
+                    let users = Arc::default();
+                    return Ok(Some(WifiDirect { bus, device, users }));
                 }
             }
             Ok(None)
@@ -100,6 +130,7 @@ impl WifiDirect {
         let refused = Arc::<AtomicBool>::default();
         let (wifi, list, refusal) = (self.clone(), found.clone(), refused.clone());
         let task = runtime()?.spawn(async move {
+            let _user = wifi.user().await;
             let mut started = None;
             loop {
                 if started.is_none_or(|at: Instant| at.elapsed() >= FIND_AGAIN) {
@@ -129,12 +160,17 @@ impl WifiDirect {
     pub fn link(&self) -> impl DirectLink {
         Link {
             wifi: self.clone(),
+            user: Mutex::new(None),
             active: Mutex::new(None),
         }
     }
 
-    /// Returns whether NetworkManager does it. Never followed by `StopFind`,
-    /// which would also end the connection that comes next.
+    async fn user(&self) -> User {
+        *self.users.lock().await += 1;
+        User(self.clone())
+    }
+
+    /// Returns whether NetworkManager does it.
     async fn start_find(&self) -> bool {
         let options = HashMap::<&str, Variant>::new();
         let started = call::<_, ()>(&self.bus, &self.device, P2P_DEVICE, "StartFind", &options);
@@ -293,6 +329,8 @@ impl Drop for Search {
 
 struct Link {
     wifi: WifiDirect,
+    /// While it is open.
+    user: Mutex<Option<User>>,
     /// The connection that was made.
     active: Mutex<Option<OwnedObjectPath>>,
 }
@@ -301,12 +339,18 @@ impl Link {
     fn active(&self) -> MutexGuard<'_, Option<OwnedObjectPath>> {
         self.active.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    fn user(&self) -> MutexGuard<'_, Option<User>> {
+        self.user.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 impl DirectLink for Link {
     fn open(&self, mac: &str, port: u16, stopped: &dyn Fn() -> bool) -> Result<DirectGroup> {
         runtime()?.block_on(async {
             let wifi = &self.wifi;
+            let user = wifi.user().await;
+            *self.user() = Some(user);
             let peer = wifi.wait_for(mac, stopped).await?;
             let active = wifi.join(&peer, mac, port).await.map_err(failed)?;
             *self.active() = Some(active.clone());
@@ -323,6 +367,7 @@ impl DirectLink for Link {
     }
 
     fn close(&self) {
+        let _user = self.user().take();
         let (Some(active), Ok(runtime)) = (self.active().take(), runtime()) else {
             return;
         };
@@ -438,6 +483,8 @@ mod tests {
         /// How often it was asked for the state of the connection.
         looks: u32,
         searches: u32,
+        /// It searches now.
+        searching: bool,
         settings: HashMap<String, Properties>,
         options: Properties,
         connected: bool,
@@ -468,6 +515,12 @@ mod tests {
             (P2P, "StartFind") if state.off => return None,
             (P2P, "StartFind") => {
                 state.searches += 1;
+                state.searching = true;
+                reply.build(&())
+            }
+            (P2P, "StopFind") => {
+                assert!(!state.connected, "that ends the connection");
+                state.searching = false;
                 reply.build(&())
             }
             (_, "GetAll") => {
@@ -599,6 +652,35 @@ mod tests {
         state.lock().unwrap().off = false;
         wait(false);
         assert_eq!(state.lock().unwrap().searches, 1);
+    }
+
+    /// A stream on the Wi-Fi comes next.
+    #[test]
+    fn a_search_ends_when_nothing_needs_it() {
+        let (wifi, state) = computer(State::default());
+        let wifi = wifi.unwrap();
+        let wait = |searching| {
+            let until = Instant::now() + Duration::from_secs(10);
+            while state.lock().unwrap().searching != searching {
+                assert!(Instant::now() < until, "searching is not {searching}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let search = wifi.search().unwrap();
+        wait(true);
+        drop(search);
+        wait(false);
+
+        // But not when it is a connection that comes next.
+        let search = wifi.search().unwrap();
+        wait(true);
+        let link = wifi.link();
+        link.open(MAC, 7236, &|| false).unwrap();
+        drop(search);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(state.lock().unwrap().searching);
+        link.close();
+        wait(false);
     }
 
     #[test]

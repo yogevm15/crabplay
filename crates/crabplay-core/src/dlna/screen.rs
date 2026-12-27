@@ -11,7 +11,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use super::control::{Look, Transport};
-use super::device::{Device, Offered};
+use super::device::{Device, Offered, LOST};
 use super::formats::{live_forms, Didl, LiveForm};
 use super::governor::{self, Action, Governor, Known};
 use super::live::{Kind, Stream, HUNG, SAMPLE_RATE, SOUND_FRAME, STUCK};
@@ -24,8 +24,7 @@ use crate::events::{Behind, Event, Events};
 use crate::media::aac;
 use crate::media::clock::{SessionClock, SinkClock, Tolerance};
 use crate::media::pcm::Pcm;
-use crate::net::iface;
-use crate::net::serve::{Body, MediaServer, Resource, Shelf};
+use crate::net::serve::{self, Body, MediaServer, Resource, Shelf};
 use crate::net::target::Target;
 use crate::types::{
     AudioInfo, Capabilities, EncodedFrame, KeyframeNeed, Profile, Sink, SinkStatus, TrackKind,
@@ -53,9 +52,6 @@ const MUTE_FORM: &str = "dlna.live.mute";
 const DELAY: &str = "dlna.delay";
 const MUTE_DELAY: &str = "dlna.delay.mute";
 
-/// How long questions may go unanswered before the renderer counts as lost: it
-/// has something to show for a while.
-const LOST: Duration = Duration::from_secs(8);
 /// How long it may play without a connection.
 const ALONE: Duration = Duration::from_secs(4);
 /// One that stops within this time after it began does not like the form.
@@ -78,7 +74,7 @@ const BEFORE: u64 = 10;
 /// Connects the renderer that discovery found.
 pub fn connect(target: &Target, wish: &Wish, ctx: &Ctx) -> Result<Box<dyn Sink>> {
     let device = Device::connect(target, &ctx.stop, &ctx.storage)?;
-    if wish.again && plays_something_else(&device.control.look()?, target)? {
+    if wish.again && plays_something_else(&device.control.look()?) {
         let e = Error::closed(format!("{} plays something else now", device.name));
         return Err(e.with_code("taken"));
     }
@@ -108,12 +104,10 @@ pub fn check(target: &Target, ctx: &Ctx) -> Result<()> {
     Device::connect(target, &ctx.stop, &ctx.storage).map(drop)
 }
 
-/// Whether the renderer is busy with something that does not come from this
-/// computer.
-fn plays_something_else(look: &Look, target: &Target) -> Result<bool> {
-    let here = iface::local_addr_for(target.addr.ip())?;
-    let ours = look.url.is_empty() || look.url.contains(&format!("//{here}:"));
-    Ok(look.transport != Transport::Stopped && !ours)
+/// Whether the renderer is busy with something that does not come from us.
+fn plays_something_else(look: &Look) -> bool {
+    let ours = look.url.is_empty() || serve::is_ours(&look.url);
+    look.transport != Transport::Stopped && !ours
 }
 
 struct ScreenSink {
@@ -431,13 +425,14 @@ enum Over {
 impl Director {
     fn run(mut self) {
         let result = self.direct();
-        let left = result.is_ok();
-        *lock(&self.end) = Some(result);
-        if !left {
+        // Before the session knows: it may connect again at once, and that is
+        // not to be stopped.
+        if result.is_err() {
             if let Err(e) = self.device.stop(&self.shelf, self.begun) {
                 debug!("{}: stop: {e}", self.device.name);
             }
         }
+        *lock(&self.end) = Some(result);
     }
 
     /// Tries the forms until the renderer plays one, and follows it until
@@ -564,6 +559,12 @@ impl Director {
                 self.stream.set_paused(true);
                 continue;
             }
+            if self.stream.waits() > LOST {
+                // It may reach this computer at another address now, which
+                // takes a new connection.
+                let what = format!("{} does not get the picture any more", self.device.name);
+                return Err(Error::closed(what));
+            }
             let length = self.stream.length();
             cut_off = match length {
                 None => cut_off.or(Some(now)),
@@ -630,6 +631,7 @@ mod tests {
     use super::super::fake::{FakeRenderer, Habits, Memory, Trouble};
     use super::super::player::tests::target;
     use super::*;
+    use crate::net::http::Headers;
     use crate::session::contract::{self, Arrival, Screen};
     use crate::storage::Storage;
 
@@ -698,7 +700,7 @@ mod tests {
                 let begun = Instant::now();
                 let mut status = Ok(SinkStatus::Accepted);
                 for n in 0.. {
-                    status = sink.push(&contract::picture(n, n % 15 == 0, 1_000));
+                    status = sink.push(&contract::picture(n, n % 15 == 0, 20_000));
                     let over = matches!(status, Err(_) | Ok(SinkStatus::Finished));
                     if over || stopped.requested() {
                         break;
@@ -800,10 +802,17 @@ mod tests {
     #[test]
     fn what_others_play_is_left_alone() {
         let fake = FakeRenderer::tv(Duration::ZERO);
-        // Something of ours, from before the connection was lost.
-        fake.take(Some("http://127.0.0.1:9/old.ts"));
+        // Something of ours, from before the connection was lost: this computer
+        // had another address then.
+        let offered = MediaServer::start(&target(&fake)).unwrap();
+        let resource = Resource {
+            body: contract::film().file,
+            headers: Headers::new(),
+        };
+        let url = offered.add(resource, "ts").unwrap();
+        fake.take(Some(&url.replace("127.0.0.1", "10.0.0.7")));
         Screen::connect(&fake, &wish(true)).unwrap();
-        fake.take(Some("http://10.0.0.9/other.mp4"));
+        fake.take(Some("http://127.0.0.1:9/other.mp4"));
         let e = Screen::connect(&fake, &wish(true)).err().unwrap();
         assert_eq!(e.code(), Some("taken"));
         // The user wants it now.
@@ -831,6 +840,28 @@ mod tests {
         assert!(at - begun < Duration::from_millis(4500), "{:?}", at - begun);
         let wrong = by.abs_diff(secs(2));
         assert!(wrong < Duration::from_millis(500), "{by:?}");
+    }
+
+    /// The renderer answers, but nothing gets to it: the session has to
+    /// connect again, and nothing of this may be in the way then.
+    #[test]
+    fn a_dead_connection_is_a_loss() {
+        let habits = Habits {
+            live: Some(Memory::default()),
+            ..Habits::default()
+        };
+        let session = Session::start(habits, &Storage::memory());
+        session.wait_for_loads(1);
+        std::thread::sleep(secs(4));
+        let fake = session.fake.clone();
+        assert!(fake.is_playing());
+        fake.slow_down(1);
+        let since = Instant::now();
+        let e = session.outcome().unwrap_err();
+        fake.slow_down(0);
+        assert_eq!(e.kind(), ErrorKind::Closed, "{e:?}");
+        assert!(since.elapsed() < secs(12), "{:?}", since.elapsed());
+        assert_eq!(fake.log().last().unwrap(), "Stop");
     }
 
     /// One like Kodi: after a hole in the network it would wait for a long

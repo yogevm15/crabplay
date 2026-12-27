@@ -14,7 +14,7 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -208,6 +208,19 @@ impl MediaServer {
     }
 }
 
+/// What the URLs of all servers of this process have in common. Their
+/// addresses do not: the computer may get another one while it is offline.
+fn mark() -> Result<&'static str> {
+    static MARK: OnceLock<String> = OnceLock::new();
+    let new = hex::encode(&random_array::<8>()?);
+    Ok(MARK.get_or_init(|| new))
+}
+
+/// Whether `url`, in the words of a receiver, was one of ours at any time.
+pub fn is_ours(url: &str) -> bool {
+    mark().is_ok_and(|mark| url.contains(mark))
+}
+
 /// What a server has to offer. It does not keep the server running.
 #[derive(Clone)]
 pub struct Shelf(Arc<Shared>);
@@ -217,7 +230,8 @@ impl Shelf {
     /// keep what they fetched by URL. It ends in `.extension`, which some
     /// players go by.
     pub fn add(&self, resource: Resource, extension: &str) -> Result<String> {
-        let path = format!("/{}.{extension}", hex::encode(&random_array::<16>()?));
+        let name = hex::encode(&random_array::<8>()?);
+        let path = format!("/{}{name}.{extension}", mark()?);
         let url = format!("http://{}{path}", self.0.addr);
         self.0.resources().insert(path, Arc::new(resource));
         Ok(url)
