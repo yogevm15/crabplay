@@ -1,12 +1,13 @@
 //! What the window shows, and how that changes. No window and no network
 //! here: [`State`] is told what happened.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
-use crabplay_client::{clock, Job, Msg, Rates, Reason};
+use crabplay_client::{clock, Answer, Job, Msg, Rates, Reason};
 use crabplay_core::{Device, Kind, Options, Protocol, Remote, ScreenSource, Shareable};
 
 use crate::player::Player;
@@ -57,8 +58,8 @@ pub struct State {
     /// Those to choose from: the found ones, the added ones, and the chosen
     /// one even when it is away.
     pub receivers: Vec<Receiver>,
-    /// What answered at the added addresses; `None`: nothing does.
-    answers: Vec<(String, Option<Receiver>)>,
+    /// What came of asking at the added addresses.
+    answers: HashMap<String, Answer<Receiver>>,
     /// The methods chosen since discovery looked last.
     methods: Vec<(String, Option<Protocol>)>,
     pub chosen: Option<Receiver>,
@@ -593,7 +594,7 @@ impl State {
             settings,
             found: Vec::new(),
             receivers: Vec::new(),
-            answers: Vec::new(),
+            answers: HashMap::new(),
             methods: Vec::new(),
             chosen: None,
             searching: 0,
@@ -715,11 +716,8 @@ impl State {
         let mut list = self.found.clone();
         for a in &self.settings.added {
             let known = self.found.iter().find(|r| r.has(&a.address));
-            let its = known.cloned().unwrap_or_else(|| {
-                let mut answers = self.answers.iter();
-                let answer = answers.find(|(address, _)| *address == a.address);
-                Receiver::at(a, answer.map(|(_, r)| r))
-            });
+            let asked = || Receiver::at(a, self.answers.get(&a.address));
+            let its = known.cloned().unwrap_or_else(asked);
             // Chosen by its address before discovery found it, or found by
             // discovery that lost it.
             let same = |c: &Receiver| c.is(&a.address) || c.has(&a.address);
@@ -854,21 +852,24 @@ impl State {
         if let (Some(a), Some(r)) = (added.find(|a| a.address == address), &answer) {
             a.name = Some(r.name.clone());
         }
-        self.answers.retain(|(of, _)| of != address);
-        self.answers.push((address.to_owned(), answer));
+        let answers = self.answers.entry(address.to_owned());
+        answers.or_default().update(answer);
         self.list();
     }
 
-    /// The added addresses where nothing is known to be.
-    pub fn unanswered(&self) -> Vec<String> {
-        let rows = self.receivers.iter();
-        rows.filter(|r| r.added && r.device.is_none())
+    /// The added addresses to ask: where nobody has answered, or `all` of them.
+    pub fn to_ask(&self, all: bool) -> Vec<String> {
+        let settled = |id: &str| self.answers.get(id).is_some_and(Answer::is_settled);
+        let added = self.receivers.iter().filter(|r| r.added);
+        added
             .map(|r| r.id().to_owned())
+            .filter(|id| all || !settled(id))
             .collect()
     }
 
     pub fn forget(&mut self, address: &str) {
         self.settings.added.retain(|a| a.address != address);
+        self.answers.remove(address);
         self.chosen = self.chosen.take().filter(|c| !c.is(address));
         self.list();
     }
@@ -1291,7 +1292,7 @@ mod tests {
         assert!(s.is_searching());
         wait(&mut s);
         assert!(s.needs_help());
-        assert_eq!(s.unanswered(), ["10.0.0.7"]);
+        assert_eq!(s.to_ask(false), ["10.0.0.7"]);
         // It is off, but may be on again when something is sent.
         s.answered("10.0.0.7", None);
         assert_eq!(s.ready().unwrap().note, Some(Note::Away));
@@ -1299,6 +1300,17 @@ mod tests {
         assert_eq!(chosen(&s), Some("Office"));
         assert_eq!(s.receivers[0].note, None);
         assert!(s.receivers[0].added);
+        assert!(s.to_ask(false).is_empty());
+        assert_eq!(s.to_ask(true), ["10.0.0.7"]);
+        // It is switched off, unless only one answer was lost.
+        for note in [None, Some(Note::Away)] {
+            s.answered("10.0.0.7", None);
+            let office = &s.receivers[0];
+            assert_eq!((office.name.as_str(), &office.note), ("Office", &note));
+            assert_eq!(s.to_ask(false), ["10.0.0.7"]);
+        }
+        s.answered("10.0.0.7", Some(receiver("Office")));
+        assert_eq!(s.receivers[0].note, None);
         s.add("10.0.0.7");
         assert_eq!(s.settings.added.len(), 1);
         // Its name is known at once in the next run.

@@ -9,7 +9,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use adw::prelude::*;
-use crabplay_client::{Failure, Job, Msg};
+use crabplay_client::{Answer, Failure, Job, Msg};
 use crabplay_core::{
     choose_protocol, probe, Device, Discovery, Encoder, Kind, Options, Protocol, Remote,
     ScreenSource, Search, Stopper, WifiDirect,
@@ -18,7 +18,7 @@ use gtk::{gio, glib};
 
 use crate::i18n::{self, gettext, gettext_with};
 use crate::model::{
-    self, Answer, Home, Limit, Media, Nearby, Phase, Receiver, Session, MUSIC_TYPES, VIDEO_TYPES,
+    self, Home, Limit, Media, Nearby, Phase, Receiver, Session, MUSIC_TYPES, VIDEO_TYPES,
 };
 use crate::mpris::Mpris;
 use crate::settings::{Added, Settings};
@@ -85,7 +85,7 @@ struct App {
     devices: RefCell<Vec<Device>>,
     discovery: Option<Discovery>,
     /// What answered at the addresses that the user added.
-    answers: RefCell<HashMap<String, Answer>>,
+    answers: RefCell<HashMap<String, Answer<Device>>>,
     /// Methods the user just chose, by the receiver's id: the devices do not
     /// know yet.
     choices: RefCell<HashMap<String, Option<Protocol>>>,

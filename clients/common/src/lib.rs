@@ -1,6 +1,7 @@
 //! What the desktop clients share: a [`Job`] runs on a worker thread and
 //! reports to the UI as [`Msg`]s. The [`RateMeter`] is the command line's too.
 
+mod answer;
 mod failure;
 mod stats;
 
@@ -15,6 +16,7 @@ use crabplay_core::{
     Stopper,
 };
 
+pub use answer::Answer;
 pub use failure::{Failure, Reason};
 pub use stats::{clock, RateMeter, Rates};
 

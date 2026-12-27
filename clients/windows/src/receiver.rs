@@ -1,6 +1,7 @@
 //! A TV or a speaker as the window shows it: what it takes, how it is reached,
 //! and what to know before it is chosen.
 
+use crabplay_client::Answer;
 use crabplay_core::{Device, Kind, Need, Options, Protocol};
 
 use crate::settings::Added;
@@ -121,13 +122,14 @@ impl Receiver {
         Receiver::found(device).unwrap_or(silent)
     }
 
-    /// The one at an address that the user gave, which answered or not.
-    pub fn at(added: &Added, answer: Option<&Option<Receiver>>) -> Receiver {
-        let mut receiver = match answer {
-            Some(Some(r)) => r.clone(),
-            _ => Receiver::new(&added.address, &added.address, None),
+    /// The one at an address that the user gave, with the `answer` from there if
+    /// it was asked.
+    pub fn at(added: &Added, answer: Option<&Answer<Receiver>>) -> Receiver {
+        let mut receiver = match answer.and_then(Answer::last) {
+            Some(r) => r.clone(),
+            None => Receiver::new(&added.address, &added.address, None),
         };
-        if let Some(None) = answer {
+        if answer.is_some_and(Answer::is_away) {
             receiver.note = Some(Note::Away);
         }
         if let Some(name) = &added.name {
