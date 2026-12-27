@@ -9,7 +9,8 @@ GTK 4 + libadwaita app on `crabplay-core`:
   dropped onto its window, or opened with it from the file manager. If the
   receiver plays the file by itself, it can be paused (Space) and moved (Left,
   Right), also with the media controls and keys of the desktop (MPRIS). Else it
-  is sent as a picture, music as a title card.
+  is sent as a picture, music as a title card. Either can go on from where the
+  connection was lost.
 
 TVs and speakers are found automatically or added by address, and paired with
 their PIN when they have one. The button beside a receiver that speaks several

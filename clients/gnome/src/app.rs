@@ -9,7 +9,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use adw::prelude::*;
-use crabplay_client::{Failure, Job, Msg};
+use crabplay_client::{Failure, Job, Msg, Rates};
 use crabplay_core::{
     choose_protocol, probe, Device, Discovery, Encoder, Kind, Options, PlayState, Protocol, Remote,
     ScreenSource, Search, Stopper, WifiDirect,
@@ -642,7 +642,7 @@ impl App {
             // An error is the user closing the dialog.
             let path = file.ok().and_then(|f| app.path(&f));
             if let (Some(path), Some(receiver)) = (path, receiver) {
-                app.start_on(media(path), receiver, None);
+                app.start_on(media(path), receiver, Duration::ZERO);
             }
         });
     }
@@ -705,7 +705,7 @@ impl App {
     fn start(&self, media: Media) {
         let receiver = self.home.borrow().chosen.clone();
         if let Some(receiver) = receiver {
-            self.start_on(media, receiver, None);
+            self.start_on(media, receiver, Duration::ZERO);
         }
     }
 
@@ -718,9 +718,8 @@ impl App {
         }
     }
 
-    /// Sends `media` to `receiver`, a file from the place `resume` if there is
-    /// one and the receiver can.
-    fn start_on(&self, media: Media, receiver: Receiver, resume: Option<Duration>) {
+    /// Sends `media` to `receiver`, a file from the place `start` on.
+    fn start_on(&self, media: Media, receiver: Receiver, start: Duration) {
         // A file dialog can outlast the start of another session.
         if self.running.borrow().is_some() {
             return;
@@ -745,7 +744,7 @@ impl App {
         let messages = self.messages.clone();
         let control = crabplay_client::start(
             job(&media, &settings),
-            self.options(&media, &receiver, &settings),
+            self.options(&media, &receiver, &settings).start_at(start),
             settings.sound,
             move |msg| {
                 let _ = messages.send_blocking(msg);
@@ -765,7 +764,7 @@ impl App {
         self.home.borrow_mut().file = None;
         let artwork = artwork(&media);
         let mut session = Session::new(media, artwork, receiver);
-        session.resume = resume;
+        session.start = start;
         session.limit = Limit::of(&settings);
         self.session.replace(Some(session));
         self.show();
@@ -796,20 +795,26 @@ impl App {
     }
 
     fn handle(self: &Rc<Self>, msg: Msg) {
-        let mut resume = None;
         if let Some(session) = &mut *self.session.borrow_mut() {
             session.update(&msg);
-            resume = session.take_resume();
-        }
-        if let Some(place) = resume {
-            self.seek(place);
         }
         match msg {
+            // At its end, another one starts where the receiver was.
+            Msg::Rates(rates) if self.missed(&rates) => {
+                if let Some(running) = &*self.running.borrow() {
+                    running.stopper.stop();
+                }
+            }
             Msg::Pin(_, answer) => self.ask_pin(answer),
             Msg::Ended(failure) => return self.ended(failure),
             _ => {}
         }
         self.show();
+    }
+
+    fn missed(&self, rates: &Rates) -> bool {
+        let session = self.session.borrow();
+        session.as_ref().is_some_and(|s| s.missed(rates))
     }
 
     fn ask_pin(self: &Rc<Self>, answer: mpsc::Sender<String>) {
@@ -901,6 +906,10 @@ impl App {
         let Some(mut session) = self.session.take() else {
             return self.quit_if_closed();
         };
+        if failure.is_none() && session.goes_on() {
+            let place = session.place();
+            return self.start_on(session.media, session.receiver, place);
+        }
         let mut news = None;
         if let Some(failure) = failure {
             let (title, hint) = session.explain(failure.reason);
