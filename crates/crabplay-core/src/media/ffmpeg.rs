@@ -153,13 +153,20 @@ pub fn parse_version(text: &str) -> Option<(u32, u32)> {
 }
 
 /// Parses `-encoders` / `-filters` output: after the `------` line, each
-/// line is `FLAGS NAME ...`.
+/// line is `FLAGS NAME ...`. ffmpeg before 8.1 has no such line between the
+/// legend and the filters, which are the lines with a third field `A->V`.
 pub fn parse_listing(text: &str) -> BTreeSet<String> {
+    let separator = |l: &&str| l.trim_start().starts_with("---");
+    let headed = text.lines().any(|l| separator(&l));
     text.lines()
-        .skip_while(|l| !l.trim_start().starts_with("---"))
-        .skip(1)
-        .filter_map(|l| l.split_whitespace().nth(1))
-        .map(str::to_owned)
+        .skip_while(|l| headed && !separator(l))
+        .skip(usize::from(headed))
+        .filter_map(|l| {
+            let mut fields = l.split_whitespace().skip(1);
+            let name = fields.next()?;
+            let listed = headed || fields.next().is_some_and(|f| f.contains("->"));
+            listed.then(|| name.to_owned())
+        })
         .collect()
 }
 
@@ -860,8 +867,16 @@ pub(crate) mod tests {
         let text = "Encoders:\n V..... = Video\n ------\n V....D libx264              libx264 H.264\n A....D alac  ALAC\n";
         let set = parse_listing(text);
         assert_eq!(set.into_iter().collect::<Vec<_>>(), ["alac", "libx264"]);
-        let filters = "Filters:\n  T.. = Timeline support\n  ------\n TS aap  AA->A  x\n .. drawtext V->V y\n";
-        assert!(parse_listing(filters).contains("drawtext"));
+        // ffmpeg 8.1, and 8.0 and older.
+        for separator in ["  ------\n", ""] {
+            let filters = format!(
+                "Filters:\n  T.. = Timeline support\n  .S. = Slice threading\n  \
+                 | = Source or sink filter\n{separator} TS aap               AA->A      x\n \
+                 T.. drawtext          V->V       y\n"
+            );
+            let set = parse_listing(&filters);
+            assert_eq!(set.into_iter().collect::<Vec<_>>(), ["aap", "drawtext"]);
+        }
     }
 
     #[test]
@@ -882,6 +897,15 @@ pub(crate) mod tests {
             resolve_encoder(Encoder::Auto, VideoCodec::H264, &hw).unwrap(),
             Encoder::VideoToolbox
         );
+    }
+
+    #[test]
+    fn real_listings() {
+        let Some((_, probe)) = real_ffmpeg() else {
+            return;
+        };
+        assert!(probe.has_filter("scale") && probe.has_filter("color"));
+        assert!(!probe.has_filter("="), "{:?}", probe.filters);
     }
 
     #[test]
