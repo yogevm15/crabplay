@@ -26,7 +26,7 @@ use crabplay_core::{
 use jni::objects::{
     GlobalRef, JByteBuffer, JClass, JObject, JObjectArray, JShortArray, JString, JThrowable, JValue,
 };
-use jni::sys::{jboolean, jint, jintArray, jlong, jlongArray, jobjectArray};
+use jni::sys::{jboolean, jint, jintArray, jlong, jlongArray, jobject, jobjectArray};
 use jni::{JNIEnv, JavaVM};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -314,12 +314,27 @@ pub extern "system" fn Java_io_github_crabplay_Native_choose(
                 Some(Protocol::from_name(&name).ok_or("an unknown protocol")?)
             }
         };
-        let devices = devices();
-        let device = devices.iter().find(|d| d.is(&id));
-        let device = device.ok_or("the receiver is gone")?;
-        crabplay_core::choose_protocol(device, protocol, &options())?;
+        let device = match devices().into_iter().find(|d| d.is(&id)) {
+            Some(device) => device,
+            // One that the user gave the address of.
+            None => crabplay_core::probe(&id, &options())?,
+        };
+        crabplay_core::choose_protocol(&device, protocol, &options())?;
         Ok(())
     });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_crabplay_Native_probe(
+    mut env: JNIEnv,
+    _: JClass,
+    address: JString,
+) -> jobject {
+    throwing(&mut env, std::ptr::null_mut(), |env| {
+        let address: String = env.get_string(&address)?.into();
+        let device = crabplay_core::probe(&address, &options())?;
+        Ok(receiver(env, &device)?.into_raw())
+    })
 }
 
 /// The options to reach the receiver with this id, or at this address.

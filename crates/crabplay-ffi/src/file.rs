@@ -18,6 +18,7 @@ pub extern "system" fn Java_io_github_crabplay_Native_filePlay(
     fd: jint,
     title: JString,
     contents: JObject,
+    only: jboolean,
     listener: JObject,
 ) -> jboolean {
     throwing(&mut env, 0, |env| {
@@ -29,8 +30,10 @@ pub extern "system" fn Java_io_github_crabplay_Native_filePlay(
         let live = STREAMS.get(id).ok_or("the stream has ended")?;
         let title: String = env.get_string(&title)?.into();
         // A pipe of a cloud's app can only be read once.
-        let Ok(item) = Item::new(title, read_contents(env, &contents)?, file) else {
-            return Ok(0);
+        let item = match Item::new(title, read_contents(env, &contents)?, file) {
+            Ok(item) => item,
+            Err(e) if only != 0 => return Err(e.with_code("not-playable").into()),
+            Err(_) => return Ok(0),
         };
         let listener = Kotlin::new(env, &listener)?;
         let mut news = News::default();
@@ -52,7 +55,9 @@ pub extern "system" fn Java_io_github_crabplay_Native_filePlay(
             });
         let session = match crabplay_core::play_item(item, options) {
             Ok(session) => session,
-            Err(e) if matches!(e.code(), Some("stopped" | "refused")) => return Err(e.into()),
+            Err(e) if only != 0 || matches!(e.code(), Some("stopped" | "refused")) => {
+                return Err(e.into())
+            }
             // The core has logged why. The receiver may still take a picture.
             Err(_) => return Ok(0),
         };
@@ -153,7 +158,7 @@ fn read_contents(env: &mut JNIEnv, contents: &JObject) -> Result<Contents> {
     ]
     .map(&mut int);
     let mut found = Contents::default();
-    found.mime = text(env, contents, "getMime")?;
+    found.mime = container(&text(env, contents, "getMime")?).to_owned();
     found.duration = Some(Duration::from_millis(duration?.into())).filter(|d| !d.is_zero());
     let video = text(env, contents, "getVideoMime")?;
     if !video.is_empty() {
@@ -169,6 +174,20 @@ fn read_contents(env: &mut JNIEnv, contents: &JObject) -> Result<Contents> {
         found.audio = Some(track);
     }
     Ok(found)
+}
+
+/// The usual name of a type of file, which receivers know, for the one that
+/// Android gives it.
+fn container(mime: &str) -> &str {
+    match mime {
+        "audio/x-wav" => "audio/wav",
+        "audio/aac-adts" => "audio/aac",
+        "application/ogg" => "audio/ogg",
+        "video/mp2ts" => "video/mp2t",
+        "video/mp2p" => "video/mpeg",
+        "video/avi" => "video/x-msvideo",
+        other => other,
+    }
 }
 
 /// ffmpeg's name for the codec with Android's type `mime`, which the core
@@ -249,5 +268,7 @@ mod tests {
         assert_eq!((&*film.profile, film.level), ("", 0));
         assert_eq!(codec("audio/mp4a-latm"), "aac");
         assert_eq!(codec("audio/flac"), "flac");
+        assert_eq!(container("audio/x-wav"), "audio/wav");
+        assert_eq!(container("video/mp4"), "video/mp4");
     }
 }

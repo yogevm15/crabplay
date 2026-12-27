@@ -172,10 +172,16 @@ object Native {
     /** The receivers found so far that take anything; also while paused. */
     @JvmStatic external fun receivers(): Array<Receiver>
     /**
-     * Always uses the [Protocol.id] [protocol] for the [Receiver.id] [receiver], or again what suits best (null).
+     * Always uses the [Protocol.id] [protocol] for the [Receiver.id] or address [receiver], or again what suits
+     * best (null). Blocks for as long as [probe] for an address.
      * [Receiver.chosen] says so after the next round of the search.
      */
     @JvmStatic external fun choose(receiver: String, protocol: String?)
+    /**
+     * Asks the receiver at an [address] that the user gave what it is; blocks for up to two seconds.
+     * One with a port is only asked for one protocol. Throws when nothing answers.
+     */
+    @JvmStatic external fun probe(address: String): Receiver
 
     /** A stream that is not connected yet; [streamEnd] frees it. */
     @JvmStatic external fun streamNew(): Long
@@ -215,11 +221,13 @@ object Native {
      * Has the receiver play the file by itself, in its own quality; blocks until
      * that is over. Takes [fd] over, which is from `detachFd()`. False: the
      * receiver plays no files, not this one, or it cannot be read more than
-     * once; [streamConnect] may still work on this [stream]. [receiver] is as
+     * once; [streamConnect] may still work on this [stream]. For a receiver
+     * that takes [only] files, a speaker, that throws instead. [receiver] is as
      * there. [streamStop] and [streamEnd] end it as they end others.
      */
     @JvmStatic external fun filePlay(
-        stream: Long, receiver: String, fd: Int, title: String, contents: FileContents, listener: PlaybackListener,
+        stream: Long, receiver: String, fd: Int, title: String, contents: FileContents, only: Boolean,
+        listener: PlaybackListener,
     ): Boolean
     /** Plays that file on, or pauses it; any thread, does not block. */
     @JvmStatic external fun filePlaying(stream: Long, on: Boolean)
