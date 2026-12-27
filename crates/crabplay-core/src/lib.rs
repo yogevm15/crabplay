@@ -29,7 +29,7 @@ pub use api::{
 };
 pub use api::{pair, pair_with, receiver_name, unpair, Pairing};
 pub use error::{Error, ErrorKind, Result};
-pub use events::{EndInfo, Event, Paired, Picture, PinRequest, Started, Stats};
+pub use events::{Behind, EndInfo, Event, Paired, Picture, PinRequest, Started, Stats};
 pub use media::item::{AudioTrack, Contents, Item, VideoTrack};
 pub use net::discover::DeviceInfo as Device;
 pub use net::receiver::{Kind, Need};

@@ -280,14 +280,19 @@ fn session_options(args: &Args, kind: Kind) -> crabplay_core::Result<Options> {
     let pin = args.pin.clone();
     let mut meter = RateMeter::default();
     let mut lost: Option<String> = None;
+    let mut behind = String::new();
     Ok(options
         .on_pin(move |req| pin.clone().or_else(|| ask_pin_in_session(&req.name)))
         .on_event(move |e| match e {
             Event::Stats(s) => {
-                let line = meter.next(s).to_string();
+                let line = format!("{}{behind}", meter.next(s));
                 status(lost.as_deref().unwrap_or(&line));
             }
             Event::Playback(p) => status(&playback(p)),
+            Event::Behind(b) => {
+                let secs = b.by.as_secs_f64().round().max(1.0);
+                behind = format!(", about {secs} s behind");
+            }
             Event::Receiver(r) => {
                 lost = (r.state == ReceiverState::Lost)
                     .then(|| format!("Reconnecting to {}…", r.name));

@@ -2,7 +2,7 @@
 //! this was written with (Kodi, Rygel and gmediarender), and what others are
 //! known for ([`Habits`]).
 
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -11,7 +11,13 @@ use super::formats::{clock, time};
 use super::http::Url;
 use super::xml::{escape, Tag, Tags};
 use crate::net::http::{Conn, Request, Response, Version};
+use crate::session::contract::Arrival;
 use crate::util::stop::Stop;
+
+mod viewer;
+
+pub use viewer::Memory;
+use viewer::Viewer;
 
 pub const UDN: &str = "uuid:9ef1c9b6-0000-4000-8000-000000000001";
 
@@ -49,6 +55,8 @@ pub struct Habits {
     pub whole_seconds: bool,
     /// How many bytes it reads before it plays.
     pub reads: u64,
+    /// It plays live streams, and has so much memory.
+    pub live: Option<Memory>,
 }
 
 impl Default for Habits {
@@ -65,6 +73,7 @@ impl Default for Habits {
             no_pause: false,
             whole_seconds: true,
             reads: 4,
+            live: None,
         }
     }
 }
@@ -95,6 +104,14 @@ struct State {
     length: Option<Duration>,
     trouble: Trouble,
     stopped_once: bool,
+    /// What it does with a live stream.
+    viewer: Option<Viewer>,
+    /// Somebody will stop it once it has played for so long.
+    leaves_at: Option<Duration>,
+    /// Bytes a second that the network carries; 0: any number.
+    rate: usize,
+    pictures: Vec<Arrival>,
+    sound: Duration,
     /// The commands that it got.
     log: Vec<String>,
 }
@@ -153,6 +170,18 @@ impl FakeRenderer {
         FakeRenderer(shared)
     }
 
+    /// A TV that shows live pictures once it has so much of them in its
+    /// memory.
+    pub fn tv(memory: Duration) -> FakeRenderer {
+        FakeRenderer::start(Habits {
+            live: Some(Memory {
+                start: memory,
+                again: memory,
+            }),
+            ..Habits::default()
+        })
+    }
+
     /// The URL of its description.
     pub fn url(&self) -> Url {
         Url::parse(&format!("http://{}/dev/desc.xml", self.0.addr)).unwrap()
@@ -190,6 +219,29 @@ impl FakeRenderer {
         }
     }
 
+    /// Somebody will stop it, once it has played for this long.
+    pub fn leave_at(&self, position: Duration) {
+        self.0.lock().leaves_at = Some(position);
+    }
+
+    /// From now on the network carries this many bytes a second (0: any
+    /// number).
+    pub fn slow_down(&self, rate: usize) {
+        self.0.lock().rate = rate;
+    }
+
+    /// The live pictures since the last call, and all the sound so far.
+    pub fn seen(&self) -> (Vec<Arrival>, Duration) {
+        let mut state = self.0.lock();
+        state.collect();
+        (std::mem::take(&mut state.pictures), state.sound)
+    }
+
+    /// What its clock shows.
+    pub fn position(&self) -> Duration {
+        self.0.state_now().position_now()
+    }
+
     /// The commands that changed something since the last call.
     pub fn log(&self) -> Vec<String> {
         std::mem::take(&mut self.0.lock().log)
@@ -210,6 +262,23 @@ impl State {
     fn halt(&mut self) {
         self.hold(Transport::Stopped);
         self.position = Duration::ZERO;
+        self.collect();
+        self.viewer = None;
+    }
+
+    /// Keeps what was seen of a live stream.
+    fn collect(&mut self) {
+        if let Some(viewer) = &mut self.viewer {
+            self.pictures.extend(viewer.take_pictures());
+            self.sound += viewer.take_sound();
+        }
+    }
+
+    fn position_now(&mut self) -> Duration {
+        match &mut self.viewer {
+            Some(viewer) => viewer.position(),
+            None => self.position + self.since.map_or(Duration::ZERO, |s| s.elapsed()),
+        }
     }
 }
 
@@ -221,6 +290,16 @@ impl Shared {
     /// The state, after the file ended if it is time.
     fn state_now(&self) -> MutexGuard<'_, State> {
         let mut state = self.lock();
+        if let Some(viewer) = &mut state.viewer {
+            if viewer.plays() {
+                state.transport = Transport::Playing;
+            }
+            let position = state.position_now();
+            if state.leaves_at.is_some_and(|at| position >= at) {
+                state.halt();
+            }
+            return state;
+        }
         let played = state.since.map_or(Duration::ZERO, |s| s.elapsed());
         if state.length.is_some_and(|l| state.position + played >= l) {
             state.halt();
@@ -314,8 +393,7 @@ impl Shared {
                 ));
             }
             "GetPositionInfo" => {
-                let played = state.since.map_or(Duration::ZERO, |s| s.elapsed());
-                let position = state.position + played;
+                let position = state.position_now();
                 let mut position_text = clock(position);
                 if !habits.whole_seconds {
                     position_text += &format!(".{:03}", position.subsec_millis());
@@ -402,7 +480,8 @@ impl Shared {
         }
         let (shared, url) = (self.clone(), state.url.clone());
         std::thread::spawn(move || {
-            let answer = shared.fetch(&url);
+            let mut stream = None;
+            let answer = shared.fetch(&url, &mut stream);
             let mut state = shared.lock();
             if state.url != url || state.transport != Transport::Transitioning {
                 return;
@@ -412,15 +491,55 @@ impl Shared {
             };
             (state.offered.chunked, state.offered.length) = (chunked, length);
             match (shared.habits.plays)(&state.offered) {
+                true if stream.is_some() => {
+                    state.viewer = shared.habits.live.map(Viewer::new);
+                }
                 true => state.start(Duration::ZERO),
                 false => state.halt(),
+            }
+            drop(state);
+            if let Some(stream) = stream {
+                shared.watch(&url, stream);
             }
         });
     }
 
-    /// Reads the beginning of what is at `url`. Says whether it is chunked, and
-    /// how long it is.
-    fn fetch(&self, url: &str) -> Option<(bool, Option<u64>)> {
+    /// Reads on, as fast as the network is, as long as it plays `url`.
+    fn watch(&self, url: &str, mut stream: Box<dyn Read>) {
+        let mut buf = [0; 4096];
+        loop {
+            let read = stream.read(&mut buf);
+            let mut state = self.lock();
+            // Without a goodbye.
+            while state.trouble == Trouble::Gone && !self.stop.requested() {
+                drop(state);
+                std::thread::sleep(Duration::from_millis(20));
+                state = self.lock();
+            }
+            let Some(viewer) = state.viewer.as_mut().filter(|_| !self.stop.requested()) else {
+                return;
+            };
+            match read {
+                Ok(n) if n > 0 => viewer.read(&buf[..n]),
+                _ if state.url == url => return state.halt(),
+                _ => return,
+            }
+            if state.url != url {
+                return;
+            }
+            drop(state);
+            let (since, bytes) = (Instant::now(), read.unwrap_or(0));
+            while since.elapsed().as_secs_f64() * (self.lock().rate as f64) < bytes as f64
+                && self.lock().rate > 0
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    /// Reads the beginning of what is at `url`, or leaves the `stream` to be
+    /// read on. Says whether it is chunked, and how long it is.
+    fn fetch(&self, url: &str, stream: &mut Option<Box<dyn Read>>) -> Option<(bool, Option<u64>)> {
         let url = Url::parse(url)?;
         let mut answer = (false, None);
         for method in ["HEAD", "GET"] {
@@ -432,10 +551,11 @@ impl Shared {
             request.headers.set("Range", "bytes=0-");
             let mut conn = Conn::new(socket);
             conn.send_request(&request).ok()?;
-            let mut reader = std::io::BufReader::new(conn.get_mut());
+            let socket = conn.get_mut().try_clone().ok()?;
+            let mut reader = std::io::BufReader::new(socket);
             let mut head = String::new();
             while !head.ends_with("\r\n\r\n") {
-                std::io::BufRead::read_line(&mut reader, &mut head).ok()?;
+                reader.read_line(&mut head).ok()?;
             }
             assert!(head.starts_with("HTTP/1.1 20"), "{head}");
             let header = |name: &str| {
@@ -454,7 +574,16 @@ impl Shared {
             }
             let length = header("Content-Length").and_then(|l| l.parse().ok());
             answer = (header("Transfer-Encoding").is_some(), length);
-            if method == "GET" {
+            if method == "GET" && self.habits.live.is_some() {
+                // What the kernel takes ahead does not count as arrived.
+                let socket = socket2::SockRef::from(reader.get_ref());
+                socket.set_recv_buffer_size(128 * 1024).ok()?;
+                let body: Box<dyn Read> = match answer.0 {
+                    true => Box::new(Chunks::new(reader)),
+                    false => Box::new(reader),
+                };
+                *stream = Some(body);
+            } else if method == "GET" {
                 let mut read = Vec::new();
                 reader.take(self.habits.reads).read_to_end(&mut read).ok()?;
             }
@@ -465,4 +594,38 @@ impl Shared {
 
 fn protocol_info(sink: &str) -> String {
     format!("<Source></Source><Sink>{sink}</Sink>")
+}
+
+/// The data of a chunked response.
+struct Chunks<R> {
+    reader: R,
+    /// Of this chunk.
+    left: usize,
+}
+
+impl<R: BufRead> Chunks<R> {
+    fn new(reader: R) -> Chunks<R> {
+        Chunks { reader, left: 0 }
+    }
+}
+
+impl<R: BufRead> Read for Chunks<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        while self.left == 0 {
+            // The end of the chunk before, then the size of this one.
+            let mut line = String::new();
+            self.reader.read_line(&mut line)?;
+            if line == "\r\n" {
+                continue;
+            }
+            self.left = usize::from_str_radix(line.trim(), 16).unwrap_or(0);
+            if self.left == 0 {
+                return Ok(0);
+            }
+        }
+        let len = buf.len().min(self.left);
+        let n = self.reader.read(&mut buf[..len])?;
+        self.left -= n;
+        Ok(n)
+    }
 }

@@ -1,43 +1,30 @@
 //! Plays files on a renderer: as they are if it takes them so, else converted
 //! in the first of several forms that it does.
 //!
-//! Renderers say yes to nearly everything and then show nothing, so what
-//! counts is that they fetch the file and that their clock runs. They are
-//! asked how it stands once a second: the position is never announced, and
-//! that they could call us would need a way through the firewall.
+//! Renderers are asked how it stands once a second: the position is never
+//! announced, and that they could call us would need a way through the
+//! firewall.
 
 use std::io::{self, Read};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::control::{is_now_impossible, Control, Look, Transport, PAUSE};
-use super::description;
-use super::formats::{self, Description, Didl, Formats, Offer};
-use super::http::{Url, AGENT};
+use super::control::{Look, Transport, PAUSE};
+use super::device::{Device, Offered, BEGIN, POLL, SLACK};
+use super::formats::{self, Description, Didl, Offer};
+use super::http::AGENT;
 use super::soap::Failure;
 use crate::ctx::Ctx;
 use crate::error::{Error, ErrorKind, Result};
 use crate::media::item::Item;
 use crate::net::http::Headers;
-use crate::net::receiver::Service;
 use crate::net::serve::{Body, MediaServer, Resource, Shelf};
-use crate::net::target::{Target, UNREACHABLE};
-use crate::storage::{Memory, Storage};
+use crate::net::target::Target;
 use crate::types::{PlayState, Playback, Player};
 
-/// How often it is asked how it stands.
-const POLL: Duration = Duration::from_secs(1);
 /// How long questions may go unanswered before the renderer counts as lost.
 const LOST: Duration = Duration::from_secs(5);
-/// How long it may take to begin with a form of a file, and how long if it
-/// reads and says that it still loads: some fill their memory first.
-const BEGIN: Duration = Duration::from_secs(12);
-const BEGIN_SLOWLY: Duration = Duration::from_secs(30);
-/// How soon it has to ask for the file.
-const FETCH: Duration = Duration::from_secs(8);
-/// How long it may say that it stopped before that is an answer.
-const GIVES_UP: Duration = Duration::from_secs(3);
 /// A wait that a viewer notices.
 const NOTICEABLE: Duration = Duration::from_secs(2);
 /// How close to the end it stops when a file is over.
@@ -47,61 +34,32 @@ const LAST: Duration = Duration::from_secs(2);
 /// How long its clock may show the old position after seeking, or after it got
 /// another file.
 const SEEKS: Duration = Duration::from_secs(3);
-/// How far its clock may be off meanwhile.
-const SLACK: Duration = Duration::from_secs(3);
 /// What a clock that counts whole seconds may be behind.
 const CLOCK: Duration = Duration::from_secs(1);
 /// How long our own clock goes on without an answer.
 const ALONE: Duration = Duration::from_millis(1500);
-/// How long the goodbye may take: the session waits for it.
-const GOODBYE: Duration = Duration::from_millis(2500);
-
-/// The key in the [`Memory`] for the form in which a renderer took a converted
+/// The key in the [`Memory`](crate::storage::Memory) for the form in which a renderer took a converted
 /// file.
 const FORM: &str = "dlna.form";
 
 /// Connects the renderer that discovery found.
 pub fn connect_player(target: &Target, ctx: &Ctx) -> Result<Box<dyn Player>> {
-    let name = target.label();
-    let gone = || Error::not_found(format!("{name} is not there any more"));
-    let known = target.receiver.as_ref().and_then(|r| r.dlna.as_ref());
-    let known = known.ok_or_else(gone)?;
-    let url = Url::parse(&known.location).ok_or_else(gone)?;
-    // The port changes with every start: something else may use it now.
-    let renderer = description::fetch(&url, &ctx.stop)?
-        .into_iter()
-        .find(|r| r.udn == known.udn)
-        .ok_or_else(|| gone().with_code(UNREACHABLE))?;
-    let control = Control::new(&renderer, ctx.stop.clone());
     Ok(Box::new(DlnaPlayer {
-        name,
-        id: format!("{}:{}", target.protocol.as_str(), known.id()),
-        formats: control.formats(),
-        control,
-        storage: ctx.storage.clone(),
+        device: Device::connect(target, &ctx.stop, &ctx.storage)?,
         shown: None,
     }))
 }
 
 struct DlnaPlayer {
-    name: String,
-    /// What it is remembered by.
-    id: String,
-    formats: Formats,
-    control: Control,
-    storage: Storage,
+    device: Device,
     shown: Option<Shown>,
 }
 
 /// The file that the renderer was offered last.
 struct Shown {
     item: Item,
-    shelf: Shelf,
     offer: Offer,
-    /// When it was offered.
-    since: Instant,
-    /// How many bytes of it the renderer took.
-    fetched: Arc<AtomicU64>,
+    offered: Offered,
     follower: Follower,
     /// Where a converted file goes on that has to be loaded again for it: it
     /// was moved while it was paused, or the renderer cannot pause it.
@@ -113,11 +71,6 @@ struct Shown {
 }
 
 impl Shown {
-    /// Whether the renderer took any of it.
-    fn fetched(&self) -> bool {
-        self.fetched.load(Ordering::Relaxed) > 0
-    }
-
     fn playback(&self) -> Playback {
         let (state, position) = match self.resume_at {
             Some(at) if self.follower.state != PlayState::Taken => (PlayState::Paused, at),
@@ -141,23 +94,11 @@ impl DlnaPlayer {
     /// The forms to offer `item` in. The one that was taken last comes before
     /// the other converted ones.
     fn offers(&self, item: &Item) -> Vec<Offer> {
-        let mut offers = formats::offers(item, &self.formats);
-        let ids = [self.id.clone()];
-        if let Some(form) = Memory::load(&self.storage).get(&ids, FORM) {
+        let mut offers = formats::offers(item, &self.device.formats);
+        if let Some(form) = self.device.recall(FORM) {
             offers.sort_by_key(|o| *o != Offer::File && o.id() != form);
         }
         offers
-    }
-
-    fn remember(&self, offer: Offer) {
-        let ids = [self.id.clone()];
-        if let Err(e) = Memory::set(&self.storage, &ids, FORM, Some(&offer.id())) {
-            debug!("{}: {e}", self.name);
-        }
-    }
-
-    fn refused(&self, why: impl std::fmt::Display) -> Error {
-        Error::unsupported(format!("{} does not play this file: {why}", self.name))
     }
 
     /// Gives the renderer `item` as `offer` says, from `at` on, and has it
@@ -166,7 +107,7 @@ impl DlnaPlayer {
         let (body, start) = body(item, offer, at)?;
         let fetched = Arc::<AtomicU64>::default();
         let duration = item.contents.duration;
-        let what = offer.describe(&item.contents, &self.formats);
+        let what = offer.describe(&item.contents, &self.device.formats);
         let resource = Resource {
             headers: headers(&what, duration.map(|d| d.saturating_sub(start))),
             body: Arc::new(Counted {
@@ -176,14 +117,15 @@ impl DlnaPlayer {
         };
         let size = resource.body.size();
         let url = shelf.add(resource, what.extension)?;
-        debug!("{}: offers {offer:?} as {what:?} at {url}", self.name);
+        debug!(
+            "{}: offers {offer:?} as {what:?} at {url}",
+            self.device.name
+        );
         let now = Instant::now();
         self.shown = Some(Shown {
             item: item.clone(),
-            shelf: shelf.clone(),
             offer,
-            since: now,
-            fetched,
+            offered: Offered::now(shelf.clone(), fetched),
             follower: Follower::new(start, duration, now),
             resume_at: None,
             no_seek: false,
@@ -191,155 +133,51 @@ impl DlnaPlayer {
             last_answer: now,
         });
 
-        let didl = |features| Didl {
+        let didl = Didl {
             title: &item.title,
             url: &url,
             video: item.contents.video.is_some(),
             mime: what.mime,
-            features,
+            features: &what.features,
             duration: duration.filter(|_| offer == Offer::File),
             size,
         };
-        let result = self.set_url(
-            &url,
-            [
-                &didl(&what.features).to_string(),
-                &didl("*").to_string(),
-                "",
-            ],
-        );
-        let result = result.and_then(|()| self.control.play());
-        // It read the first bytes, or tried to.
-        let blocked = !shelf.asked();
-        result.map_err(|failure| match failure {
-            Failure::Fault(716) if blocked => self.blocked(),
-            Failure::Broken(e) if e.code() == Some(UNREACHABLE) => e,
-            Failure::Broken(e) if e.kind() == ErrorKind::Timeout && blocked => self.blocked(),
-            Failure::Broken(e) if e.kind() == ErrorKind::Timeout => self.refused(e),
-            Failure::Broken(e) => e,
-            fault => self.refused(fault),
-        })
+        self.device.play(&didl, shelf)
     }
 
     /// Has it play the converted file from `at` on.
     fn begin_again(&mut self, at: Duration) -> Result<()> {
         let shown = self.shown()?;
-        let (item, shelf, offer) = (shown.item.clone(), shown.shelf.clone(), shown.offer);
+        let (item, offer) = (shown.item.clone(), shown.offer);
+        let shelf = shown.offered.shelf.clone();
         self.begin(&item, &shelf, offer, at)
-    }
-
-    /// Gives the renderer `url`, with the first of `metadata` that it does not
-    /// stumble over.
-    fn set_url(&self, url: &str, metadata: [&str; 3]) -> Result<(), Failure> {
-        let mut result = self.control.load(url, metadata[0]);
-        if result.as_ref().is_err_and(is_now_impossible) {
-            // It is stuck in what it did before.
-            self.control.free()?;
-            result = self.control.load(url, metadata[0]);
-        }
-        for metadata in &metadata[1..] {
-            match result {
-                // The format is the problem, or the way to this computer.
-                Ok(()) | Err(Failure::Broken(_) | Failure::Fault(704 | 714 | 715 | 716)) => break,
-                Err(e) => debug!("{}: {e}", self.name),
-            }
-            result = self.control.load(url, metadata);
-        }
-        result
-    }
-
-    /// The error of a renderer that cannot fetch the file.
-    fn blocked(&self) -> Error {
-        let what = format!(
-            "{} cannot reach this computer: allow CrabPlay in the firewall",
-            self.name
-        );
-        Error::unsupported(what).with_code("blocked")
     }
 
     /// Waits until the renderer really plays what it got.
     fn confirm(&mut self) -> Result<()> {
-        let begun = Instant::now();
-        let mut last_position = None;
-        let mut stopped: Option<Instant> = None;
-        let mut played: Option<Instant> = None;
-        loop {
-            let look = match self.control.look() {
-                // It has a lot to do now.
-                Err(e) if e.kind() == ErrorKind::Timeout && begun.elapsed() < BEGIN => {
-                    debug!("{}: {e}", self.name);
-                    self.control.rest()?;
-                    continue;
-                }
-                look => look?,
-            };
-            let shown = self.shown()?;
-            let (asked, fetched) = (shown.shelf.asked(), shown.fetched());
-            let now = Instant::now();
-            stopped = match look.transport {
-                Transport::Stopped => stopped.or(Some(now)),
-                _ => None,
-            };
-            if look.transport == Transport::Playing {
-                played = played.or(Some(now));
-            }
-            let shows = match look.transport {
-                // Its clock runs, or it has none. That of the file before may
-                // run on for a moment.
-                Transport::Playing => match look.position {
-                    Some(position) => {
-                        last_position.is_some_and(|last| position > last)
-                            && position < now - shown.since + SLACK
-                    }
-                    None => played.is_some_and(|since| now - since > POLL),
-                },
-                Transport::Paused => true,
-                // A clip of a second is over by now.
-                Transport::Stopped => played
-                    .zip(shown.follower.left())
-                    .is_some_and(|(since, left)| now - since + POLL > left),
-                Transport::Busy => false,
-            };
-            if fetched && shows {
-                shown.last_answer = now;
-                return Ok(());
-            }
-            last_position = look.position;
-            let waited = begun.elapsed();
-            let limit = match look.transport {
-                Transport::Busy if fetched => BEGIN_SLOWLY,
-                _ => BEGIN,
-            };
-            if !asked && waited > FETCH {
-                return Err(self.blocked());
-            } else if !fetched && waited > FETCH {
-                return Err(self.refused("it did not fetch it"));
-            } else if look.failed && waited > POLL
-                || fetched && stopped.is_some_and(|since| now - since > GIVES_UP)
-            {
-                return Err(self.refused("it stopped at once"));
-            } else if waited > limit {
-                return Err(self.refused("nothing happened"));
-            }
-            self.control.rest()?;
-        }
+        let nothing = || Error::usage("nothing is loaded");
+        let shown = self.shown.as_mut().ok_or_else(nothing)?;
+        self.device
+            .confirm(&shown.offered, shown.follower.left(), || false)?;
+        shown.last_answer = Instant::now();
+        Ok(())
     }
 
     /// Pauses a converted file. Many cannot pause what has no length, and Kodi
     /// says that it did: those have to stop, and get it again later.
     fn pause_converted(&mut self) -> Result<()> {
         let at = self.shown()?.playback().position;
-        if let Err(Failure::Broken(e)) = self.control.pause() {
+        if let Err(Failure::Broken(e)) = self.device.control.pause() {
             return Err(e);
         }
         let since = Instant::now();
-        while self.control.look()?.transport != Transport::Paused {
+        while self.device.control.look()?.transport != Transport::Paused {
             if since.elapsed() > NOTICEABLE / 2 {
-                self.control.free()?;
+                self.device.control.free()?;
                 self.shown()?.resume_at = Some(at);
                 break;
             }
-            self.control.rest()?;
+            self.device.control.rest()?;
         }
         Ok(())
     }
@@ -347,16 +185,16 @@ impl DlnaPlayer {
     /// Moves a file that plays as it is.
     fn seek_within(&mut self, to: Duration) -> Result<()> {
         let paused = self.shown()?.follower.state == PlayState::Paused;
-        let result = self.control.seek(to);
+        let result = self.device.control.seek(to);
         let shown = self.shown()?;
         if let Err(Failure::Fault(710)) = result {
             shown.no_seek = true;
         }
         result?;
         shown.follower.moved(to, Instant::now());
-        if paused && self.control.look()?.transport != Transport::Paused {
+        if paused && self.device.control.look()?.transport != Transport::Paused {
             // Some play on.
-            self.control.pause()?;
+            self.device.control.pause()?;
         }
         Ok(())
     }
@@ -364,7 +202,7 @@ impl DlnaPlayer {
 
 impl Player for DlnaPlayer {
     fn name(&self) -> &str {
-        &self.name
+        &self.device.name
     }
 
     fn load(&mut self, item: &Item, server: &MediaServer, at: Duration) -> Result<()> {
@@ -377,7 +215,7 @@ impl Player for DlnaPlayer {
             match begun.and_then(|()| self.confirm()) {
                 Ok(()) => {
                     if picky {
-                        self.remember(offer);
+                        self.device.remember(FORM, &offer.id());
                     }
                     if offer == Offer::File && !at.is_zero() {
                         self.seek_within(at)?;
@@ -392,7 +230,7 @@ impl Player for DlnaPlayer {
                 Err(e) => return Err(e),
             }
         }
-        Err(first.unwrap_or_else(|| self.refused("it is in no format that TVs know")))
+        Err(first.unwrap_or_else(|| self.device.refused("it is in no format that TVs know")))
     }
 
     fn set_playing(&mut self, on: bool) -> Result<()> {
@@ -400,9 +238,9 @@ impl Player for DlnaPlayer {
         shown.next_look = Instant::now() + PAUSE;
         match (on, shown.resume_at) {
             (true, Some(at)) => self.begin_again(at),
-            (true, None) => Ok(self.control.play()?),
+            (true, None) => Ok(self.device.control.play()?),
             (false, Some(_)) => Ok(()),
-            (false, None) if shown.offer == Offer::File => Ok(self.control.pause()?),
+            (false, None) if shown.offer == Offer::File => Ok(self.device.control.pause()?),
             (false, None) => self.pause_converted(),
         }
     }
@@ -432,28 +270,28 @@ impl Player for DlnaPlayer {
         }
         shown.next_look = called + POLL;
         let before = shown.playback();
-        let look = self.control.look();
+        let look = self.device.control.look();
         let shown = self.shown()?;
         match look {
             Ok(look) => {
                 let now = Instant::now();
                 shown.last_answer = now;
-                let ours = look.url.is_empty() || shown.shelf.has(&look.url);
+                let ours = look.url.is_empty() || shown.offered.shelf.has(&look.url);
                 if look.transport == Transport::Playing && ours {
                     // Somebody had it play on over there.
                     shown.resume_at = None;
                 }
                 if shown.resume_at.is_none() || !ours {
-                    let fetched = shown.fetched();
+                    let fetched = shown.offered.fetched();
                     shown.follower.follow(&look, ours, fetched, now);
                 }
                 if look.failed && shown.follower.state == PlayState::Taken {
-                    let what = format!("{} had a problem with the file", self.name);
+                    let what = format!("{} had a problem with the file", self.device.name);
                     return Err(Error::protocol(what));
                 }
             }
             // One lost answer is no news.
-            Err(e) if shown.last_answer.elapsed() < LOST => debug!("{}: {e}", self.name),
+            Err(e) if shown.last_answer.elapsed() < LOST => debug!("{}: {e}", self.device.name),
             Err(e) => return Err(e),
         }
         let now = self.shown()?.playback();
@@ -464,7 +302,7 @@ impl Player for DlnaPlayer {
     }
 
     fn reconnect(&mut self) -> Result<()> {
-        self.control.look()?;
+        self.device.control.look()?;
         let shown = self.shown()?;
         shown.last_answer = Instant::now();
         Ok(())
@@ -474,18 +312,10 @@ impl Player for DlnaPlayer {
         let Some(shown) = self.shown.take() else {
             return Ok(());
         };
-        let until = Instant::now() + GOODBYE;
-        // The session has been stopped already.
-        let control = self.control.unstoppable();
-        let leave = control.look_within(GOODBYE / 4).is_ok_and(|look| {
-            let others = !look.url.is_empty() && !shown.shelf.has(&look.url);
-            // One that has not begun to play may do so any moment.
-            others || look.transport == Transport::Stopped && shown.follower.begun
-        });
-        if leave || shown.follower.state == PlayState::Taken {
+        if shown.follower.state == PlayState::Taken {
             return Ok(());
         }
-        Ok(control.stop(until.saturating_duration_since(Instant::now()))?)
+        self.device.stop(&shown.offered.shelf, shown.follower.begun)
     }
 }
 
@@ -505,7 +335,7 @@ fn body(item: &Item, offer: Offer, at: Duration) -> Result<(Arc<dyn Body>, Durat
 }
 
 /// What the renderer is told with every part of the file.
-fn headers(what: &Description, duration: Option<Duration>) -> Headers {
+pub fn headers(what: &Description, duration: Option<Duration>) -> Headers {
     let mut headers = Headers::new();
     headers
         .set("Content-Type", what.mime)
@@ -676,19 +506,20 @@ impl Follower {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::super::fake::{FakeRenderer, Habits, Trouble, UDN};
     use super::*;
     use crate::net::receiver::Receiver;
-    use crate::net::target::Place;
+    use crate::net::target::{Place, UNREACHABLE};
     use crate::session::contract::{self, film, Renderer, LENGTH};
+    use crate::storage::Storage;
     use crate::types::Protocol;
 
     fn secs(n: u64) -> Duration {
         Duration::from_secs(n)
     }
 
-    fn target(fake: &FakeRenderer) -> Target {
+    pub fn target(fake: &FakeRenderer) -> Target {
         let found = super::super::describe(&fake.url()).unwrap().remove(0);
         assert_eq!(found.udn, UDN);
         let receiver = Receiver {

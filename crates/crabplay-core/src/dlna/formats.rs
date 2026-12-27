@@ -1,4 +1,5 @@
-//! What a renderer says it plays, and in which forms to offer it a file.
+//! What a renderer says it plays, and in which forms to offer it a file or the
+//! screen.
 //!
 //! TVs leave out formats that they play and name some that they do not. So
 //! their list only decides what is tried first.
@@ -22,6 +23,9 @@ struct Format {
     /// `*`, or `DLNA.ORG_PN=…` with the name of a profile.
     info: String,
 }
+
+/// How profiles call AAC sound.
+const AAC: &str = "_AAC_MULT5";
 
 /// A stream in packets of 192 bytes, unless the profile ends in `_ISO`.
 const TS_WITH_TIMES: &str = "video/vnd.dlna.mpeg-tts";
@@ -118,6 +122,12 @@ impl Formats {
             .copied()
     }
 
+    /// The name for the type `mime` that it is most likely to know.
+    fn best_name(&self, mime: &str) -> &'static str {
+        let first = names(mime).first().copied();
+        self.name(mime).or(first).unwrap_or_default()
+    }
+
     fn mentions(&self, words: &[&str]) -> bool {
         let mention = |f: &Format| {
             let format = format!("{};{}", f.mime, f.info).to_uppercase();
@@ -153,14 +163,9 @@ impl Formats {
         listed && (self.everything_like(mime) || video && audio)
     }
 
-    /// The profile that it plays a converted file with, if it names one.
-    #[cfg(feature = "ffmpeg")]
-    fn profile(&self, container: Container) -> Option<&str> {
-        let sound = match container {
-            Container::MpegTs => "_AAC_MULT5",
-            Container::MpegTsAc3 => "_AC3",
-            _ => return None,
-        };
+    /// The profile that it plays H.264 in a transport stream with, together
+    /// with this `sound`, if it names one.
+    fn profile(&self, sound: &str) -> Option<&str> {
         self.0.iter().find_map(|f| {
             let name = f
                 .info
@@ -185,9 +190,8 @@ pub enum Offer {
     Converted(Container, Length),
 }
 
-/// How a response says how long a converted file is, which nobody knows.
-/// Every way is the only one that some TVs take.
-#[cfg(feature = "ffmpeg")]
+/// How a response says how long something is that is still being made. Every
+/// way is the only one that some TVs take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Length {
     /// In chunks, as HTTP/1.1 wants it.
@@ -196,6 +200,24 @@ pub enum Length {
     Open,
     /// It says 100 GB.
     Huge,
+}
+
+impl Length {
+    fn id(self) -> &'static str {
+        match self {
+            Length::Chunked => "chunked",
+            Length::Open => "open",
+            Length::Huge => "huge",
+        }
+    }
+
+    fn headers(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Length::Chunked => &[],
+            Length::Open => &[CLOSE],
+            Length::Huge => &[CLOSE, ("Content-Length", "107374182400")],
+        }
+    }
 }
 
 /// The ways to offer `item`, the best first.
@@ -310,12 +332,24 @@ pub struct Description {
 }
 
 /// The body ends with the connection.
-#[cfg(feature = "ffmpeg")]
 const CLOSE: (&str, &str) = ("Connection", "close");
 
 /// The flags of a file: it can be streamed or fetched in the background, and
 /// the renderer may stop reading for a while, which is how it pauses.
 const FLAGS: &str = "DLNA.ORG_FLAGS=01700000000000000000000000000000";
+/// Those of the screen: it comes as fast as it is made, and neither its
+/// beginning nor its end stays where it is.
+const LIVE_FLAGS: &str = "DLNA.ORG_FLAGS=8D100000000000000000000000000000";
+
+/// DLNA's parameters for what is `converted` while it is sent. Only the second
+/// attempt names a profile: a wrong one is worse than none.
+fn features(converted: String, length: Length, profile: Option<&str>) -> String {
+    match (length, profile) {
+        (Length::Open, Some(profile)) => format!("DLNA.ORG_PN={profile};{converted}"),
+        (Length::Open, None) => "*".into(),
+        _ => converted,
+    }
+}
 
 impl Offer {
     /// For the [`Memory`](crate::storage::Memory): `ts chunked`.
@@ -324,29 +358,20 @@ impl Offer {
             Offer::File => "file".into(),
             #[cfg(feature = "ffmpeg")]
             Offer::Converted(container, length) => {
-                let length = match length {
-                    Length::Chunked => "chunked",
-                    Length::Open => "open",
-                    Length::Huge => "huge",
-                };
                 let sound = match container {
                     Container::MpegTsAc3 => " ac3",
                     _ => "",
                 };
-                format!("{}{sound} {length}", extension(container))
+                format!("{}{sound} {}", extension(container), length.id())
             }
         }
     }
 
     pub fn describe(self, contents: &Contents, formats: &Formats) -> Description {
-        let name = |mime: &str| {
-            let first = names(mime).first().copied();
-            formats.name(mime).or(first).unwrap_or_default()
-        };
         match self {
             // `OP=01`: any range of bytes can be asked for.
             Offer::File => Description {
-                mime: name(&contents.mime),
+                mime: formats.best_name(&contents.mime),
                 features: format!("DLNA.ORG_OP=01;DLNA.ORG_CI=0;{FLAGS}"),
                 extension: contents.extension(),
                 length: &[],
@@ -354,27 +379,79 @@ impl Offer {
             #[cfg(feature = "ffmpeg")]
             Offer::Converted(container, length) => {
                 let converted = format!("DLNA.ORG_OP=00;DLNA.ORG_CI=1;{FLAGS}");
-                let features = match (container, length) {
-                    (Container::L16, _) => format!("DLNA.ORG_PN=LPCM;{converted}"),
-                    // Only the second attempt names a profile: a wrong one is
-                    // worse than none.
-                    (_, Length::Open) => match formats.profile(container) {
-                        Some(profile) => format!("DLNA.ORG_PN={profile};{converted}"),
-                        None => "*".into(),
-                    },
-                    _ => converted,
+                let features = match container {
+                    Container::L16 => format!("DLNA.ORG_PN=LPCM;{converted}"),
+                    Container::MpegTs => features(converted, length, formats.profile(AAC)),
+                    Container::MpegTsAc3 => features(converted, length, formats.profile("_AC3")),
+                    _ => features(converted, length, None),
                 };
                 Description {
-                    mime: name(mime(container)),
+                    mime: formats.best_name(mime(container)),
                     features,
                     extension: extension(container),
-                    length: match length {
-                        Length::Chunked => &[],
-                        Length::Open => &[CLOSE],
-                        Length::Huge => &[CLOSE, ("Content-Length", "107374182400")],
-                    },
+                    length: length.headers(),
                 }
             }
+        }
+    }
+}
+
+/// One way to offer the screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveForm {
+    /// Fragmented MP4 instead of a transport stream.
+    pub mp4: bool,
+    /// It has a sound track.
+    pub sound: bool,
+    pub length: Length,
+}
+
+/// The ways to offer the screen, the best first. Without a sound track the
+/// picture is less behind, but some TVs want one: they get silence.
+pub fn live_forms(sound: bool) -> Vec<LiveForm> {
+    let ts = |sound, length| LiveForm {
+        mp4: false,
+        sound,
+        length,
+    };
+    let mut forms = vec![ts(sound, Length::Chunked)];
+    if !sound {
+        forms.push(ts(true, Length::Chunked));
+    }
+    forms.extend([ts(true, Length::Open), ts(true, Length::Huge)]);
+    forms.push(LiveForm {
+        mp4: true,
+        sound: true,
+        length: Length::Chunked,
+    });
+    forms
+}
+
+impl LiveForm {
+    fn extension(self) -> &'static str {
+        match self.mp4 {
+            true => "mp4",
+            false => "ts",
+        }
+    }
+
+    /// For the [`Memory`](crate::storage::Memory): `ts mute chunked`.
+    pub fn id(self) -> String {
+        let mute = if self.sound { "" } else { " mute" };
+        format!("{}{mute} {}", self.extension(), self.length.id())
+    }
+
+    pub fn describe(self, formats: &Formats) -> Description {
+        let (mime, profile) = match self.mp4 {
+            true => ("video/mp4", None),
+            false => ("video/mp2t", formats.profile(AAC)),
+        };
+        let live = format!("DLNA.ORG_OP=00;DLNA.ORG_CI=1;{LIVE_FLAGS}");
+        Description {
+            mime: formats.best_name(mime),
+            features: features(live, self.length, profile),
+            extension: self.extension(),
+            length: self.length.headers(),
         }
     }
 }
@@ -607,6 +684,40 @@ mod tests {
         let profile = "DLNA.ORG_PN=AVC_TS_MP_HD_AAC_MULT5_ISO";
         assert_eq!(named, format!("{profile};{converted}"));
         assert_eq!(describe(Container::MpegTsAc3, Length::Open).features, "*");
+    }
+
+    #[test]
+    fn forms_of_the_screen() {
+        let ids = |sound| -> Vec<String> {
+            let forms = live_forms(sound).into_iter();
+            forms.map(LiveForm::id).collect()
+        };
+        let loud = ["ts chunked", "ts open", "ts huge", "mp4 chunked"];
+        assert_eq!(ids(true), loud);
+        assert_eq!(ids(false), [&["ts mute chunked"], &loud[..]].concat());
+
+        let formats = Formats::parse(
+            "http-get:*:video/mpeg:DLNA.ORG_PN=AVC_TS_MP_HD_AAC_MULT5_ISO,http-get:*:video/x-m4v:*",
+        );
+        let described: Vec<Description> = live_forms(true)
+            .iter()
+            .map(|form| form.describe(&formats))
+            .collect();
+        let live = "DLNA.ORG_OP=00;DLNA.ORG_CI=1;DLNA.ORG_FLAGS=8D100000000000000000000000000000";
+        assert_eq!(
+            (described[0].mime, &*described[0].features),
+            ("video/mpeg", live)
+        );
+        let named = format!("DLNA.ORG_PN=AVC_TS_MP_HD_AAC_MULT5_ISO;{live}");
+        assert_eq!(described[1].features, named);
+        assert_eq!(
+            (described[2].length.len(), &*described[2].features),
+            (2, live)
+        );
+        assert_eq!(
+            (described[3].mime, described[3].extension),
+            ("video/x-m4v", "mp4")
+        );
     }
 
     #[cfg(feature = "ffmpeg")]

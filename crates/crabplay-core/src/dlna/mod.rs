@@ -3,17 +3,23 @@
 
 mod control;
 mod description;
+mod device;
 #[cfg(test)]
 pub mod fake;
 mod formats;
+mod governor;
 mod http;
+mod live;
 mod player;
-
+mod screen;
 mod soap;
 mod xml;
 
 pub use http::Url;
 pub use player::connect_player;
+#[cfg(all(target_os = "linux", feature = "portal"))]
+pub use screen::check;
+pub use screen::connect;
 
 use crate::error::Result;
 use crate::net::receiver::Dlna;

@@ -12,7 +12,8 @@ use crate::error::{Error, Result};
 pub const FRAME: usize = 1024;
 
 const BITRATE: u32 = 192_000;
-const ADTS_HEADER: usize = 7;
+/// The size of the header before each frame.
+pub const ADTS_HEADER: usize = 7;
 
 /// A stereo encoder. It holds back one frame, because it has to know the
 /// next one.

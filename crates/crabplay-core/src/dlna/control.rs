@@ -63,10 +63,10 @@ impl Control {
         }
     }
 
-    /// The same for the time after the session was stopped.
-    pub fn unstoppable(&self) -> Control {
+    /// The same with another way to stop it.
+    pub fn with_stop(&self, stop: Stop) -> Control {
         Control {
-            stop: Stop::new(),
+            stop,
             ..self.clone()
         }
     }
@@ -163,11 +163,19 @@ impl Control {
 
     /// Waits before the next try.
     pub fn rest(&self) -> Result<()> {
-        std::thread::sleep(PAUSE);
-        match self.stop.requested() {
-            true => Err(Error::closed("stopped")),
-            false => Ok(()),
+        self.wait(PAUSE)
+    }
+
+    pub fn wait(&self, time: Duration) -> Result<()> {
+        let until = Instant::now() + time;
+        while !self.stop.requested() {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(());
+            }
+            std::thread::sleep(left.min(Duration::from_millis(50)));
         }
+        Err(Error::closed("stopped"))
     }
 
     /// What it does, and whether something went wrong.
