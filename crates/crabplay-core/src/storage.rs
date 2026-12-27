@@ -3,7 +3,7 @@
 //!
 //! `cfg(target_os)` here only picks the platform's config directory.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -125,8 +125,8 @@ impl Default for Storage {
 
 const RECEIVERS: &str = "receivers.txt";
 
-/// Of how many receivers something is remembered.
-const MAX_RECEIVERS: usize = 200;
+/// Of how many ids something is remembered: 200 receivers with four each.
+const MAX_IDS: usize = 800;
 
 /// Held while the memory is read, changed and written back, so that threads
 /// do not undo each other's changes.
@@ -134,7 +134,10 @@ static UPDATE: Mutex<()> = Mutex::new(());
 
 /// What the user chose for a receiver, and what turned out to work with it:
 /// in `receivers.txt`, one line `<id> TAB <key> TAB <value>` each, the newest
-/// last. Lines with keys of a later version are kept.
+/// last. A receiver has a line for each of its ids, so that any of them finds
+/// it when it has lost the others. Without a value it is forgotten: the lines
+/// of ids that were not there then do not count. Lines with keys of a later
+/// version are kept.
 #[derive(Debug, Default)]
 pub(crate) struct Memory(Vec<Entry>);
 
@@ -168,14 +171,12 @@ impl Memory {
         Ok(Memory(text.lines().filter_map(entry).collect()))
     }
 
-    /// The value for the receiver with these ids, those that it is best
-    /// known by first.
+    /// The value for the receiver with these ids.
     pub fn get(&self, ids: &[String], key: &str) -> Option<&str> {
-        let of = |id: &String| {
-            let id = clean(id);
-            self.0.iter().find(|e| e.id == id && e.key == key)
-        };
-        ids.iter().find_map(of).map(|e| e.value.as_str())
+        let ids: Vec<String> = ids.iter().map(|id| clean(id)).collect();
+        let mut newest_first = self.0.iter().rev();
+        let entry = newest_first.find(|e| e.key == key && ids.contains(&e.id))?;
+        Some(entry.value.as_str()).filter(|value| !value.is_empty())
     }
 
     /// Remembers `value` for the receiver with these ids; `None`: forgets it.
@@ -183,25 +184,21 @@ impl Memory {
         let _lock = lock(&UPDATE);
         let mut entries = Memory::read(storage)?.0;
         let ids: Vec<String> = ids.iter().map(|id| clean(id)).collect();
-        // Also what was saved before its best id was known.
         entries.retain(|e| e.key != key || !ids.contains(&e.id));
-        if let (Some(id), Some(value)) = (ids.first(), value) {
-            entries.push(Entry {
-                id: id.clone(),
-                key: key.to_owned(),
-                value: clean(value),
-            });
-        }
-        let mut newest: Vec<&str> = Vec::new();
+        entries.extend(ids.into_iter().map(|id| Entry {
+            id,
+            key: key.to_owned(),
+            value: clean(value.unwrap_or_default()),
+        }));
+        let mut newest: HashSet<&str> = HashSet::new();
         for e in entries.iter().rev() {
-            if !newest.contains(&e.id.as_str()) {
-                newest.push(&e.id);
+            if newest.len() < MAX_IDS {
+                newest.insert(&e.id);
             }
         }
-        newest.truncate(MAX_RECEIVERS);
         let text: String = entries
             .iter()
-            .filter(|e| newest.contains(&e.id.as_str()))
+            .filter(|e| newest.contains(&*e.id))
             .map(|e| format!("{}\t{}\t{}\n", e.id, e.key, e.value))
             .collect();
         storage.save(RECEIVERS, &text)
@@ -351,9 +348,17 @@ pub(crate) mod tests {
         Memory::set(&s, &both, "protocol", Some("airplay")).unwrap();
         assert_eq!(Memory::load(&s).get(&both, "protocol"), Some("airplay"));
         assert_eq!(Memory::load(&s).get(&both, "delay"), None);
-        Memory::set(&s, &both, "protocol", None).unwrap();
-        assert_eq!(Memory::load(&s).get(&both, "protocol"), None);
-        assert_eq!(s.load(RECEIVERS).unwrap().as_deref(), Some(""));
+        // AirPlay is switched off, or the receiver was renamed.
+        for later in [&cast, &ids(&["airplay:Den", "cast:1"])] {
+            assert_eq!(Memory::load(&s).get(later, "protocol"), Some("airplay"));
+        }
+
+        // What was chosen last counts, also if not all of its ids were there.
+        for (value, expected) in [(Some("dlna"), Some("dlna")), (None, None)] {
+            Memory::set(&s, &both, "protocol", Some("airplay")).unwrap();
+            Memory::set(&s, &cast, "protocol", value).unwrap();
+            assert_eq!(Memory::load(&s).get(&both, "protocol"), expected);
+        }
     }
 
     #[test]
@@ -375,13 +380,13 @@ pub(crate) mod tests {
     #[test]
     fn the_memory_does_not_grow_for_ever() {
         let s = Storage::memory();
-        for i in 0..MAX_RECEIVERS + 2 {
+        for i in 0..MAX_IDS + 2 {
             Memory::set(&s, &ids(&[&i.to_string()]), "a", Some("1")).unwrap();
             // Always the newest.
             Memory::set(&s, &ids(&["0"]), "a", Some("1")).unwrap();
         }
         let memory = Memory::load(&s);
-        assert_eq!(memory.0.len(), MAX_RECEIVERS);
+        assert_eq!(memory.0.len(), MAX_IDS);
         assert_eq!(memory.get(&ids(&["0"]), "a"), Some("1"));
         assert_eq!(memory.get(&ids(&["1"]), "a"), None);
     }
