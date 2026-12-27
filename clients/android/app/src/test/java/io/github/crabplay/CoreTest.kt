@@ -89,12 +89,12 @@ class CoreTest {
     }
 
     @Test
-    fun `a stream that never connected has not started`() {
+    fun `a stream that never connected is not ready`() {
         val stream = Native.streamNew()
-        assertFalse(Native.streamStarted(stream))
+        assertFalse(Native.streamReady(stream))
         assertNull(Native.streamProtocol(stream))
         Native.streamEnd(stream)
-        assertFalse(Native.streamStarted(stream))
+        assertFalse(Native.streamReady(stream))
     }
 
     @Test

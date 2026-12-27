@@ -60,6 +60,9 @@ class MeterTest {
         // It shows what was sent some seconds ago.
         meter.next(longArrayOf(15_000, 390, 0, 60, 0, 4_000), now = 15_000)
         assertEquals(11_000L, meter.seenMs)
+        // A file had waited for it.
+        meter.next(longArrayOf(16_000, 420, 0, 60, 0, 0), now = 16_000, waited = 2_500)
+        assertEquals(13_500L, meter.seenMs)
     }
 
     @Test

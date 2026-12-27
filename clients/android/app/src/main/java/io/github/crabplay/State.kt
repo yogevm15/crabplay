@@ -50,7 +50,7 @@ sealed interface Phase {
         val silent: Boolean = false,
         /** How much later than usual the picture is there; 0: not known, or it is not. */
         val behindMs: Long = 0,
-        /** How far the receiver showed the file, which goes on while the connection is lost. */
+        /** How far the receiver showed the file. */
         val seenMs: Long = 0,
     ) : Phase
 

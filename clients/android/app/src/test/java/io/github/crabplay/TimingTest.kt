@@ -19,6 +19,27 @@ class TimingTest {
         assertEquals(start, timeline.timeNs(5_000))
     }
 
+    @Test
+    fun `a file stands still while the receiver is away`() {
+        var ready = true
+        val timeline = Timeline(firstUs = 0) { ready }
+        val start = timeline.timeNs(0)
+        ready = false
+        val lost = System.nanoTime()
+        assertEquals(Long.MAX_VALUE, timeline.timeNs(7_000))
+        assertEquals(0, timeline.waitedMs)
+        Thread.sleep(50)
+        // Asking again does not begin anew.
+        assertEquals(Long.MAX_VALUE, timeline.timeNs(7_000))
+        ready = true
+        val moved = timeline.timeNs(0) - start
+        val waited = System.nanoTime() - lost
+        // There is time for a keyframe first.
+        assertTrue("$moved of $waited", moved in 350_000_000..waited + 300_000_000)
+        assertEquals(moved / 1_000_000, timeline.waitedMs)
+        assertEquals(start + moved + 7_000_000, timeline.timeNs(7_000))
+    }
+
     /** When the pictures of [seconds] at 60 fps are shown, each decoded and shown in so many ms: due to shown. */
     private fun play(seconds: Int, decodeMs: Double, showMs: Double): List<Pair<Long, Long>> {
         val late = LatePictures()

@@ -573,13 +573,18 @@ fn take_exception(env: &mut JNIEnv) -> Option<(Option<&'static str>, String)> {
     Some((code, message.unwrap_or_default()))
 }
 
+/// Whether the connection to the receiver is lost and being restored.
+fn is_lost(s: &Stream) -> bool {
+    s.receivers().iter().any(|r| r.state == ReceiverState::Lost)
+}
+
 #[no_mangle]
-pub extern "system" fn Java_io_github_crabplay_Native_streamStarted(
+pub extern "system" fn Java_io_github_crabplay_Native_streamReady(
     _: JNIEnv,
     _: JClass,
     id: jlong,
 ) -> jboolean {
-    with_stream(id, |s| s.started().is_some())
+    with_stream(id, |s| s.started().is_some() && !is_lost(s))
         .unwrap_or(false)
         .into()
 }
@@ -714,12 +719,11 @@ fn stats(s: &Stream) -> Option<[jlong; 5]> {
     if s.state() == SessionState::Ended {
         return None;
     }
-    let lost = s.receivers().iter().any(|r| r.state == ReceiverState::Lost);
     let stats = s.stats().unwrap_or_default();
     let (sent, bytes, dropped) = stats.receivers.first().map_or((0, 0, 0), |r| {
         (r.video_sent, r.video_bytes_sent, r.video_dropped)
     });
-    let numbers = [stats.elapsed_ms, sent, bytes, dropped, lost.into()];
+    let numbers = [stats.elapsed_ms, sent, bytes, dropped, is_lost(s).into()];
     Some(numbers.map(|n| n as jlong))
 }
 

@@ -231,8 +231,11 @@ object Native {
         stream: Long, receiver: String, width: Int, height: Int, fps: Int,
         latencyMs: Int, audioRate: Int, audioChannels: Int, pin: PinSource, link: DirectLink,
     ): IntArray
-    /** Whether the receiver is set up, a while after it is connected; what it was sent before is lost. */
-    @JvmStatic external fun streamStarted(stream: Long): Boolean
+    /**
+     * Whether the receiver takes the stream: not before it is set up, a while after it is connected, and not while the
+     * connection is lost.
+     */
+    @JvmStatic external fun streamReady(stream: Long): Boolean
     /** The [Protocol.id] by which the receiver was reached, also for [filePlay]; null: it is not connected yet. */
     @JvmStatic external fun streamProtocol(stream: Long): String?
     /** The encoder's SPS and PPS (Annex B). */

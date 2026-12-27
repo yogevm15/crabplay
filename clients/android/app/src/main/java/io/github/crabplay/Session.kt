@@ -164,9 +164,12 @@ abstract class Session(
     protected fun sleepUntil(timeNs: Long): Boolean =
         !over.await(timeNs - System.nanoTime(), TimeUnit.NANOSECONDS)
 
-    /** Reports how it goes, and has [encoder] adapt to it, until [done] or the session is over. A file starts at [fromMs]. */
+    /**
+     * Reports how it goes, and has [encoder] adapt to it, until [done] or the session is over. A file starts at [fromMs],
+     * and has stood still for [waitedMs] since then.
+     */
     protected fun monitor(
-        encoder: Encoder, fromMs: Long = 0, durationMs: Long? = null, silent: Boolean = false,
+        encoder: Encoder, fromMs: Long = 0, waitedMs: () -> Long = { 0 }, durationMs: Long? = null, silent: Boolean = false,
         done: () -> Boolean = { false },
     ) {
         val meter = Meter(Native.streamProtocol(stream)?.let(Protocol::of))
@@ -178,12 +181,13 @@ abstract class Session(
                 startedAt = SystemClock.elapsedRealtime() - stats[0] - fromMs
                 remember()
             }
-            val (health, rates) = meter.next(stats, SystemClock.elapsedRealtime())
+            val waited = waitedMs()
+            val (health, rates) = meter.next(stats, SystemClock.elapsedRealtime(), waited)
             encoder.quality = meter.quality
             if (health != Health.RECONNECTING) asks = false
             report(
                 Phase.Playing(
-                    startedAt, if (asks) Health.ASKS else health, rates, durationMs, silent,
+                    startedAt + waited, if (asks) Health.ASKS else health, rates, durationMs, silent,
                     behindMs = stats[5], seenMs = fromMs + meter.seenMs,
                 ),
             )

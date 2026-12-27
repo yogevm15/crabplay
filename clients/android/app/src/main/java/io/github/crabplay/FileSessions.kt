@@ -32,20 +32,34 @@ fun titleOf(context: Context, uri: Uri): String? = try {
 }
 
 /**
- * When a file's media times play, on the clock of [System.nanoTime]. It starts
- * once the receiver [isReady], or the file's beginning would be lost.
+ * When a file's media times play, on the clock of [System.nanoTime]. It only
+ * goes on while the receiver [isReady], or that part of the file would be lost.
  */
 class Timeline(private val firstUs: Long, private val isReady: () -> Boolean) {
     private var startNs = Long.MAX_VALUE
+    /** Since when it stands still. */
+    private var stoppedNs: Long? = null
 
-    /** [Long.MAX_VALUE] until it starts. */
+    /** How long it stood still so far. */
+    @Volatile var waitedMs = 0L
+        private set
+
+    /** [Long.MAX_VALUE] while it stands still. */
     @Synchronized
     fun timeNs(ptsUs: Long): Long {
-        if (startNs == Long.MAX_VALUE) {
-            if (!isReady()) return Long.MAX_VALUE
-            // Enough for one more placeholder: the receiver takes nothing before that keyframe.
-            startNs = System.nanoTime() + 300_000_000
+        val now = System.nanoTime()
+        if (!isReady()) {
+            if (startNs != Long.MAX_VALUE) stoppedNs = stoppedNs ?: now
+            return Long.MAX_VALUE
         }
+        // Enough for one more placeholder: the receiver takes nothing before that keyframe.
+        val next = now + 300_000_000
+        if (startNs == Long.MAX_VALUE) startNs = next
+        stoppedNs?.let {
+            startNs += next - it
+            waitedMs += (next - it) / 1_000_000
+        }
+        stoppedNs = null
         return startNs + (ptsUs - firstUs) * 1000
     }
 }
@@ -137,7 +151,7 @@ abstract class FileSession(context: Context, job: Job, options: Options) : Sessi
         report(Phase.Remote(playback))
     }
 
-    protected fun timeline(firstUs: Long) = Timeline(firstUs) { Native.streamStarted(stream) }
+    protected fun timeline(firstUs: Long) = Timeline(firstUs) { Native.streamReady(stream) }
 
     /**
      * Waits until [ptsUs] plays and returns when that is; null when the session is over.
@@ -163,9 +177,10 @@ abstract class FileSession(context: Context, job: Job, options: Options) : Sessi
     }
 
     /** Waits until all [threads] played from [fromUs] to their end or the session is over. */
-    protected fun playToEnd(threads: List<Thread>, encoder: Encoder, fromUs: Long, durationUs: Long) {
+    protected fun playToEnd(threads: List<Thread>, encoder: Encoder, timeline: Timeline, fromUs: Long, durationUs: Long) {
         try {
-            monitor(encoder, fromUs / 1000, durationMs = (durationUs / 1000).takeIf { it > 0 }) { threads.none { it.isAlive } }
+            val durationMs = (durationUs / 1000).takeIf { it > 0 }
+            monitor(encoder, fromUs / 1000, timeline::waitedMs, durationMs) { threads.none { it.isAlive } }
         } finally {
             if (threads.any { it.isAlive }) end()
             threads.forEach { it.join() }
@@ -207,7 +222,7 @@ class VideoSession(context: Context, job: Job, options: Options) : FileSession(c
                         },
                         audio?.let { startThread("audio") { playAudio(it, timeline) } },
                     )
-                    playToEnd(threads, encoder, firstUs, format.getLong(MediaFormat.KEY_DURATION, 0))
+                    playToEnd(threads, encoder, timeline, firstUs, format.getLong(MediaFormat.KEY_DURATION, 0))
                 }
             } finally {
                 audio?.close()
@@ -297,18 +312,20 @@ class AudioSession(context: Context, job: Job, options: Options) : FileSession(c
                 val timeline = timeline(audio.firstPtsUs)
                 val sound = startThread("audio") { playAudio(audio, timeline) }
                 val card = startThread("title-card") {
+                    var playedNs = 0L
                     while (sound.isAlive && !isOver) {
+                        val startNs = timeline.timeNs(audio.firstPtsUs)
+                        if (startNs != Long.MAX_VALUE) playedNs = maxOf(System.nanoTime() - startNs, 0)
                         val canvas = encoder.surface.lockHardwareCanvas()
                         try {
-                            val playedNs = System.nanoTime() - timeline.timeNs(audio.firstPtsUs)
-                            draw(canvas, audio.firstPtsUs / 1e6f + maxOf(playedNs, 0) / 1e9f, audio.durationUs / 1e6f)
+                            draw(canvas, audio.firstPtsUs / 1e6f + playedNs / 1e9f, audio.durationUs / 1e6f)
                         } finally {
                             encoder.surface.unlockCanvasAndPost(canvas)
                         }
                         sleepUntil(System.nanoTime() + REPEAT_MS * 1_000_000)
                     }
                 }
-                playToEnd(listOf(sound, card), encoder, audio.firstPtsUs, audio.durationUs)
+                playToEnd(listOf(sound, card), encoder, timeline, audio.firstPtsUs, audio.durationUs)
             }
         }
     }
