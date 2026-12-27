@@ -29,6 +29,7 @@ pub extern "system" fn Java_io_github_crabplay_Native_filePlay(
         let file = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
         let live = STREAMS.get(id).ok_or("the stream has ended")?;
         let title: String = env.get_string(&title)?.into();
+        let receiver: String = env.get_string(&receiver)?.into();
         // A pipe of a cloud's app can only be read once.
         let item = match Item::new(title, read_contents(env, &contents)?, file) {
             Ok(item) => item,
@@ -37,7 +38,7 @@ pub extern "system" fn Java_io_github_crabplay_Native_filePlay(
         };
         let listener = Kotlin::new(env, &listener)?;
         let mut news = News::default();
-        let options = options_to(env.get_string(&receiver)?.into())
+        let options = options_to(receiver.clone())
             .stopper(live.stopper.clone())
             .remote(live.remote.clone())
             .on_event(move |event| {
@@ -57,6 +58,11 @@ pub extern "system" fn Java_io_github_crabplay_Native_filePlay(
             Ok(session) => session,
             Err(e) if only != 0 || matches!(e.code(), Some("stopped" | "refused")) => {
                 return Err(e.into())
+            }
+            Err(e) if e.code() == Some("blocked") => {
+                let other = device(&receiver).ok().and_then(|d| d.without_dlna());
+                *lock(&live.other) = Some(other.ok_or(e)?);
+                return Ok(0);
             }
             // The core has logged why. The receiver may still take a picture.
             Err(_) => return Ok(0),

@@ -314,12 +314,7 @@ pub extern "system" fn Java_io_github_crabplay_Native_choose(
                 Some(Protocol::from_name(&name).ok_or("an unknown protocol")?)
             }
         };
-        let device = match devices().into_iter().find(|d| d.is(&id)) {
-            Some(device) => device,
-            // One that the user gave the address of.
-            None => crabplay_core::probe(&id, &options())?,
-        };
-        crabplay_core::choose_protocol(&device, protocol, &options())?;
+        crabplay_core::choose_protocol(&device(&id)?, protocol, &options())?;
         Ok(())
     });
 }
@@ -335,6 +330,14 @@ pub extern "system" fn Java_io_github_crabplay_Native_probe(
         let device = crabplay_core::probe(&address, &options())?;
         Ok(receiver(env, &device)?.into_raw())
     })
+}
+
+/// The receiver with this id, or at this address, which is asked what it is.
+fn device(receiver: &str) -> crabplay_core::Result<Device> {
+    match devices().into_iter().find(|d| d.is(receiver)) {
+        Some(device) => Ok(device),
+        None => crabplay_core::probe(receiver, &options()),
+    }
 }
 
 /// The options to reach the receiver with this id, or at this address.
@@ -359,6 +362,9 @@ struct Live {
     remote: Remote,
     /// The receiver ended such a file.
     left: AtomicBool,
+    /// The receiver could not fetch such a file: how to send it a picture
+    /// instead.
+    other: Mutex<Option<Device>>,
     /// How many milliseconds later than others the receiver shows the picture.
     behind: Arc<AtomicI64>,
 }
@@ -397,7 +403,11 @@ pub extern "system" fn Java_io_github_crabplay_Native_streamConnect(
         let link = Kotlin::new(env, &link)?;
         let behind = live.behind.clone();
         let (width, height) = (u32::try_from(width)?, u32::try_from(height)?);
-        let mut o = options_to(env.get_string(&receiver)?.into())
+        let o = match &*lock(&live.other) {
+            Some(device) => options().to_device(device),
+            None => options_to(env.get_string(&receiver)?.into()),
+        };
+        let mut o = o
             .h264(width, height, u32::try_from(fps)?)
             // The user chose it: all that the receiver decodes will do.
             .size(width, height)

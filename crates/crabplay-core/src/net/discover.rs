@@ -208,6 +208,17 @@ impl DeviceInfo {
         self.chosen
     }
 
+    /// The same receiver as if it did not speak DLNA. That is no use for a
+    /// video while a firewall keeps the receiver from this computer: it would
+    /// have to fetch the picture here, as it does files. `None` if there is no
+    /// other way, or the user [chose](Self::chosen) this one.
+    pub fn without_dlna(&self) -> Option<DeviceInfo> {
+        let mut other = self.clone();
+        other.receiver.dlna = None;
+        let is_chosen = self.chosen == Some(Protocol::Dlna) && self.has(Protocol::Dlna);
+        (!is_chosen && !other.protocols(Kind::Video).is_empty()).then_some(other)
+    }
+
     /// Whether the storage has an AirPlay pairing for it, if known.
     pub fn paired(&self) -> Option<bool> {
         self.paired
@@ -336,6 +347,28 @@ mod tests {
         assert!(sonos.has(Protocol::AirPlay) && !sonos.has(Protocol::Cast));
         assert_eq!(sonos.protocols(Kind::Audio), []);
         assert_eq!(sonos.needs(Kind::Audio), None);
+    }
+
+    #[test]
+    fn another_way_than_dlna() {
+        let tv = Receiver {
+            cast: Some(cast("TV", "10.0.0.5")),
+            dlna: Some(dlna("TV", "10.0.0.5")),
+            ..Receiver::default()
+        };
+        let mut info = DeviceInfo::new(tv.clone(), None, &Memory::default());
+        let other = info.without_dlna().unwrap();
+        assert_eq!(other.protocols(Kind::Video), [Protocol::Cast]);
+        info.chosen = Some(Protocol::Cast);
+        assert!(info.without_dlna().is_some());
+        info.chosen = Some(Protocol::Dlna);
+        assert!(info.without_dlna().is_none());
+        // Whatever was chosen once, it does not speak DLNA now.
+        assert!(other.without_dlna().is_some());
+
+        let renderer = Receiver { cast: None, ..tv };
+        let info = DeviceInfo::new(renderer, None, &Memory::default());
+        assert!(info.without_dlna().is_none());
     }
 
     /// What the apps saved for the receiver used last before it had an id
