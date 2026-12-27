@@ -133,7 +133,7 @@ private fun Connecting(job: Job, asks: Boolean, actions: AppActions) {
 /** A picture that is made here. */
 @Composable
 private fun Playing(job: Job, phase: Phase.Playing, actions: AppActions) {
-    val elapsed = elapsedSeconds(phase.startedAt)
+    val elapsed = if (phase.waits(job.media.kind)) phase.seenMs / 1000 else elapsedSeconds(phase.startedAt)
     var showDetails by rememberSaveable { mutableStateOf(false) }
     SessionLayout(
         LocalResources.current.playing(job.media),

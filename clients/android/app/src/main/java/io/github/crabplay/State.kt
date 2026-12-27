@@ -52,7 +52,10 @@ sealed interface Phase {
         val behindMs: Long = 0,
         /** How far the receiver showed the file. */
         val seenMs: Long = 0,
-    ) : Phase
+    ) : Phase {
+        /** Without a connection a file waits at [seenMs], while the screen goes on. */
+        fun waits(kind: Kind) = kind != Kind.SCREEN && (health == Health.RECONNECTING || health == Health.ASKS)
+    }
 
     /** The receiver plays the file by itself. What the user wants of it shows at once. */
     data class Remote(

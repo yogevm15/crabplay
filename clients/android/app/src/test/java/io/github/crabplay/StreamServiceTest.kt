@@ -10,6 +10,7 @@ import androidx.test.core.app.ApplicationProvider
 import java.util.concurrent.TimeUnit
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -58,6 +59,7 @@ class StreamServiceTest {
     private val Notification.title get() = extras.getString(Notification.EXTRA_TITLE)
     private val Notification.text get() = extras.getString(Notification.EXTRA_TEXT)
     private val Notification.buttons get() = actions.map { "${it.title}" }
+    private val Notification.counts get() = extras.getBoolean(Notification.EXTRA_SHOW_CHRONOMETER)
     @Suppress("DEPRECATION")
     private val Notification.token
         get() = extras.getParcelable<MediaSession.Token>(Notification.EXTRA_MEDIA_SESSION)
@@ -182,5 +184,10 @@ class StreamServiceTest {
         val playing = shown(Phase.Playing(startedAt = 0))
         assertEquals(listOf("Stop"), playing.buttons)
         assertNull(playing.token)
+        assertTrue(playing.counts)
+        // The film waits for the receiver.
+        val lost = shown(Phase.Playing(startedAt = 0, health = Health.RECONNECTING))
+        assertEquals(listOf("Stop"), lost.buttons)
+        assertFalse(lost.counts)
     }
 }

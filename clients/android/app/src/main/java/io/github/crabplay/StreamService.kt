@@ -163,6 +163,8 @@ class StreamService : Service() {
         val title: String, val text: String, val startedAt: Long?,
         /** Of a file that the receiver plays. */
         val playing: Boolean? = null,
+        /** What the button says that ends it. */
+        @StringRes val end: Int = R.string.stop,
     )
 
     private fun Notice(running: State.Running): Notice {
@@ -173,16 +175,19 @@ class StreamService : Service() {
         return when (val phase = running.phase) {
             is Phase.Connecting -> Notice(
                 getString(if (phase.asks) R.string.allow_there else R.string.connecting, receiver),
-                if (phase.asks) getString(R.string.allow_there_text, receiver) else "", startedAt = null,
+                if (phase.asks) getString(R.string.allow_there_text, receiver) else "", startedAt = null, end = R.string.cancel,
             )
-            is Phase.Pairing -> Notice(getString(R.string.pin_title), getString(R.string.pin_text, receiver), startedAt = null)
+            is Phase.Pairing -> Notice(
+                getString(R.string.pin_title), getString(R.string.pin_text, receiver), startedAt = null, end = R.string.cancel,
+            )
             is Phase.Playing -> {
                 val text = when (phase.health) {
                     Health.RECONNECTING -> lost
                     Health.ASKS -> asks
                     Health.SMOOTH, Health.SLOW, Health.STARTING -> receiver
                 }
-                Notice(what, text, phase.startedAt)
+                // The system cannot show a clock that stands still.
+                Notice(what, text, phase.startedAt.takeUnless { phase.waits(running.job.media.kind) })
             }
             is Phase.Remote -> {
                 val text = when (phase.playback.state) {
@@ -196,7 +201,6 @@ class StreamService : Service() {
     }
 
     private fun notification(notice: Notice): Notification {
-        val connects = notice.startedAt == null && notice.playing == null
         val builder = builder(notice.title, notice.text)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -215,7 +219,7 @@ class StreamService : Service() {
             // It says no more than the player itself, which Android shows there anyway.
             controls?.let { builder.setStyle(it.style.setShowActionsInCompactView(0, 1)).setVisibility(Notification.VISIBILITY_PUBLIC) }
         }
-        return builder.addAction(button(R.drawable.ic_stop, if (connects) R.string.cancel else R.string.stop, null)).build()
+        return builder.addAction(button(R.drawable.ic_stop, notice.end, null)).build()
     }
 
     private fun button(@DrawableRes icon: Int, @StringRes label: Int, action: String?): Notification.Action {

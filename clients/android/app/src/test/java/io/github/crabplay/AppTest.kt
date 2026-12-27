@@ -308,6 +308,21 @@ class AppTest {
     }
 
     @Test
+    fun `the time of a film stands still while the receiver is away`() {
+        val film = Job(Media(Kind.VIDEO, title = "Norway"), TV)
+        val minuteAgo = SystemClock.elapsedRealtime() - 60_000
+        val playing = Phase.Playing(minuteAgo, Health.RECONNECTING, durationMs = 180_000, seenMs = 42_000)
+        state = State.Running(film, playing)
+        show()
+        rule.onNodeWithText("00:42 / 03:00").assertIsDisplayed()
+        state = State.Running(film, playing.copy(health = Health.SMOOTH))
+        rule.onNodeWithText("01:00 / 03:00").assertIsDisplayed()
+        // The screen goes on.
+        state = State.Running(SCREEN, playing.copy(durationMs = null))
+        rule.onNodeWithText("01:00").assertIsDisplayed()
+    }
+
+    @Test
     fun `says when somebody has to allow it on the TV, and how late the picture is`() {
         state = State.Running(SCREEN, Phase.Connecting(asks = true))
         show()
