@@ -706,6 +706,13 @@ impl Rate {
         self.clear_since = None;
         Some(kbps)
     }
+
+    /// Whether the network has been keeping up for so long that only a
+    /// picture that needs no more keeps the bitrate low.
+    fn recovered(&self, now: Instant) -> bool {
+        self.clear_since
+            .is_some_and(|t| now.duration_since(t) >= self.patience)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -727,7 +734,8 @@ struct State {
     closed: bool,
     /// How long the last frames waited for the network.
     waiting: Duration,
-    /// The running encoder has a lower bitrate than planned.
+    /// The running encoder has a lower bitrate than planned because of the
+    /// network.
     lowered: bool,
     /// Since the last look: frames offered, frames replaced in the slot,
     /// bytes encoded.
@@ -1074,8 +1082,8 @@ impl Supervisor {
     /// Whether the encoder keeps up with the screen and the network with
     /// the encoder; starts a replacement if not.
     fn look(&mut self, st: &mut State) {
-        st.lowered = self.running.kbps < self.rate.max;
         let now = Instant::now();
+        st.lowered = self.running.kbps < self.rate.max && !self.rate.recovered(now);
         let elapsed = now - self.window;
         // Congestion does not wait for the window.
         let urgent = st.waiting >= Rate::CONGESTED && elapsed >= Duration::from_millis(500);
@@ -1302,6 +1310,8 @@ mod tests {
         );
         for s in 6..60 {
             assert_eq!(rate.update(at(s), Duration::ZERO, 300), None);
+            // The network is not to blame for that all the time.
+            assert_eq!(rate.recovered(at(s)), s >= 17, "{s}");
         }
         assert_eq!(rate.update(at(60), Duration::ZERO, 5_000), Some(7_020));
     }
