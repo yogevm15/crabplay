@@ -10,6 +10,7 @@ import android.os.IBinder
 import android.os.Process
 import android.os.RemoteException
 import android.util.Log
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -64,30 +65,46 @@ class ShizukuShell(private val context: Context) : Shell {
     // -----------------------------------------------------------------------
     // The service
 
-    private val args = Shizuku.UserServiceArgs(ComponentName(context, WfdService::class.java))
-        .daemon(false)
-        .processNameSuffix("wfd")
-        .tag("wfd")
-        // To be raised with every change of WfdService: one of an older version is then replaced.
-        .version(1)
+    /** The service in a process of the shell that is made for it and ends with it. */
+    private inner class Service : ServiceConnection {
+        private val args = Shizuku.UserServiceArgs(ComponentName(context, WfdService::class.java))
+            .daemon(false)
+            .processNameSuffix("wfd")
+            // Shizuku mixes up services with the same tag: the end of the last
+            // one, which is told late, would be taken for that of a new one.
+            .tag("wfd${services.incrementAndGet()}")
+            // To be raised with every change of WfdService: one of an older version is then replaced.
+            .version(1)
+        private val answer = CompletableDeferred<IWfdService>()
+        @Volatile var hasEnded = false
+            private set
+        val hasStarted get() = answer.isCompleted
+        val isRunning get() = hasStarted && !hasEnded
 
-    private var service = CompletableDeferred<IWfdService>()
-    private val connection = object : ServiceConnection {
+        fun start() = Shizuku.bindUserService(args, this)
+        /** Also one that is still starting. */
+        fun end() = Shizuku.unbindUserService(args, this, true)
+        suspend fun await() = answer.await()
+
         override fun onServiceConnected(name: ComponentName, binder: IBinder) {
-            service.complete(IWfdService.Stub.asInterface(binder))
+            answer.complete(IWfdService.Stub.asInterface(binder))
         }
 
         override fun onServiceDisconnected(name: ComponentName) {
-            service = CompletableDeferred()
+            hasEnded = true
         }
     }
+
+    private val services = AtomicInteger()
+    @Volatile private var service: Service? = null
 
     /** Null if it cannot be reached. */
     private suspend fun <T> use(question: (IWfdService) -> T): T? = withContext(Dispatchers.IO) {
         try {
             withTimeoutOrNull(START_MS) {
-                if (!service.isCompleted) Shizuku.bindUserService(args, connection)
-                service.await()
+                val current = service?.takeUnless { it.hasEnded } ?: Service().also { service = it }
+                if (!current.hasStarted) current.start()
+                current.await()
             }?.let(question)
         } catch (e: RemoteException) {
             Log.w(TAG, "the service of the shell has ended", e)
@@ -101,14 +118,15 @@ class ShizukuShell(private val context: Context) : Shell {
     override suspend fun announce(port: Int) = use { it.announce(port) } ?: false
 
     override suspend fun setStreaming(on: Boolean) {
-        if (service.isCompleted) use { it.setStreaming(on) }
+        if (service?.isRunning == true) use { it.setStreaming(on) }
     }
 
     override suspend fun silence() {
-        if (!service.isCompleted) return
-        use { it.silence() }
+        val last = service ?: return
+        if (last.isRunning) use { it.silence() }
         // Nothing keeps rights that it does not need.
-        ask(Unit) { Shizuku.unbindUserService(args, connection, true) }
+        service = null
+        ask(Unit) { last.end() }
     }
 
     companion object {
