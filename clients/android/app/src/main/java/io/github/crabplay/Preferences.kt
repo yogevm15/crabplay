@@ -43,15 +43,23 @@ class Preferences(context: Context) {
             putBoolean("sound", value.sound)
         }
 
-    /** The [Receiver.id] of the last session that played. */
-    var receiver: String?
-        get() = store.getString("receiver", null)
-        set(value) = store.edit { putString("receiver", value) }
+    /** The [Receiver.ids] of the last session that played; older versions saved one. */
+    var receiver: Set<String>
+        get() = store.getStringSet("receiverIds", null) ?: setOfNotNull(store.getString("receiver", null))
+        set(value) = store.edit { putStringSet("receiverIds", value) }
 
     /** A receiver's address typed in, for networks where searching does not work. */
     var address: String?
         get() = store.getString("address", null)
-        set(value) = store.edit { putString("address", value) }
+        set(value) = store.edit {
+            putString("address", value)
+            remove("addressName")
+        }
+
+    /** What answered at [address] the last time. */
+    var addressName: String?
+        get() = store.getString("addressName", null)
+        set(value) = store.edit { putString("addressName", value) }
 
     /** The Wi-Fi Direct addresses of receivers that only join a group of the phone's own. */
     var groupOwners: Set<String>

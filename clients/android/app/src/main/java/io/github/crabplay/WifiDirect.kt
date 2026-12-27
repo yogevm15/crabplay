@@ -21,14 +21,16 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
-/** What keeps the phone from Wi-Fi Direct. [code] is that of a session that fails because of it. */
-enum class Obstacle(val code: String) {
-    // These also keep it from finding anybody.
-    WIFI_OFF("wifi-off"),
+/**
+ * What keeps the phone from Wi-Fi Direct, in the order to remove it. [code] is that of a session that
+ * fails because of it; [hides]: it also keeps the phone from finding anybody.
+ */
+enum class Obstacle(val code: String, val hides: Boolean = false) {
+    WIFI_OFF("wifi-off", hides = true),
     /** Android wants the user to allow it: [SystemRadio.PERMISSIONS]. */
-    NOT_PERMITTED("needs-permission"),
+    NOT_PERMITTED("needs-permission", hides = true),
     /** Before Android 13, the phone's location has to be on. */
-    LOCATION_OFF("location-off"),
+    LOCATION_OFF("location-off", hides = true),
 
     // Receivers only connect to a phone that announces itself, which takes Shizuku.
     /** Not even Shizuku can do it on this Android version. */
@@ -47,13 +49,18 @@ data class Nearby(
     val exists: Boolean = false,
     /** The user wants to see them: they are searched for as long as nothing is in the way. */
     val wanted: Boolean = false,
-    /** Why none can be found. */
-    val findObstacle: Obstacle? = null,
-    /** Why a session with one would fail, apart from [findObstacle]. */
-    val useObstacle: Obstacle? = null,
+    /** All that is in the way now. Of Shizuku's only the next one is known. */
+    val obstacles: List<Obstacle> = emptyList(),
     /** The phone has its own Miracast, which mirrors its screen without Shizuku ([android.provider.Settings.ACTION_CAST_SETTINGS]). */
     val builtIn: Boolean = false,
-)
+) {
+    /** Why none can be found. */
+    val findObstacle get() = obstacles.find { it.hides }
+    /** Why a session with one would fail, apart from [findObstacle]. */
+    val useObstacle get() = obstacles.find { !it.hides }
+    /** Nothing the user does helps. */
+    val isImpossible get() = Obstacle.ANDROID_TOO_OLD in obstacles
+}
 
 /** A receiver that Wi-Fi Direct found. */
 data class Peer(
@@ -136,17 +143,18 @@ class WifiDirect(
 
     /** Looks again what is in the way. The user may have changed anything while the app was not in front. */
     fun refresh() = current.update {
-        Nearby(radio.exists, it.wanted, findObstacle(), useObstacle(), radio.hasMiracast)
+        Nearby(radio.exists, it.wanted, obstacles(), radio.hasMiracast)
     }
 
-    private fun findObstacle() = when {
-        !radio.isPermitted -> Obstacle.NOT_PERMITTED
-        !radio.isOn -> Obstacle.WIFI_OFF
-        !radio.isLocated -> Obstacle.LOCATION_OFF
-        else -> null
-    }
+    private fun obstacles() = listOfNotNull(
+        Obstacle.WIFI_OFF.takeUnless { radio.isOn },
+        Obstacle.NOT_PERMITTED.takeUnless { radio.isPermitted },
+        Obstacle.LOCATION_OFF.takeUnless { radio.isLocated },
+        missingRight(),
+    )
 
-    private fun useObstacle() = when {
+    /** Why the phone cannot be announced as a sender. */
+    private fun missingRight() = when {
         // The shell may only announce from 14 on, but root may always.
         sdk < 34 && !shell.isRoot -> Obstacle.ANDROID_TOO_OLD
         !shell.isRunning -> if (shell.isInstalled) Obstacle.SHIZUKU_STOPPED else Obstacle.SHIZUKU_MISSING
@@ -219,7 +227,7 @@ class WifiDirect(
 
         override fun open(mac: String, port: Int): DirectGroup = runBlocking {
             refresh()
-            val obstacle = with(state.value) { findObstacle ?: useObstacle }
+            val obstacle = state.value.obstacles.firstOrNull()
             if (obstacle != null) throw CodedException(obstacle.code, "Wi-Fi Direct: $obstacle")
             announced = announce(this@Link, port)
             if (!announced) throw CodedException("direct-failed", "Android did not announce the phone as a Miracast sender")

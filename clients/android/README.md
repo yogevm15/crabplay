@@ -9,13 +9,16 @@ A Kotlin app (Jetpack Compose, Material 3) on the Rust core through JNI
   that a receiver always has a picture to start with; the sound other apps
   play is captured with AudioPlaybackCapture, which needs the microphone
   permission.
-- **Play video**: decoded with MediaCodec, drawn upright and fitted into the
+- **Play video**: a receiver that can plays the file by itself, in its own
+  quality; the app has the controls of a player then, and so have the lock screen
+  and the shade (a platform `MediaSession`). For the others, and for files they
+  do not take, it is decoded with MediaCodec, drawn upright and fitted into the
   encoder's picture with OpenGL (any codec the phone decodes; re-encoding
   also removes B-frames, which AirPlay mirroring cannot carry), audio
   decoded to PCM. It starts once the receiver is ready for pictures. A phone
   too slow for it skips pictures; the sound goes on.
-- **Play music**: decoded to PCM; the picture is a drawn title card with a
-  progress bar.
+- **Play music**: the same; the picture for receivers that do not play it by
+  themselves is a drawn title card with a progress bar.
 - Files shared from other apps ("Share" → CrabPlay) ask which receiver,
   unless the only one around is the one that played last.
 
@@ -23,8 +26,10 @@ While the network drops pictures, the encoder's bitrate goes down, and slowly
 up again after that. Android ends the capture of the screen when the phone
 locks, so it stays on while it is shared; files play on with the screen off.
 
-Receivers are found with mDNS (a Wi-Fi multicast lock is held while
-looking). A receiver that needs a PIN is asked for it while the session
+Receivers are found with mDNS and SSDP (a Wi-Fi multicast lock is held while
+looking), or asked at an address that the user gives. The app does not say how
+it talks to them, but one that knows several ways has a menu to choose one, for
+when the automatic choice does not do well. A receiver that needs a PIN is asked for it while the session
 connects, which then goes on by itself.
 
 ### Miracast without a network
@@ -37,7 +42,8 @@ it, so the app borrows its rights through
 [Shizuku](https://github.com/RikkaApps/Shizuku): `WfdService` runs in a process
 of the shell, sets the announcement and takes it back. All the rest, the search,
 the connection and the stream, is the app's own. What is in the way at the
-moment, and in which order to remove it, is in `Nearby`.
+moment, and in which order to remove it, is in `Nearby`; `NearbySheet` leads
+through that, when the user asks for these receivers or sends something to one.
 
 The tests only cover this with a phone, a Shizuku and a receiver that are not
 real; try changes on a phone.
@@ -51,6 +57,8 @@ real; try changes on a phone.
   (`ScreenSession`, `VideoSession`, `AudioSession`) at a time.
 - `MainViewModel` finds receivers and remembers choices; `MainActivity` asks
   Android for permissions, files and the screen.
+- The licences in the settings are the repository's `NOTICE` and licence files,
+  and those of the crates that `crabplay-ffi` links, which the build collects.
 - `Native` is the Rust side. Errors come with a code; `Texts.kt` has the
   words for it. All timestamps are `System.nanoTime()`.
 

@@ -150,32 +150,33 @@ class MainActivity : ComponentActivity() {
 
     private val actions = object : AppActions {
         override fun select(receiver: Receiver) = model.select(receiver)
+        override fun choose(receiver: Receiver, method: Protocol?) = model.choose(receiver, method)
         override fun setAddress(address: String?) = model.setAddress(address)
         override fun start(job: Job) = ask(job)
         override fun setMedia(media: Media?) = model.setMedia(media)
         override fun answerExplanation(allow: Boolean) = this@MainActivity.answerExplanation(allow)
         override fun cancelStart() = model.cancel()
         override fun answerPin(pin: String) = Controller.answerPin(pin)
+        override fun setPlaying(on: Boolean) = Controller.setPlaying(on)
+        override fun seek(ms: Long) = Controller.seek(ms)
+        override fun skip(ms: Long) = Controller.skip(ms)
         override fun stop() = Controller.stop()
         override fun dismiss() = Controller.dismiss()
         override fun setOptions(options: Options) = model.setOptions(options)
 
         override fun allowSound() = allow(RECORD_AUDIO)
 
-        override fun lookNearby(on: Boolean) {
-            wifiDirect.want(on)
-            if (on && wifiDirect.state.value.findObstacle == Obstacle.NOT_PERMITTED) remove(Obstacle.NOT_PERMITTED)
-        }
+        override fun lookNearby(on: Boolean) = model.lookNearby(on)
 
         override fun remove(obstacle: Obstacle) = when (obstacle) {
             Obstacle.NOT_PERMITTED -> allow(*SystemRadio.PERMISSIONS)
             Obstacle.WIFI_OFF -> open(Intent(Settings.Panel.ACTION_WIFI))
             Obstacle.LOCATION_OFF -> open(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))
-            Obstacle.SHIZUKU_MISSING -> open(
+            Obstacle.SHIZUKU_MISSING, Obstacle.SHIZUKU_OUTDATED -> open(
                 Intent(Intent.ACTION_VIEW, "market://details?id=${ShizukuShell.APP}".toUri()),
                 Intent(Intent.ACTION_VIEW, "https://shizuku.rikka.app/download/".toUri()),
             )
-            Obstacle.SHIZUKU_STOPPED, Obstacle.SHIZUKU_OUTDATED -> wifiDirect.shell.open()
+            Obstacle.SHIZUKU_STOPPED -> wifiDirect.shell.open()
             Obstacle.SHIZUKU_NOT_ALLOWED -> wifiDirect.shell.request()
             Obstacle.ANDROID_TOO_OLD -> {}
         }

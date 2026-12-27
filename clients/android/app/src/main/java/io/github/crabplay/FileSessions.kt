@@ -17,6 +17,7 @@ import android.util.Log
 import android.view.Surface
 import androidx.core.util.component1
 import androidx.core.util.component2
+import java.io.FileNotFoundException
 
 /** A file's name for people; null if it has none, like what the photo picker gives (`1000012.mp4`). */
 fun titleOf(context: Context, uri: Uri): String? = try {
@@ -78,6 +79,27 @@ fun MediaExtractor.skipTo(us: Long): Boolean {
     return false
 }
 
+/** What is in the file, for a receiver that plays it by itself. */
+fun MediaExtractor.contents(): FileContents {
+    val tracks = (0 until trackCount).map(::getTrackFormat)
+    fun first(kind: String) = tracks.find { it.mime.startsWith(kind) }
+    val (video, audio) = first("video/") to first("audio/")
+    return FileContents(
+        mime = metrics?.getString(MediaExtractor.MetricsConstants.MIME_TYPE).orEmpty(),
+        durationMs = tracks.maxOfOrNull { it.getLong(MediaFormat.KEY_DURATION, 0) / 1000 }?.toInt() ?: 0,
+        videoMime = video?.mime.orEmpty(),
+        profile = video?.getInteger(MediaFormat.KEY_PROFILE, 0) ?: 0,
+        level = video?.getInteger(MediaFormat.KEY_LEVEL, 0) ?: 0,
+        width = video?.getInteger(MediaFormat.KEY_WIDTH, 0) ?: 0,
+        height = video?.getInteger(MediaFormat.KEY_HEIGHT, 0) ?: 0,
+        audioMime = audio?.mime.orEmpty(),
+        channels = audio?.getInteger(MediaFormat.KEY_CHANNEL_COUNT, 0) ?: 0,
+        sampleRate = audio?.getInteger(MediaFormat.KEY_SAMPLE_RATE, 0) ?: 0,
+    )
+}
+
+private val MediaFormat.mime get() = getString(MediaFormat.KEY_MIME).orEmpty()
+
 /** What the two kinds of file have in common. */
 abstract class FileSession(context: Context, job: Job, options: Options) : Session(context, job, options) {
 
@@ -85,6 +107,39 @@ abstract class FileSession(context: Context, job: Job, options: Options) : Sessi
 
     protected fun setTitle(title: String?) {
         job = job.copy(media = job.media.copy(title = title))
+    }
+
+    /**
+     * Has the receiver play the file by itself: in its own quality, and it can be paused. False: it
+     * does not, and is to be sent a picture instead.
+     */
+    protected fun playThere(contents: FileContents): Boolean {
+        val file = context.contentResolver.openFileDescriptor(uri, "r") ?: throw FileNotFoundException("$uri")
+        val title = job.media.title ?: context.getString(if (contents.videoMime.isEmpty()) R.string.music else R.string.a_video)
+        return Native.filePlay(
+            stream, job.receiver.id, file.detachFd(), title, contents, only = !job.receiver.can(Kind.VIDEO),
+        ) { numbers -> follow(Playback(numbers)) { Native.fileSeek(stream, it) } }
+    }
+
+    private var playsThere = false
+    /** Where the receiver has still to go: the file broke off there the last time. */
+    private var startMs = job.media.startMs
+
+    /** Says how the file goes there; [seek] takes the receiver to another place. */
+    fun follow(playback: Playback, seek: (Long) -> Unit) {
+        if (!playsThere && playback.isPaused == null) {
+            return report(Phase.Connecting(asks = playback.state == Playback.State.ASKS))
+        }
+        val now = Phase.Remote(playback)
+        if (!playsThere) {
+            playsThere = true
+            remember()
+        }
+        report(if (startMs > 0) now.seek(startMs) else now)
+        if (startMs > 0 && playback.isPaused != null && playback.seekable) {
+            seek(startMs)
+            startMs = 0
+        }
     }
 
     protected fun timeline(firstUs: Long) = Timeline(firstUs) { Native.streamStarted(stream) }
@@ -124,13 +179,15 @@ abstract class FileSession(context: Context, job: Job, options: Options) : Sessi
     }
 }
 
-/** Plays a video file: decoded, and encoded again as mirroring needs it. */
+/** Plays a video file. What the receiver does not play by itself is decoded, and encoded again as mirroring needs it. */
 class VideoSession(context: Context, job: Job, options: Options) : FileSession(context, job, options) {
     override fun play() {
         setTitle(titleOf(context, uri))
         val extractor = MediaExtractor()
         try {
             extractor.open(context, uri)
+            val contents = extractor.contents()
+            if (isForReceiver(contents) && playThere(contents)) return
             val format = extractor.selectFirst("video/")
                 ?: throw CodedException("unplayable", "the file has no video")
             val fps = format.getInteger(MediaFormat.KEY_FRAME_RATE, 30).coerceIn(15, MAX_FPS)
@@ -160,6 +217,12 @@ class VideoSession(context: Context, job: Job, options: Options) : FileSession(c
         } finally {
             extractor.release()
         }
+    }
+
+    /** The receiver gets a file as it is, whatever the user wants less of. */
+    private fun isForReceiver(contents: FileContents): Boolean {
+        val lines = minOf(contents.width, contents.height)
+        return options.sound && (options.lines == Options().lines || lines <= options.lines)
     }
 
     private fun openAudio(): AudioDecoder? = try {
@@ -224,11 +287,12 @@ class VideoSession(context: Context, job: Job, options: Options) : FileSession(c
     }
 }
 
-/** Plays an audio file; the picture is a title card with a progress bar. */
+/** Plays an audio file. For a receiver that does not play it by itself there is a picture: a title card with a progress bar. */
 class AudioSession(context: Context, job: Job, options: Options) : FileSession(context, job, options) {
 
     override fun play() {
         setTitle(tagged() ?: titleOf(context, uri))
+        if (playThere(contents())) return
         AudioDecoder(context, uri).use { audio ->
             val picture = connect(CARD_WIDTH, CARD_HEIGHT, 30, audio.rate, audio.channels)
             Encoder(this, picture).use { encoder ->
@@ -248,6 +312,16 @@ class AudioSession(context: Context, job: Job, options: Options) : FileSession(c
                 }
                 playToEnd(listOf(sound, card), encoder, audio.durationUs)
             }
+        }
+    }
+
+    private fun contents(): FileContents {
+        val extractor = MediaExtractor()
+        try {
+            extractor.open(context, uri)
+            return extractor.contents()
+        } finally {
+            extractor.release()
         }
     }
 

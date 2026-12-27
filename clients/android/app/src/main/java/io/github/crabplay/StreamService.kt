@@ -10,22 +10,28 @@ import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.drawable.Icon
 import android.net.wifi.WifiManager
+import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
+import androidx.annotation.DrawableRes
+import androidx.annotation.StringRes
 import androidx.core.app.NotificationChannelCompat
-import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.IntentCompat
 import java.util.concurrent.Executors
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
 
 /** Runs one [Session] at a time in the foreground and shows it as a notification. */
@@ -36,6 +42,7 @@ class StreamService : Service() {
     /** One thread: a session starts when the one before, asked to stop, has ended. */
     private val sessions = Executors.newSingleThreadExecutor { Thread(it, "crabplay-session") }
     private val notifications by lazy { NotificationManagerCompat.from(this) }
+    private var controls: MediaControls? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -49,15 +56,38 @@ class StreamService : Service() {
                 .build(),
         )
         scope.launch {
-            Controller.state.filterIsInstance<State.Running>().map(::Notice).distinctUntilChanged()
+            Controller.state.onEach(::control).filterIsInstance<State.Running>().map(::Notice).distinctUntilChanged()
                 .collect { notifications.notify(RUNNING_ID, notification(it)) }
+        }
+        scope.launch {
+            Controller.state.map { state ->
+                ((state as? State.Running)?.phase as? Phase.Remote)?.takeUnless { it.isLost }?.wish
+            }.distinctUntilChanged().collectLatest { wish ->
+                if (wish == null || wish.isDone) return@collectLatest
+                delay(PATIENCE_MS)
+                Controller.giveUp()
+            }
+        }
+    }
+
+    /** Has Android's controls follow a file that the receiver plays, and only that. */
+    private fun control(state: State) {
+        val phase = (state as? State.Running)?.phase
+        if (phase is Phase.Remote) {
+            (controls ?: MediaControls(this).also { controls = it }).show(state.job, phase)
+        } else {
+            controls?.release()
+            controls = null
         }
     }
 
     override fun onStartCommand(intent: Intent, flags: Int, startId: Int): Int {
         val job = IntentCompat.getParcelableExtra(intent, EXTRA_JOB, Job::class.java)
         if (job == null) {
-            Controller.stop()
+            when (intent.action) {
+                PLAY, PAUSE -> Controller.setPlaying(intent.action == PLAY)
+                else -> Controller.stop()
+            }
         } else {
             // Every start owes the system a startForeground, whatever follows.
             val type = when (job.media.kind) {
@@ -121,6 +151,7 @@ class StreamService : Service() {
         if (Controller.state.value is State.Running) Controller.stop()
         sessions.shutdown()
         scope.cancel()
+        controls?.release()
         super.onDestroy()
     }
 
@@ -128,47 +159,71 @@ class StreamService : Service() {
     // Notifications
 
     /** What the notification says; the system counts the time from [startedAt]. */
-    private data class Notice(val title: String, val text: String, val startedAt: Long?)
+    private data class Notice(
+        val title: String, val text: String, val startedAt: Long?,
+        /** Of a file that the receiver plays. */
+        val playing: Boolean? = null,
+    )
 
     private fun Notice(running: State.Running): Notice {
         val receiver = running.job.receiver.name
-        val phase = running.phase
-        val playing = phase as? Phase.Playing
-        return Notice(
-            title = when (phase) {
-                Phase.Connecting -> getString(R.string.connecting, receiver)
-                is Phase.Pairing -> getString(R.string.pin_title)
-                is Phase.Playing -> resources.playing(running.job.media)
-            },
-            text = when {
-                phase is Phase.Pairing -> getString(R.string.pin_text, receiver)
-                playing?.health == Health.RECONNECTING -> getString(R.string.health_reconnecting)
-                playing != null -> receiver
-                else -> ""
-            },
-            startedAt = playing?.startedAt,
-        )
+        val what = resources.playing(running.job.media)
+        val lost = getString(R.string.health_reconnecting)
+        val asks = getString(R.string.allow_there)
+        return when (val phase = running.phase) {
+            is Phase.Connecting -> Notice(
+                getString(if (phase.asks) R.string.allow_there else R.string.connecting, receiver),
+                if (phase.asks) getString(R.string.allow_there_text, receiver) else "", startedAt = null,
+            )
+            is Phase.Pairing -> Notice(getString(R.string.pin_title), getString(R.string.pin_text, receiver), startedAt = null)
+            is Phase.Playing -> {
+                val text = when (phase.health) {
+                    Health.RECONNECTING -> lost
+                    Health.ASKS -> asks
+                    Health.SMOOTH, Health.SLOW -> receiver
+                }
+                Notice(what, text, phase.startedAt)
+            }
+            is Phase.Remote -> {
+                val text = when (phase.playback.state) {
+                    Playback.State.RECONNECTING -> lost
+                    Playback.State.ASKS -> asks
+                    else -> receiver
+                }
+                Notice(what, text, startedAt = null, playing = !phase.isPaused)
+            }
+        }
     }
 
     private fun notification(notice: Notice): Notification {
-        val stop = PendingIntent.getService(
-            this, 0, Intent(this, StreamService::class.java), PendingIntent.FLAG_IMMUTABLE,
-        )
-        val stopLabel = if (notice.startedAt == null) R.string.cancel else R.string.stop
-        return builder(notice.title, notice.text)
-            .addAction(R.drawable.ic_stop, getString(stopLabel), stop)
+        val connects = notice.startedAt == null && notice.playing == null
+        val builder = builder(notice.title, notice.text)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
-            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
-            .apply {
-                if (notice.startedAt == null) {
-                    setShowWhen(false)
-                } else {
-                    setUsesChronometer(true)
-                    setWhen(System.currentTimeMillis() - SystemClock.elapsedRealtime() + notice.startedAt)
-                }
-            }
-            .build()
+            .setShowWhen(false)
+        if (Build.VERSION.SDK_INT >= 31) builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
+        notice.startedAt?.let {
+            builder.setUsesChronometer(true).setShowWhen(true)
+                .setWhen(System.currentTimeMillis() - SystemClock.elapsedRealtime() + it)
+        }
+        if (notice.playing != null) {
+            // From Android 13 on, the buttons are those of the media session.
+            builder.addAction(
+                if (notice.playing) button(R.drawable.ic_pause, R.string.pause, PAUSE)
+                else button(R.drawable.ic_play, R.string.play, PLAY),
+            )
+            // It says no more than the player itself, which Android shows there anyway.
+            controls?.let { builder.setStyle(it.style.setShowActionsInCompactView(0, 1)).setVisibility(Notification.VISIBILITY_PUBLIC) }
+        }
+        return builder.addAction(button(R.drawable.ic_stop, if (connects) R.string.cancel else R.string.stop, null)).build()
+    }
+
+    private fun button(@DrawableRes icon: Int, @StringRes label: Int, action: String?): Notification.Action {
+        val intent = Intent(this, StreamService::class.java).setAction(action)
+        return Notification.Action.Builder(
+            Icon.createWithResource(this, icon), getString(label),
+            PendingIntent.getService(this, 0, intent, PendingIntent.FLAG_IMMUTABLE),
+        ).build()
     }
 
     /** Says why it ended, unless the app is open and does. */
@@ -181,14 +236,14 @@ class StreamService : Service() {
         notifications.notify(ENDED_ID, builder(title, hint).setAutoCancel(true).build())
     }
 
-    private fun builder(title: String, text: String): NotificationCompat.Builder {
+    private fun builder(title: String, text: String): Notification.Builder {
         val open = PendingIntent.getActivity(
             this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE,
         )
-        return NotificationCompat.Builder(this, CHANNEL)
+        return Notification.Builder(this, CHANNEL)
             .setContentTitle(title)
             .setContentText(text)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setStyle(Notification.BigTextStyle().bigText(text))
             .setSmallIcon(R.drawable.ic_crab)
             .setColor(getColor(R.color.coral))
             .setContentIntent(open)
@@ -198,8 +253,12 @@ class StreamService : Service() {
         private const val CHANNEL = "streaming"
         private const val RUNNING_ID = 1
         const val ENDED_ID = 2
+        private const val PLAY = "play"
+        private const val PAUSE = "pause"
         private const val EXTRA_JOB = "job"
         private const val EXTRA_CONSENT = "consent"
+        /** How long a receiver may take to do what the user asked for. */
+        private const val PATIENCE_MS = 10_000L
 
         /** Starts [job], instead of what runs now; the screen needs the [consent] Android asked for. */
         fun start(context: Context, job: Job, consent: Intent? = null) {

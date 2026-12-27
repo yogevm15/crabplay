@@ -28,13 +28,14 @@ A TV that speaks several is listed once. crabplay uses what suits the job best,
 without a PIN if possible, and tries the next when that does not work. Receivers
 that are not found can be added by their IP address: they are asked for all four.
 
-A receiver that plays a file by itself gets it in its own quality, and its remote
-control pauses it and goes to another place in it. ffmpeg converts, meanwhile,
-what it does not play. A DLNA receiver does not know the length of a converted
-file: its remote control cannot go to another place in it, and maybe not even
-pause it. The apps and the command line cannot do that yet. A film that is larger
+A receiver that plays a file by itself gets it in its own quality, and the app or
+its remote control pauses it and goes to another place in it (the command line
+cannot do that yet). ffmpeg converts, meanwhile, what it does not play. A DLNA
+receiver does not know the length of a converted file: its remote control cannot
+go to another place in it, and maybe not even pause it. A film that is larger
 than the resolution, frame rate or bitrate that was asked for is sent as a
-picture. Linux and Windows do all this; Android sends every file as a picture.
+picture. Linux and Windows do all this; Android has no ffmpeg, and sends what the
+receiver does not play as it is as a picture.
 
 What to expect:
 
@@ -43,9 +44,8 @@ What to expect:
   one that changes). crabplay says so when that seems to be the reason.
 - Google Cast, Miracast and DLNA are new, and were only tried with receivers that
   are programs, such as Google's own, Kodi and gmediarender. Real TVs may differ.
-- Miracast receivers have to be on the same network, and must not insist on
-  encryption or a PIN.
-- The apps only list receivers with a screen; speakers play from the command line.
+- Miracast receivers must not insist on encryption or a PIN. Those that are not on
+  the same network need Wi-Fi Direct; the Android app leads through what that takes.
 - Films with copy protection, subtitles and the volume of the receiver are not
   supported.
 

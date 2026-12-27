@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.plus
 import androidx.compose.foundation.layout.size
@@ -28,6 +29,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
@@ -43,6 +45,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
@@ -52,15 +55,18 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.crabplay.Home
 import io.github.crabplay.Job
 import io.github.crabplay.Kind
 import io.github.crabplay.Media
-import io.github.crabplay.Need
+import io.github.crabplay.Protocol
 import io.github.crabplay.R
 import io.github.crabplay.Receiver
+import io.github.crabplay.limits
+import io.github.crabplay.note
 
 /** Where to, then what. */
 @Composable
@@ -75,19 +81,19 @@ fun HomeScreen(home: Home, address: String?, openSettings: () -> Unit, actions: 
     Page(
         R.string.app_name, width = 992.dp,
         actions = { BarButton(R.drawable.ic_settings, R.string.settings, openSettings) },
-        bottomBar = { if (!beside) Actions(start, inRow = width >= 600.dp, low) },
+        bottomBar = { if (!beside) Actions(home.selected, start, inRow = width >= 600.dp, low) },
     ) { insets ->
         if (beside) {
             Row(Modifier.fillMaxSize()) {
-                Receivers(home, address, { actions.select(it) }, picking = false, insets, actions, Modifier.weight(1f))
+                Receivers(home, address, { actions.select(it) }, picking = null, insets, actions, Modifier.weight(1f))
                 // Level with the list's first item.
                 val top = with(LocalDensity.current) { MaterialTheme.typography.titleSmall.lineHeight.toDp() } + 16.dp
                 Box(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(insets).padding(top = top)) {
-                    Actions(start, inRow = false, low)
+                    Actions(home.selected, start, inRow = false, low)
                 }
             }
         } else {
-            Receivers(home, address, { actions.select(it) }, picking = false, insets, actions)
+            Receivers(home, address, { actions.select(it) }, picking = null, insets, actions)
         }
     }
 }
@@ -108,21 +114,23 @@ fun PickerScreen(media: Media, home: Home, address: String?, actions: AppActions
     ) { insets ->
         // The likely one first.
         val sorted = home.copy(receivers = home.receivers.sortedByDescending { it.matches(home.lastUsed) })
-        Receivers(sorted, address, { actions.start(Job(media, it)) }, picking = true, insets, actions)
+        Receivers(sorted, address, { actions.start(Job(media, it)) }, media.kind, insets, actions)
     }
 }
 
 // -----------------------------------------------------------------------------
 // Where to
 
-/** [picking]: a tap does not select, it starts. */
+/** [picking]: a tap does not select, it starts something of this kind. */
 @Composable
 private fun Receivers(
-    home: Home, address: String?, pick: (Receiver) -> Unit, picking: Boolean,
+    home: Home, address: String?, pick: (Receiver) -> Unit, picking: Kind?,
     insets: PaddingValues, actions: AppActions, modifier: Modifier = Modifier,
 ) {
     var askAddress by rememberSaveable { mutableStateOf(false) }
     var showTips by rememberSaveable { mutableStateOf(false) }
+    /** The [Receiver.id] of the one to choose the way to connect for. */
+    var configured by rememberSaveable { mutableStateOf<String?>(null) }
     val receivers = home.receivers
     val list = rememberLazyListState()
     LaunchedEffect(home.selected?.id, receivers.size) {
@@ -134,16 +142,16 @@ private fun Receivers(
         }
     }
     LazyColumn(
-        modifier.fillMaxSize().then(if (picking) Modifier else Modifier.selectableGroup()), list,
+        modifier.fillMaxSize().then(if (picking != null) Modifier else Modifier.selectableGroup()), list,
         contentPadding = insets + PaddingValues(horizontal = 16.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap),
     ) {
-        item("status") { Status(home, picking) }
+        item("status") { Status(home, picking != null) }
         if (receivers.isNotEmpty()) {
             itemsIndexed(receivers, key = { _, r -> r.id }) { i, receiver ->
                 ReceiverItem(
-                    receiver, (receiver == home.selected).takeUnless { picking }, picking && receiver.matches(home.lastUsed),
-                    { pick(receiver) }, i, receivers.size, Modifier.animateItem(),
+                    receiver, home, picking, { pick(receiver) }, { configured = receiver.id },
+                    i, receivers.size, Modifier.animateItem(),
                 )
             }
             item("search") {
@@ -162,10 +170,14 @@ private fun Receivers(
             item("address") {
                 QuietButton(R.drawable.ic_address, R.string.connect_by_address, Modifier.animateItem()) { askAddress = true }
             }
+            if (home.nearby.exists) item("nearby") { NearbyButton(home, actions, Modifier.animateItem()) }
         }
     }
+    receivers.find { it.id == configured }?.let { receiver ->
+        MethodSheet(receiver, { actions.choose(receiver, it) }, { configured = null })
+    }
     if (showTips) {
-        Sheet(R.string.not_listed, { showTips = false }) {
+        Sheet(stringResource(R.string.not_listed), { showTips = false }) {
             Text(stringResource(R.string.not_found_searching), Modifier.padding(bottom = 16.dp))
             Tips()
         }
@@ -226,34 +238,94 @@ private fun LazyItemScope.Status(home: Home, picking: Boolean) {
     }
 }
 
-/** [selected] null: a tap starts, it does not select. */
 @Composable
 private fun ReceiverItem(
-    receiver: Receiver, selected: Boolean?, lastUsed: Boolean, onClick: () -> Unit, index: Int, count: Int, modifier: Modifier,
+    receiver: Receiver, home: Home, picking: Kind?, onClick: () -> Unit, configure: () -> Unit,
+    index: Int, count: Int, modifier: Modifier,
 ) {
     val shapes = ListItemDefaults.segmentedShapes(index, count)
-    val padding = PaddingValues(horizontal = 16.dp, vertical = 16.dp)
-    val icon = @Composable { Icon(painterResource(R.drawable.ic_tv), null) }
+    // The choice is only kept for one that answers.
+    val hasChoice = receiver.methods.size > 1 && !receiver.missing
+    // The button is higher than the text.
+    val padding = PaddingValues(horizontal = 16.dp, vertical = if (hasChoice) 12.dp else 16.dp)
+    val icon = @Composable { Icon(painterResource(receiver.icon), null) }
     val name = @Composable { Text(receiver.name, maxLines = 2, overflow = TextOverflow.Ellipsis) }
-    val need = receiver.needs[Kind.VIDEO]
-    val note = when {
-        need == Need.PASSWORD -> R.string.needs_password
-        need == Need.PIN -> R.string.needs_pin
-        lastUsed -> R.string.last_used
-        else -> null
-    }?.let<Int, @Composable () -> Unit> { { Text(stringResource(it)) } }
-    val enabled = need != Need.PASSWORD
-    if (selected == null) {
+    val note = LocalResources.current.note(receiver, picking)
+        ?: stringResource(R.string.last_used).takeIf { picking != null && receiver.matches(home.lastUsed) }
+    val line: (@Composable () -> Unit)? = note?.let { { Text(it) } }
+    val selected = receiver == home.selected && picking == null
+    val more: (@Composable () -> Unit)? = if (!hasChoice) null else {
+        {
+            IconButton(configure, Modifier.offset(x = 12.dp)) {
+                Icon(painterResource(R.drawable.ic_more), stringResource(R.string.how_to_connect, receiver.name))
+            }
+        }
+    }
+    val enabled = !receiver.isLocked && (picking == null || receiver.can(picking))
+    if (picking != null) {
         SegmentedListItem(
             onClick, shapes, modifier, enabled,
-            leadingContent = icon, supportingContent = note, contentPadding = padding, colors = itemColors(), content = name,
+            leadingContent = icon, supportingContent = line, trailingContent = more,
+            contentPadding = padding, colors = itemColors(), content = name,
         )
     } else {
         SegmentedListItem(
             selected, onClick, shapes, modifier, enabled,
-            leadingContent = icon, supportingContent = note, contentPadding = padding, colors = itemColors(), content = name,
-            trailingContent = { if (selected) Icon(painterResource(R.drawable.ic_check), null) },
+            leadingContent = icon, supportingContent = line, contentPadding = padding, colors = itemColors(), content = name,
+            trailingContent = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (selected) Icon(painterResource(R.drawable.ic_check), null)
+                    more?.invoke()
+                }
+            },
         )
+    }
+}
+
+/** How to connect to a [receiver] that knows several ways. */
+@Composable
+private fun MethodSheet(receiver: Receiver, choose: (Protocol?) -> Unit, onClose: () -> Unit) {
+    val chosen = receiver.chosen?.takeIf { it in receiver.methods }
+    Sheet(stringResource(R.string.how_to_connect, receiver.name), onClose) {
+        Column(Modifier.padding(top = 8.dp).selectableGroup(), Arrangement.spacedBy(ListItemDefaults.SegmentedGap)) {
+            val methods = listOf(null) + receiver.methods
+            methods.forEachIndexed { i, method ->
+                val text = when (method) {
+                    null -> R.string.automatic_text
+                    // Whichever it is.
+                    else if !receiver.can(Kind.VIDEO) -> R.string.speaker_text
+                    Protocol.AIRPLAY -> R.string.airplay_text
+                    Protocol.CAST -> R.string.cast_text
+                    Protocol.MIRACAST -> R.string.miracast_text
+                    Protocol.DLNA -> R.string.dlna_text
+                }
+                RadioItem(
+                    method == chosen, method?.title ?: stringResource(R.string.automatic), stringResource(text), i, methods.size,
+                ) {
+                    choose(method)
+                    onClose()
+                }
+            }
+        }
+    }
+}
+
+/** At the end of the list: receivers that are not on the network are only looked for when the user wants that. */
+@Composable
+private fun NearbyButton(home: Home, actions: AppActions, modifier: Modifier) {
+    val looks = home.nearby.wanted && home.nearby.findObstacle == null
+    Column(modifier) {
+        if (looks) {
+            QuietButton(R.drawable.ic_close, R.string.stop_nearby) { actions.lookNearby(false) }
+            Text(
+                stringResource(R.string.looking_nearby),
+                // In line with the button's label.
+                Modifier.padding(start = 38.dp, end = 16.dp),
+                color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium,
+            )
+        } else {
+            QuietButton(R.drawable.ic_nearby, R.string.look_nearby) { actions.lookNearby(true) }
+        }
     }
 }
 
@@ -301,26 +373,44 @@ private fun Tips(modifier: Modifier = Modifier) {
 // -----------------------------------------------------------------------------
 // What
 
+/** What can be sent to [receiver]; everything as long as none is chosen. */
 @Composable
-private fun Actions(start: (Media) -> Unit, inRow: Boolean, low: Boolean) {
+private fun Actions(receiver: Receiver?, start: (Media) -> Unit, inRow: Boolean, low: Boolean) {
+    val limits = receiver?.let { LocalResources.current.limits(it) }
     val share = @Composable { modifier: Modifier, large: Boolean ->
         BigButton(
-            R.drawable.ic_screen, R.string.share_screen, { start(Media(Kind.SCREEN)) }, modifier,
+            R.drawable.ic_screen, stringResource(R.string.share_screen), { start(Media(Kind.SCREEN)) }, modifier,
             height = if (large) ButtonDefaults.LargeContainerHeight else ButtonDefaults.MediumContainerHeight,
+            whyNot = limits.takeIf { receiver?.can(Kind.SCREEN) == false },
         )
     }
     val stacked = !inRow && LocalWindowInfo.current.containerDpSize.width / LocalDensity.current.fontScale < 340.dp
     val files = @Composable { modifier: Modifier ->
-        BigButton(R.drawable.ic_video, R.string.play_video, { start(Media(Kind.VIDEO)) }, modifier, quiet = true, stacked)
-        BigButton(R.drawable.ic_music, R.string.play_music, { start(Media(Kind.AUDIO)) }, modifier, quiet = true, stacked)
+        BigButton(
+            R.drawable.ic_video, stringResource(R.string.play_video), { start(Media(Kind.VIDEO)) }, modifier, quiet = true, stacked,
+            whyNot = limits.takeIf { receiver?.can(Kind.VIDEO) == false },
+        )
+        BigButton(
+            R.drawable.ic_music, stringResource(R.string.play_music), { start(Media(Kind.AUDIO)) }, modifier,
+            // All that a speaker can do.
+            quiet = receiver?.can(Kind.VIDEO) != false, stacked,
+            whyNot = limits.takeIf { receiver?.can(Kind.AUDIO) == false },
+        )
     }
-    if (inRow) {
-        Row(Modifier.padding(16.dp).height(IntrinsicSize.Min), Arrangement.spacedBy(8.dp)) {
-            share(Modifier.weight(1.4f).fillMaxHeight(), false)
-            files(Modifier.weight(1f).fillMaxHeight())
+    Column(Modifier.padding(16.dp), Arrangement.spacedBy(8.dp)) {
+        if (limits != null) {
+            Text(
+                limits, Modifier.fillMaxWidth().padding(bottom = 4.dp).semantics { liveRegion = LiveRegionMode.Polite },
+                color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center,
+                style = MaterialTheme.typography.bodyMedium,
+            )
         }
-    } else {
-        Column(Modifier.padding(16.dp), Arrangement.spacedBy(8.dp)) {
+        if (inRow) {
+            Row(Modifier.height(IntrinsicSize.Min), Arrangement.spacedBy(8.dp)) {
+                share(Modifier.weight(1.4f).fillMaxHeight(), false)
+                files(Modifier.weight(1f).fillMaxHeight())
+            }
+        } else {
             share(Modifier.fillMaxWidth(), !low)
             Row(Modifier.height(IntrinsicSize.Min), Arrangement.spacedBy(8.dp)) { files(Modifier.weight(1f).fillMaxHeight()) }
         }

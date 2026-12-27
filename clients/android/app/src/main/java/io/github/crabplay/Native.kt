@@ -1,13 +1,14 @@
 package io.github.crabplay
 
 import android.os.Parcelable
+import android.os.SystemClock
 import androidx.annotation.Keep
 import java.nio.ByteBuffer
 import kotlinx.parcelize.Parcelize
 
-/** A way to talk to a receiver; [id] is what the core calls it. */
-enum class Protocol(val id: String) {
-    AIRPLAY("airplay"), CAST("cast"), MIRACAST("miracast"), DLNA("dlna");
+/** A way to talk to a receiver; [id] is what the core calls it, [title] what everybody does. */
+enum class Protocol(val id: String, val title: String) {
+    AIRPLAY("airplay", "AirPlay"), CAST("cast", "Google Cast"), MIRACAST("miracast", "Miracast"), DLNA("dlna", "DLNA");
 
     companion object {
         fun of(id: String) = entries.find { it.id == id }
@@ -31,7 +32,7 @@ data class Receiver(
     /** Stays the same as long as its name does, unless a better one becomes known. */
     val id: String,
     val name: String,
-    /** What each kind can be sent with, the best first; nothing where it cannot do that. */
+    /** What each kind can be sent with, the best first; nothing where it cannot do that. All empty: not known (yet). */
     val protocols: Map<Kind, List<Protocol>> = emptyMap(),
     /** What it asks for before each kind; nothing where it goes on at once. */
     val needs: Map<Kind, Need> = emptyMap(),
@@ -39,9 +40,26 @@ data class Receiver(
     val chosen: Protocol? = null,
     /** What may have been saved for it before [id] was known, or by an older version. */
     val otherIds: List<String> = emptyList(),
+    /** The user gave its address, but nothing answers there now. */
+    val missing: Boolean = false,
 ) : Parcelable {
-    /** Whether [saved] is, or once was, its [id]. */
-    fun matches(saved: String?) = saved == id || saved in otherIds
+    /** All that it is known by. To be saved together: another one may be its [id] the next time. */
+    val ids get() = setOf(id) + otherIds
+
+    /** Whether one of [saved] is, or once was, its [id]. */
+    fun matches(saved: Set<String>) = ids.any(saved::contains)
+
+    /** Every way to talk to it. */
+    val methods get() = protocols.values.flatten().distinct().sorted()
+
+    /** In doubt it can; it says so if not. */
+    fun can(kind: Kind) = protocols.isEmpty() || kind in protocols
+
+    /** What [kind] is sent with first; null: not known. */
+    fun method(kind: Kind) = protocols[kind]?.let { ways -> chosen?.takeIf { it in ways } ?: ways.first() }
+
+    /** It wants a password, whatever is sent. */
+    val isLocked get() = protocols.isNotEmpty() && protocols.keys.all { needs[it] == Need.PASSWORD }
 
     companion object {
         /** Called by the core. [protocols], separated by commas, and [needs] are those of each [Kind]. */
@@ -91,8 +109,33 @@ class FileContents(
     val sampleRate: Int = 0,
 )
 
-/** How a file goes that the receiver plays by itself, by the numbers of [PlaybackListener]. */
-class Playback(numbers: LongArray) {
+/** How a file goes that the receiver plays by itself. */
+data class Playback(
+    val state: State,
+    val positionMs: Long = 0,
+    /** Null: not known. */
+    val durationMs: Long? = null,
+    /** Whether [Native.fileSeek] works. */
+    val seekable: Boolean = false,
+    /** When it was at [positionMs], on the clock of [SystemClock.elapsedRealtime]. */
+    val atMs: Long = SystemClock.elapsedRealtime(),
+) {
+    /** By the numbers of [PlaybackListener]. */
+    constructor(numbers: LongArray) : this(
+        State.entries[numbers[0].toInt()], numbers[1], numbers[2].takeIf { it >= 0 }, numbers[3] != 0L,
+    )
+
+    /** Null: [state] does not say it. */
+    val isPaused get() = when (state) {
+        State.PLAYING -> false
+        State.PAUSED -> true
+        State.LOADING, State.RECONNECTING, State.ASKS -> null
+    }
+
+    /** Where it is [now], on that clock: the receiver only says it about once a second. */
+    fun positionMs(now: Long) =
+        if (state == State.PLAYING) (positionMs + now - atMs).coerceAtMost(durationMs ?: Long.MAX_VALUE) else positionMs
+
     /** In the order of `crabplay-ffi`. */
     enum class State {
         LOADING, PLAYING, PAUSED,
@@ -101,13 +144,6 @@ class Playback(numbers: LongArray) {
         /** The TV asks its viewer whether to allow this. */
         ASKS,
     }
-
-    val state = State.entries[numbers[0].toInt()]
-    val positionMs = numbers[1]
-    /** Null: not known. */
-    val durationMs = numbers[2].takeIf { it >= 0 }
-    /** Whether [Native.fileSeek] works. */
-    val seekable = numbers[3] != 0L
 }
 
 /** Hears how a file goes: on every change, and about every second while it plays. */
@@ -172,10 +208,16 @@ object Native {
     /** The receivers found so far that take anything; also while paused. */
     @JvmStatic external fun receivers(): Array<Receiver>
     /**
-     * Always uses the [Protocol.id] [protocol] for the [Receiver.id] [receiver], or again what suits best (null).
+     * Always uses the [Protocol.id] [protocol] for the [Receiver.id] or address [receiver], or again what suits
+     * best (null). Blocks for as long as [probe] for an address.
      * [Receiver.chosen] says so after the next round of the search.
      */
     @JvmStatic external fun choose(receiver: String, protocol: String?)
+    /**
+     * Asks the receiver at an [address] that the user gave what it is; blocks for up to two seconds.
+     * One with a port is only asked for one protocol. Throws when nothing answers.
+     */
+    @JvmStatic external fun probe(address: String): Receiver
 
     /** A stream that is not connected yet; [streamEnd] frees it. */
     @JvmStatic external fun streamNew(): Long
@@ -214,12 +256,15 @@ object Native {
     /**
      * Has the receiver play the file by itself, in its own quality; blocks until
      * that is over. Takes [fd] over, which is from `detachFd()`. False: the
-     * receiver plays no files, not this one, or it cannot be read more than
-     * once; [streamConnect] may still work on this [stream]. [receiver] is as
+     * receiver plays no files, not this one, it cannot fetch it from the phone,
+     * or it cannot be read more than once; [streamConnect] may still work on
+     * this [stream]. Where that cannot work either, and for a receiver that
+     * takes [only] files, a speaker, that throws instead. [receiver] is as
      * there. [streamStop] and [streamEnd] end it as they end others.
      */
     @JvmStatic external fun filePlay(
-        stream: Long, receiver: String, fd: Int, title: String, contents: FileContents, listener: PlaybackListener,
+        stream: Long, receiver: String, fd: Int, title: String, contents: FileContents, only: Boolean,
+        listener: PlaybackListener,
     ): Boolean
     /** Plays that file on, or pauses it; any thread, does not block. */
     @JvmStatic external fun filePlaying(stream: Long, on: Boolean)

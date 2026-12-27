@@ -44,7 +44,9 @@ import androidx.compose.material3.ListItemColors
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SegmentedListItem
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
@@ -65,12 +67,15 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogWindowProvider
+import io.github.crabplay.Kind
 import io.github.crabplay.R
+import io.github.crabplay.Receiver
 
 /** Not the keyboard: only dialogs have text fields, and what is behind them stays where it is. */
 @Composable
@@ -147,7 +152,7 @@ private fun Fade(modifier: Modifier = Modifier, up: Boolean) {
 /** More about something, over the screen it belongs to, which does not move. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun Sheet(@StringRes title: Int, onClose: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
+fun Sheet(title: String, onClose: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
     val state = rememberBottomSheetState(SheetValue.Hidden, enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded))
     ModalBottomSheet(onClose, sheetState = state) {
         // Its own window; as in the activity's, nothing lies behind the navigation buttons.
@@ -155,7 +160,7 @@ fun Sheet(@StringRes title: Int, onClose: () -> Unit, content: @Composable Colum
         SideEffect { window?.isNavigationBarContrastEnforced = false }
         Column(Modifier.verticalScroll(rememberScrollState()).padding(start = 24.dp, end = 24.dp, bottom = 24.dp)) {
             Text(
-                stringResource(title), Modifier.padding(bottom = 8.dp).semantics { heading() },
+                title, Modifier.padding(bottom = 8.dp).semantics { heading() },
                 style = MaterialTheme.typography.headlineSmall,
             )
             content()
@@ -163,30 +168,38 @@ fun Sheet(@StringRes title: Int, onClose: () -> Unit, content: @Composable Colum
     }
 }
 
-/** One of a screen's main actions; [quiet] next to a more important one, [stacked] where it is narrow. */
+/**
+ * One of a screen's main actions; [quiet] next to a more important one, [stacked] where it is
+ * narrow. It is disabled if there is a reason [whyNot].
+ */
 @Composable
 fun BigButton(
     @DrawableRes icon: Int,
-    @StringRes label: Int,
+    label: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     quiet: Boolean = false,
     stacked: Boolean = false,
     height: Dp = ButtonDefaults.MediumContainerHeight,
     colors: ButtonColors = if (quiet) ButtonDefaults.filledTonalButtonColors() else ButtonDefaults.buttonColors(),
+    whyNot: String? = null,
 ) {
     Button(
-        onClick, ButtonDefaults.shapesFor(height), modifier.heightIn(height), colors = colors,
+        onClick, ButtonDefaults.shapesFor(height),
+        modifier.heightIn(height).semantics { whyNot?.let { stateDescription = it } },
+        enabled = whyNot == null, colors = colors,
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
     ) {
         val content = @Composable {
             Icon(painterResource(icon), null, Modifier.size(ButtonDefaults.iconSizeFor(height)))
             Spacer(Modifier.width(ButtonDefaults.iconSpacingFor(height)))
-            Text(stringResource(label), textAlign = TextAlign.Center, style = ButtonDefaults.textStyleFor(height))
+            Text(label, textAlign = TextAlign.Center, style = ButtonDefaults.textStyleFor(height))
         }
         if (stacked) Column(horizontalAlignment = Alignment.CenterHorizontally) { content() } else content()
     }
 }
+
+val Receiver.icon @DrawableRes get() = if (can(Kind.VIDEO)) R.drawable.ic_tv else R.drawable.ic_speaker
 
 @Composable
 fun BarButton(@DrawableRes icon: Int, @StringRes label: Int, onClick: () -> Unit) {
@@ -200,6 +213,29 @@ fun SectionTitle(@StringRes text: Int, modifier: Modifier = Modifier) {
         modifier.padding(start = 16.dp, top = 16.dp, bottom = 8.dp).semantics { heading() },
         color = MaterialTheme.colorScheme.primary,
         style = MaterialTheme.typography.titleSmall,
+    )
+}
+
+/** One of several ways or values, of which one is chosen. */
+@Composable
+fun RadioItem(selected: Boolean, title: String, text: String, index: Int, count: Int, onClick: () -> Unit) {
+    SegmentedListItem(
+        selected, onClick, ListItemDefaults.segmentedShapes(index, count),
+        leadingContent = { RadioButton(selected, onClick = null) },
+        supportingContent = { Text(text) },
+        colors = plainColors(),
+    ) { Text(title) }
+}
+
+/** For items with a switch or a radio button, which already shows what is on. */
+@Composable
+fun plainColors(): ListItemColors = with(MaterialTheme.colorScheme) {
+    ListItemDefaults.segmentedColors(
+        containerColor = surfaceBright,
+        selectedContainerColor = surfaceBright,
+        selectedContentColor = onSurface,
+        selectedLeadingContentColor = onSurfaceVariant,
+        selectedSupportingContentColor = onSurfaceVariant,
     )
 }
 

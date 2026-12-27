@@ -6,11 +6,17 @@
     <string name="play_video">Play video</string>
     <string name="play_music">Play music</string>
     <string name="stop">Stop</string>
+    <string name="play">Play</string>
+    <string name="pause">Pause</string>
+    <string name="skip_back">Back 10 seconds</string>
+    <string name="skip_forward">Forward 10 seconds</string>
     <string name="cancel">Cancel</string>
     <string name="close">Close</string>
     <string name="back">Back</string>
     <string name="try_again">Try again</string>
     <string name="start_again">Start again</string>
+    <!-- The argument is a place in the file, like 39:14. -->
+    <string name="continue_at">Continue at %1$s</string>
     <string name="share_again">Share again</string>
     <string name="choose_file">Choose another file</string>
     <string name="copy">Copy</string>
@@ -29,26 +35,85 @@
     <string name="receivers_found_selected">%1$s, %2$s selected</string>
     <string name="last_used">Last used</string>
     <string name="still_searching">Still looking…</string>
-    <string name="not_listed">Receiver not listed?</string>
-    <string name="searching">Looking for receivers…</string>
-    <string name="needs_pin">Needs a PIN</string>
-    <string name="needs_password">Password-protected, not supported</string>
-    <string name="not_found">No receiver found yet</string>
+    <string name="not_listed">TV or speaker not listed?</string>
+    <string name="searching">Looking for TVs and speakers…</string>
+    <string name="not_found">No TV or speaker found yet</string>
     <string name="not_found_searching">Still looking. In the meantime, check these:</string>
     <string name="help_power">Is it on?</string>
-    <string name="help_power_text">Turn on the TV or receiver, and AirPlay in its settings.</string>
+    <string name="help_power_text">Turn on the TV or speaker, and let other devices play on it in its settings.</string>
     <string name="help_network">Is it on the same network?</string>
     <string name="help_network_text">This phone can’t see it from a guest network or over mobile data.</string>
     <string name="help_vpn">Is a VPN active?</string>
     <string name="help_vpn_text">A VPN can hide devices on your network. Try pausing it.</string>
     <string name="connect_by_address">Connect by address</string>
+    <string name="look_nearby">Look for Miracast devices nearby</string>
+    <string name="looking_nearby">Open screen mirroring on the TV, so that this phone finds it.</string>
+    <string name="stop_nearby">Stop looking nearby</string>
     <!-- What plays on the receiver to choose. -->
     <string name="your_screen">Your screen</string>
     <string name="a_video">A video</string>
     <string name="music">Music</string>
 
+    <!-- What else to know about a receiver: one short line under its name. -->
+    <string name="missing">Not found right now</string>
+    <string name="needs_password">Password-protected, not supported</string>
+    <string name="music_only">Music only</string>
+    <string name="needs_pin">Needs a PIN</string>
+    <string name="screen_needs_pin">Needs a PIN for the screen</string>
+    <!-- The user chose this way to connect, like AirPlay. -->
+    <string name="using">Using %1$s</string>
+    <string name="screen_behind">Screen several seconds behind</string>
+    <string name="not_on_network">Nearby, not on your network</string>
+    <string name="no_screen">Can’t show your screen</string>
+    <string name="no_video">Can’t play videos</string>
+    <string name="no_music">Can’t play music</string>
+    <!-- Why the buttons below are disabled. The argument is the receiver's name. -->
+    <string name="music_only_why">%1$s only plays music</string>
+    <string name="no_screen_why">%1$s can’t show your screen</string>
+    <string name="no_video_why">%1$s can’t play videos</string>
+    <string name="no_music_why">%1$s can’t play music</string>
+
+    <!-- How to connect to a receiver that knows several ways -->
+    <string name="how_to_connect">How to connect to %1$s</string>
+    <string name="choice_not_kept">The choice could not be saved. Turn on %1$s first.</string>
+    <string name="automatic">Automatic (recommended)</string>
+    <string name="automatic_text">Uses what works best.</string>
+    <string name="airplay_text">Smooth. Some TVs ask for a PIN once.</string>
+    <string name="cast_text">No PIN. The TV plays files by itself.</string>
+    <string name="miracast_text">Little delay. The TV may ask you to allow it.</string>
+    <string name="speaker_text">It plays the music by itself.</string>
+    <string name="dlna_text">The TV plays files by itself. The screen is several seconds behind.</string>
+
+    <!-- Setting up for Miracast receivers that are not on the network -->
+    <string name="nearby">Miracast devices nearby</string>
+    <string name="nearby_why">Android doesn’t let apps connect to TVs that aren’t on your network. Shizuku is a free app that can give CrabPlay this one right.</string>
+    <string name="nearby_impossible">This needs Android 14 or later, and some phones don’t allow it even then. If the TV can join your Wi-Fi network, CrabPlay finds it there.</string>
+    <string name="nearby_built_in">This phone has screen mirroring of its own. That is the easiest way to show your screen on a TV that isn’t on your network.</string>
+    <string name="open_built_in">Open screen mirroring</string>
+    <string name="use_crabplay">Use CrabPlay instead</string>
+    <string name="step_done">Done</string>
+    <!-- All steps are done. The argument is the receiver's name. -->
+    <string name="looking_for">Looking for %1$s…</string>
+    <string name="step_wifi">Turn on Wi-Fi</string>
+    <string name="step_wifi_text">It doesn’t have to be connected.</string>
+    <string name="turn_on">Turn on</string>
+    <string name="step_permission">Let CrabPlay find nearby devices</string>
+    <string name="step_permission_text">Android asks you once.</string>
+    <string name="step_location">Turn on location</string>
+    <string name="step_location_text">This Android version only finds nearby devices while it’s on.</string>
+    <string name="step_install">Install Shizuku</string>
+    <string name="step_install_text">Then come back here.</string>
+    <string name="get_shizuku">Get Shizuku</string>
+    <string name="step_start">Start Shizuku</string>
+    <string name="step_start_text">It shows you how, once with “Wireless debugging”. It has to be started again after the phone restarts.</string>
+    <string name="open_shizuku">Open Shizuku</string>
+    <string name="step_update">Update Shizuku</string>
+    <string name="step_update_text">This version is too old. Start the new one afterwards.</string>
+    <string name="step_allow">Allow CrabPlay in Shizuku</string>
+    <string name="step_allow_text">Shizuku asks you once.</string>
+
     <!-- Connect by address -->
-    <string name="address_text">You can find it in the receiver’s network settings.</string>
+    <string name="address_text">You can find it in the network settings of the TV or speaker.</string>
     <string name="address">IP address</string>
     <string name="address_example" translatable="false">192.168.1.20</string>
     <string name="address_invalid">Enter an address like 192.168.1.20</string>
@@ -65,10 +130,26 @@
     <!-- Session. The first argument is the receiver's name. -->
     <string name="connecting">Connecting to %1$s</string>
     <string name="connecting_text">This takes a few seconds.</string>
+    <string name="connecting_long_text">Some TVs take up to half a minute.</string>
+    <string name="allow_there">Allow CrabPlay on your TV</string>
+    <string name="allow_there_text">%1$s may be asking whether this phone can connect. Allow it there, and it goes on by itself.</string>
     <string name="sharing_screen">Sharing your screen</string>
     <string name="playing_video">Playing a video</string>
     <string name="playing_music">Playing music</string>
     <string name="time_of">%1$s / %2$s</string>
+    <!-- A file that the receiver plays by itself -->
+    <string name="playing_on">Playing on %1$s</string>
+    <string name="paused_on">Paused on %1$s</string>
+    <string name="loading_on">%1$s is loading the file</string>
+    <string name="position">Position</string>
+    <!-- Read out: 1:02 of 3:45 -->
+    <string name="position_of">%1$s of %2$s</string>
+    <plurals name="behind">
+        <item quantity="one">About %1$d second behind</item>
+        <item quantity="other">About %1$d seconds behind</item>
+    </plurals>
+    <!-- Some TVs show the picture only after some seconds. -->
+    <string name="health_starts">Starting on the TV…</string>
     <string name="health_smooth">Running smoothly</string>
     <string name="health_slow">The network is slow, quality lowered</string>
     <string name="health_reconnecting">Connection lost. Reconnecting…</string>
@@ -89,7 +170,17 @@
 
     <!-- How a session ended. The argument is the receiver's name. -->
     <string name="ended_by_receiver">%1$s ended the session</string>
-    <string name="ended_by_receiver_text">It was stopped or switched off there.</string>
+    <string name="ended_by_receiver_text">It was stopped there, or something else is playing on it now.</string>
+    <string name="error_refused">%1$s didn’t allow it</string>
+    <string name="error_refused_text">Try again, and allow CrabPlay when the TV asks.</string>
+    <string name="error_blocked">%1$s cannot reach this phone</string>
+    <string name="error_blocked_text">Make sure both are on the same Wi-Fi network, not a guest network. A VPN or firewall app on this phone can be the reason, too.</string>
+    <string name="error_taken">Something else started playing on %1$s</string>
+    <string name="error_taken_text">Try again to play this there instead.</string>
+    <string name="error_not_playable">%1$s can’t play this file</string>
+    <string name="error_not_playable_text">Try another file, or another TV or speaker.</string>
+    <!-- Added to some of these. The argument is a way to connect, like AirPlay. -->
+    <string name="try_automatic">You chose %1$s for it. Automatic may work better.</string>
     <string name="error_unreachable">%1$s isn’t responding</string>
     <string name="error_unreachable_text">Make sure it’s turned on, and on the same network as this phone.</string>
     <string name="error_pairing">Couldn’t pair with %1$s</string>
@@ -114,17 +205,17 @@
     <string name="error_wifi_off">Wi-Fi is off</string>
     <string name="error_wifi_off_text">Turn it on to reach %1$s, then try again.</string>
     <string name="error_not_permitted">CrabPlay can’t look for nearby devices</string>
-    <string name="error_not_permitted_text">Allow it in Android’s settings for this app, then try again.</string>
+    <string name="error_not_permitted_text">Try again, and allow it when Android asks.</string>
     <string name="error_location_off">Location is off</string>
     <string name="error_location_off_text">This Android version only finds nearby devices while it’s on. Turn it on, then try again.</string>
     <string name="error_shizuku">%1$s needs Shizuku</string>
-    <string name="error_shizuku_text">Android doesn’t let apps connect to Miracast receivers that aren’t on your network. The free app Shizuku can allow it: install it, start it, and allow CrabPlay there. It has to be started again after the phone restarts.</string>
+    <string name="error_shizuku_text">Android only lets CrabPlay connect to TVs that aren’t on your network with the help of this free app. Try again to set it up.</string>
     <string name="error_android">This phone can’t reach %1$s</string>
-    <string name="error_android_text">Miracast without a network needs Android 14 or later. Connect the receiver to your Wi-Fi network, or use another one.</string>
+    <string name="error_android_text">Miracast without a network needs Android 14 or later. Connect the TV to your Wi-Fi network, or use another one.</string>
     <string name="error_direct_busy">Wi-Fi Direct is in use</string>
     <string name="error_direct_busy_text">This phone is connected to another device that way. Disconnect it in the Wi-Fi settings, then try again.</string>
     <string name="error_direct">Couldn’t connect to %1$s</string>
-    <string name="error_direct_text">If it asks, allow this phone there. If it doesn’t, turn it off and on, then try again.</string>
+    <string name="error_direct_text">Make sure that it’s on, near, and shows its screen mirroring page. Allow this phone there if it asks.</string>
     <string name="error_other">Something went wrong</string>
     <string name="error_other_text">Try again. If it keeps happening, see the details.</string>
 
@@ -150,6 +241,13 @@
     <string name="delay_long_text">One second behind, steadier on busy Wi-Fi.</string>
     <string name="delay_longest">Longest</string>
     <string name="delay_longest_text">Two seconds behind, for weak Wi-Fi.</string>
+
+    <string name="about">About</string>
+    <string name="licences">Open-source licences</string>
+    <string name="licences_text">What CrabPlay is made of</string>
+    <!-- The last one of the licences. -->
+    <string name="notices">Notices</string>
+    <string name="notices_text">Where parts of CrabPlay come from</string>
 
     <string name="notification_channel">What’s playing</string>
 </resources>
