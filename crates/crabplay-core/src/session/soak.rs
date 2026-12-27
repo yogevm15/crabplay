@@ -17,6 +17,9 @@ fn var(name: &str, default: f64) -> f64 {
         .unwrap_or(default)
 }
 
+/// How many seconds the bitrate may take from the lowest to the highest.
+const COMES_BACK: usize = 100;
+
 /// The fake receiver of the protocol in `$SINK`.
 fn receiver() -> Arc<dyn Screen + Send + Sync> {
     match std::env::var("SINK").as_deref() {
@@ -139,6 +142,7 @@ fn soak() {
     });
     let mut heard = Duration::ZERO;
     let mut last_shown: Option<Instant> = None;
+    let mut kbits = Vec::new();
     for s in 0..secs {
         let slow = (from..to).contains(&s);
         receiver.slow_down(bytes(if slow { dip } else { mbit }));
@@ -156,6 +160,7 @@ fn soak() {
         });
         let gap = gap.max().unwrap_or(0);
         let kbit = pictures.iter().map(|p| p.bytes).sum::<usize>() / 125;
+        kbits.push(kbit);
         let sound = receiver.sound();
         println!(
             "{s:3}s video {:3} on time {on_time:3} headroom {:5}..{:5} ms, max ts gap {gap:5} ms, \
@@ -171,5 +176,16 @@ fn soak() {
     println!("{:?}", session.join().unwrap());
     for t in threads {
         t.join().unwrap();
+    }
+    // The bitrate comes back some time after the network does.
+    if from >= 5 && to + COMES_BACK <= secs {
+        let median = |of: &[usize]| {
+            let mut of = of.to_vec();
+            of.sort_unstable();
+            of[of.len() / 2]
+        };
+        let (before, after) = (median(&kbits[2..from]), median(&kbits[kbits.len() - 5..]));
+        println!("{before} kbit/s before, {after} in the end");
+        assert!(after * 10 > before * 7, "the bitrate stays low");
     }
 }

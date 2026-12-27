@@ -651,6 +651,8 @@ struct Rate {
     min: u32,
     kbps: u32,
     changed: Instant,
+    /// The last raise, until a picture that needs it has shown that the
+    /// network carries it: the last time that this was open.
     raised: Option<Instant>,
     /// The network has been keeping up since then.
     clear_since: Option<Instant>,
@@ -680,29 +682,31 @@ impl Rate {
     }
 
     /// The new bitrate, when it should change: `waiting` is how long the
-    /// frames wait for the network, `sent_kbps` what the encoder made.
+    /// frames wait for the network, `sent_kbps` what the encoder made. That
+    /// may be far below the bitrate also when the picture needs more: at a low
+    /// one, every keyframe is squeezed into a small buffer. So it only says
+    /// that something fits, not that nothing is missing.
     fn update(&mut self, now: Instant, waiting: Duration, sent_kbps: u32) -> Option<u32> {
         if waiting > Self::CLEAR {
             self.clear_since = None;
+        }
+        match self.raised {
+            Some(_) if sent_kbps < self.kbps / 2 => self.raised = Some(now),
+            Some(t) if now.duration_since(t) >= Self::PATIENCE => self.raised = None,
+            _ => {}
         }
         if now.saturating_duration_since(self.changed) < Self::HOLD {
             return None;
         }
         let kbps = if waiting >= Self::CONGESTED {
-            if self
-                .raised
-                .take()
-                .is_some_and(|t| now.duration_since(t) < Self::PATIENCE)
-            {
+            if self.raised.take().is_some() {
                 self.patience = (self.patience * 2).min(Self::MAX_PATIENCE);
             }
             // A quiet picture can be below the target already.
             (self.kbps.min(sent_kbps.max(self.min)) as f64 * 0.65) as u32
         } else if waiting <= Self::CLEAR {
             let since = *self.clear_since.get_or_insert(now);
-            // A higher limit changes nothing for a picture that does not
-            // use this one.
-            if now.duration_since(since) < self.patience || sent_kbps < self.kbps / 2 {
+            if now.duration_since(since) < self.patience {
                 return None;
             }
             self.raised = Some(now);
@@ -718,13 +722,6 @@ impl Rate {
         self.changed = now;
         self.clear_since = None;
         Some(kbps)
-    }
-
-    /// Whether the network has been keeping up for so long that only a
-    /// picture that needs no more keeps the bitrate low.
-    fn recovered(&self, now: Instant) -> bool {
-        self.clear_since
-            .is_some_and(|t| now.duration_since(t) >= self.patience)
     }
 }
 
@@ -1097,7 +1094,7 @@ impl Supervisor {
     /// the encoder; starts a replacement if not.
     fn look(&mut self, st: &mut State) {
         let now = Instant::now();
-        st.lowered = self.running.kbps < self.rate.max && !self.rate.recovered(now);
+        st.lowered = self.running.kbps < self.rate.max;
         let elapsed = now - self.window;
         // Congestion does not wait for the window.
         let urgent = st.waiting >= Rate::CONGESTED && elapsed >= Duration::from_millis(500);
@@ -1329,21 +1326,38 @@ mod tests {
         assert!(raises(&kbps) >= 2, "{kbps:?}");
     }
 
+    /// At a low bitrate, x264 stays far below it however bad that looks.
     #[test]
-    fn a_quiet_picture_does_not_raise_the_bitrate() {
+    fn the_bitrate_comes_back_whatever_the_encoder_makes_of_it() {
         let t0 = Instant::now();
-        let mut rate = Rate::new(10_000, t0);
+        let mut rate = Rate::new(6_000, t0);
         let at = |s| t0 + Duration::from_secs(s);
-        assert_eq!(
-            rate.update(at(5), Duration::from_millis(200), 8_000),
-            Some(5_200)
-        );
-        for s in 6..60 {
-            assert_eq!(rate.update(at(s), Duration::ZERO, 300), None);
-            // The network is not to blame for that all the time.
-            assert_eq!(rate.recovered(at(s)), s >= 17, "{s}");
+        for s in [5, 8, 11] {
+            rate.update(at(s), Duration::from_millis(200), 800);
         }
-        assert_eq!(rate.update(at(60), Duration::ZERO, 5_000), Some(7_020));
+        assert_eq!(rate.kbps, 600);
+        let mut changes = 0;
+        for s in 12..120 {
+            changes += u32::from(rate.update(at(s), Duration::ZERO, 200).is_some());
+        }
+        assert_eq!((rate.kbps, changes), (6_000, 8));
+
+        // Nobody knew whether the network carries this: the picture was
+        // quiet. It does not, so the next attempt takes longer.
+        let waiting = Duration::from_millis(200);
+        assert_eq!(rate.update(at(120), waiting, 5_000), Some(3_250));
+        assert_eq!(rate.patience, Rate::PATIENCE * 2);
+        // It did, for some time.
+        let mut s = 123;
+        while rate.update(at(s), Duration::ZERO, 3_000).is_none() {
+            s += 1;
+        }
+        for _ in 0..12 {
+            s += 1;
+            assert_eq!(rate.update(at(s), Duration::ZERO, 4_000), None);
+        }
+        assert!(rate.update(at(s + 1), waiting, 4_000).is_some());
+        assert_eq!(rate.patience, Rate::PATIENCE * 2);
     }
 
     #[test]
