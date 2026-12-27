@@ -9,7 +9,7 @@ Rust.
 | `clients/gnome` | GNOME app for Wayland (GTK 4, libadwaita): screen, video and audio files. |
 | `clients/windows` | Windows app (WinUI 3): the same. |
 | `clients/android` | Android app (Kotlin UI, Rust core through JNI): the same. |
-| `clients/common` | What the desktop apps share: running a job, the statistics line. |
+| `clients/common` | What the desktop apps share: running a job, what to say when one fails. |
 | `clients/cli` | Command line for files and URLs, on Linux and Windows. |
 | `crates/crabplay-core` | The library the clients are built on: discovery, pairing, the mirroring session, and the inputs that feed it. |
 | `crates/crabplay-ffi` | JNI bindings of the core for the Android app. |
@@ -56,7 +56,7 @@ To see what it does, run the app with `CRABPLAY_LOG=debug` (or `info`).
 
 The picture is shown 0.1 to 0.75 s after it was captured, depending on the
 receiver: LG TVs, for example, stutter or stay silent with less than 0.75 s
-when there is sound. The apps' "Latency" setting overrides that.
+when there is sound. The apps' "Delay" setting overrides that.
 
 ## Development
 
