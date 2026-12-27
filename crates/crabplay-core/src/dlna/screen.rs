@@ -428,13 +428,14 @@ enum Over {
 impl Director {
     fn run(mut self) {
         let result = self.direct();
-        let left = result.is_ok();
-        *lock(&self.end) = Some(result);
-        if !left {
+        // Before the session knows: it may connect again at once, and that is
+        // not to be stopped.
+        if result.is_err() {
             if let Err(e) = self.device.stop(&self.shelf, self.begun) {
                 debug!("{}: stop: {e}", self.device.name);
             }
         }
+        *lock(&self.end) = Some(result);
     }
 
     /// Tries the forms until the renderer plays one, and follows it until
@@ -560,6 +561,12 @@ impl Director {
                 paused = true;
                 self.stream.set_paused(true);
                 continue;
+            }
+            if self.stream.waits() > LOST {
+                // It may reach this computer at another address now, which
+                // takes a new connection.
+                let what = format!("{} does not get the picture any more", self.device.name);
+                return Err(Error::closed(what));
             }
             let length = self.stream.length();
             cut_off = match length {
@@ -695,7 +702,7 @@ mod tests {
                 let begun = Instant::now();
                 let mut status = Ok(SinkStatus::Accepted);
                 for n in 0.. {
-                    status = sink.push(&contract::picture(n, n % 15 == 0, 1_000));
+                    status = sink.push(&contract::picture(n, n % 15 == 0, 20_000));
                     let over = matches!(status, Err(_) | Ok(SinkStatus::Finished));
                     if over || stopped.requested() {
                         break;
@@ -828,6 +835,28 @@ mod tests {
         assert!(at - begun < Duration::from_millis(4500), "{:?}", at - begun);
         let wrong = by.abs_diff(secs(2));
         assert!(wrong < Duration::from_millis(500), "{by:?}");
+    }
+
+    /// The renderer answers, but nothing gets to it: the session has to
+    /// connect again, and nothing of this may be in the way then.
+    #[test]
+    fn a_dead_connection_is_a_loss() {
+        let habits = Habits {
+            live: Some(Memory::default()),
+            ..Habits::default()
+        };
+        let session = Session::start(habits, &Storage::memory());
+        session.wait_for_loads(1);
+        std::thread::sleep(secs(4));
+        let fake = session.fake.clone();
+        assert!(fake.is_playing());
+        fake.slow_down(1);
+        let since = Instant::now();
+        let e = session.outcome().unwrap_err();
+        fake.slow_down(0);
+        assert_eq!(e.kind(), ErrorKind::Closed, "{e:?}");
+        assert!(since.elapsed() < secs(12), "{:?}", since.elapsed());
+        assert_eq!(fake.log().last().unwrap(), "Stop");
     }
 
     /// One like Kodi: after a hole in the network it would wait for a long

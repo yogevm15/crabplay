@@ -370,9 +370,14 @@ impl Stream {
         Some(ticks_to_duration(length, VIDEO_CLOCK_RATE))
     }
 
-    /// Whether the renderer does not get what there is for it.
+    /// How long there has been something for the renderer that it does not get.
+    pub fn waits(&self) -> Duration {
+        self.lock().waits(Instant::now())
+    }
+
+    /// Whether it does not get what there is for it.
     pub fn is_stuck(&self) -> bool {
-        self.lock().waits(Instant::now()) > STUCK
+        self.waits() > STUCK
     }
 
     /// The longest that something had to wait for the renderer lately: what it
