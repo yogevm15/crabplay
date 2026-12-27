@@ -1358,8 +1358,6 @@ mod tests {
     fn failure(reason: Reason) -> Msg {
         Msg::Ended(Some(Failure {
             reason,
-            title: String::new(),
-            hint: String::new(),
             detail: "d".into(),
         }))
     }

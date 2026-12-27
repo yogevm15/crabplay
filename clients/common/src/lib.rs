@@ -45,19 +45,6 @@ pub enum Job {
     Screen(ScreenSource),
 }
 
-impl Job {
-    /// What the UI says while it runs.
-    pub fn title(&self) -> String {
-        match self {
-            Job::Video(p) | Job::Audio(p) => {
-                let name = p.file_name().unwrap_or(p.as_os_str());
-                format!("Playing {}", name.to_string_lossy())
-            }
-            Job::Screen(_) => "Sharing the screen".to_owned(),
-        }
-    }
-}
-
 /// From a running job to the UI.
 #[derive(Debug)]
 pub enum Msg {
@@ -361,11 +348,5 @@ mod tests {
         ));
         assert_eq!(end(&rx), None);
         assert_eq!(starts.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn titles() {
-        let title = Job::Video("/films/Tom & Jerry.mkv".into()).title();
-        assert_eq!(title, "Playing Tom & Jerry.mkv");
     }
 }

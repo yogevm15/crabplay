@@ -652,8 +652,6 @@ fn shots() -> Vec<Shot> {
     let end = |session, reason, detail: &str| {
         let failure = Failure {
             reason,
-            title: String::new(),
-            hint: String::new(),
             detail: detail.into(),
         };
         phase(session, Phase::Over(failure))
