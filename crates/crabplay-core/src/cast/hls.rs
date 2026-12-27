@@ -29,6 +29,7 @@ use crate::net::http::Headers;
 use crate::net::serve::{Body, MediaServer, Resource};
 use crate::types::{VideoCodec, VideoInfo, VIDEO_CLOCK_RATE};
 use crate::util::ratio::Ratio;
+use crate::util::stop::Stop;
 
 /// The type of a playlist.
 pub const PLAYLIST: &str = "application/x-mpegurl";
@@ -97,14 +98,20 @@ struct State {
 }
 
 impl Hls {
-    /// Plans the segments of a file with these `contents`.
-    pub fn new(converter: &Converter, contents: &Contents, copy_video: bool) -> Result<Hls> {
+    /// Plans the segments of a file with these `contents`, unless `stop` is
+    /// requested.
+    pub fn new(
+        converter: &Converter,
+        contents: &Contents,
+        copy_video: bool,
+        stop: &Stop,
+    ) -> Result<Hls> {
         let length = contents.duration;
         let length = length.filter(|d| !d.is_zero() && *d <= MAX_LENGTH);
         let length =
             length.ok_or_else(|| Error::unsupported("the file does not say how long it is"))?;
         let (times, reordered) = if copy_video {
-            let keyframes = converter.keyframes(length)?;
+            let keyframes = converter.keyframes(length, stop)?;
             (plan(&keyframes.times, length)?, keyframes.reordered)
         } else {
             (grid(length), 0)
@@ -439,7 +446,8 @@ impl<R: Read> Cutter<R> {
                     config: t.codec_private.clone(),
                 }),
                 reordered,
-            ),
+            )
+            .with_pixels(video.and_then(pixels).unwrap_or(Ratio::integer(1))),
             video: video.map(|t| t.number),
             sound: sound.map(|t| (t.number, rate(t))),
             next_sound: sound.map_or(0, |t| ticks(start, rate(t))),
@@ -583,6 +591,16 @@ fn silence() -> Result<Vec<u8>> {
     Ok(frame)
 }
 
+/// The width of a pixel by its height, unless they are square: what remains of
+/// the shape of the picture when its size in pixels is taken out.
+fn pixels(track: &Track) -> Option<Ratio> {
+    let shape = |width: Option<u32>, height: Option<u32>| Some((width?.into(), height?.into()));
+    let (width, height): (u64, u64) = shape(track.pixel_width, track.pixel_height)?;
+    let (shown_width, shown_height): (u64, u64) = shape(track.display_width, track.display_height)?;
+    let pixels = Ratio::reduced(shown_width * height, shown_height * width)?;
+    (pixels.num > 0 && pixels.den > 0).then_some(pixels)
+}
+
 fn video_info(track: &Track) -> VideoInfo {
     // Films have the lowest rate of what is usual.
     let nanos = track.default_duration_ns.unwrap_or(1_000_000_000 / 24);
@@ -675,7 +693,8 @@ mod tests {
                 duration: Some(Duration::from_secs_f64(length)),
                 ..Contents::default()
             };
-            let hls = Hls::new(&converter(&self.0), &contents, copy_video).unwrap();
+            let stop = Stop::new();
+            let hls = Hls::new(&converter(&self.0), &contents, copy_video, &stop).unwrap();
             let here = Target::at(Protocol::Cast, ([127, 0, 0, 1], 0).into());
             let server = MediaServer::start(&here).unwrap();
             let url = hls.serve(&server, Duration::ZERO).unwrap();
@@ -799,7 +818,7 @@ mod tests {
                 return;
             };
             let keyframes = converter(&film.0)
-                .keyframes(Duration::from_secs(40))
+                .keyframes(Duration::from_secs(40), &Stop::new())
                 .unwrap();
             assert_eq!(keyframes.reordered, 2);
             let times: Vec<f64> = keyframes.times.iter().map(Duration::as_secs_f64).collect();
@@ -848,6 +867,26 @@ mod tests {
         assert!(nothing.is_empty());
         is_continuous(&[], &sound);
         assert!(sound.len().abs_diff(20 * 48_000 / 1024) <= 2);
+    }
+
+    /// A TV recording in 16:9, whether its video is encoded or not.
+    #[test]
+    fn a_film_keeps_its_shape() {
+        let film = "-f lavfi -i testsrc2=s=720x576:r=25:d=4,setsar=64/45 -g 50 -c:v";
+        for (name, codec, expected) in [
+            ("hls-pal.mpg", "mpeg2video", "1024,576,1:1"),
+            ("hls-pal.mkv", "libx264", "720,576,64:45"),
+        ] {
+            let Some(file) = File::make(name, &format!("{film} {codec}")) else {
+                return;
+            };
+            let served = file.serve(codec == "libx264", 4.0);
+            let mut data = fetch(&served.init, "GET", None).1;
+            data.extend(fetch(&served.segments[0], "GET", None).1);
+            let show = "-show_entries stream=width,height,sample_aspect_ratio -of csv=p=0";
+            let said = String::from_utf8(oracle::read_back("ffprobe", &data, show)).unwrap();
+            assert_eq!(said.trim(), expected, "{name}");
+        }
     }
 
     /// Players wait for sound or video that is missing somewhere, even where
@@ -943,10 +982,11 @@ mod tests {
             duration: Some(Duration::from_secs(40)),
             ..Contents::default()
         };
-        let hls = Hls::new(&missing, &contents, false).unwrap();
+        let new = |copy| Hls::new(&missing, &contents, copy, &Stop::new());
+        let hls = new(false).unwrap();
         assert!(hls.0.init().is_err());
         assert!(hls.0.segment(3).is_err());
-        assert!(Hls::new(&missing, &contents, true).is_err());
+        assert!(new(true).is_err());
     }
 
     #[test]

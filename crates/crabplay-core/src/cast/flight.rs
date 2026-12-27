@@ -40,6 +40,9 @@ const MAX_WAITING: usize = 256;
 const MAX_WAITING_BYTES: usize = 8 << 20;
 /// The shortest time between two key frames that the receiver asks for.
 const MIN_KEYFRAME_INTERVAL: Duration = Duration::from_millis(500);
+/// A receiver that says nothing for so long is out of reach: they talk twice a
+/// second, whatever they get.
+const OUTAGE: Duration = Duration::from_secs(1);
 /// How often the receiver is told the time, and until it says that it knows.
 const REPORT: Duration = Duration::from_millis(500);
 const FIRST_REPORTS: Duration = Duration::from_millis(50);
@@ -103,6 +106,9 @@ pub struct Track {
     progress: VideoProgress,
     /// Frames that the receiver got too late, or never.
     late: u64,
+    /// When it last said something, and how many were late since.
+    heard: Option<Instant>,
+    late_since: u64,
     /// When frames were last given up, and how long the first had waited.
     dropped: Option<(Instant, Duration)>,
 }
@@ -126,6 +132,8 @@ impl Track {
             keyframe_at: None,
             progress: VideoProgress::default(),
             late: 0,
+            heard: None,
+            late_since: 0,
             dropped: None,
         }
     }
@@ -186,7 +194,7 @@ impl Track {
         self.waiting.drain(..count);
         self.waiting_bytes = self.waiting.iter().map(|w| w.frame.data.len()).sum();
         self.progress.dropped += count as u64;
-        self.late += count as u64;
+        self.late_since += count as u64;
         debug!(
             "cast: gave up {count} {:?} frames",
             self.packetizer.stream().kind
@@ -329,6 +337,12 @@ impl Track {
             return None;
         }
         self.said_at = said.at.unwrap_or(self.said_at);
+        // What an outage made late would have been so with any delay.
+        let late = std::mem::take(&mut self.late_since);
+        if self.heard.is_some_and(|t| now.duration_since(t) < OUTAGE) {
+            self.late += late;
+        }
+        self.heard = Some(now);
         if let Some(feedback) = &said.feedback {
             self.take_in(feedback, now, rtt);
         }
@@ -381,7 +395,7 @@ impl Track {
         let frame = &mut self.flight[i];
         if !frame.packets.is_empty() {
             frame.packets = Vec::new();
-            self.late += u64::from(now > frame.captured + self.delay + rtt / 2);
+            self.late_since += u64::from(now > frame.captured + self.delay + rtt / 2);
         }
     }
 
@@ -413,7 +427,7 @@ impl Track {
     }
 
     /// How many frames the receiver has, or has given up, and how many of
-    /// all it could not show in time.
+    /// all it could not show in time, though it was there.
     pub fn result(&self) -> (u64, u64) {
         (self.arrived.into(), self.late)
     }
@@ -563,6 +577,27 @@ mod tests {
         t.push(1020, true);
         assert_eq!(t.sent(1020), frame(4));
         assert_eq!(t.track.result().0, 4);
+    }
+
+    /// Nothing would have been in time then, whatever the delay.
+    #[test]
+    fn an_outage_does_not_count_as_late() {
+        let mut t = Test::new(TrackKind::Video);
+        let mut late = |from: u64, talks: bool| {
+            for at in (from..from + 5000).step_by(33) {
+                t.push(at, t.track.keyframe_need() != KeyframeNeed::None);
+                t.sent(at);
+                if talks {
+                    let last = t.track.sent().wrapping_sub(1) as u8;
+                    t.hears(at + 1, last.wrapping_sub(1), &[(last, ALL, 0)], &[]);
+                }
+            }
+            t.track.result().1
+        };
+        assert_eq!(late(0, false), 0);
+        let slow = late(5000, true);
+        assert!(slow > 20, "{slow}");
+        assert_eq!(late(10_000, false), slow);
     }
 
     #[test]

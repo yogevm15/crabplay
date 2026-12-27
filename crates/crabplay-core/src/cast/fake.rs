@@ -53,6 +53,9 @@ pub struct State {
     pub launch_says: Option<Value>,
     /// The app closes this many times when it was just launched.
     pub closes: u32,
+    /// Somebody starts this app, or uses it if it is the player, just when it
+    /// is told what to show.
+    pub taken_by: Option<&'static str>,
     pub vanished: bool,
     pub standby: bool,
     /// It lacks one of its apps.
@@ -148,6 +151,18 @@ impl State {
             (media.position, media.at) = (position, Instant::now());
             media.state = "PLAYING";
             self.media_news += 1;
+        }
+    }
+
+    /// It cannot go on with the film: it `says` so, or forgets about it.
+    pub fn break_off(&mut self, says: bool) {
+        match &mut self.media {
+            Some(media) if says => {
+                (media.state, media.reason) = ("IDLE", Some("ERROR"));
+                media.position = Duration::ZERO;
+                self.media_news += 1;
+            }
+            _ => self.media = None,
         }
     }
 
@@ -596,6 +611,12 @@ impl Connection {
                 self.answer_media(kind, request, &payload)
             }
             (namespace::WEBRTC, "OFFER") => {
+                let mut state = self.shared.lock();
+                if let Some(other) = state.taken_by {
+                    state.run(other);
+                    return Ok(());
+                }
+                drop(state);
                 if self.shared.lock().closing.is_some() {
                     return Ok(());
                 }
@@ -669,7 +690,17 @@ impl Connection {
         if kind == "LOAD" {
             state.log.push(format!("LOAD {}", payload["currentTime"]));
             state.loaded.push(payload["media"].clone());
-            if state.hesitates || state.closing.is_some() {
+            match state.taken_by {
+                Some(PLAYER) => {
+                    state.play_other();
+                    drop(state);
+                    let answer = json!({"type": "LOAD_CANCELLED", "requestId": request});
+                    return self.send(&transport, namespace::MEDIA, &answer);
+                }
+                Some(other) => state.run(other),
+                None => {}
+            }
+            if state.hesitates || state.closing.is_some() || state.taken_by.is_some() {
                 return Ok(());
             }
             if payload["media"]["streamType"] == "LIVE" {

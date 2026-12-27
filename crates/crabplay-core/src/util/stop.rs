@@ -7,6 +7,8 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use crate::error::{Error, Result};
+
 /// A cloneable stop request: [`request`](Stop::request) once, every clone
 /// sees [`requested`](Stop::requested).
 #[derive(Clone, Default)]
@@ -40,6 +42,14 @@ impl Stop {
     /// Whether a stop was requested.
     pub fn requested(&self) -> bool {
         self.0.made.load(Ordering::SeqCst) || self.0.whole.as_ref().is_some_and(Stop::requested)
+    }
+
+    /// An error once a stop was requested.
+    pub fn check(&self) -> Result<()> {
+        match self.requested() {
+            true => Err(Error::closed("stopped").with_code("stopped")),
+            false => Ok(()),
+        }
     }
 }
 

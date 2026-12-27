@@ -9,6 +9,7 @@ use crate::error::Result;
 use crate::media::remux::Converter;
 use crate::net::serve::{Body, FileBody};
 use crate::storage::clean;
+use crate::util::time::since_1970;
 
 /// What is in a file: from it, the session tells whether a receiver plays it
 /// as it is. What is not known stays empty.
@@ -84,15 +85,25 @@ impl Contents {
 }
 
 /// The kinds of files that a receiver did not play as they are, the newest
-/// last, as the [`Memory`](crate::storage::Memory) keeps them.
-pub(crate) struct Refused(Vec<String>);
+/// last, as the [`Memory`](crate::storage::Memory) keeps them: each after when
+/// that was, in seconds since 1970.
+pub(crate) struct Refused(Vec<(u64, String)>);
 
 impl Refused {
     /// Of how many to remember it.
     const MAX: usize = 20;
+    /// For how long. It may have been the network, or something wrong with
+    /// that one file, and the others would be converted for nothing.
+    const LASTS: Duration = Duration::from_secs(7 * 24 * 3600);
 
     pub fn parse(value: &str) -> Refused {
-        Refused(value.split("; ").map(str::to_owned).collect())
+        let lately = |entry: &str| {
+            let (at, kind) = entry.split_once(' ')?;
+            let at = at.parse().ok()?;
+            let age = since_1970().checked_sub(Duration::from_secs(at))?;
+            (age < Refused::LASTS).then(|| (at, kind.to_owned()))
+        };
+        Refused(value.split("; ").filter_map(lately).collect())
     }
 
     fn kind(contents: &Contents) -> String {
@@ -104,18 +115,21 @@ impl Refused {
     }
 
     pub fn has(&self, contents: &Contents) -> bool {
-        self.0.contains(&Refused::kind(contents))
+        let this = Refused::kind(contents);
+        self.0.iter().any(|(_, kind)| *kind == this)
     }
 
     pub fn add(&mut self, contents: &Contents) {
-        self.0.push(Refused::kind(contents));
+        self.0
+            .push((since_1970().as_secs(), Refused::kind(contents)));
         self.0.drain(..self.0.len().saturating_sub(Refused::MAX));
     }
 }
 
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0.join("; "))
+        let entries = self.0.iter().map(|(at, kind)| format!("{at} {kind}"));
+        f.write_str(&entries.collect::<Vec<_>>().join("; "))
     }
 }
 
@@ -135,6 +149,8 @@ pub struct VideoTrack {
     pub width: u32,
     /// Height in pixels.
     pub height: u32,
+    /// It has to be turned to be shown, as what a phone records upright.
+    pub rotated: bool,
 }
 
 /// The sound in a file.
@@ -190,6 +206,23 @@ impl std::fmt::Debug for Item {
 #[cfg(all(test, feature = "ffmpeg"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refusal_is_forgotten_after_a_week() {
+        let film = Contents {
+            mime: "video/mp4".into(),
+            ..Contents::default()
+        };
+        let mut refused = Refused::parse("");
+        assert!(!refused.has(&film));
+        refused.add(&film);
+        assert!(Refused::parse(&refused.to_string()).has(&film));
+        for (days, known) in [(6, true), (8, false)] {
+            let at = since_1970().as_secs() - days * 24 * 3600;
+            let value = format!("{at} audio/flac flac; {at} video/mp4");
+            assert_eq!(Refused::parse(&value).has(&film), known);
+        }
+    }
 
     #[test]
     fn types_come_from_the_contents() {

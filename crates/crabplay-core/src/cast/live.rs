@@ -40,9 +40,10 @@ use crate::util::time::ticks_to_duration;
 
 /// About how far behind the picture is.
 const DELAY: Duration = Duration::from_secs(1);
-/// Further behind than this it plays faster, until it is that close.
+/// Further behind than this it plays faster, until it is that close. Closer, it
+/// runs out of sound, and each time that it does, Chrome waits for more of it.
 const TOO_FAR: f64 = 1.0;
-const CLOSE: f64 = 0.4;
+const CLOSE: f64 = 0.7;
 const FAST: f64 = 1.5;
 /// How often to look at that, and while it plays faster.
 const LOOK: Duration = Duration::from_secs(2);
@@ -55,28 +56,71 @@ const LOADS: u32 = 4;
 /// Once it played this long, all is well again.
 const ALL_WELL: Duration = Duration::from_secs(60);
 
-/// What the network does not take for this long is left out, up to the next
+/// What the network does not take for this long is left out, up to the last
 /// key frame.
 const MAX_BEHIND: Duration = Duration::from_secs(1);
 /// What is kept for a player that connects again, if it is not too much.
 const MAX_KEPT: usize = 16 << 20;
 /// The longest that it has to wait for a key frame to begin with.
 const KEYFRAMES: Duration = Duration::from_secs(1);
+/// How long a frame of sound is, in samples and in ticks of the video.
+const SOUND: u64 = aac::FRAME as u64;
+const SOUND_TICKS: u64 = SOUND * VIDEO_CLOCK_RATE as u64 / sound::RATE as u64;
 /// When sound that is missing becomes silence.
 const PATIENCE: Duration = Duration::from_millis(250);
 
 /// How long `stop` waits for the threads, that is for the player to end.
 const STOP_JOIN: Duration = Duration::from_millis(2500);
 
-/// A piece of the file.
+/// A picture, or a frame of sound.
+#[derive(Clone)]
 struct Part {
     data: Arc<[u8]>,
     picture: bool,
     keyframe: bool,
+    /// When it begins and is over, in ticks of the video or in samples.
+    pts: u64,
+    end: u64,
     made: Instant,
 }
 
-/// The file, as far as it is still of use.
+/// How far the player has read, and what it does not get.
+///
+/// What comes too late is cut out of the film, picture and sound alike, and
+/// what follows moves up: the player goes on at once, as far behind as before.
+/// A hole in the sound would be worse than the delay. Chrome plays what comes
+/// after it too early, and from then on waits for more again and again.
+#[derive(Clone, Copy, Default)]
+struct Place {
+    /// The number of the part that comes next.
+    next: u64,
+    /// How much was cut out, in frames of sound.
+    cut: u64,
+    /// Earlier pictures than this are left out.
+    from: u64,
+    /// Where the pictures and the sound end that were read, in the time of the
+    /// player.
+    seen: u64,
+    heard: u64,
+}
+
+impl Place {
+    /// What was cut out, as `part` counts time.
+    fn cut_from(&self, part: &Part) -> u64 {
+        self.cut * if part.picture { SOUND_TICKS } else { SOUND }
+    }
+
+    /// Whether the player gets `part`.
+    fn takes(&self, part: &Part) -> bool {
+        match part.picture {
+            true => part.pts >= self.from,
+            false => part.pts >= self.heard + self.cut_from(part),
+        }
+    }
+}
+
+/// The film, as far as it is still of use.
+#[derive(Default)]
 struct Kept {
     parts: VecDeque<Part>,
     bytes: usize,
@@ -85,13 +129,15 @@ struct Kept {
     /// The connection that came last. Players open one to look, and then
     /// another one to play.
     reader: u32,
-    /// The part that it reads next, once it reads.
-    next: Option<u64>,
+    /// Where it is, once it reads.
+    place: Option<Place>,
     /// It ends here.
     closed: bool,
     progress: VideoProgress,
     /// The timestamp of the last picture.
     newest: u64,
+    /// The one that the next sound has, if there was any.
+    next_sound: Option<u64>,
 }
 
 impl Kept {
@@ -106,6 +152,11 @@ impl Kept {
         self.parts.get(i)
     }
 
+    /// The number of the next part to come.
+    fn end(&self) -> u64 {
+        self.first + self.parts.len() as u64
+    }
+
     /// Forgets the parts before `number`.
     fn forget(&mut self, number: u64) {
         while self.first < number {
@@ -113,37 +164,69 @@ impl Kept {
                 return;
             };
             // Until the player reads, nobody misses anything.
-            let missed = self.next.is_some_and(|next| self.first >= next);
+            let missed = self.place.is_some_and(|place| self.first >= place.next);
             self.progress.dropped += u64::from(part.picture && missed);
             self.bytes -= part.data.len();
             self.first += 1;
         }
     }
 
-    /// Has the player go on with the last key frame if what it reads next has
-    /// waited too long.
-    fn skip_late(&mut self) {
-        let Some(next) = self.next else { return };
-        let late = |p: &Part| p.made.elapsed() > MAX_BEHIND;
-        if self.part(next).is_some_and(late) {
-            if let Some(keyframe) = self.keyframe().filter(|&keyframe| keyframe > next) {
-                debug!("cast: the receiver is too slow; skipping to a key frame");
-                self.forget(keyframe);
-                self.next = Some(keyframe);
-            }
+    /// Forgets everything. The player has to load the film again, which goes
+    /// on with the next key frame.
+    fn start_over(&mut self) {
+        self.forget(self.end());
+        if self.place.take().is_some() {
+            self.reader += 1;
         }
     }
 
-    /// The part for the player to read next.
-    fn read(&mut self) -> Option<Arc<[u8]>> {
+    /// Has the player go on with the last key frame if what it reads next has
+    /// waited too long.
+    fn skip_late(&mut self) {
+        let Some(mut place) = self.place else { return };
+        let late = |p: &Part| p.made.elapsed() > MAX_BEHIND;
+        if self.part(place.next).is_some_and(late) {
+            let keyframe = self.keyframe().filter(|&keyframe| keyframe > place.next);
+            if let Some(from) = keyframe.and_then(|k| Some(self.part(k)?.pts)) {
+                let end = place.seen.max(place.heard * SOUND_TICKS / SOUND);
+                let missed = from.saturating_sub(place.cut * SOUND_TICKS + end) / SOUND_TICKS;
+                if missed > 0 {
+                    debug!("cast: the receiver is too slow; {missed} frames of sound are cut out");
+                }
+                place.cut += missed;
+                place.from = from;
+            }
+        }
+        while let Some(part) = self.part(place.next).filter(|p| !place.takes(p)) {
+            self.progress.dropped += u64::from(part.picture);
+            place.next += 1;
+        }
+        self.place = Some(place);
+    }
+
+    /// The part for the player to read next, in its own time.
+    fn read(&mut self) -> Option<Part> {
         self.skip_late();
-        let next = self.next?;
-        let part = self.part(next)?;
-        let (data, picture) = (part.data.clone(), part.picture);
-        self.next = Some(next + 1);
-        self.progress.sent += u64::from(picture);
-        self.progress.bytes_sent += data.len() as u64;
-        Some(data)
+        let mut place = self.place?;
+        let mut part = self.part(place.next)?.clone();
+        place.next += 1;
+        let cut = place.cut_from(&part);
+        (part.pts, part.end) = (part.pts - cut, part.end - cut);
+        match part.picture {
+            true => place.seen = part.end,
+            false => place.heard = part.end,
+        }
+        self.place = Some(place);
+        self.progress.sent += u64::from(part.picture);
+        self.progress.bytes_sent += part.data.len() as u64;
+        Some(part)
+    }
+
+    /// How far behind the last picture the player is at `position`.
+    fn behind(&self, position: Duration) -> f64 {
+        let cut = self.place.map_or(0, |place| place.cut * SOUND_TICKS);
+        let newest = ticks_to_duration(self.newest.saturating_sub(cut), VIDEO_CLOCK_RATE);
+        newest.as_secs_f64() - position.as_secs_f64()
     }
 }
 
@@ -159,16 +242,7 @@ impl Film {
     fn new(muxer: Muxer) -> Film {
         Film {
             muxer,
-            kept: Mutex::new(Kept {
-                parts: VecDeque::new(),
-                bytes: 0,
-                first: 0,
-                reader: 0,
-                next: None,
-                closed: false,
-                progress: VideoProgress::default(),
-                newest: 0,
-            }),
+            kept: Mutex::default(),
             more: Condvar::new(),
         }
     }
@@ -177,32 +251,61 @@ impl Film {
         self.kept.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn add(&self, mut kept: MutexGuard<'_, Kept>, data: Vec<u8>, picture: bool, keyframe: bool) {
-        kept.bytes += data.len();
-        kept.parts.push_back(Part {
-            data: data.into(),
-            picture,
-            keyframe,
-            made: Instant::now(),
-        });
+    fn add(&self, mut kept: MutexGuard<'_, Kept>, part: Part) {
+        kept.bytes += part.data.len();
+        kept.parts.push_back(part);
         kept.skip_late();
         // Whoever comes later begins with the last key frame.
         let last = kept.keyframe().unwrap_or(kept.first);
-        let used = kept.next.map_or(last, |next| next.min(last));
+        let used = kept.place.map_or(last, |place| place.next.min(last));
         kept.forget(used);
         if kept.bytes > MAX_KEPT {
-            // Without a key frame, no more is taken until there is one.
-            let all = kept.first + kept.parts.len() as u64;
-            kept.forget(all);
-            kept.next = kept.next.map(|_| all);
+            kept.start_over();
         }
         drop(kept);
         self.more.notify_all();
     }
 
-    /// The number of the next fragment.
-    fn sequence(kept: &Kept) -> u32 {
-        (kept.first + kept.parts.len() as u64) as u32 + 1
+    fn add_sound(&self, pts: u64, data: &[u8]) {
+        let mut kept = self.kept();
+        // The computer slept, or was too busy: there is no sound for a while.
+        if kept.next_sound.is_some_and(|next| next != pts) {
+            kept.start_over();
+        }
+        kept.next_sound = Some(pts + SOUND);
+        let part = Part {
+            data: data.into(),
+            picture: false,
+            keyframe: false,
+            pts,
+            end: pts + SOUND,
+            made: Instant::now(),
+        };
+        self.add(kept, part);
+    }
+
+    /// `part` as a fragment of the file.
+    fn fragment(&self, sequence: u32, part: &Part) -> Vec<u8> {
+        let &Part {
+            pts, end, keyframe, ..
+        } = part;
+        let data = &*part.data;
+        match part.picture {
+            true => {
+                let frames = &[Picture {
+                    pts,
+                    keyframe,
+                    data,
+                }];
+                self.muxer
+                    .fragment(sequence, Some(Pictures { frames, end }), None)
+            }
+            false => {
+                let frames = &[data];
+                self.muxer
+                    .fragment(sequence, None, Some(SoundFrames { pts, frames }))
+            }
+        }
     }
 
     fn close(&self) {
@@ -222,9 +325,9 @@ impl Body for Arc<Film> {
         Ok(Box::new(Reader {
             number: kept.reader,
             film: self.clone(),
-            data: self.muxer.init().into(),
+            data: self.muxer.init(),
             position: 0,
-            began: false,
+            fragments: 0,
         }))
     }
 }
@@ -233,30 +336,35 @@ impl Body for Arc<Film> {
 struct Reader {
     number: u32,
     film: Arc<Film>,
-    data: Arc<[u8]>,
+    data: Vec<u8>,
     position: usize,
-    began: bool,
+    /// How many it got.
+    fragments: u32,
 }
 
 impl Read for Reader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.position == self.data.len() {
             let mut kept = self.film.kept();
-            loop {
+            let part = loop {
                 if kept.closed || kept.reader != self.number {
                     return Ok(0);
                 }
-                if !self.began {
-                    kept.next = kept.keyframe();
-                    self.began = kept.next.is_some();
+                if self.fragments == 0 {
+                    kept.place = kept.keyframe().map(|next| Place {
+                        next,
+                        ..Place::default()
+                    });
                 }
-                if let Some(data) = self.began.then(|| kept.read()).flatten() {
-                    (self.data, self.position) = (data, 0);
-                    break;
+                if let Some(part) = kept.read() {
+                    break part;
                 }
                 let more = self.film.more.wait_timeout(kept, STEP);
                 kept = more.unwrap_or_else(|e| e.into_inner()).0;
-            }
+            };
+            drop(kept);
+            self.fragments = self.fragments.wrapping_add(1);
+            (self.data, self.position) = (self.film.fragment(self.fragments, &part), 0);
         }
         let n = buf.len().min(self.data.len() - self.position);
         buf[..n].copy_from_slice(&self.data[self.position..self.position + n]);
@@ -396,17 +504,16 @@ impl Control {
             }
             return Ok(());
         }
-        if let Err(e) = media.update(status) {
-            debug!("cast: {}: {e}", self.name);
+        media.update(status);
+        if media.broke_off {
             return self.load_again();
         }
         if media.state == PlayState::Playing {
             self.loaded = Instant::now();
             self.plays.get_or_insert(self.loaded);
             let mut kept = self.film.kept();
-            let newest = ticks_to_duration(kept.newest, VIDEO_CLOCK_RATE);
-            let behind = newest.saturating_sub(media.playback().position);
-            kept.progress.shown = self.loaded.checked_sub(behind);
+            let behind = kept.behind(media.playback().position).max(0.0);
+            kept.progress.shown = self.loaded.checked_sub(Duration::from_secs_f64(behind));
         }
         if let Some(rate) = status["playbackRate"].as_f64() {
             self.fast = rate > 1.0;
@@ -426,8 +533,7 @@ impl Control {
         };
         self.looked = Instant::now();
         let number = media.session;
-        let newest = self.film.kept().newest as f64 / f64::from(VIDEO_CLOCK_RATE);
-        let behind = newest - media.playback().position.as_secs_f64();
+        let behind = self.film.kept().behind(media.playback().position);
         let rate = speed(behind, self.fast);
         trace!("cast: {}: {behind:.2} s behind", self.name);
         // Where it is by now shows in the answer to either.
@@ -510,28 +616,21 @@ impl LiveSink {
         let pts = timeline.ticks(captured, VIDEO_CLOCK_RATE);
         let pts = pts.max(kept.newest + 1);
         kept.newest = pts;
-        let pictures = Pictures {
-            frames: &[Picture {
-                pts,
-                keyframe: frame.keyframe,
-                data: &frame.data,
-            }],
+        let part = Part {
+            data: frame.data.clone(),
+            picture: true,
+            keyframe: frame.keyframe,
+            pts,
             end: pts + running.frame,
+            made: now,
         };
-        let sequence = Film::sequence(&kept);
-        let data = running.film.muxer.fragment(sequence, Some(pictures), None);
-        running.film.add(kept, data, true, frame.keyframe);
+        running.film.add(kept, part);
         if let (true, Some(audio)) = (first, &self.audio) {
             let film = running.film.clone();
             let mut encoder = aac::Encoder::new(sound::RATE)?;
             let output = Box::new(move |pts: u64, pcm: &[i16]| {
                 if let Some((pts, frame)) = encoder.encode(pts, pcm)? {
-                    let frames = &[&frame[aac::ADTS_HEADER..]][..];
-                    let kept = film.kept();
-                    let sequence = Film::sequence(&kept);
-                    let sound = SoundFrames { pts, frames };
-                    let data = film.muxer.fragment(sequence, None, Some(sound));
-                    film.add(kept, data, false, false);
+                    film.add_sound(pts, &frame[aac::ADTS_HEADER..]);
                 }
                 Ok(())
             });
@@ -632,8 +731,8 @@ impl Sink for LiveSink {
         };
         let kept = running.film.kept();
         let waits = kept
-            .next
-            .and_then(|next| Some(kept.part(next)?.made.elapsed()));
+            .place
+            .and_then(|place| Some(kept.part(place.next)?.made.elapsed()));
         VideoProgress {
             backlog: waits.unwrap_or_default(),
             ..kept.progress
@@ -687,11 +786,165 @@ mod tests {
             (2.0, false, FAST),
             (0.9, false, 1.0),
             (0.9, true, FAST),
-            (0.3, true, 1.0),
+            (0.6, true, 1.0),
             (-1.0, false, 1.0),
         ] {
             assert_eq!(speed(behind, fast), expected, "{behind} {fast}");
         }
+    }
+
+    /// The player reads for two seconds, then nothing for five, and then all
+    /// that there is.
+    #[test]
+    fn what_comes_too_late_is_cut_out() {
+        const PICTURE: u64 = 3000;
+        // Sound comes later than its picture.
+        const LAG: u64 = 20_000;
+        for sound in [true, false] {
+            let film = Film::new(Muxer::new(None, None, 0));
+            let now = Instant::now();
+            // What was read: when it was captured, and when it is shown or
+            // heard, all in ticks of the video.
+            let (mut seen, mut heard) = (Vec::new(), Vec::new());
+            let mut read = || {
+                while let Some(part) = film.kept().read() {
+                    let captured = u64::from_be_bytes(part.data[..].try_into().unwrap());
+                    match part.picture {
+                        true => seen.push((captured, part.pts)),
+                        false => heard.push((captured, part.pts * SOUND_TICKS / SOUND)),
+                    }
+                }
+            };
+            for at in 0..7 * 90_000 {
+                let made = now - ticks_to_duration(7 * 90_000 - at, VIDEO_CLOCK_RATE);
+                let add = |picture, pts: u64, end| {
+                    let captured = match picture {
+                        true => pts,
+                        false => pts * SOUND_TICKS / SOUND,
+                    };
+                    let part = Part {
+                        data: captured.to_be_bytes().into(),
+                        picture,
+                        keyframe: picture && pts.is_multiple_of(90_000),
+                        pts,
+                        end,
+                        made,
+                    };
+                    film.add(film.kept(), part);
+                };
+                if at.is_multiple_of(PICTURE) {
+                    add(true, at, at + PICTURE);
+                }
+                let sounds = at
+                    .checked_sub(LAG)
+                    .filter(|t| sound && t.is_multiple_of(SOUND_TICKS));
+                if let Some(n) = sounds.map(|t| t / SOUND_TICKS) {
+                    add(false, n * SOUND, (n + 1) * SOUND);
+                }
+                if at == 0 {
+                    film.kept().place = Some(Place::default());
+                }
+                // A place takes the parts as late as they are now.
+                if at <= 2 * 90_000 && at.is_multiple_of(PICTURE) {
+                    read();
+                }
+            }
+            read();
+            // There is no hole in the sound, and none that shows in the
+            // picture: it goes on with the last key frame.
+            assert!(heard.windows(2).all(|w| w[1].1 - w[0].1 == SOUND_TICKS));
+            let steps = || seen.windows(2).map(|w| w[1].1 - w[0].1);
+            assert!(steps().all(|d| (1..PICTURE + SOUND_TICKS).contains(&d)));
+            let after = seen.iter().position(|(at, _)| *at == 6 * 90_000).unwrap();
+            assert!(seen[after - 1].0 <= 2 * 90_000);
+            // They still belong together, only earlier.
+            let cut = 6 * 90_000 - seen[after].1;
+            assert!(cut > 7 * 90_000 / 2, "{cut}");
+            let moved = |&(captured, shown): &(u64, u64)| captured - shown == cut;
+            assert!(seen[after..].iter().all(moved));
+            assert_eq!(heard.is_empty(), !sound);
+            assert!(heard.iter().rev().take(30).all(moved));
+            assert_eq!(film.kept().progress.dropped, 4 * 30 - 1);
+        }
+    }
+
+    /// The player loads the film again rather than wait for sound that there
+    /// never was, as after the computer slept.
+    #[test]
+    fn a_hole_in_the_sound_ends_the_film() {
+        let film = Arc::new(Film::new(Muxer::new(None, None, 0)));
+        let keyframe = |pts| Part {
+            data: [7].into(),
+            picture: true,
+            keyframe: true,
+            pts,
+            end: pts + 1,
+            made: Instant::now(),
+        };
+        film.add(film.kept(), keyframe(0));
+        let (mut buf, mut reader) = ([0; 4096], film.open(0).unwrap());
+        assert!(reader.read(&mut buf).unwrap() > 0);
+        assert!(reader.read(&mut buf).unwrap() > 0);
+        film.add_sound(0, &[1]);
+        film.add_sound(SOUND, &[1]);
+        assert!(reader.read(&mut buf).unwrap() > 0);
+        film.add_sound(SOUND * 100, &[1]);
+        assert_eq!(reader.read(&mut buf).unwrap(), 0);
+        // From the next key frame on.
+        assert_eq!(film.kept().keyframe(), None);
+        film.add(film.kept(), keyframe(200_000));
+        film.add_sound(SOUND * 101, &[1]);
+        let mut reader = film.open(0).unwrap();
+        for _ in 0..3 {
+            assert!(reader.read(&mut buf).unwrap() > 0);
+        }
+    }
+
+    /// The fake receiver takes no sound with a hole in it.
+    #[test]
+    fn a_slow_network_makes_no_hole() {
+        use crate::session::contract::{picture, video, Screen, FPS};
+        use crate::types::PCM_FRAME;
+        let tv = tv();
+        let wish = crate::types::Wish {
+            latency_ms: None,
+            audio: true,
+            explicit_size: false,
+            again: false,
+        };
+        let mut sink = tv.connect(&wish).unwrap();
+        let stereo = AudioInfo {
+            sample_rate: 48_000,
+            channels: 2,
+        };
+        sink.start(&video(), Some(&stereo)).unwrap();
+        let start = Instant::now();
+        let mut sounds = 0;
+        for n in 0..FPS * 9 {
+            let due = start + Duration::from_secs(1) * n / FPS;
+            std::thread::sleep(due.saturating_duration_since(Instant::now()));
+            if n == FPS * 2 {
+                tv.slow_down(20_000);
+            } else if n == FPS * 6 {
+                tv.slow_down(0);
+                tv.pictures();
+            }
+            let keyframe = sink.keyframe_need() != KeyframeNeed::None;
+            sink.push(&picture(n, keyframe, 10_000)).unwrap();
+            while sounds * u64::from(PCM_FRAME) <= u64::from(n) * 48_000 / u64::from(FPS) {
+                let frame = EncodedFrame {
+                    track: TrackKind::Audio,
+                    pts: sounds * u64::from(PCM_FRAME),
+                    keyframe: true,
+                    data: vec![1; PCM_FRAME as usize * 4].into(),
+                };
+                sink.push(&frame).unwrap();
+                sounds += 1;
+            }
+        }
+        assert!(sink.video_progress().dropped > 30);
+        assert!(tv.pictures().len() > 60, "it does not come back");
+        sink.stop().unwrap();
     }
 
     /// As the command line sends it, through every layer.

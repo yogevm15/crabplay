@@ -21,10 +21,9 @@ use serde_json::{json, Value};
 use super::proto::{namespace, Framer, Message};
 use crate::crypto::ring::random_array;
 use crate::error::{Error, Result};
-use crate::net::target::UNREACHABLE;
+use crate::net::tcp;
 use crate::util::stop::Stop;
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long the receiver may take to make room for a message.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 /// How often the reader looks at the time when nothing arrives.
@@ -52,12 +51,11 @@ struct Shared {
 }
 
 impl Channel {
-    /// Connects to `addr`. That the TLS handshake succeeds shows only with
+    /// Connects to `addr`, unless `stop` is requested. That the TLS handshake succeeds shows only with
     /// the first answer.
-    pub fn connect(addr: SocketAddr) -> Result<Channel> {
+    pub fn connect(addr: SocketAddr, stop: &Stop) -> Result<Channel> {
         let failed = |e| Error::io(format!("cast: connect to {addr}"), e);
-        let socket = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
-            .map_err(|e| failed(e).with_code(UNREACHABLE))?;
+        let socket = tcp::connect(addr, stop)?;
         socket
             .set_nodelay(true)
             .and_then(|()| socket.set_read_timeout(Some(TICK)))

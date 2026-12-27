@@ -48,6 +48,8 @@ pub mod id {
     pub const VIDEO: u32 = 0xE0;
     pub const PIXEL_WIDTH: u32 = 0xB0;
     pub const PIXEL_HEIGHT: u32 = 0xBA;
+    pub const DISPLAY_WIDTH: u32 = 0x54B0;
+    pub const DISPLAY_HEIGHT: u32 = 0x54BA;
     pub const AUDIO: u32 = 0xE1;
     pub const SAMPLING_FREQUENCY: u32 = 0xB5;
     pub const CHANNELS: u32 = 0x9F;
@@ -92,6 +94,9 @@ pub struct Track {
     pub timestamp_scale: f64,
     pub pixel_width: Option<u32>,
     pub pixel_height: Option<u32>,
+    /// The size to show it in, in any unit; without it, the pixels are square.
+    pub display_width: Option<u32>,
+    pub display_height: Option<u32>,
     pub sampling_frequency: Option<f64>,
     pub channels: Option<u8>,
     pub bit_depth: Option<u8>,
@@ -109,6 +114,8 @@ impl Track {
             timestamp_scale: 1.0,
             pixel_width: None,
             pixel_height: None,
+            display_width: None,
+            display_height: None,
             sampling_frequency: None,
             channels: None,
             bit_depth: None,
@@ -386,6 +393,8 @@ fn parse_track(body: &[u8]) -> Result<Track> {
                     match id {
                         id::PIXEL_WIDTH => t.pixel_width = v,
                         id::PIXEL_HEIGHT => t.pixel_height = v,
+                        id::DISPLAY_WIDTH => t.display_width = v,
+                        id::DISPLAY_HEIGHT => t.display_height = v,
                         _ => {}
                     }
                 }

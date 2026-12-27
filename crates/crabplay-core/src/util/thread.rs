@@ -1,4 +1,4 @@
-//! Joining threads that may be stuck on a socket.
+//! Not waiting for threads that may be stuck.
 //!
 //! Closing a connection used to end a thread blocked reading it:
 //! `shutdown(Both)` from another thread wakes a blocked `recv` on Linux
@@ -8,8 +8,12 @@
 //! [`join_until`] joins with a deadline instead and leaves a stuck thread
 //! behind; it ends on its own read timeout, or with the process.
 
-use std::thread::JoinHandle;
+use std::sync::mpsc::{sync_channel, RecvTimeoutError};
+use std::thread::{Builder, JoinHandle};
 use std::time::{Duration, Instant};
+
+use crate::error::{Error, Result};
+use crate::util::stop::Stop;
 
 /// How long [`join_until`] sleeps between checks.
 const POLL: Duration = Duration::from_millis(5);
@@ -30,6 +34,30 @@ pub fn join_until<T>(handle: JoinHandle<T>, deadline: Instant) -> bool {
     }
     let _ = handle.join();
     true
+}
+
+/// Runs `f`, which nothing can interrupt, on a thread that is left behind when
+/// the session is stopped.
+pub fn unless_stopped<T: Send + 'static>(
+    name: &str,
+    stop: &Stop,
+    f: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    /// How long a stop may go unnoticed.
+    const NOTICED: Duration = Duration::from_millis(50);
+    let (done, result) = sync_channel(1);
+    let spawned = Builder::new()
+        .name(name.into())
+        .spawn(move || done.send(f()));
+    spawned.map_err(|e| Error::io(format!("spawn {name}"), e))?;
+    loop {
+        stop.check()?;
+        match result.recv_timeout(NOTICED) {
+            Ok(result) => return result,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(e) => return Err(Error::process(name.to_owned()).with_source(e)),
+        }
+    }
 }
 
 #[cfg(test)]

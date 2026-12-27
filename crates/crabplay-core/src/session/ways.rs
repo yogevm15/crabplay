@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use crate::ctx::Ctx;
 use crate::error::{Error, ErrorKind, Result};
@@ -18,6 +18,7 @@ use crate::net::receiver::{Kind, Receiver};
 use crate::net::target::{self, protocol_at, Place, Target, UNREACHABLE};
 use crate::storage::{Memory, Storage};
 use crate::types::{Player, Protocol, Sink, Wish};
+use crate::util::time::since_1970;
 
 /// Connects a receiver that a picture is sent to.
 pub fn connect(t: &Target, wish: &Wish, ctx: &Ctx) -> Result<Box<dyn Sink>> {
@@ -136,12 +137,6 @@ fn failed_key(kind: Kind) -> &'static str {
         Kind::Video => "failed.video",
         Kind::Audio => "failed.audio",
     }
-}
-
-fn since_1970() -> Duration {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
 }
 
 /// A receiver to connect, and every way to do that.
@@ -317,12 +312,19 @@ fn failed(memory: &Memory, receiver: &Receiver, kind: Kind) -> BTreeMap<String, 
 /// Whether the receiver may take it in another way after `e`. Not when
 /// somebody has a say in it: a PIN is wanted (the picture is better with
 /// AirPlay and a PIN than seconds late without), or somebody said no at the
-/// receiver. And not when it is this computer that cannot go on. A receiver
+/// receiver, or started something else there. And not when it is this computer that cannot go on. A receiver
 /// that answers 403 or 404 only does not do it this way.
 pub fn another_may_work(e: &Error) -> bool {
     let decided = matches!(
         e.code(),
-        Some("stopped" | "refused" | "pairing-required" | "pairing-rejected" | "pin-missing")
+        Some(
+            "stopped"
+                | "refused"
+                | "taken"
+                | "pairing-required"
+                | "pairing-rejected"
+                | "pin-missing"
+        )
     );
     let ours = matches!(e.kind(), ErrorKind::Process | ErrorKind::Usage);
     !decided && !ours
@@ -485,11 +487,13 @@ mod tests {
             assert_eq!(got.unwrap().kind(), kind);
         }
 
-        // Somebody has to decide: the user types a PIN, or was refused.
+        // Somebody has to decide: the user types a PIN, or was refused. Or
+        // somebody has: the receiver does something else.
         for e in [
             Error::auth("a PIN").with_code("pairing-required"),
             Error::auth("not that one").with_code("pairing-rejected"),
             Error::closed("no").with_code("refused"),
+            Error::closed("something else runs").with_code("taken"),
             Error::process("no ffmpeg"),
         ] {
             let decided = |_: &str| Err(e.clone_lossy());

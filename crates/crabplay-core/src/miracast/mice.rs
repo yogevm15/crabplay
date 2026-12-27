@@ -6,17 +6,11 @@
 //! side).
 
 use std::io::{ErrorKind as IoError, Read, Write};
-use std::net::{SocketAddr, TcpStream};
-use std::sync::mpsc::channel;
-use std::time::Duration;
+use std::net::TcpStream;
 
 use crate::crypto::ring::random_array;
 use crate::error::{Error, Result};
-use crate::net::target::UNREACHABLE;
-use crate::util::stop::Stop;
-
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const POLL: Duration = Duration::from_millis(50);
+pub use crate::net::tcp::connect as reach;
 
 const VERSION: u8 = 1;
 const SOURCE_READY: u8 = 1;
@@ -47,22 +41,6 @@ pub struct Invitation {
     id: [u8; 16],
     /// Received, but not a whole message yet.
     buffer: Vec<u8>,
-}
-
-/// Connects to a receiver; gives up as soon as the session is stopped.
-pub fn reach(addr: SocketAddr, stop: &Stop) -> Result<TcpStream> {
-    let (tx, rx) = channel();
-    std::thread::Builder::new()
-        .name("miracast-connect".into())
-        .spawn(move || tx.send(TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)))
-        .map_err(|e| Error::io("miracast: spawn", e))?;
-    while !stop.requested() {
-        if let Ok(connected) = rx.recv_timeout(POLL) {
-            let what = format!("miracast: connect to {addr}");
-            return connected.map_err(|e| Error::io(what, e).with_code(UNREACHABLE));
-        }
-    }
-    Err(super::stopped())
 }
 
 impl Invitation {
@@ -152,7 +130,9 @@ fn stop_projection(id: &[u8; 16]) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::util::hex;
+    use crate::util::stop::Stop;
     use std::net::TcpListener;
+    use std::time::Duration;
 
     /// The layout of the examples in \[MS-MICE\] §4.2 and §4.3.
     #[test]
@@ -208,14 +188,5 @@ mod tests {
         let (mut invitation, receiver) = open();
         receiver.shutdown(std::net::Shutdown::Write).unwrap();
         assert_eq!(wait(&mut invitation), Some(Status::Closed));
-    }
-
-    #[test]
-    fn a_stop_ends_the_wait_for_a_connection() {
-        let stop = Stop::new();
-        stop.request();
-        // Nobody answers at this address (RFC 5737).
-        let e = reach(([192, 0, 2, 1], 7250).into(), &stop).unwrap_err();
-        assert_eq!(e.code(), Some("stopped"));
     }
 }

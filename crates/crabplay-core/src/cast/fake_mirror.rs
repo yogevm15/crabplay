@@ -455,6 +455,8 @@ fn film(shared: &Shared, url: &str) {
     // The track and time of the fragment that comes, and when 0 was.
     let mut fragment = (0, 0);
     let mut zero = None;
+    // When the sound goes on.
+    let mut next_sound = None;
     let mut buf = [0; 16 << 10];
     loop {
         let rate = {
@@ -506,6 +508,11 @@ fn film(shared: &Shared, url: &str) {
                     let mut state = shared.lock();
                     let first = zero.is_none();
                     let (track, time) = fragment;
+                    if track == 2 && next_sound.replace(time + 1024).is_some_and(|n| n != time) {
+                        state
+                            .complaints
+                            .push(format!("a hole in the sound before {time}"));
+                    }
                     let time = match track {
                         1 => crate::util::time::ticks_to_duration(time, 90_000),
                         _ => crate::util::time::ticks_to_duration(time, 48_000),

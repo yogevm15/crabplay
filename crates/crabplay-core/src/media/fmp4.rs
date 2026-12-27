@@ -7,11 +7,12 @@
 //! Video times are in 90 kHz ticks, those of sound count samples.
 //!
 //! Sources: ISO/IEC 14496-12 §4.3 (ftyp), §8 (moov, moof and what is in
-//! them), §8.16.2 (styp); ISO/IEC 14496-15 §5.4.2 (avc1); ISO/IEC 14496-14
-//! §5.6 (mp4a, esds); ISO/IEC 14496-1 §7.2.6 (descriptors).
+//! them), §8.16.2 (styp), §12.1.4 (pasp); ISO/IEC 14496-15 §5.4.2 (avc1);
+//! ISO/IEC 14496-14 §5.6 (mp4a, esds); ISO/IEC 14496-1 §7.2.6 (descriptors).
 
 use crate::types::{VideoInfo, VIDEO_CLOCK_RATE};
 use crate::util::bytes::Writer;
+use crate::util::ratio::Ratio;
 
 const VIDEO: u32 = 1;
 const SOUND: u32 = 2;
@@ -62,6 +63,8 @@ pub struct SoundFrames<'a> {
 /// Which tracks a file has, and how they are encoded.
 pub struct Muxer {
     video: Option<VideoInfo>,
+    /// The width of a pixel by its height.
+    pixels: Ratio,
     sound: Option<SoundInfo>,
     /// The video track counts from this much later on, so that no picture
     /// has to be shown before it is decoded. An edit list takes it back.
@@ -78,9 +81,15 @@ impl Muxer {
         });
         Muxer {
             video,
+            pixels: Ratio::integer(1),
             sound,
             delay,
         }
+    }
+
+    /// For video whose pixels are not square, but this wide by this high.
+    pub fn with_pixels(self, pixels: Ratio) -> Muxer {
+        Muxer { pixels, ..self }
     }
 
     /// The initialization segment.
@@ -101,7 +110,7 @@ impl Muxer {
             });
             if let Some(video) = &self.video {
                 put_track(w, VIDEO, VIDEO_CLOCK_RATE, Some((video, self.delay)), |w| {
-                    put_avc1(w, video);
+                    put_avc1(w, video, self.pixels);
                 });
             }
             if let Some(sound) = &self.sound {
@@ -292,7 +301,7 @@ fn put_track(
     });
 }
 
-fn put_avc1(w: &mut Writer, video: &VideoInfo) {
+fn put_avc1(w: &mut Writer, video: &VideoInfo, pixels: Ratio) {
     put_box(w, b"avc1", |w| {
         w.zeros(6).u16_be(1).zeros(16);
         w.u16_be(video.width as u16).u16_be(video.height as u16);
@@ -301,6 +310,9 @@ fn put_avc1(w: &mut Writer, video: &VideoInfo) {
         w.u16_be(1).zeros(32).u16_be(24).u16_be(0xffff);
         put_box(w, b"avcC", |w| {
             w.bytes(&video.avcc);
+        });
+        put_box(w, b"pasp", |w| {
+            w.u32_be(pixels.num).u32_be(pixels.den);
         });
     });
 }
@@ -356,7 +368,6 @@ fn put_box(w: &mut Writer, kind: &[u8; 4], content: impl FnOnce(&mut Writer)) {
 mod tests {
     use super::*;
     use crate::types::VideoCodec;
-    use crate::util::ratio::Ratio;
 
     fn sound_info() -> SoundInfo {
         SoundInfo {

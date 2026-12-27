@@ -21,7 +21,8 @@ use crate::media::item::{Item, Refused};
 use crate::net::http::Headers;
 use crate::net::serve::{Body, MediaServer, Resource, Shelf};
 use crate::net::target::Target;
-use crate::types::{PlayState, Playback, Player};
+use crate::types::{PlayState, Playback, Player, BROKE_OFF};
+use crate::util::stop::Stop;
 
 /// A wait that a viewer notices.
 const NOTICEABLE: Duration = Duration::from_secs(2);
@@ -111,7 +112,7 @@ impl DlnaPlayer {
     /// Gives the renderer `item` as `offer` says, from `at` on, and has it
     /// play. The file as it is begins at its beginning.
     fn begin(&mut self, item: &Item, shelf: &Shelf, offer: Offer, at: Duration) -> Result<()> {
-        let (body, start) = body(item, offer, at)?;
+        let (body, start) = body(item, offer, at, &self.device.control.stop)?;
         let fetched = Arc::<AtomicU64>::default();
         let duration = item.contents.duration;
         let what = offer.describe(&item.contents, &self.device.formats);
@@ -308,7 +309,7 @@ impl Player for DlnaPlayer {
                 }
                 if look.failed && shown.follower.state == PlayState::Taken {
                     let what = format!("{} had a problem with the file", self.device.name);
-                    return Err(Error::protocol(what));
+                    return Err(Error::protocol(what).with_code(BROKE_OFF));
                 }
             }
             Err(e) if shown.last_answer.elapsed() < LOST => debug!("{}: {e}", self.device.name),
@@ -342,14 +343,14 @@ impl Player for DlnaPlayer {
 /// `item` in the form of `offer`, for a playback from `at` on, and where in
 /// the file that begins.
 #[cfg_attr(not(feature = "ffmpeg"), expect(unused_variables))]
-fn body(item: &Item, offer: Offer, at: Duration) -> Result<(Arc<dyn Body>, Duration)> {
+fn body(item: &Item, offer: Offer, at: Duration, stop: &Stop) -> Result<(Arc<dyn Body>, Duration)> {
     match offer {
         Offer::File => Ok((item.file.clone(), Duration::ZERO)),
         #[cfg(feature = "ffmpeg")]
         Offer::Converted(container, _) => {
             let converter = item.converter.as_ref();
             let converter = converter.ok_or_else(|| Error::usage("nothing converts the file"))?;
-            converter.body(&formats::recipe(&item.contents, container, at))
+            converter.body(&formats::recipe(&item.contents, container, at), stop)
         }
     }
 }

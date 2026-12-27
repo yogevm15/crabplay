@@ -33,7 +33,7 @@ use super::offer::{self, Answer, Stream};
 use super::proto::namespace;
 use super::rtcp;
 use super::rtp::Packetizer;
-use super::session::{Session, STEP};
+use super::session::{taken, Session, STEP};
 use super::sound::{self, Timeline};
 use crate::crypto::ring::random_array;
 use crate::ctx::Ctx;
@@ -123,7 +123,7 @@ fn agree(session: &mut Session, sound: bool, delay_ms: u32) -> Result<(Answer, V
             return Ok(agreed);
         }
         if !session.is_idle() {
-            return Err(Error::closed("something else was started on the receiver"));
+            return Err(taken());
         }
         debug!("cast: the app closed at once");
     }
@@ -479,7 +479,7 @@ struct CastSink {
     name: String,
     caps: Capabilities,
     delay_ms: u32,
-    /// Unless the user chose the delay.
+    /// Unless the user chose the delay, or the receiver is lost.
     memory: Option<DelayMemory>,
     shared: Arc<Shared>,
     socket: UdpSocket,
@@ -663,6 +663,11 @@ impl Sink for CastSink {
 
     fn push(&mut self, frame: &EncodedFrame) -> Result<SinkStatus> {
         if let Some(how) = self.shared.ending.take() {
+            if how.is_err() {
+                // It may be connected again, and the delay of a session does
+                // not change in the middle of it.
+                self.memory = None;
+            }
             return how;
         }
         match frame.track {
@@ -718,6 +723,7 @@ impl Drop for CastSink {
 mod tests {
     use super::*;
     use crate::cast::fake::FakeCast;
+    use crate::cast::fake_mirror::Network;
     use crate::media::clock::MediaClock;
     use crate::session::contract::{self, Arrival, Screen};
     use crate::types::{Mode, VideoCodec, PCM_FRAME};
@@ -931,6 +937,33 @@ mod tests {
         assert_eq!(tv.state().runs(), None);
     }
 
+    /// It is connected again in the middle of the session, whose delay does not
+    /// grow with time.
+    #[test]
+    fn a_lost_receiver_keeps_its_delay() {
+        let ctx = Ctx::new(Storage::memory());
+        let tv = FakeCast::default();
+        let connect = || Show::start(connect(&tv.target(), &wish(), &ctx).unwrap());
+        let mut show = connect();
+        show.play(5).unwrap();
+        tv.state().network.rate = 20_000;
+        show.play(150).unwrap();
+        tv.state().network.mute = true;
+        assert_eq!(show.play(400).unwrap_err().kind(), ErrorKind::Timeout);
+        show.sink.stop().unwrap();
+        tv.state().network = Network::default();
+        let mut show = connect();
+        assert_eq!(show.sink.capabilities().min_latency_ms, Some(DELAYS[0]));
+
+        // The next session gets another one.
+        show.play(5).unwrap();
+        tv.state().network.rate = 20_000;
+        show.play(150).unwrap();
+        show.sink.stop().unwrap();
+        let sink = connect().sink;
+        assert_eq!(sink.capabilities().min_latency_ms, Some(DELAYS[1]));
+    }
+
     fn largest(sink: &dyn Sink) -> Mode {
         sink.capabilities().modes[0]
     }
@@ -979,6 +1012,17 @@ mod tests {
         );
         show.sink.stop().unwrap();
         assert_eq!(tv.state().runs(), Some(MIRRORING));
+    }
+
+    /// While it agrees with ours on the picture.
+    #[test]
+    fn somebody_may_start_something_else_at_the_same_time() {
+        let tv = FakeCast::default();
+        tv.state().taken_by = Some("SOMETHING-ELSE");
+        let e = tv.connect(&wish()).err().unwrap();
+        assert_eq!(e.code(), Some("taken"));
+        assert_eq!(tv.state().runs(), Some("SOMETHING-ELSE"));
+        assert_eq!(tv.state().log, ["LAUNCH 0F5096E8"]);
     }
 
     #[test]
