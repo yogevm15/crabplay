@@ -10,7 +10,9 @@ use std::sync::{mpsc, Arc, OnceLock};
 use std::time::Duration;
 
 use crabplay_core::events::ReceiverState;
-use crabplay_core::{pair_with, Event, Options, PinRequest, ScreenSource, Session, Stopper};
+use crabplay_core::{
+    pair_with, ErrorKind, Event, Options, PinRequest, ScreenSource, Session, Stopper,
+};
 
 pub use failure::{Failure, Reason};
 pub use stats::{RateMeter, Rates};
@@ -131,7 +133,12 @@ pub fn start(
             let options = options.clone();
             match job.clone() {
                 Job::Video(p) => crabplay_core::play(crabplay_core::Input::path(p), options),
-                Job::Audio(p) => crabplay_core::play_audio(p, options),
+                Job::Audio(p) => {
+                    crabplay_core::play_audio(&p, options).map_err(|e| match e.kind() {
+                        ErrorKind::NotFound if !p.is_file() => e.with_code("input-not-found"),
+                        _ => e,
+                    })
+                }
                 Job::Screen(s) => crabplay_core::screen(s, options),
             }
         };
@@ -212,14 +219,18 @@ mod tests {
     fn a_failure_is_reported() {
         let job = Job::Video("/does/not/exist.mp4".into());
         let (_, rx) = run(job, Options::new().to("127.0.0.1:9"), true);
-        assert!(end(&rx).unwrap().detail.contains("no such file"));
+        let failure = end(&rx).unwrap();
+        assert_eq!(failure.reason, Reason::FileMissing);
+        assert!(failure.detail.contains("no such file"));
     }
 
     #[test]
     fn audio_files_ignore_the_sound_switch() {
         let job = Job::Audio("/does/not/exist.mp3".into());
         let (_, rx) = run(job, Options::new().to("127.0.0.1:9"), false);
-        assert!(end(&rx).unwrap().detail.contains("no such file"));
+        let failure = end(&rx).unwrap();
+        assert_eq!(failure.reason, Reason::FileMissing);
+        assert!(failure.detail.contains("no such file"));
     }
 
     #[test]
