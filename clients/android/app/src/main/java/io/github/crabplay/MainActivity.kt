@@ -18,15 +18,18 @@ import androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia
 import androidx.activity.result.contract.ActivityResultContracts.RequestMultiplePermissions
 import androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult
 import androidx.activity.viewModels
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.IntentCompat
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.crabplay.ui.App
 import io.github.crabplay.ui.AppActions
+import io.github.crabplay.ui.CrabPlayTheme
 
 /**
  * Shows the app and asks Android for what a session needs: permissions, a
@@ -51,18 +54,21 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         installSplashScreen()
         enableEdgeToEdge()
-        // The app draws behind the buttons itself, in the same colour.
-        window.isNavigationBarContrastEnforced = false
         super.onCreate(savedInstanceState)
         Native.init(filesDir.absolutePath)
         // The intent is still there after a rotation; its file may have played.
         if (savedInstanceState == null) takeShared(intent)
         setContent {
+            // The app draws behind the navigation buttons itself. enableEdgeToEdge turns this on again
+            // with every new configuration.
+            LaunchedEffect(LocalConfiguration.current) { window.isNavigationBarContrastEnforced = false }
             val state by Controller.state.collectAsStateWithLifecycle()
             val home by model.home.collectAsStateWithLifecycle()
             val options by model.options.collectAsStateWithLifecycle()
             val address by model.address.collectAsStateWithLifecycle()
-            App(state, home, options, address, soundBlocked = options.sound && !hearsApps, model.explained, actions)
+            CrabPlayTheme {
+                App(state, home, options, address, soundBlocked = options.sound && !hearsApps, model.explained, actions)
+            }
         }
     }
 

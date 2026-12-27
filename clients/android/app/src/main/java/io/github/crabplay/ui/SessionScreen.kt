@@ -291,9 +291,11 @@ private fun Note(@DrawableRes icon: Int, text: String, modifier: Modifier = Modi
 
 @Composable
 private fun Clock(elapsed: Long, durationMs: Long?) {
-    val now = formatElapsedTime(elapsed)
+    val length = durationMs?.let { it / 1000 }
+    // A phone too slow for the file takes longer than the file is.
+    val now = formatElapsedTime(if (length == null) elapsed else minOf(elapsed, length))
     Text(
-        if (durationMs == null) now else stringResource(R.string.time_of, now, formatElapsedTime(durationMs / 1000)),
+        if (length == null) now else stringResource(R.string.time_of, now, formatElapsedTime(length)),
         Modifier.padding(vertical = 8.dp),
         style = MaterialTheme.typography.displaySmall.copy(fontFeatureSettings = "tnum"), textAlign = TextAlign.Center,
     )
