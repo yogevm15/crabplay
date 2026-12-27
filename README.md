@@ -30,8 +30,11 @@ that are not found can be added by their IP address: they are asked for all four
 
 A receiver that plays a file by itself gets it in its own quality, and its remote
 control pauses it and goes to another place in it. ffmpeg converts, meanwhile,
-what it does not play. Linux and Windows do this; Android sends every file as a
-picture.
+what it does not play. A DLNA receiver does not know the length of a converted
+file: its remote control cannot go to another place in it, and maybe not even
+pause it. The apps and the command line cannot do that yet. A film that is larger
+than the resolution, frame rate or bitrate that was asked for is sent as a
+picture. Linux and Windows do all this; Android sends every file as a picture.
 
 What to expect:
 

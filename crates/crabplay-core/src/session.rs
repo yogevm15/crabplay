@@ -573,8 +573,21 @@ fn kind(opts: &PlayOptions) -> Kind {
     }
 }
 
+/// Whether a film of so many `bytes` is more than the user wants to send.
+#[cfg(feature = "ffmpeg")]
+fn exceeds(opts: &PlayOptions, film: &InputInfo, bytes: u64) -> bool {
+    let size = film.width.zip(film.height).zip(opts.size);
+    let fps = film.fps.zip(opts.fps);
+    let bitrate = film.contents.duration.zip(opts.bitrate_kbps);
+    size.is_some_and(|((w, h), most)| w > most.width || h > most.height)
+        || fps.is_some_and(|(fps, most)| fps.as_f64() > most.as_f64() + 0.01)
+        || bitrate.is_some_and(|(time, most)| {
+            bytes as f64 * 8.0 / 1000.0 > time.as_secs_f64() * f64::from(most)
+        })
+}
+
 /// The input as a file that a receiver can play by itself; `None` when it is
-/// none. Without the sound, a file has to be mirrored.
+/// none. Without the sound, or smaller than it is, a film has to be mirrored.
 #[cfg(feature = "ffmpeg")]
 fn item(opts: &PlayOptions, input: &InputInfo, tools: &mut Tools<'_>) -> Result<Option<Item>> {
     use crate::media::remux::Converter;
@@ -587,6 +600,10 @@ fn item(opts: &PlayOptions, input: &InputInfo, tools: &mut Tools<'_>) -> Result<
     }
     let contents = match opts.input {
         InputSpec::Audio(_) => probe_with_ffmpeg(tools, path).contents,
+        _ if exceeds(opts, input, file.metadata()?.len()) => {
+            info!("the file is larger than what was asked for: sending a picture of it");
+            return Ok(None);
+        }
         _ => input.contents.clone(),
     };
     let title = file.file_stem().unwrap_or_default().to_string_lossy();
@@ -1411,6 +1428,34 @@ mod tests {
         assert_eq!((video.codec, video.level), ("h264".into(), 31));
         assert_eq!((audio.codec, audio.channels), ("ac3".into(), 6));
         assert_eq!(duration, Some(Duration::from_millis(60_021)));
+
+        // Only a smaller picture has to be made here.
+        let film = InputInfo {
+            contents: Contents {
+                duration,
+                ..Contents::default()
+            },
+            ..film
+        };
+        let exceeds = |size: Option<(u32, u32)>, fps, bitrate_kbps| {
+            let opts = PlayOptions {
+                size: size.map(|(width, height)| Size { width, height }),
+                fps,
+                bitrate_kbps,
+                ..crate::Options::new().play_options(InputSpec::Path("film.mkv".into()))
+            };
+            // 4000 kbit/s.
+            super::exceeds(&opts, &film, 4000 / 8 * 60_021)
+        };
+        assert!(!exceeds(None, None, None));
+        assert!(!exceeds(
+            Some((1280, 720)),
+            Some(Ratio::integer(30)),
+            Some(4000)
+        ));
+        assert!(exceeds(Some((640, 480)), None, None));
+        assert!(exceeds(None, Some(Ratio::integer(25)), None));
+        assert!(exceeds(None, None, Some(3999)));
 
         // The cover of a song is a picture to show, but no video.
         let song = parse_ffprobe(

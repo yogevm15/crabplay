@@ -26,7 +26,8 @@ Commands:
 
 Options:
   --to <receiver>          Receiver name (or part of it) or address;
-                           optional when only one receiver is found
+                           optional when only one receiver is found, or
+                           only one with AirPlay
   --protocol <name>        Use only airplay, cast, miracast or dlna
                            (default: what suits the receiver best)
   --fps <n>                Frame rate (the receiver may lower it)
@@ -256,20 +257,36 @@ fn receivers(kind: Kind, args: &Args) -> crabplay_core::Result<Vec<Device>> {
     Ok(devices.into_iter().filter(takes).collect())
 }
 
-/// The options of a session: the receiver (the only one found, without
-/// `--to`), the picture, PIN prompts, and live stats on stderr.
+/// The receiver to take when nobody named one: the only one, or else the only
+/// one with AirPlay. That was the only one before others were looked for.
+fn only<T>(found: &[T], has_airplay: impl Fn(&T) -> bool) -> Option<&T> {
+    if let [one] = found {
+        return Some(one);
+    }
+    let mut with_airplay = found.iter().filter(|d| has_airplay(d));
+    with_airplay
+        .next()
+        .filter(|_| with_airplay.next().is_none())
+}
+
+/// The options of a session: the receiver ([`only`] without `--to`), the
+/// picture, PIN prompts, and live stats on stderr.
 fn session_options(args: &Args, kind: Kind) -> crabplay_core::Result<Options> {
     let mut options = match &args.to {
         Some(to) => Options::new().to(to.clone()),
         None => {
             let devices = receivers(kind, args)?;
-            match devices.as_slice() {
-                [d] => {
+            // With `--protocol`, all of them have that one.
+            let airplay = |d: &Device| args.protocol.is_none() && d.has(Protocol::AirPlay);
+            match only(&devices, airplay) {
+                Some(d) => {
                     eprintln!("Sending to {}", d.name);
                     Options::new().to_device(d)
                 }
-                [] => return Err(crabplay_core::Error::usage("no TV or speaker found")),
-                _ => {
+                None if devices.is_empty() => {
+                    return Err(crabplay_core::Error::usage("no TV or speaker found"))
+                }
+                None => {
                     let names: Vec<&str> = devices.iter().map(|d| d.name.as_str()).collect();
                     return Err(crabplay_core::Error::usage(format!(
                         "several receivers found, choose one with --to: {}",
@@ -413,6 +430,16 @@ mod tests {
         assert_eq!(protocol("cast"), Some(Protocol::Cast));
         assert_eq!(protocol("dlna"), Some(Protocol::Dlna));
         assert!(parse("betamax").is_err());
+    }
+
+    #[test]
+    fn the_receiver_that_nobody_named() {
+        let only = |found: &[(u32, bool)]| super::only(found, |d| d.1).map(|d| d.0);
+        assert_eq!(only(&[]), None);
+        assert_eq!(only(&[(1, false)]), Some(1));
+        assert_eq!(only(&[(1, false), (2, true), (3, false)]), Some(2));
+        assert_eq!(only(&[(1, false), (2, false)]), None);
+        assert_eq!(only(&[(1, true), (2, true)]), None);
     }
 
     #[test]

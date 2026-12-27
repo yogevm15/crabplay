@@ -293,7 +293,9 @@ impl Options {
 
     /// The largest picture sent (default: the input's, at most 1920x1080);
     /// the receivers' limits still apply. An explicit size may go up to a
-    /// receiver's decoder maximum, past its nominal screen size.
+    /// receiver's decoder maximum, past its nominal screen size. Receivers
+    /// that play files by themselves do so only within this size, frame rate
+    /// and bitrate; a larger file is sent as a picture.
     pub fn size(mut self, width: u32, height: u32) -> Self {
         self.size = Some((width, height));
         self
