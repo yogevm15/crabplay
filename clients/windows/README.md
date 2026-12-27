@@ -9,14 +9,20 @@ A WinUI 3 app in Rust ([windows-reactor](https://docs.rs/windows-reactor)) on
   picture of many windows. The sound stays on the computer: ffmpeg cannot
   record it on Windows.
 - **Play a video** and **play music**: anything ffmpeg plays. A file can also
-  be dropped onto the window. Music gets a title card on the TV.
+  be dropped onto the window. Many TVs and speakers play the file by themselves:
+  then Space pauses it, and the arrow keys go 10 seconds back or 30 forward. The
+  others get a picture of it, and a title card with music.
 
 The graphics card encodes the video (NVENC, Quick Sync, AMF, or whatever its
 driver offers Windows) when a short trial shows that it works, else the
 processor does (x264). The settings can turn that off.
 
-Receivers are found automatically, or added by their IP address. One that
-needs a PIN is paired the first time.
+TVs and speakers are found automatically, or added by their IP address. One that
+needs a PIN is paired the first time. How to reach one that speaks several
+protocols is in the menu beside its name; "Automatic" uses what works best.
+
+Windows lets no program send to Miracast receivers that are not on the network.
+"Look for Miracast devices nearby" opens Windows' own panel for them (Windows + K).
 
 ## Run
 
@@ -27,8 +33,10 @@ It needs ffmpeg (6 or newer). Without it, the app offers to install it (with
 `winget install Gyan.FFmpeg.Essentials`). Or put `ffmpeg.exe` and `ffprobe.exe`
 of any build next to `crabplay-windows.exe` or on `PATH`.
 
-Windows Firewall may ask to allow incoming connections the first time
-(receivers connect back for timing and events): allow them on private networks.
+Windows may ask the first time whether CrabPlay may use the network: allow it on
+private networks. TVs connect back to this PC to get a file, or the screen with
+DLNA and Miracast. Whoever said no can allow it in Windows Security, "Firewall &
+network protection", "Allow an app through firewall".
 
 Settings and pairings are in `%APPDATA%\crabplay`.
 
@@ -44,7 +52,7 @@ powershell -File clients/windows/package.ps1 CrabPlay
 The first build downloads the Windows App Runtime; the script collects what
 the app needs into the directory `CrabPlay`.
 
-`model.rs`, `settings.rs` and `text.rs` hold the logic and are tested on every
+`model.rs`, `player.rs`, `settings.rs` and `text.rs` hold the logic and are tested on every
 system. From Linux, the rest can be type-checked:
 
 ```sh

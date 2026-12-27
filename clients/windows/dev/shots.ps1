@@ -3,7 +3,7 @@
 param([string]$App, [string]$Out)
 $ErrorActionPreference = "Stop"
 
-Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName System.Drawing, UIAutomationClient, UIAutomationTypes
 Add-Type -Namespace Win -Name Api -MemberDefinition @"
 [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(System.IntPtr c);
 [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool SetForegroundWindow(System.IntPtr w);
@@ -22,7 +22,8 @@ public static void Contrast(bool on) {
 New-Item -ItemType Directory -Force $Out | Out-Null
 
 $failed = @()
-function Shot([string]$Name, [string[]]$Arguments) {
+# $Press: the name of a button to press before.
+function Shot([string]$Name, [string[]]$Arguments, [string]$Press) {
     $p = Start-Process $App -ArgumentList $Arguments -PassThru -RedirectStandardError "$Out/$Name.txt"
     for ($i = 0; $i -lt 100 -and $p.MainWindowHandle -eq 0; $i++) { Start-Sleep -Milliseconds 100; $p.Refresh() }
     # Topmost and at the top: the screen is small.
@@ -31,6 +32,12 @@ function Shot([string]$Name, [string[]]$Arguments) {
     Start-Sleep -Milliseconds 2500
     $p.Refresh()
     if ($p.HasExited) { $script:failed += $Name; return }
+    if ($Press) {
+        $named = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty, $Press)
+        $window = [System.Windows.Automation.AutomationElement]::FromHandle($p.MainWindowHandle)
+        $window.FindFirst("Descendants", $named).GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+        Start-Sleep 1
+    }
     $r = [int[]]::new(4)
     [void][Win.Api]::DwmGetWindowAttribute($p.MainWindowHandle, 9, $r, 16)
     $picture = [Drawing.Bitmap]::new($r[2] - $r[0], $r[3] - $r[1])
@@ -46,33 +53,41 @@ function Shot([string]$Name, [string[]]$Arguments) {
 $themes = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
 $access = "HKCU:\Software\Microsoft\Accessibility"
 New-Item -Force $themes, $access | Out-Null
-$states = @("searching", "nothing-found", "one", "several", "undecided", "away", "many", "no-ffmpeg",
-    "installing", "not-installed", "address", "added", "added-only", "share", "share-closed",
-    "connecting", "connecting-long", "pin", "pin-again", "playing", "music", "sharing-details",
-    "slow", "lowered", "reconnecting", "error", "error-details", "ended-by-receiver", "settings")
+$states = @("searching", "nothing-found", "one", "several", "undecided", "away", "many", "notes", "speaker",
+    "nearby-failed", "no-ffmpeg", "installing", "not-installed", "address", "added", "added-only", "added-away",
+    "share", "share-closed", "connecting", "connecting-long", "allow", "allow-long", "pin", "pin-again", "playing",
+    "music", "player", "player-paused", "player-loading", "player-music", "player-plain", "player-reconnecting",
+    "sharing-details", "sharing-soon", "sharing-behind", "slow", "lowered", "reconnecting", "error",
+    "error-details", "refused", "blocked", "taken", "not-playable", "only-music", "ended-by-receiver", "settings")
+$options = "How to connect to Living Room"
 
 foreach ($light in 1, 0) {
     Set-ItemProperty $themes AppsUseLightTheme $light -Type DWord
     Set-ItemProperty $themes SystemUsesLightTheme $light -Type DWord
     $theme = @("dark", "light")[$light]
     foreach ($s in $states) { Shot "$s-$theme" @($s) }
+    Shot "methods-$theme" @("methods") $options
 }
 Set-ItemProperty $themes AppsUseLightTheme 1 -Type DWord
-foreach ($s in "several", "share", "sharing-details", "settings", "error-details") {
+Shot "methods-narrow" @("methods", "340", "560") $options
+foreach ($s in "notes", "speaker", "share", "player", "player-plain", "sharing-details", "settings", "blocked", "error-details") {
     Shot "$s-narrow" @($s, "340", "560")
     Shot "$s-wide" @($s, "980", "700")
 }
 Set-ItemProperty $access TextScaleFactor 200 -Type DWord
-foreach ($s in "several", "many", "nothing-found", "no-ffmpeg", "share", "pin", "slow", "sharing-details",
-    "settings", "error-details") {
+Shot "methods-large-text" @("methods") $options
+foreach ($s in "notes", "speaker", "many", "nothing-found", "no-ffmpeg", "share", "allow-long", "pin", "player", "slow",
+    "sharing-details", "settings", "error-details") {
     Shot "$s-large-text" @($s)
 }
 Set-ItemProperty $access TextScaleFactor 100 -Type DWord
-foreach ($s in "many", "share", "pin", "slow", "sharing-details", "settings", "error-details") {
+Shot "methods-rtl" @("methods", "rtl") $options
+foreach ($s in "notes", "share", "pin", "player", "slow", "sharing-details", "settings", "error-details") {
     Shot "$s-rtl" @($s, "rtl")
 }
 [Win.Api]::Contrast($true)
 Start-Sleep 2
-foreach ($s in "several", "no-ffmpeg", "share", "pin", "sharing-details", "slow", "settings", "error-details") { Shot "$s-contrast" @($s) }
+Shot "methods-contrast" @("methods") $options
+foreach ($s in "notes", "no-ffmpeg", "share", "pin", "player", "player-plain", "sharing-details", "slow", "settings", "error-details") { Shot "$s-contrast" @($s) }
 [Win.Api]::Contrast($false)
 if ($failed) { throw "These did not run: $failed" }

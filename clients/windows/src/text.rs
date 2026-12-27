@@ -107,14 +107,40 @@ texts! {
     tip_vpn
     cannot_search
     needs_pin
+    /// Only to share the screen.
+    screen_needs_pin
     needs_password
-    added_by_address
+    music_only
+    /// It takes the screen, but shows it seconds later.
+    screen_behind
+    /// `{}`: a protocol the user chose.
+    using
     not_there_now
     remove
     /// `{}`: the name of a receiver.
     remove_named
 
-    // What to play.
+    // How to reach a receiver.
+    /// `{}`: the name of a receiver.
+    how_to_connect
+    more_options
+    automatic_best
+    automatic_about
+    airplay_about
+    cast_about
+    miracast_about
+    dlna_about
+
+    // Windows' own wireless displays.
+    nearby
+    nearby_about
+    nearby_failed
+
+    // What to play. `{}`: the name of a receiver.
+    music_only_why
+    password_why
+    away_why
+    choose_tv
     share_screen
     play_video
     play_music
@@ -148,7 +174,12 @@ texts! {
     connecting
     waiting
     waiting_long
+    /// The receiver may be asking whether to allow this.
+    allow
+    allow_long
     playing
+    paused
+    loading
     sharing
     reconnecting
     stopping
@@ -156,6 +187,20 @@ texts! {
     slow
     lowered
     connection_lost
+    /// `{}`: a number, from 2.
+    behind
+    behind_one
+    /// The same before that is known.
+    picture_soon
+    position
+    pause
+    play
+    /// With the number of seconds in [`BACK`](crate::player::BACK).
+    skip_back
+    /// The same for [`FORWARD`](crate::player::FORWARD).
+    skip_forward
+    /// `{}`: a time, like `12:34`, and the one of the end.
+    of_length
     video
     screen
     cancel
@@ -188,6 +233,9 @@ texts! {
     start_again
     dismiss
     copy
+    firewall_settings
+    /// Added when a method fails that the user chose; `{}`: a protocol.
+    try_automatic
     receiver_left
     receiver_left_hint
     no_answer

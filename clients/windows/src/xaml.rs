@@ -16,6 +16,13 @@ const RIGHT_TO_LEFT: &str = "\
       <Setter Property='FlowDirection' Value='RightToLeft'/>\
     </Style>";
 
+/// Sliders do not show their value beside the thumb: it is a number of
+/// seconds. The view shows the time.
+const SLIDER: &str = "\
+    <Style TargetType='Slider' BasedOn='{StaticResource DefaultSliderStyle}'>\
+      <Setter Property='IsThumbToolTipEnabled' Value='False'/>\
+    </Style>";
+
 /// Text boxes for a PIN: large digits, in the middle, and digits on a touch
 /// keyboard. Without wrapping there would be a button to clear it.
 const PIN: &str = "\
@@ -52,6 +59,7 @@ impl Styles {
             dictionaries,
             for_pin: false,
         };
+        styles.append(SLIDER)?;
         if right_to_left {
             styles.append(RIGHT_TO_LEFT)?;
         }

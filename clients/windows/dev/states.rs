@@ -35,9 +35,10 @@ fn main() {
 #[cfg(windows)]
 mod scene {
     use std::sync::mpsc;
+    use std::time::Duration;
 
     use crabplay_client::{Failure, Msg, Rates, Reason};
-    use crabplay_core::{ScreenSource, Shareable};
+    use crabplay_core::{Kind, PlayState, Playback, Protocol, ScreenSource, Shareable};
     use crabplay_windows::app::Message;
     use crabplay_windows::model::{tiles, Ffmpeg, Note, Page, Prompt, Receiver, State, What};
     use crabplay_windows::settings::{Place, Settings};
@@ -54,26 +55,46 @@ mod scene {
         "undecided",
         "away",
         "many",
+        "notes",
+        "speaker",
+        "methods",
+        "nearby-failed",
         "no-ffmpeg",
         "installing",
         "not-installed",
         "address",
         "added",
         "added-only",
+        "added-away",
         "share",
         "share-closed",
         "connecting",
         "connecting-long",
+        "allow",
+        "allow-long",
         "pin",
         "pin-again",
         "playing",
         "music",
+        "player",
+        "player-paused",
+        "player-loading",
+        "player-music",
+        "player-plain",
+        "player-reconnecting",
         "sharing-details",
+        "sharing-soon",
+        "sharing-behind",
         "slow",
         "lowered",
         "reconnecting",
         "error",
         "error-details",
+        "refused",
+        "blocked",
+        "taken",
+        "not-playable",
+        "only-music",
         "ended-by-receiver",
         "settings",
     ];
@@ -130,6 +151,34 @@ mod scene {
         Receiver::new(name, name, note)
     }
 
+    /// How a film or a piece of music plays by itself.
+    fn playback(state: PlayState, seekable: bool) -> Msg {
+        let mut now = Playback::default();
+        now.state = state;
+        now.position = Duration::from_secs(1854);
+        now.duration = Some(Duration::from_secs(6723));
+        now.seekable = seekable;
+        Msg::Playback(now)
+    }
+
+    /// What a home may have, each with something to know.
+    fn all_notes() -> Vec<Receiver> {
+        let mut speaker = receiver("Kitchen speaker", Some(Note::MusicOnly));
+        speaker.kinds = vec![Kind::Audio];
+        let mut projector = receiver("Projector", Some(Note::Using(Protocol::Miracast)));
+        projector.methods = vec![Protocol::AirPlay, Protocol::Miracast, Protocol::Dlna];
+        projector.method = Some(Protocol::Miracast);
+        let mut living = receiver("Living Room", None);
+        living.methods = vec![Protocol::Cast, Protocol::AirPlay, Protocol::Dlna];
+        vec![
+            receiver("Bedroom", Some(Note::NeedsPin)),
+            receiver("Den", Some(Note::ScreenBehind)),
+            speaker,
+            living,
+            projector,
+        ]
+    }
+
     fn state(name: &str) -> State {
         let mut s = State::new(Settings::default(), Ffmpeg::Ready);
         let several = [
@@ -159,17 +208,25 @@ mod scene {
             _ => &several,
         };
         s.settings.receiver = match name {
-            "undecided" => None,
-            "many" => Some("Workshop".into()),
-            _ => Some("Living Room".into()),
+            "undecided" => vec![],
+            "many" => vec!["Workshop".into()],
+            "speaker" => vec!["Kitchen speaker".into()],
+            _ => vec!["Living Room".into()],
         };
-        s.show(
-            names
+        s.show(match name {
+            "notes" | "speaker" | "methods" | "only-music" => all_notes(),
+            _ => names
                 .iter()
                 .map(|(n, note)| receiver(n, note.clone()))
                 .collect(),
-        );
+        });
         let video = || What::Video(r"C:\Videos\Holiday in Rome.mp4".into());
+        let music = || {
+            What::Audio(
+                r"C:\Music\Symphony No. 9 in D minor, Op. 125 - IV. Finale, Presto - Allegro assai.flac"
+                    .into(),
+            )
+        };
         let screen = || What::Screen(ScreenSource::Display(1), "Entire screen".into());
         let tv = receiver("Living Room", None);
         let run = |s: &mut State, what: What, msgs: Vec<Msg>| {
@@ -185,8 +242,8 @@ mod scene {
                 dropped,
             })
         };
-        let failure = Failure {
-            reason: Reason::NoAnswer,
+        let failure = |reason| Failure {
+            reason,
             title: String::new(),
             hint: String::new(),
             detail: "connect to 192.168.1.20:7000: A connection attempt failed because the \
@@ -232,7 +289,12 @@ mod scene {
                 }
                 if name == "share-closed" {
                     s.choose_tile(&ScreenSource::WindowId(3));
-                    s.offer(offered().into_iter().filter(|t| t.title != "Notes").collect());
+                    s.offer(
+                        offered()
+                            .into_iter()
+                            .filter(|t| t.title != "Notes")
+                            .collect(),
+                    );
                 }
             }
             "connecting" => run(&mut s, video(), vec![]),
@@ -240,9 +302,18 @@ mod scene {
                 run(&mut s, video(), vec![]);
                 (0..9).for_each(|_| s.tick());
             }
+            "allow" => run(&mut s, video(), vec![Msg::Asks]),
+            "allow-long" => {
+                run(&mut s, screen(), vec![Msg::Asks]);
+                (0..9).for_each(|_| s.tick());
+            }
             "pin" => {
                 let (answer, _) = mpsc::channel();
-                run(&mut s, video(), vec![Msg::Pin("Living Room".into(), answer)]);
+                run(
+                    &mut s,
+                    video(),
+                    vec![Msg::Pin("Living Room".into(), answer)],
+                );
                 s.prompt.as_mut().unwrap().edit("38");
             }
             "pin-again" => {
@@ -254,14 +325,39 @@ mod scene {
                 }
             }
             "playing" => run(&mut s, video(), vec![Msg::Playing, rates(0)]),
-            "music" => run(
+            "music" => run(&mut s, music(), vec![Msg::Playing, rates(0)]),
+            "player" | "player-paused" | "player-loading" | "player-music" | "player-plain" => {
+                let state = match name {
+                    "player-paused" => PlayState::Paused,
+                    "player-loading" => PlayState::Buffering,
+                    _ => PlayState::Playing,
+                };
+                let what = match name {
+                    "player-music" => music(),
+                    _ => video(),
+                };
+                let news = playback(state, name != "player-plain");
+                run(&mut s, what, vec![Msg::Playing, news]);
+            }
+            "player-reconnecting" => run(
                 &mut s,
-                What::Audio(
-                    r"C:\Music\Symphony No. 9 in D minor, Op. 125 - IV. Finale, Presto - Allegro assai.flac"
-                        .into(),
-                ),
-                vec![Msg::Playing, rates(0)],
+                video(),
+                vec![
+                    Msg::Playing,
+                    playback(PlayState::Playing, true),
+                    Msg::Reconnecting,
+                ],
             ),
+            "sharing-soon" | "sharing-behind" => {
+                let mut to = tv.clone();
+                to.method = Some(Protocol::Dlna);
+                s.begin(screen(), to);
+                s.handle(Msg::Playing);
+                s.handle(rates(0));
+                if name == "sharing-behind" {
+                    s.handle(Msg::Behind(Duration::from_millis(3200)));
+                }
+            }
             "sharing-details" => {
                 run(&mut s, screen(), vec![Msg::Playing, rates(0)]);
                 s.session.as_mut().unwrap().details = true;
@@ -272,15 +368,44 @@ mod scene {
                 video(),
                 vec![Msg::Playing, rates(0), Msg::Reconnecting],
             ),
-            "error" => run(&mut s, video(), vec![Msg::Ended(Some(failure))]),
+            "error" => run(
+                &mut s,
+                video(),
+                vec![Msg::Ended(Some(failure(Reason::NoAnswer)))],
+            ),
             "error-details" => {
-                run(&mut s, video(), vec![Msg::Ended(Some(failure))]);
+                run(
+                    &mut s,
+                    video(),
+                    vec![Msg::Ended(Some(failure(Reason::NoAnswer)))],
+                );
                 s.notice.as_mut().unwrap().details = true;
             }
+            "refused" | "blocked" | "taken" | "not-playable" => {
+                let mut to = tv.clone();
+                let reason = match name {
+                    "refused" => Reason::Refused,
+                    "blocked" => Reason::Blocked,
+                    "taken" => Reason::Taken,
+                    _ => {
+                        to.method = Some(Protocol::Dlna);
+                        Reason::NotPlayable
+                    }
+                };
+                s.begin(video(), to);
+                s.handle(Msg::Ended(Some(failure(reason))));
+            }
+            "only-music" => {
+                let speaker = s.receiver("Kitchen speaker").unwrap().clone();
+                s.refuse(video(), speaker);
+            }
+            "nearby-failed" => s.nearby_failed = true,
             "added" => s.add("192.168.1.20"),
-            "added-only" => {
+            "added-only" | "added-away" => {
                 s.add("192.168.1.20");
-                s.name("192.168.1.20", "Office".into());
+                let answers = name == "added-only";
+                let office = answers.then(|| receiver("Office", None));
+                s.answered("192.168.1.20", office);
                 (0..9).for_each(|_| s.tick());
             }
             "ended-by-receiver" => run(

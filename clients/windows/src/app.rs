@@ -5,10 +5,11 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use crabplay_client::Msg;
-use crabplay_core::{Discovery, Options, ScreenSource, Stopper};
+use crabplay_core::{Discovery, Kind, Options, Protocol, ScreenSource, Stopper};
 use windows_reactor::*;
 
 use crate::model::{self, Ffmpeg, Page, Prompt, Receiver, State, What};
+use crate::player::Player;
 use crate::previews::{Lister, News};
 use crate::settings::{self, Settings};
 use crate::system::{self, FileKind, Window};
@@ -19,6 +20,9 @@ use crate::xaml::Styles;
 /// How long a closed window waits for its session to end (the receiver has
 /// to answer) before the program quits anyway.
 const CLOSE_WAIT: Duration = Duration::from_secs(5);
+
+/// Seconds until the added addresses are asked again that did not answer.
+const ASK_AGAIN: u32 = 15;
 
 const VIDEO: FileKind = FileKind {
     title: |t| t.play_video,
@@ -47,9 +51,13 @@ pub enum Message {
     Go(Page),
     Select(usize),
     AskAddress,
-    /// What the receiver at this address calls itself.
-    Named(String, Option<String>),
+    /// What is at this address, if anything answered there.
+    Answered(String, Option<Box<Receiver>>),
     Forget(String),
+    /// How to reach the receiver with this id; `None`: the best way.
+    ChooseMethod(String, Option<Protocol>),
+    /// Look for receivers that are not on the network.
+    Nearby,
     InstallFfmpeg,
     Installed(Result<(), String>),
 
@@ -62,6 +70,12 @@ pub enum Message {
     Share,
 
     Stop,
+    PlayOrPause,
+    /// Forward or back.
+    Skip(bool),
+    /// The slider is where the file should go on, in seconds.
+    Drag(f64),
+    Release,
     Session(Msg),
     ShowDetails(bool),
     ShowFailure(bool),
@@ -70,8 +84,20 @@ pub enum Message {
     Dismiss,
 
     Typed(String),
-    Answered(bool),
+    /// The dialog was closed, with its button or without.
+    Closed(bool),
     Change(fn(&mut Settings, usize), usize),
+}
+
+impl Message {
+    /// Lets the user choose something of this kind to send.
+    pub fn send(kind: Kind) -> Message {
+        match kind {
+            Kind::Screen => Message::Go(Page::Share),
+            Kind::Video => Message::PlayVideo,
+            Kind::Audio => Message::PlayMusic,
+        }
+    }
 }
 
 /// The session that runs.
@@ -91,6 +117,8 @@ struct App {
     lister: Option<Lister>,
     /// The dialog for a file is open, or will be in a moment.
     picking: bool,
+    /// Seconds since addresses were asked.
+    asked: u32,
     timer: Option<ComponentTimer>,
 }
 
@@ -124,23 +152,42 @@ impl App {
         }
         if let (None, Some(discovery)) = (&self.running, &self.discovery) {
             state.found(discovery.devices());
+            self.asked += 1;
         }
         state.tick();
+        if self.asked >= ASK_AGAIN {
+            self.ask(self.state.unanswered(), cx);
+        }
         self.wait_a_second(cx);
     }
 
-    /// Asks the receivers that are known by their address only for a name.
-    fn ask_names(&self, cx: &ComponentContext<Self>) {
-        let added = self.state.settings.added.iter();
-        for address in added.filter(|a| a.name.is_none()).map(|a| &a.address) {
-            let address = address.clone();
+    /// Asks these addresses who is there.
+    fn ask(&mut self, addresses: Vec<String>, cx: &ComponentContext<Self>) {
+        self.asked = 0;
+        for address in addresses {
             cx.spawn_background(move |_| {
-                let name = crabplay_core::probe(&address, &Options::new())
-                    .ok()
-                    .map(|d| d.name);
-                Message::Named(address, name)
+                let device = crabplay_core::probe(&address, &Options::new()).ok();
+                let answer = device.map(|d| Box::new(Receiver::answering(d)));
+                Message::Answered(address, answer)
             });
         }
+    }
+
+    fn choose_method(&mut self, id: &str, method: Option<Protocol>, cx: &ComponentContext<Self>) {
+        let Some(receiver) = self.state.receiver(id) else {
+            return;
+        };
+        let Some(device) = &receiver.device else {
+            return;
+        };
+        if let Err(e) = crabplay_core::choose_protocol(device, method, &Options::new()) {
+            eprintln!("crabplay: cannot save the method: {e}");
+            return;
+        }
+        // Discovery notices by itself.
+        let asked = receiver.added.then(|| id.to_owned());
+        self.state.choose_method(id, method);
+        self.ask(asked.into_iter().collect(), cx);
     }
 
     fn go(&mut self, page: Page, cx: &ComponentContext<Self>) {
@@ -173,6 +220,10 @@ impl App {
         if self.running.is_some() {
             return;
         }
+        if !to.takes(what.kind()) {
+            self.state.refuse(what, to);
+            return;
+        }
         let (job, options, sound) = self.state.begin(what, to);
         self.state.settings.save();
         self.lister = None;
@@ -184,6 +235,9 @@ impl App {
             }
             let _ = events.clone().complete(Message::Session(msg));
         });
+        if let Some(session) = &mut self.state.session {
+            session.remote = control.remote;
+        }
         self.running = Some(Running {
             stopper: control.stopper,
             ended,
@@ -201,12 +255,12 @@ impl App {
         }
     }
 
-    fn answered(&mut self, yes: bool, cx: &ComponentContext<Self>) {
+    fn closed(&mut self, yes: bool, cx: &ComponentContext<Self>) {
         match &self.state.prompt {
             Some(Prompt::Address { .. }) if yes => {
-                self.state.accept_address();
+                let address = self.state.accept_address();
                 self.state.settings.save();
-                self.ask_names(cx);
+                self.ask(address.into_iter().collect(), cx);
             }
             Some(Prompt::Pin { .. }) if yes => self.state.answer_pin(),
             Some(Prompt::Pin { .. }) => self.stop(),
@@ -220,7 +274,7 @@ impl App {
             if let Some(discovery) = &self.discovery {
                 discovery.resume();
             }
-            self.ask_names(cx);
+            self.ask(self.state.unanswered(), cx);
         }
         self.state.handle(msg);
         // The window is often behind others by now, above all while it
@@ -258,9 +312,10 @@ impl Component for App {
             styles,
             lister: None,
             picking: false,
+            asked: 0,
             timer: None,
         };
-        app.ask_names(cx);
+        app.ask(app.state.unanswered(), cx);
         app.wait_a_second(cx);
         app
     }
@@ -298,15 +353,21 @@ impl Component for App {
                     text: String::new(),
                 });
             }
-            Message::Named(address, name) => {
-                if let Some(name) = name {
-                    state.name(&address, name);
+            Message::Answered(address, answer) => {
+                let named = answer.is_some();
+                state.answered(&address, answer.map(|r| *r));
+                if named {
                     state.settings.save();
                 }
             }
             Message::Forget(address) => {
                 state.forget(&address);
                 state.settings.save();
+            }
+            Message::ChooseMethod(id, method) => self.choose_method(&id, method, cx),
+            Message::Nearby => {
+                state.touched = true;
+                state.nearby_failed = !system::open_wireless_displays();
             }
             Message::InstallFfmpeg => {
                 state.touched = true;
@@ -363,6 +424,12 @@ impl Component for App {
                     self.stop();
                 }
             }
+            Message::PlayOrPause => state.control(|player, remote| player.play_or_pause(remote)),
+            Message::Skip(forward) => state.control(|player, remote| player.skip(forward, remote)),
+            Message::Drag(seconds) => state.control(|player, _| {
+                player.drag(Duration::try_from_secs_f64(seconds).unwrap_or_default());
+            }),
+            Message::Release => state.control(Player::release),
             Message::Session(msg) => self.session(msg, cx),
             Message::ShowDetails(show) => {
                 if let Some(session) = &mut state.session {
@@ -391,7 +458,7 @@ impl Component for App {
                     prompt.edit(&text);
                 }
             }
-            Message::Answered(yes) => self.answered(yes, cx),
+            Message::Closed(yes) => self.closed(yes, cx),
             Message::Change(set, value) => {
                 set(&mut state.settings, value);
                 state.settings.save();
