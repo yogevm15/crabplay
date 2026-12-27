@@ -1,6 +1,7 @@
 package io.github.crabplay
 
 import android.os.Parcelable
+import android.os.SystemClock
 import androidx.annotation.Keep
 import java.nio.ByteBuffer
 import kotlinx.parcelize.Parcelize
@@ -116,11 +117,24 @@ data class Playback(
     val durationMs: Long? = null,
     /** Whether [Native.fileSeek] works. */
     val seekable: Boolean = false,
+    /** When it was at [positionMs], on the clock of [SystemClock.elapsedRealtime]. */
+    val atMs: Long = SystemClock.elapsedRealtime(),
 ) {
     /** By the numbers of [PlaybackListener]. */
     constructor(numbers: LongArray) : this(
         State.entries[numbers[0].toInt()], numbers[1], numbers[2].takeIf { it >= 0 }, numbers[3] != 0L,
     )
+
+    /** Null: [state] does not say it. */
+    val isPaused get() = when (state) {
+        State.PLAYING -> false
+        State.PAUSED -> true
+        State.LOADING, State.RECONNECTING, State.ASKS -> null
+    }
+
+    /** Where it is [now], on that clock: the receiver only says it about once a second. */
+    fun positionMs(now: Long) =
+        if (state == State.PLAYING) (positionMs + now - atMs).coerceAtMost(durationMs ?: Long.MAX_VALUE) else positionMs
 
     /** In the order of `crabplay-ffi`. */
     enum class State {
@@ -242,9 +256,10 @@ object Native {
     /**
      * Has the receiver play the file by itself, in its own quality; blocks until
      * that is over. Takes [fd] over, which is from `detachFd()`. False: the
-     * receiver plays no files, not this one, or it cannot be read more than
-     * once; [streamConnect] may still work on this [stream]. For a receiver
-     * that takes [only] files, a speaker, that throws instead. [receiver] is as
+     * receiver plays no files, not this one, it cannot fetch it from the phone,
+     * or it cannot be read more than once; [streamConnect] may still work on
+     * this [stream]. Where that cannot work either, and for a receiver that
+     * takes [only] files, a speaker, that throws instead. [receiver] is as
      * there. [streamStop] and [streamEnd] end it as they end others.
      */
     @JvmStatic external fun filePlay(

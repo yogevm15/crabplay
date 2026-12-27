@@ -30,13 +30,12 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import io.github.crabplay.R
 
-/** What others have made, and their licences: the files that the build copies from the repository. */
+/** What others have made, and their licences: the files that the build collects. */
 @Composable
 fun LicencesScreen(onBack: () -> Unit) {
     val assets = LocalContext.current.assets
     val read = { file: String -> assets.open("licences/$file").bufferedReader().use { unwrapped(it.readText()) } }
-    val notice = remember { read(NOTICE) }
-    val files = remember { assets.list("licences")!!.sortedWith(String.CASE_INSENSITIVE_ORDER) - NOTICE }
+    val files = remember { assets.list("licences")!!.sortedWith(String.CASE_INSENSITIVE_ORDER) - NOTICE + NOTICE }
     var open by rememberSaveable { mutableStateOf<String?>(null) }
     Page(
         R.string.licences, width = 672.dp,
@@ -46,9 +45,9 @@ fun LicencesScreen(onBack: () -> Unit) {
             contentPadding = insets + PaddingValues(start = 16.dp, top = 16.dp, end = 16.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap),
         ) {
-            item(NOTICE) { LicenceText(notice, Modifier.padding(bottom = 16.dp)) }
             itemsIndexed(files, key = { _, file -> file }) { i, file ->
-                val (what, licence) = file.split(", ")
+                val (what, licence) =
+                    if (file == NOTICE) listOf(stringResource(R.string.notices), stringResource(R.string.notices_text)) else file.split(", ")
                 val isOpen = file == open
                 SegmentedListItem(
                     { open = file.takeUnless { isOpen } }, ListItemDefaults.segmentedShapes(i, files.size),
@@ -77,6 +76,7 @@ private fun LicenceText(text: String, modifier: Modifier) {
     }
 }
 
+/** Where parts of it come from. */
 private const val NOTICE = "NOTICE"
 
 /** Puts lines that were broken for a wide screen together: those that are long, and not a list or a title. */

@@ -159,13 +159,14 @@ class MainActivity : ComponentActivity() {
         override fun answerPin(pin: String) = Controller.answerPin(pin)
         override fun setPlaying(on: Boolean) = Controller.setPlaying(on)
         override fun seek(ms: Long) = Controller.seek(ms)
+        override fun skip(ms: Long) = Controller.skip(ms)
         override fun stop() = Controller.stop()
         override fun dismiss() = Controller.dismiss()
         override fun setOptions(options: Options) = model.setOptions(options)
 
         override fun allowSound() = allow(RECORD_AUDIO)
 
-        override fun lookNearby(on: Boolean) = wifiDirect.want(on)
+        override fun lookNearby(on: Boolean) = model.lookNearby(on)
 
         override fun remove(obstacle: Obstacle) = when (obstacle) {
             Obstacle.NOT_PERMITTED -> allow(*SystemRadio.PERMISSIONS)

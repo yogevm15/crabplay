@@ -175,7 +175,7 @@ fun Sheet(title: String, onClose: () -> Unit, content: @Composable ColumnScope.(
 @Composable
 fun BigButton(
     @DrawableRes icon: Int,
-    @StringRes label: Int,
+    label: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     quiet: Boolean = false,
@@ -193,7 +193,7 @@ fun BigButton(
         val content = @Composable {
             Icon(painterResource(icon), null, Modifier.size(ButtonDefaults.iconSizeFor(height)))
             Spacer(Modifier.width(ButtonDefaults.iconSpacingFor(height)))
-            Text(stringResource(label), textAlign = TextAlign.Center, style = ButtonDefaults.textStyleFor(height))
+            Text(label, textAlign = TextAlign.Center, style = ButtonDefaults.textStyleFor(height))
         }
         if (stacked) Column(horizontalAlignment = Alignment.CenterHorizontally) { content() } else content()
     }

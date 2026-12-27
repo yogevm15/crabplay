@@ -72,6 +72,7 @@ import androidx.compose.ui.unit.dp
 import io.github.crabplay.Health
 import io.github.crabplay.Job
 import io.github.crabplay.Kind
+import io.github.crabplay.Media
 import io.github.crabplay.Phase
 import io.github.crabplay.Protocol
 import io.github.crabplay.R
@@ -91,7 +92,7 @@ fun SessionScreen(state: State, actions: AppActions) {
     when (state) {
         State.Idle -> {}
         is State.Running -> when (val phase = state.phase) {
-            is Phase.Remote -> Player(state.job, phase.playback, actions)
+            is Phase.Remote -> Player(state.job, phase, actions)
             is Phase.Playing -> Playing(state.job, phase, actions)
             is Phase.Connecting -> Connecting(state.job, phase.asks, actions)
             is Phase.Pairing -> {
@@ -125,7 +126,7 @@ private fun Connecting(job: Job, asks: Boolean, actions: AppActions) {
                 Modifier.semantics { liveRegion = LiveRegionMode.Polite },
             )
         },
-        buttons = { BigButton(R.drawable.ic_close, R.string.cancel, actions::stop, Modifier.fillMaxWidth(), quiet = true) },
+        buttons = { BigButton(R.drawable.ic_close, stringResource(R.string.cancel), actions::stop, Modifier.fillMaxWidth(), quiet = true) },
     )
 }
 
@@ -133,18 +134,28 @@ private fun Connecting(job: Job, asks: Boolean, actions: AppActions) {
 @Composable
 private fun Playing(job: Job, phase: Phase.Playing, actions: AppActions) {
     val elapsed = elapsedSeconds(phase.startedAt)
+    // One that speaks DLNA puts some seconds of the picture aside first. It has said by then how far it is behind, or
+    // never will.
+    val starts = elapsed < 15 && phase.behindMs == 0L && job.receiver.method(Kind.SCREEN) == Protocol.DLNA
     var showDetails by rememberSaveable { mutableStateOf(false) }
     SessionLayout(
         LocalResources.current.playing(job.media),
         picture = {
             val progress = phase.durationMs?.let { (elapsed / (it / 1000f)).coerceIn(0f, 1f) } ?: 1f
-            Ring(job.media.kind, progress.takeUnless { phase.health == Health.RECONNECTING })
+            Ring(job.media.kind, progress.takeUnless { phase.health.isLost || starts })
         },
         text = {
-            Note(job.receiver.icon, job.receiver.name)
+            Note(job.receiver.icon, job.receiver.name, maxLines = 1)
             Clock(elapsed, phase.durationMs)
-            HealthLine(phase.health)
-            Delay(phase.behindMs, job)
+            HealthLine(phase.health, starts)
+            // Nobody notices with a film.
+            if (job.media.kind == Kind.SCREEN && phase.behindMs > 0) {
+                val seconds = (phase.behindMs / 1000f).roundToInt().coerceAtLeast(1)
+                Note(
+                    R.drawable.ic_delay, pluralStringResource(R.plurals.behind, seconds, seconds),
+                    Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                )
+            }
             if (phase.silent) Note(R.drawable.ic_silent, stringResource(R.string.silent))
             DetailsButton { showDetails = true }
         },
@@ -158,7 +169,7 @@ fun StopButton(low: Boolean, stop: () -> Unit) {
     // Not like any other button; an error's red would be too close to the icon's coral.
     val stark = ButtonDefaults.buttonColors(MaterialTheme.colorScheme.inverseSurface, MaterialTheme.colorScheme.inverseOnSurface)
     BigButton(
-        R.drawable.ic_stop, R.string.stop, stop, Modifier.fillMaxWidth(), colors = stark,
+        R.drawable.ic_stop, stringResource(R.string.stop), stop, Modifier.fillMaxWidth(), colors = stark,
         height = if (low) ButtonDefaults.MediumContainerHeight else ButtonDefaults.LargeContainerHeight,
     )
 }
@@ -168,9 +179,10 @@ private fun Over(state: State.Over, actions: AppActions) {
     val (title, hint) = LocalResources.current.ended(state)
     val failure = state.failure
     val otherFile = failure?.isAboutFile == true
+    val startMs = state.job.media.startMs
     val again = {
         // The user picks another one.
-        val media = if (otherFile) state.job.media.copy(uri = null, title = null) else state.job.media
+        val media = if (otherFile) Media(state.job.media.kind) else state.job.media
         actions.start(state.job.copy(media = media))
     }
     var showDetails by rememberSaveable { mutableStateOf(false) }
@@ -183,14 +195,15 @@ private fun Over(state: State.Over, actions: AppActions) {
         },
         buttons = { _ ->
             val label = when {
-                otherFile -> R.string.choose_file
-                failure == null -> R.string.start_again
-                failure.code == "locked" -> R.string.share_again
-                else -> R.string.try_again
+                otherFile -> stringResource(R.string.choose_file)
+                startMs > 0 -> stringResource(R.string.continue_at, formatElapsedTime(startMs / 1000))
+                failure == null -> stringResource(R.string.start_again)
+                failure.code == "locked" -> stringResource(R.string.share_again)
+                else -> stringResource(R.string.try_again)
             }
             val icon = if (otherFile) R.drawable.ic_file else R.drawable.ic_again
             BigButton(icon, label, again, Modifier.fillMaxWidth())
-            BigButton(R.drawable.ic_close, R.string.close, actions::dismiss, Modifier.fillMaxWidth(), quiet = true)
+            BigButton(R.drawable.ic_close, stringResource(R.string.close), actions::dismiss, Modifier.fillMaxWidth(), quiet = true)
         },
     )
     if (failure != null && showDetails) Sheet(stringResource(R.string.details), { showDetails = false }) { TechnicalText(failure.detail) }
@@ -314,11 +327,14 @@ private fun Quiet(text: String, modifier: Modifier = Modifier) {
 }
 
 @Composable
-fun Note(@DrawableRes icon: Int, text: String, modifier: Modifier = Modifier) {
-    Row(modifier, Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
+fun Note(@DrawableRes icon: Int, text: String, modifier: Modifier = Modifier, maxLines: Int = Int.MAX_VALUE) {
+    Row(modifier.padding(horizontal = 16.dp), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
         val color = MaterialTheme.colorScheme.onSurfaceVariant
         Icon(painterResource(icon), null, Modifier.size(20.dp), color)
-        Text(text, color = color, style = MaterialTheme.typography.bodyLarge)
+        Text(
+            text, Modifier.weight(1f, fill = false), color = color, maxLines = maxLines, overflow = TextOverflow.Ellipsis,
+            style = MaterialTheme.typography.bodyLarge.copy(lineBreak = LineBreak.Heading),
+        )
     }
 }
 
@@ -347,41 +363,22 @@ private fun elapsedSeconds(startedAt: Long): Long {
 }
 
 @Composable
-private fun HealthLine(health: Health) {
-    val words = stringResource(health.words)
+private fun HealthLine(health: Health, starts: Boolean) {
+    val (icon, label) = when {
+        health == Health.RECONNECTING -> R.drawable.ic_sync to R.string.health_reconnecting
+        health == Health.ASKS -> R.drawable.ic_tv to R.string.allow_there
+        starts -> R.drawable.ic_delay to R.string.health_starts
+        health == Health.SLOW -> R.drawable.ic_slow to R.string.health_slow
+        else -> R.drawable.ic_smooth to R.string.health_smooth
+    }
+    val words = stringResource(label)
     AnimatedContent(
-        health,
+        icon to words,
         Modifier.clearAndSetSemantics {
             text = AnnotatedString(words)
             liveRegion = LiveRegionMode.Polite
         },
-    ) {
-        val icon = when (it) {
-            Health.SMOOTH -> R.drawable.ic_smooth
-            Health.SLOW -> R.drawable.ic_slow
-            Health.RECONNECTING -> R.drawable.ic_sync
-        }
-        Note(icon, stringResource(it.words))
-    }
-}
-
-/** Receivers that put seconds of the picture aside; the first ones say so only later. */
-@Composable
-private fun Delay(behindMs: Long, job: Job) {
-    val text = if (behindMs > 0) {
-        val seconds = (behindMs / 1000f).roundToInt().coerceAtLeast(1)
-        pluralStringResource(R.plurals.behind, seconds, seconds)
-    } else {
-        if (job.receiver.method(Kind.SCREEN) != Protocol.DLNA) return
-        stringResource(R.string.picture_soon)
-    }
-    Note(R.drawable.ic_delay, text, Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-}
-
-private val Health.words get() = when (this) {
-    Health.SMOOTH -> R.string.health_smooth
-    Health.SLOW -> R.string.health_slow
-    Health.RECONNECTING -> R.string.health_reconnecting
+    ) { (icon, words) -> Note(icon, words) }
 }
 
 @Composable

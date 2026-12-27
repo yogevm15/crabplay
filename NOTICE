@@ -21,6 +21,10 @@ TLS certificates are read by rustls-webpki (https://github.com/rustls/webpki),
 Copyright Brian Smith, licensed under the ISC License (crates/crabplay-core/
 LICENSES).
 
+The programs contain Rust's standard library (https://github.com/rust-lang/rust),
+Copyright The Rust Project contributors, licensed under the Apache License,
+Version 2.0 (see LICENSE).
+
 The Android app contains the API library of Shizuku
 (https://github.com/RikkaApps/Shizuku-API), Copyright RikkaW, licensed under
 the MIT License (crates/crabplay-core/LICENSES). It also contains AndroidX

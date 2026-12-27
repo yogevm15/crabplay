@@ -58,7 +58,7 @@ real; try changes on a phone.
 - `MainViewModel` finds receivers and remembers choices; `MainActivity` asks
   Android for permissions, files and the screen.
 - The licences in the settings are the repository's `NOTICE` and licence files,
-  which the build copies into the app.
+  and those of the crates that `crabplay-ffi` links, which the build collects.
 - `Native` is the Rust side. Errors come with a code; `Texts.kt` has the
   words for it. All timestamps are `System.nanoTime()`.
 

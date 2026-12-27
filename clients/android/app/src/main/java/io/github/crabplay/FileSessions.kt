@@ -116,19 +116,29 @@ abstract class FileSession(context: Context, job: Job, options: Options) : Sessi
     protected fun playThere(contents: FileContents): Boolean {
         val file = context.contentResolver.openFileDescriptor(uri, "r") ?: throw FileNotFoundException("$uri")
         val title = job.media.title ?: context.getString(if (contents.videoMime.isEmpty()) R.string.music else R.string.a_video)
-        var plays = false
         return Native.filePlay(
             stream, job.receiver.id, file.detachFd(), title, contents, only = !job.receiver.can(Kind.VIDEO),
-        ) { numbers ->
-            val playback = Playback(numbers)
-            if (!plays && (playback.state == Playback.State.PLAYING || playback.state == Playback.State.PAUSED)) {
-                plays = true
-                remember()
-            }
-            Controller.report(
-                this,
-                if (plays) Phase.Remote(playback) else Phase.Connecting(asks = playback.state == Playback.State.ASKS),
-            )
+        ) { numbers -> follow(Playback(numbers)) { Native.fileSeek(stream, it) } }
+    }
+
+    private var playsThere = false
+    /** Where the receiver has still to go: the file broke off there the last time. */
+    private var startMs = job.media.startMs
+
+    /** Says how the file goes there; [seek] takes the receiver to another place. */
+    fun follow(playback: Playback, seek: (Long) -> Unit) {
+        if (!playsThere && playback.isPaused == null) {
+            return report(Phase.Connecting(asks = playback.state == Playback.State.ASKS))
+        }
+        val now = Phase.Remote(playback)
+        if (!playsThere) {
+            playsThere = true
+            remember()
+        }
+        report(if (startMs > 0) now.seek(startMs) else now)
+        if (startMs > 0 && playback.isPaused != null && playback.seekable) {
+            seek(startMs)
+            startMs = 0
         }
     }
 

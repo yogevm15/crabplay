@@ -42,6 +42,8 @@ interface AppActions {
     fun setPlaying(on: Boolean)
     /** Goes on from there in that file. */
     fun seek(ms: Long)
+    /** Jumps by [ms] in it. */
+    fun skip(ms: Long)
     fun stop()
     fun dismiss()
     fun setOptions(options: Options)
@@ -53,6 +55,9 @@ interface AppActions {
     /** Opens the phone's own screen mirroring ([Nearby.builtIn]). */
     fun openBuiltIn()
 }
+
+/** The receiver that [job] is for, if it is around. */
+private fun Home.found(job: Job) = receivers.find { it.matches(job.receiver.ids) }
 
 private enum class Screen { HOME, PICKER, SETTINGS, LICENCES, SESSION }
 
@@ -82,16 +87,18 @@ fun App(
     val shownOptions by rememberUpdatedState(options)
     val blocked by rememberUpdatedState(soundBlocked)
 
-    // Receivers that are not on the network may need some steps first; then goes on what waits for them.
+    // Receivers that are not on the network may need some steps first, and are only found after them; then goes on what
+    // waits for them.
     var settingUp by rememberSaveable { mutableStateOf(false) }
     var waiting by rememberSaveable { mutableStateOf<Job?>(null) }
     val prepared = remember(actions) {
         object : AppActions by actions {
             override fun start(job: Job) {
                 val isNearby = job.receiver.needs[job.media.kind] == Need.WIFI_DIRECT
-                if (isNearby && shownHome.nearby.obstacles.isNotEmpty()) {
+                if (isNearby && (shownHome.nearby.obstacles.isNotEmpty() || shownHome.found(job) == null)) {
                     waiting = job
-                    lookNearby(true)
+                    actions.lookNearby(true)
+                    settingUp = true
                 } else {
                     actions.start(job)
                 }
@@ -161,12 +168,15 @@ fun App(
             }
         }
         if (settingUp) {
+            val job = waiting
+            val receiver = job?.let(home::found)
             NearbySheet(
                 home.nearby,
+                sought = job?.receiver?.name.takeIf { receiver == null },
                 onReady = {
                     settingUp = false
-                    waiting?.let(actions::start)
                     waiting = null
+                    if (job != null && receiver != null) actions.start(job.copy(receiver = receiver))
                 },
                 onClose = {
                     settingUp = false

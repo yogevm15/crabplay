@@ -1,5 +1,6 @@
 package io.github.crabplay.ui
 
+import android.os.SystemClock
 import android.text.format.DateUtils.formatElapsedTime
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.foundation.layout.Arrangement
@@ -25,6 +26,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -55,73 +57,21 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import io.github.crabplay.Job
 import io.github.crabplay.MediaControls.Companion.SKIP_MS
+import io.github.crabplay.Phase
 import io.github.crabplay.Playback
 import io.github.crabplay.R
 import io.github.crabplay.Receiver
 import io.github.crabplay.playing
-import kotlin.math.abs
 import kotlinx.coroutines.delay
-
-/**
- * Where a file is, for whoever moves it: where the finger is, and then where it let go, until the
- * receiver is there as well.
- */
-class Seeker(private val seek: (Long) -> Unit) {
-    private var playback by mutableStateOf(Playback(Playback.State.LOADING))
-    private var wished by mutableStateOf<Long?>(null)
-    var isHeld by mutableStateOf(false)
-        private set
-    /** It let go, and the receiver is not there yet. */
-    val isWaiting get() = wished != null && !isHeld
-    val positionMs get() = wished ?: playback.positionMs
-
-    /** What the receiver says. */
-    fun follow(now: Playback) {
-        playback = now
-        if (isWaiting && abs(now.positionMs - positionMs) < CLOSE_MS) wished = null
-    }
-
-    /** The finger is there. */
-    fun drag(ms: Long) {
-        isHeld = true
-        wished = ms
-    }
-
-    fun release() {
-        isHeld = false
-        wished?.let(seek)
-    }
-
-    /** Several in a row add up. */
-    fun skip(ms: Long) {
-        if (!playback.seekable || isHeld) return
-        wished = (positionMs + ms).coerceIn(0, playback.durationMs ?: Long.MAX_VALUE)
-        release()
-    }
-
-    /** The receiver did not go there. */
-    fun giveUp() {
-        if (!isHeld) wished = null
-    }
-
-    private companion object {
-        /** It goes on meanwhile, and not every receiver goes to the very second. */
-        const val CLOSE_MS = 5_000
-    }
-}
 
 /** A file that the receiver plays by itself: the controls are for the player there. */
 @Composable
-fun Player(job: Job, playback: Playback, actions: AppActions) {
-    val seeker = remember { Seeker(actions::seek) }
-    LaunchedEffect(playback) { seeker.follow(playback) }
-    LaunchedEffect(seeker.isWaiting, seeker.positionMs) {
-        if (seeker.isWaiting) {
-            delay(PATIENCE_MS)
-            seeker.giveUp()
-        }
-    }
-    val paused = playback.state == Playback.State.PAUSED
+fun Player(job: Job, phase: Phase.Remote, actions: AppActions) {
+    val playback = phase.playback
+    val paused = phase.isPaused
+    /** Where the finger is on the bar. */
+    var held by remember(playback.seekable) { mutableStateOf<Long?>(null) }
+    val skip = { ms: Long -> if (held == null) actions.skip(ms) }
     val focus = remember { FocusRequester() }
     LaunchedEffect(Unit) { focus.requestFocus() }
     SessionLayout(
@@ -130,7 +80,7 @@ fun Player(job: Job, playback: Playback, actions: AppActions) {
             // Also while the slider has the focus, for which an arrow would be a hundredth of the file.
             .onPreviewKeyEvent {
                 val isArrow = it.key == Key.DirectionLeft || it.key == Key.DirectionRight
-                if (isArrow && it.type == KeyEventType.KeyDown) seeker.skip(if (it.key == Key.DirectionRight) SKIP_MS else -SKIP_MS)
+                if (isArrow && it.type == KeyEventType.KeyDown) skip(if (it.key == Key.DirectionRight) SKIP_MS else -SKIP_MS)
                 isArrow
             }
             // Unless it is for the button that has the focus.
@@ -140,15 +90,18 @@ fun Player(job: Job, playback: Playback, actions: AppActions) {
             }
             .focusRequester(focus).focusTarget(),
         picture = {
-            val turns = playback.state == Playback.State.LOADING || playback.state == Playback.State.RECONNECTING
+            val turns = playback.state == Playback.State.LOADING || phase.isLost
             Ring(job.media.kind, if (turns) null else 1f, isStill = paused)
         },
         text = {
-            StateLine(playback.state, job.receiver)
+            StateLine(playback.state, paused, job.receiver)
             // Time goes from left to right in every language.
             CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                Position(playback, seeker)
-                Buttons(paused, playback.seekable, seeker, actions)
+                Position(playback, held ?: position(phase), { held = it }) {
+                    held?.let(actions::seek)
+                    held = null
+                }
+                Buttons(paused, skip.takeIf { playback.seekable }, actions)
             }
         },
         buttons = { low -> StopButton(low, actions::stop) },
@@ -156,10 +109,10 @@ fun Player(job: Job, playback: Playback, actions: AppActions) {
 }
 
 @Composable
-private fun StateLine(state: Playback.State, receiver: Receiver) {
+private fun StateLine(state: Playback.State, paused: Boolean, receiver: Receiver) {
     val words = when (state) {
-        Playback.State.PLAYING -> stringResource(R.string.playing_on, receiver.name)
-        Playback.State.PAUSED -> stringResource(R.string.paused_on, receiver.name)
+        Playback.State.PLAYING, Playback.State.PAUSED ->
+            stringResource(if (paused) R.string.paused_on else R.string.playing_on, receiver.name)
         Playback.State.LOADING -> stringResource(R.string.loading_on, receiver.name)
         Playback.State.RECONNECTING -> stringResource(R.string.health_reconnecting)
         Playback.State.ASKS -> stringResource(R.string.allow_there)
@@ -173,13 +126,27 @@ private fun StateLine(state: Playback.State, receiver: Receiver) {
     ) { Note(if (state == Playback.State.RECONNECTING) R.drawable.ic_sync else receiver.icon, it) }
 }
 
+/** Moves on by itself between the reports, or a second would now and then be left out. */
+@Composable
+private fun position(phase: Phase.Remote): Long {
+    fun now() = phase.positionMs(SystemClock.elapsedRealtime())
+    var position by remember(phase) { mutableLongStateOf(now()) }
+    LaunchedEffect(phase) {
+        while (true) {
+            delay(1000 - position % 1000)
+            position = now()
+        }
+    }
+    return position
+}
+
 /** How far it is, to be moved if the receiver can do that. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun Position(playback: Playback, seeker: Seeker) {
+private fun Position(playback: Playback, positionMs: Long, drag: (Long) -> Unit, release: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val length = playback.durationMs
-    val now = formatElapsedTime(seeker.positionMs / 1000)
+    val now = formatElapsedTime(positionMs / 1000)
     val total = length?.let { formatElapsedTime(it / 1000) }
     val name = stringResource(R.string.position)
     val value = if (total == null) now else stringResource(R.string.position_of, now, total)
@@ -191,9 +158,9 @@ private fun Position(playback: Playback, seeker: Seeker) {
         if (length != null && length > 0) {
             if (playback.seekable) {
                 val state = remember(length) { SliderState(trackRange = 0f..length.toFloat()) }
-                state.value = seeker.positionMs.toFloat()
+                state.value = positionMs.toFloat()
                 Slider(
-                    state, { seeker.drag(it.toLong()) }, spoken, onValueChangeFinished = seeker::release,
+                    state, { drag(it.toLong()) }, spoken, onValueChangeFinished = release,
                     colors = SliderDefaults.colors(
                         thumbColor = colors.tertiary, activeTrackColor = colors.tertiary,
                         inactiveTrackColor = colors.tertiaryContainer,
@@ -201,7 +168,7 @@ private fun Position(playback: Playback, seeker: Seeker) {
                 )
             } else {
                 LinearProgressIndicator(
-                    { (seeker.positionMs / length.toFloat()).coerceIn(0f, 1f) },
+                    { (positionMs / length.toFloat()).coerceIn(0f, 1f) },
                     spoken.padding(vertical = 20.dp), colors.tertiary, colors.tertiaryContainer,
                 )
             }
@@ -220,16 +187,16 @@ private fun Position(playback: Playback, seeker: Seeker) {
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-private fun Buttons(paused: Boolean, seekable: Boolean, seeker: Seeker, actions: AppActions) {
+private fun Buttons(paused: Boolean, skip: ((Long) -> Unit)?, actions: AppActions) {
     val colors = MaterialTheme.colorScheme
-    val skip = @Composable { icon: Int, label: Int, ms: Long ->
+    val skipButton = @Composable { icon: Int, label: Int, ms: Long ->
         FilledTonalIconButton(
-            { seeker.skip(ms) }, IconButtonDefaults.shapes(), Modifier.size(IconButtonDefaults.mediumContainerSize()),
+            { skip?.invoke(ms) }, IconButtonDefaults.shapes(), Modifier.size(IconButtonDefaults.mediumContainerSize()),
             colors = IconButtonDefaults.filledTonalIconButtonColors(colors.tertiaryContainer, colors.onTertiaryContainer),
-        ) { Icon(painterResource(icon), stringResource(label), Modifier.size(IconButtonDefaults.mediumIconSize)) }
+        ) { Icon(painterResource(icon), stringResource(label), Modifier.size(IconButtonDefaults.largeIconSize)) }
     }
     Row(Modifier.padding(vertical = 8.dp), Arrangement.spacedBy(16.dp), Alignment.CenterVertically) {
-        if (seekable) skip(R.drawable.ic_back_10, R.string.skip_back, -SKIP_MS)
+        if (skip != null) skipButton(R.drawable.ic_back_10, R.string.skip_back, -SKIP_MS)
         FilledIconButton(
             { actions.setPlaying(paused) }, IconButtonDefaults.shapes(IconButtonDefaults.largeRoundShape),
             Modifier.size(80.dp), colors = IconButtonDefaults.filledIconButtonColors(colors.tertiary, colors.onTertiary),
@@ -239,9 +206,6 @@ private fun Buttons(paused: Boolean, seekable: Boolean, seeker: Seeker, actions:
                 stringResource(if (paused) R.string.play else R.string.pause), Modifier.size(40.dp),
             )
         }
-        if (seekable) skip(R.drawable.ic_forward_10, R.string.skip_forward, SKIP_MS)
+        if (skip != null) skipButton(R.drawable.ic_forward_10, R.string.skip_forward, SKIP_MS)
     }
 }
-
-/** How long the receiver may take to go to another place. */
-private const val PATIENCE_MS = 10_000L

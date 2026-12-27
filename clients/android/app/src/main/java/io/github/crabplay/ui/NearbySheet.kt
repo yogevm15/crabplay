@@ -4,13 +4,16 @@ import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Button
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SegmentedListItem
 import androidx.compose.material3.Surface
@@ -20,6 +23,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -38,13 +42,17 @@ import io.github.crabplay.Obstacle
 import io.github.crabplay.R
 import kotlinx.coroutines.delay
 
-/** What to do before CrabPlay reaches receivers that are not on the network. [onReady]: nothing is left. */
+/**
+ * What to do before CrabPlay reaches receivers that are not on the network. [sought]: the name of the one that something
+ * waits for, until it is found. [onReady]: nothing is left.
+ */
 @Composable
-fun NearbySheet(nearby: Nearby, onReady: () -> Unit, onClose: () -> Unit, actions: AppActions) {
+fun NearbySheet(nearby: Nearby, sought: String?, onReady: () -> Unit, onClose: () -> Unit, actions: AppActions) {
     // The phone's own way is easier, if it has one.
     var own by rememberSaveable { mutableStateOf(!nearby.builtIn) }
-    LaunchedEffect(nearby.obstacles.isEmpty()) {
-        if (nearby.obstacles.isEmpty()) {
+    val isPrepared = nearby.exists && nearby.obstacles.isEmpty()
+    LaunchedEffect(isPrepared, sought) {
+        if (isPrepared && sought == null) {
             // The user sees the last step done.
             delay(700)
             onReady()
@@ -52,6 +60,7 @@ fun NearbySheet(nearby: Nearby, onReady: () -> Unit, onClose: () -> Unit, action
     }
     Sheet(stringResource(R.string.nearby), onClose) {
         when {
+            isPrepared && sought != null -> Search(sought)
             !own -> {
                 Explanation(R.string.nearby_built_in)
                 Button(
@@ -69,6 +78,32 @@ fun NearbySheet(nearby: Nearby, onReady: () -> Unit, onClose: () -> Unit, action
             else -> {
                 Explanation(R.string.nearby_why)
                 Steps(nearby, actions::remove)
+            }
+        }
+    }
+}
+
+/** For a receiver that was found before. */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun Search(name: String) {
+    var takesLong by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        delay(15_000)
+        takesLong = true
+    }
+    Row(
+        Modifier.padding(vertical = 16.dp).semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
+        Arrangement.spacedBy(16.dp), Alignment.CenterVertically,
+    ) {
+        LoadingIndicator()
+        Column {
+            Text(stringResource(R.string.looking_for, name), style = MaterialTheme.typography.titleMedium)
+            if (takesLong) {
+                Text(
+                    stringResource(R.string.error_direct_text),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium,
+                )
             }
         }
     }

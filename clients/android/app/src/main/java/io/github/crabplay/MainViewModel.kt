@@ -6,6 +6,7 @@ import android.net.Network
 import android.net.wifi.WifiManager
 import android.os.SystemClock
 import android.util.Log
+import android.widget.Toast
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -57,6 +58,10 @@ class MainViewModel(app: Application, private val saved: SavedStateHandle) : And
     private val preferences = Preferences(app)
     private val wifiDirect = WifiDirect.of(app)
 
+    init {
+        if (saved[NEARBY] ?: false) wifiDirect.want(true)
+    }
+
     private val media = saved.getStateFlow<Media?>(MEDIA, null)
     private val chosen = MutableStateFlow(preferences.receiver)
     private val typed = MutableStateFlow(preferences.address)
@@ -89,25 +94,22 @@ class MainViewModel(app: Application, private val saved: SavedStateHandle) : And
         if (state is State.Running && state.phase is Phase.Playing) played + state.job.receiver.ids else played
     }.distinctUntilChanged()
 
-    /** What answered at the typed address since the app started. */
-    private var answer: Receiver? = null
+    /** Goes up with every change to another network. */
+    private val moves = MutableStateFlow(0)
+    /** What answered at the typed address since the app started, on this network. */
+    @Volatile private var answer: Receiver? = null
 
-    /** The receiver at the typed address, which is asked what it is until it answers. */
-    private val added = combine(looks, typed, ::Pair).flatMapLatest { (looks, address) ->
+    /** The receiver at the typed address. */
+    private val added = combine(looks, typed, moves, ::Triple).flatMapLatest { (looks, address) ->
         when {
             !looks -> emptyFlow()
             address == null -> flowOf(null)
-            else -> flow {
-                val unknown = Receiver(address, preferences.addressName ?: address)
-                var known = answer?.takeIf { it.id == address }
-                emit(known ?: unknown)
-                while (known == null) {
-                    known = ask(address)
-                    answer = known
-                    emit(known ?: unknown.copy(missing = true))
-                    if (known == null) delay(ASK_AGAIN_MS)
-                }
-            }.flowOn(Dispatchers.IO)
+            else -> {
+                val known = answer?.takeIf { it.id == address }
+                watch(known, Receiver(address, preferences.addressName ?: address)) {
+                    ask(address)?.also { answer = it }
+                }.flowOn(Dispatchers.IO)
+            }
         }
     }
 
@@ -190,6 +192,10 @@ class MainViewModel(app: Application, private val saved: SavedStateHandle) : And
             if (network != searched || since == 0L) {
                 // Another network has other receivers, maybe of the same name.
                 Native.forgetReceivers()
+                if (since != 0L) {
+                    answer = null
+                    moves.update { it + 1 }
+                }
                 searched = network
                 since = SystemClock.elapsedRealtime()
             }
@@ -211,8 +217,19 @@ class MainViewModel(app: Application, private val saved: SavedStateHandle) : And
                 Native.choose(receiver.id, method?.id)
             } catch (e: CodedException) {
                 Log.w(Session.TAG, "the choice is not kept", e)
+                methods.update { it - receiver.id }
+                withContext(Dispatchers.Main) {
+                    val app = getApplication<Application>()
+                    Toast.makeText(app, app.getString(R.string.choice_not_kept, receiver.name), Toast.LENGTH_LONG).show()
+                }
             }
         }
+    }
+
+    /** Also looks for receivers that are not on the network, or no longer; Android may end the app while the user prepares that. */
+    fun lookNearby(on: Boolean) {
+        saved[NEARBY] = on
+        wifiDirect.want(on)
     }
 
     /** Lists the receiver at [address] as well (null: no longer) and selects it. */
@@ -261,8 +278,26 @@ class MainViewModel(app: Application, private val saved: SavedStateHandle) : And
     private companion object {
         const val MEDIA = "media"
         const val PENDING = "pending"
+        const val NEARBY = "nearby"
         const val POLL_MS = 500L
         const val HELP_AFTER_MS = 8_000
-        const val ASK_AGAIN_MS = 10_000L
+    }
+}
+
+/**
+ * The receiver at an address that the user gave: [known], or [unknown] until something answers when it is [asked][ask],
+ * again and again as long as somebody listens. It is missing when nothing answers. One that has answered before may only
+ * have missed the question; it is asked twice.
+ */
+fun watch(known: Receiver?, unknown: Receiver, ask: () -> Receiver?): Flow<Receiver> = flow {
+    var receiver = known ?: unknown
+    var misses = if (known == null) 1 else 0
+    emit(receiver)
+    while (true) {
+        val answer = ask()
+        if (answer != null) receiver = answer
+        misses = if (answer != null) 0 else misses + 1
+        emit(receiver.copy(missing = misses > 1))
+        delay(if (answer != null) 30_000 else 10_000)
     }
 }

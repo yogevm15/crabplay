@@ -1,6 +1,7 @@
 package io.github.crabplay
 
 import android.annotation.SuppressLint
+import android.os.SystemClock
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -43,12 +44,31 @@ object Controller {
     @Synchronized
     fun setPlaying(on: Boolean) {
         session?.let { Native.filePlaying(it.stream, on) }
+        update { it.setPlaying(on) }
     }
 
     /** Goes on from there in that file. */
     @Synchronized
     fun seek(ms: Long) {
         session?.let { Native.fileSeek(it.stream, ms) }
+        update { it.seek(ms) }
+    }
+
+    /** Jumps by [ms] in it. Several in a row add up. */
+    @Synchronized
+    fun skip(ms: Long) {
+        val phase = (current.value as? State.Running)?.phase as? Phase.Remote
+        phase?.afterJump(ms, SystemClock.elapsedRealtime())?.let(::seek)
+    }
+
+    /** The receiver had time enough to do what the user asked for. */
+    @Synchronized
+    fun giveUp() = update { it.giveUp() }
+
+    private fun update(change: (Phase.Remote) -> Phase.Remote) {
+        val running = current.value as? State.Running ?: return
+        val phase = running.phase as? Phase.Remote ?: return
+        current.value = running.copy(phase = change(phase))
     }
 
     /** The user has seen how it ended. */
@@ -66,17 +86,32 @@ object Controller {
 
     @Synchronized
     fun report(from: Session, phase: Phase) {
-        if (session === from) current.value = State.Running(from.job, phase)
+        if (session !== from) return
+        val last = (current.value as? State.Running)?.phase
+        val next = if (phase is Phase.Remote && last is Phase.Remote) last.follow(phase.playback) else phase
+        current.value = State.Running(from.job, next)
     }
 
     @Synchronized
     fun ended(from: Session, end: Session.End) {
         if (session !== from) return
         session = null
+        val job = from.job.copy(media = from.job.media.copy(startMs = place(from.job.media)))
         current.value = when (end) {
             Session.End.Quiet -> State.Idle
-            Session.End.ByReceiver -> State.Over(from.job)
-            is Session.End.Failed -> State.Over(from.job, end.failure)
+            Session.End.ByReceiver -> State.Over(job)
+            is Session.End.Failed -> State.Over(job, end.failure)
         }
     }
+
+    /** Where another session can go on with [media]. */
+    private fun place(media: Media): Long {
+        // It has not come that far.
+        val phase = (current.value as? State.Running)?.phase as? Phase.Remote ?: return media.startMs
+        val ms = phase.positionMs(SystemClock.elapsedRealtime())
+        return if (phase.playback.seekable && ms >= WORTH_MS) ms else 0
+    }
+
+    /** Nobody minds to see less than that again. */
+    private const val WORTH_MS = 10_000
 }

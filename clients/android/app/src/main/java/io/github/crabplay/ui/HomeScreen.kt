@@ -244,7 +244,8 @@ private fun ReceiverItem(
     index: Int, count: Int, modifier: Modifier,
 ) {
     val shapes = ListItemDefaults.segmentedShapes(index, count)
-    val hasChoice = receiver.methods.size > 1
+    // The choice is only kept for one that answers.
+    val hasChoice = receiver.methods.size > 1 && !receiver.missing
     // The button is higher than the text.
     val padding = PaddingValues(horizontal = 16.dp, vertical = if (hasChoice) 12.dp else 16.dp)
     val icon = @Composable { Icon(painterResource(receiver.icon), null) }
@@ -378,7 +379,7 @@ private fun Actions(receiver: Receiver?, start: (Media) -> Unit, inRow: Boolean,
     val limits = receiver?.let { LocalResources.current.limits(it) }
     val share = @Composable { modifier: Modifier, large: Boolean ->
         BigButton(
-            R.drawable.ic_screen, R.string.share_screen, { start(Media(Kind.SCREEN)) }, modifier,
+            R.drawable.ic_screen, stringResource(R.string.share_screen), { start(Media(Kind.SCREEN)) }, modifier,
             height = if (large) ButtonDefaults.LargeContainerHeight else ButtonDefaults.MediumContainerHeight,
             whyNot = limits.takeIf { receiver?.can(Kind.SCREEN) == false },
         )
@@ -386,11 +387,11 @@ private fun Actions(receiver: Receiver?, start: (Media) -> Unit, inRow: Boolean,
     val stacked = !inRow && LocalWindowInfo.current.containerDpSize.width / LocalDensity.current.fontScale < 340.dp
     val files = @Composable { modifier: Modifier ->
         BigButton(
-            R.drawable.ic_video, R.string.play_video, { start(Media(Kind.VIDEO)) }, modifier, quiet = true, stacked,
+            R.drawable.ic_video, stringResource(R.string.play_video), { start(Media(Kind.VIDEO)) }, modifier, quiet = true, stacked,
             whyNot = limits.takeIf { receiver?.can(Kind.VIDEO) == false },
         )
         BigButton(
-            R.drawable.ic_music, R.string.play_music, { start(Media(Kind.AUDIO)) }, modifier,
+            R.drawable.ic_music, stringResource(R.string.play_music), { start(Media(Kind.AUDIO)) }, modifier,
             // All that a speaker can do.
             quiet = receiver?.can(Kind.VIDEO) != false, stacked,
             whyNot = limits.takeIf { receiver?.can(Kind.AUDIO) == false },

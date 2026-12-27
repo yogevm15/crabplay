@@ -95,8 +95,17 @@ abstract class Session(
     /** Makes the session's threads end. */
     protected fun end() = over.countDown()
 
+    @Volatile private var phase: Phase = Phase.Connecting()
+
+    protected fun report(phase: Phase) {
+        this.phase = phase
+        Controller.report(this, phase)
+    }
+
     /** Offers this picture and sound; returns the picture that the receiver takes. */
     protected fun connect(width: Int, height: Int, fps: Int, audioRate: Int, audioChannels: Int): Picture {
+        asks = false
+        report(Phase.Connecting())
         while (true) {
             val asked = pinsAsked
             try {
@@ -122,14 +131,21 @@ abstract class Session(
     override fun ask(): String? {
         pins.clear()
         if (isOver) return null
-        Controller.report(this, Phase.Pairing(again = pinsAsked++ > 0))
+        report(Phase.Pairing(again = pinsAsked++ > 0))
         val pin = pins.poll(PIN_TIMEOUT_MIN, TimeUnit.MINUTES)?.ifEmpty { null }
-        if (pin != null) Controller.report(this, Phase.Connecting())
+        if (pin != null) report(Phase.Connecting())
         return pin
     }
 
-    /** Called by the core while it connects. */
-    override fun asks() = Controller.report(this, Phase.Connecting(asks = true))
+    /** The TV asks its viewer whether to allow this, or did when it was connected the last time. */
+    @Volatile private var asks = false
+
+    /** Called by the core while it connects, also again after a loss. */
+    override fun asks() {
+        asks = true
+        // [monitor] says it later.
+        if (phase is Phase.Connecting) report(Phase.Connecting(asks = true))
+    }
 
     fun answerPin(pin: String) {
         pins.offer(pin)
@@ -163,7 +179,8 @@ abstract class Session(
             }
             val (health, rates) = meter.next(stats, SystemClock.elapsedRealtime())
             encoder.quality = meter.quality
-            Controller.report(this, Phase.Playing(startedAt, health, rates, durationMs, silent, behindMs = stats[5]))
+            if (health != Health.RECONNECTING) asks = false
+            report(Phase.Playing(startedAt, if (asks) Health.ASKS else health, rates, durationMs, silent, behindMs = stats[5]))
         }
     }
 

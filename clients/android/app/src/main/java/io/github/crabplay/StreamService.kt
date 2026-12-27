@@ -26,6 +26,8 @@ import androidx.core.content.IntentCompat
 import java.util.concurrent.Executors
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.flow.map
@@ -57,13 +59,22 @@ class StreamService : Service() {
             Controller.state.onEach(::control).filterIsInstance<State.Running>().map(::Notice).distinctUntilChanged()
                 .collect { notifications.notify(RUNNING_ID, notification(it)) }
         }
+        scope.launch {
+            Controller.state.map { state ->
+                ((state as? State.Running)?.phase as? Phase.Remote)?.takeUnless { it.isLost }?.wish
+            }.distinctUntilChanged().collectLatest { wish ->
+                if (wish == null || wish.isDone) return@collectLatest
+                delay(PATIENCE_MS)
+                Controller.giveUp()
+            }
+        }
     }
 
     /** Has Android's controls follow a file that the receiver plays, and only that. */
     private fun control(state: State) {
         val phase = (state as? State.Running)?.phase
         if (phase is Phase.Remote) {
-            (controls ?: MediaControls(this).also { controls = it }).show(state.job, phase.playback)
+            (controls ?: MediaControls(this).also { controls = it }).show(state.job, phase)
         } else {
             controls?.release()
             controls = null
@@ -158,20 +169,28 @@ class StreamService : Service() {
         val receiver = running.job.receiver.name
         val what = resources.playing(running.job.media)
         val lost = getString(R.string.health_reconnecting)
+        val asks = getString(R.string.allow_there)
         return when (val phase = running.phase) {
             is Phase.Connecting -> Notice(
                 getString(if (phase.asks) R.string.allow_there else R.string.connecting, receiver),
                 if (phase.asks) getString(R.string.allow_there_text, receiver) else "", startedAt = null,
             )
             is Phase.Pairing -> Notice(getString(R.string.pin_title), getString(R.string.pin_text, receiver), startedAt = null)
-            is Phase.Playing ->
-                Notice(what, if (phase.health == Health.RECONNECTING) lost else receiver, phase.startedAt)
+            is Phase.Playing -> {
+                val text = when (phase.health) {
+                    Health.RECONNECTING -> lost
+                    Health.ASKS -> asks
+                    Health.SMOOTH, Health.SLOW -> receiver
+                }
+                Notice(what, text, phase.startedAt)
+            }
             is Phase.Remote -> {
-                val state = phase.playback.state
-                Notice(
-                    what, if (state == Playback.State.RECONNECTING) lost else receiver,
-                    startedAt = null, playing = state != Playback.State.PAUSED,
-                )
+                val text = when (phase.playback.state) {
+                    Playback.State.RECONNECTING -> lost
+                    Playback.State.ASKS -> asks
+                    else -> receiver
+                }
+                Notice(what, text, startedAt = null, playing = !phase.isPaused)
             }
         }
     }
@@ -238,6 +257,8 @@ class StreamService : Service() {
         private const val PAUSE = "pause"
         private const val EXTRA_JOB = "job"
         private const val EXTRA_CONSENT = "consent"
+        /** How long a receiver may take to do what the user asked for. */
+        private const val PATIENCE_MS = 10_000L
 
         /** Starts [job], instead of what runs now; the screen needs the [consent] Android asked for. */
         fun start(context: Context, job: Job, consent: Intent? = null) {

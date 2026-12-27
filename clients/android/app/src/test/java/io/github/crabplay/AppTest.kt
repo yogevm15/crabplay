@@ -1,11 +1,14 @@
 package io.github.crabplay
 
+import android.os.SystemClock
+import android.text.format.DateUtils.formatElapsedTime
 import androidx.activity.ComponentActivity
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
@@ -67,8 +70,18 @@ class AppTest {
         override fun answerExplanation(allow: Boolean) { done += allow }
         override fun cancelStart() { done += "cancel" }
         override fun answerPin(pin: String) { done += pin }
-        override fun setPlaying(on: Boolean) { done += if (on) "play" else "pause" }
-        override fun seek(ms: Long) { done += ms }
+        override fun setPlaying(on: Boolean) {
+            done += if (on) "play" else "pause"
+            wish { it.setPlaying(on) }
+        }
+        override fun seek(ms: Long) {
+            done += ms
+            wish { it.seek(ms) }
+        }
+        override fun skip(ms: Long) {
+            done += "skip $ms"
+            wish { it.seek(it.afterJump(ms, SystemClock.elapsedRealtime())!!) }
+        }
         override fun stop() { done += "stop" }
         override fun dismiss() { state = State.Idle }
         override fun setOptions(options: Options) { this@AppTest.options = options }
@@ -76,6 +89,12 @@ class AppTest {
         override fun lookNearby(on: Boolean) { home = home.copy(nearby = home.nearby.copy(wanted = on)) }
         override fun remove(obstacle: Obstacle) { done += obstacle }
         override fun openBuiltIn() { done += "built-in" }
+    }
+
+    /** As [Controller] does it. */
+    private fun wish(change: (Phase.Remote) -> Phase.Remote) {
+        val running = state as State.Running
+        state = running.copy(phase = change(running.phase as Phase.Remote))
     }
 
     private fun show() = rule.setContent {
@@ -299,6 +318,29 @@ class AppTest {
         rule.onNodeWithText("About 3 seconds behind").assertIsDisplayed()
         state = State.Running(SCREEN, Phase.Playing(startedAt = 0, behindMs = 600))
         rule.onNodeWithText("About 1 second behind").assertIsDisplayed()
+        // Nobody notices with a film.
+        state = State.Running(Job(Media(Kind.VIDEO), TV), Phase.Playing(startedAt = 0, behindMs = 3_400))
+        rule.onAllNodesWithText("behind", substring = true).assertCountEquals(0)
+    }
+
+    @Test
+    fun `a TV that shows the picture later is not said to be running smoothly before`() {
+        fun sharing(seconds: Int, health: Health = Health.SMOOTH, behindMs: Long = 0): State {
+            val renderer = Receiver("dlna:1", "Old TV", mapOf(Kind.SCREEN to listOf(Protocol.DLNA)))
+            val startedAt = SystemClock.elapsedRealtime() - seconds * 1000
+            return State.Running(Job(Media(Kind.SCREEN), renderer), Phase.Playing(startedAt, health, behindMs = behindMs))
+        }
+        state = sharing(2)
+        show()
+        rule.onNodeWithText("Starting on the TV…").assertIsDisplayed()
+        rule.onAllNodesWithText("Running smoothly").assertCountEquals(0)
+        state = sharing(3, Health.RECONNECTING)
+        rule.onNodeWithText("Connection lost. Reconnecting…").assertIsDisplayed()
+        // It has said how far it is behind, or never will.
+        for (later in listOf(sharing(4, behindMs = 3_000), sharing(16))) {
+            state = later
+            rule.onNodeWithText("Running smoothly").assertIsDisplayed()
+        }
     }
 
     @Test
@@ -316,7 +358,7 @@ class AppTest {
         rule.onNodeWithContentDescription("Position")
             .assert(hasStateDescription("01:20 of 03:00"))
             .performSemanticsAction(SemanticsActions.SetProgress) { assertTrue(it(120_000f)) }
-        assertEquals(listOf<Any>("pause", 70_000L, 80_000L, 120_000L), done)
+        assertEquals(listOf<Any>("pause", "skip 10000", "skip 10000", 120_000L), done)
         done.clear()
 
         state = there(Playback.State.PAUSED)
@@ -324,7 +366,7 @@ class AppTest {
         rule.onNodeWithContentDescription("Play").performClick()
         state = there(Playback.State.PLAYING, seekable = false)
         rule.onAllNodesWithContentDescription("Forward 10 seconds").assertCountEquals(0)
-        rule.onNodeWithContentDescription("Position").assert(hasStateDescription("02:00 of 03:00"))
+        rule.onNodeWithContentDescription("Position").assert(hasStateDescription("01:00 of 03:00"))
         click("Stop")
         assertEquals(listOf<Any>("play", "stop"), done)
     }
@@ -338,7 +380,48 @@ class AppTest {
             pressKey(Key.DirectionLeft)
             pressKey(Key.DirectionRight)
         }
-        assertEquals(listOf<Any>("pause", 50_000L, 60_000L), done)
+        assertEquals(listOf<Any>("pause", "skip -10000", "skip 10000"), done)
+    }
+
+    @Test
+    fun `the finger on the bar is not moved, and tells the receiver when it lets go`() {
+        fun at(ms: Long) = State.Running(SCREEN, Phase.Remote(Playback(Playback.State.PAUSED, ms, 200_000, seekable = true)))
+        state = at(20_000)
+        show()
+        val bar = rule.onNodeWithContentDescription("Position")
+        bar.performTouchInput { down(centerLeft) }
+        bar.performTouchInput { moveTo(center) }
+        val there = bar.fetchSemanticsNode().config[SemanticsProperties.StateDescription]
+        state = at(21_000)
+        bar.assert(hasStateDescription(there))
+        assertEquals(emptyList<Any>(), done)
+        bar.performTouchInput { up() }
+        assertEquals(there, "${formatElapsedTime(done.single() as Long / 1000)} of 03:20")
+        bar.assert(hasStateDescription(there))
+    }
+
+    @Test
+    fun `a paused film stays paused while the connection is lost, and can be told to play on`() {
+        val paused = Phase.Remote(Playback(Playback.State.PAUSED, 60_000, 180_000, seekable = true))
+        state = State.Running(SCREEN, paused.follow(Playback(Playback.State.RECONNECTING, 60_000, 180_000, seekable = true)))
+        show()
+        rule.onNodeWithText("Connection lost. Reconnecting…").assertIsDisplayed()
+        rule.onNodeWithContentDescription("Play").performClick()
+        rule.onNodeWithContentDescription("Pause").assertIsDisplayed()
+        assertEquals(listOf<Any>("play"), done)
+    }
+
+    @Test
+    fun `the time goes on between the reports`() {
+        val at = SystemClock.elapsedRealtime()
+        val playback = Playback(Playback.State.PLAYING, 60_000, 180_000, seekable = true, atMs = at)
+        state = State.Running(SCREEN, Phase.Remote(playback))
+        show()
+        val bar = rule.onNodeWithContentDescription("Position")
+        bar.assert(hasStateDescription("01:00 of 03:00"))
+        SystemClock.setCurrentTimeMillis(SystemClock.uptimeMillis() + 1_200)
+        rule.mainClock.advanceTimeBy(1_000)
+        bar.assert(hasStateDescription("01:01 of 03:00"))
     }
 
     @Test
@@ -364,6 +447,32 @@ class AppTest {
         rule.onAllNodesWithText("Install Shizuku").assertCountEquals(0)
         val job = Job(Media(Kind.SCREEN), BEAMER)
         assertEquals(listOf(Obstacle.NOT_PERMITTED, Obstacle.SHIZUKU_MISSING, Obstacle.SHIZUKU_STOPPED, job), done)
+    }
+
+    @Test
+    fun `waits until a receiver nearby is found again`() {
+        home = Home(listOf(BEAMER), BEAMER, nearby = Nearby(exists = true, obstacles = listOf(Obstacle.WIFI_OFF)))
+        show()
+        click("Share screen")
+        home = Home(listOf(TV), nearby = Nearby(exists = true, wanted = true))
+        rule.onNodeWithText("Looking for Beamer…").assertExists()
+        rule.mainClock.advanceTimeBy(16_000)
+        rule.onNodeWithText("Make sure that it’s on, near", substring = true).assertExists()
+        assertEquals(emptyList<Any>(), done)
+        // Better known by now.
+        val beamer = BEAMER.copy(id = "miracast:03", otherIds = listOf(BEAMER.id))
+        home = home.copy(receivers = listOf(TV, beamer))
+        rule.waitForIdle()
+        rule.mainClock.advanceTimeBy(1_000)
+        rule.onAllNodesWithText("Looking for Beamer…").assertCountEquals(0)
+        assertEquals(listOf(Job(Media(Kind.SCREEN), beamer)), done)
+
+        // Nothing is in the way, but it has gone meanwhile.
+        home = home.copy(receivers = listOf(TV))
+        state = State.Over(Job(Media(Kind.SCREEN), beamer), Failure("direct-failed", ""))
+        click("Try again")
+        rule.onNodeWithText("Looking for Beamer…").assertExists()
+        assertEquals(1, done.size)
     }
 
     @Test
@@ -421,6 +530,18 @@ class AppTest {
     }
 
     @Test
+    fun `a film goes on where it broke off`() {
+        val film = Job(Media(Kind.VIDEO, title = "Norway", startMs = 2_354_000), TV)
+        state = State.Over(film)
+        show()
+        click("Continue at 39:14")
+        assertEquals(listOf(film), done)
+        state = State.Over(film, Failure("not-playable", ""))
+        click("Choose another file")
+        assertEquals(Job(Media(Kind.VIDEO), TV), done.last())
+    }
+
+    @Test
     fun `a file that cannot play is not tried again`() {
         val film = Media(Kind.VIDEO, title = "Norway")
         state = State.Over(Job(film, TV), Failure("unplayable", "no decoder"))
@@ -449,11 +570,17 @@ class AppTest {
         rule.onNodeWithText("Open-source licences").performScrollTo().performClick()
         val list = rule.onNode(hasScrollAction())
         val files = rule.activity.assets.list("licences")!!.toList() - "NOTICE"
-        assertTrue("$files", "opus, BSD-3-Clause" in files && "crabplay-fairplay, LGPL-3.0" in files)
+        // From the repository, and from what cargo has downloaded.
+        val some = listOf("opus, BSD-3-Clause", "crabplay-fairplay, LGPL-3.0 (with GPL-3.0)", "ring, Apache-2.0 AND ISC", "bytes, MIT")
+        assertTrue("$files", files.containsAll(some))
         for (file in files) list.performScrollToNode(hasText(file.substringBefore(", ")))
         list.performScrollToNode(hasText("openh264"))
         click("openh264")
         rule.onNodeWithText("Copyright (c) 2013, Cisco Systems", substring = true).assertExists()
+        list.performScrollToNode(hasText("Notices"))
+        click("Notices")
+        rule.onNodeWithText("tvpipe", substring = true).assertExists()
+        rule.onAllNodesWithText("Windows", substring = true).assertCountEquals(0)
         rule.onNodeWithContentDescription("Back").performClick()
         rule.onNodeWithText("Resolution").assertExists()
     }

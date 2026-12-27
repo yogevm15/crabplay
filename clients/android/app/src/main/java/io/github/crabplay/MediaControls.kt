@@ -7,6 +7,7 @@ import android.media.VolumeProvider
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.os.Bundle
+import android.os.SystemClock
 
 /**
  * Android's own controls for a file that the receiver plays: on the lock screen, in the shade, on
@@ -18,8 +19,8 @@ class MediaControls(private val context: Context) {
             override fun onPlay() = Controller.setPlaying(true)
             override fun onPause() = Controller.setPlaying(false)
             override fun onSeekTo(pos: Long) = Controller.seek(pos)
-            override fun onRewind() = skip(-SKIP_MS)
-            override fun onFastForward() = skip(SKIP_MS)
+            override fun onRewind() = Controller.skip(-SKIP_MS)
+            override fun onFastForward() = Controller.skip(SKIP_MS)
             override fun onStop() = Controller.stop()
             override fun onCustomAction(action: String, extras: Bundle?) = onStop()
         })
@@ -30,25 +31,20 @@ class MediaControls(private val context: Context) {
     val style: Notification.MediaStyle get() = Notification.MediaStyle().setMediaSession(session.sessionToken)
 
     /** What the controls show. The system moves the position on by itself. */
-    fun show(job: Job, playback: Playback) {
+    fun show(job: Job, phase: Phase.Remote) {
         session.setMetadata(
             MediaMetadata.Builder()
                 .putString(MediaMetadata.METADATA_KEY_TITLE, context.resources.playing(job.media))
                 .putString(MediaMetadata.METADATA_KEY_ARTIST, job.receiver.name)
                 // Without one there is no bar.
-                .putLong(MediaMetadata.METADATA_KEY_DURATION, playback.durationMs ?: -1)
+                .putLong(MediaMetadata.METADATA_KEY_DURATION, phase.playback.durationMs ?: -1)
                 .build(),
         )
-        session.setPlaybackState(playback.forAndroid(context.getString(R.string.stop)))
+        session.setPlaybackState(phase.forAndroid(context.getString(R.string.stop)))
         session.isActive = true
     }
 
     fun release() = session.release()
-
-    private fun skip(ms: Long) {
-        val playback = ((Controller.state.value as? State.Running)?.phase as? Phase.Remote)?.playback ?: return
-        Controller.seek((playback.positionMs + ms).coerceAtLeast(0))
-    }
 
     companion object {
         /** How far the buttons and keys jump. */
@@ -57,18 +53,22 @@ class MediaControls(private val context: Context) {
 }
 
 /** For the media session. Besides play and pause, it only shows buttons with a label, as [stop] is one. */
-fun Playback.forAndroid(stop: String): PlaybackState {
-    val now = when (state) {
-        Playback.State.PLAYING -> PlaybackState.STATE_PLAYING
-        Playback.State.PAUSED -> PlaybackState.STATE_PAUSED
-        else -> PlaybackState.STATE_BUFFERING
+fun Phase.Remote.forAndroid(stop: String): PlaybackState {
+    val state = when {
+        isPaused -> PlaybackState.STATE_PAUSED
+        // Has no button to pause it.
+        playback.state == Playback.State.LOADING -> PlaybackState.STATE_BUFFERING
+        else -> PlaybackState.STATE_PLAYING
     }
+    // Until the receiver is where it shall go, the time stands still.
+    val runs = !isPaused && playback.state == Playback.State.PLAYING && wish.toMs == null
+    val now = SystemClock.elapsedRealtime()
     val always = PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or
         PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_STOP
     val moves = PlaybackState.ACTION_SEEK_TO or PlaybackState.ACTION_REWIND or PlaybackState.ACTION_FAST_FORWARD
     return PlaybackState.Builder()
-        .setActions(if (seekable) always or moves else always)
-        .setState(now, positionMs, 1f)
+        .setActions(if (playback.seekable) always or moves else always)
+        .setState(state, positionMs(now), if (runs) 1f else 0f, now)
         .addCustomAction("stop", stop, R.drawable.ic_stop)
         .build()
 }
