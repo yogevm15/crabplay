@@ -9,7 +9,7 @@ use std::time::Duration;
 use crate::error::{Error, Result};
 use crate::net::device::Device;
 use crate::net::discover;
-use crate::net::probe::probe;
+use crate::net::probe::{ask_renderer, probe};
 use crate::net::receiver::Receiver;
 use crate::types::Protocol;
 
@@ -228,12 +228,24 @@ pub fn locate(wanted: &Wanted) -> Result<Place> {
 /// Looks a receiver up again, which may have a new address by now; the known
 /// one if browsing does not find it, or cannot.
 pub fn look_up(target: &Target) -> Target {
-    let elsewhere = target.on_network() && !target.asked;
-    let Some(known) = target.receiver.as_ref().filter(|_| elsewhere) else {
+    look_up_with(target, ask_renderer)
+}
+
+fn look_up_with(target: &Target, ask: impl FnOnce(IpAddr) -> Result<Receiver>) -> Target {
+    let known = target.receiver.as_ref().filter(|_| target.on_network());
+    let Some(known) = known else {
         return target.clone();
     };
-    find_again(known, target.protocol)
-        .and_then(|r| Place::Found(Box::new(r)).target(target.protocol))
+    let place = match (target.asked, target.protocol) {
+        (false, protocol) => find_again(known, protocol).map(|r| Place::Found(Box::new(r))),
+        // It has another port after every start.
+        (true, Protocol::Dlna) => {
+            ask(target.addr.ip()).map(|r| Place::Asked(Box::new(r.or(known))))
+        }
+        (true, _) => return target.clone(),
+    };
+    place
+        .and_then(|place| place.target(target.protocol))
         .unwrap_or_else(|e| {
             debug!("{}: {e}", target.label());
             target.clone()
@@ -284,6 +296,29 @@ fn reach_with<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::net::receiver::tests::dlna;
+
+    #[test]
+    fn a_renderer_at_a_given_address_is_asked_where_it_is_now() {
+        let at = |port| {
+            let mut renderer = dlna("TV", "10.0.0.5");
+            renderer.location = format!("http://10.0.0.5:{port}/dmr");
+            Receiver {
+                dlna: Some(renderer),
+                ..Receiver::default()
+            }
+        };
+        let before = Place::Asked(Box::new(at(1000)));
+        let before = before.target(Protocol::Dlna).unwrap();
+        let now = look_up_with(&before, |ip| {
+            assert_eq!(ip, before.addr.ip());
+            Ok(at(2000))
+        });
+        assert_eq!((now.addr.port(), now.asked), (2000, true));
+        assert_eq!(now.receiver.unwrap().dlna, at(2000).dlna);
+        let gone = look_up_with(&before, |_| Err(Error::timeout("no answer")));
+        assert_eq!(gone.addr, before.addr);
+    }
 
     #[test]
     fn a_moved_receiver_is_looked_up_once() {
