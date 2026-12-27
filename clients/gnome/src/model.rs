@@ -241,7 +241,7 @@ impl Session {
                 self.network.update(rates);
             }
             Msg::NoSound => self.silent = true,
-            Msg::Ended(_) => {}
+            Msg::Asks | Msg::Playback(_) | Msg::Behind(_) | Msg::Ended(_) => {}
         }
     }
 }
@@ -254,6 +254,11 @@ pub fn explain(reason: Reason, receiver: &str) -> (String, String) {
         Reason::ConnectionLost => gettext("Connection Lost"),
         Reason::PairingFailed => gettext("Pairing Failed"),
         Reason::PairingLost => gettext_with("{} Wants to Pair Again", receiver),
+        Reason::Refused => gettext_with("{} Did Not Allow It", receiver),
+        Reason::Blocked => gettext_with("{} Cannot Reach This Computer", receiver),
+        Reason::Taken => gettext_with("{} Plays Something Else", receiver),
+        Reason::NotPlayable => gettext_with("{} Cannot Play This File", receiver),
+        Reason::WifiDirectFailed => gettext_with("Cannot Connect to {}", receiver),
         Reason::ReceiverUnsupported => gettext_with("{} Cannot Play This", receiver),
         Reason::ComputerUnsupported => gettext("This Computer Cannot Do This"),
         Reason::NoCapture => gettext("The Screen Cannot Be Shared"),
@@ -273,6 +278,15 @@ pub fn explain(reason: Reason, receiver: &str) -> (String, String) {
             gettext("After several wrong PINs, wait a few minutes before you try again.")
         }
         Reason::PairingLost => gettext("Try again, and enter the PIN it shows."),
+        Reason::Refused => gettext("Try again, and allow CrabPlay when the TV asks."),
+        Reason::Blocked => {
+            gettext("Allow CrabPlay in the firewall of this computer, then try again.")
+        }
+        Reason::Taken => gettext("Try again to play this there instead."),
+        Reason::NotPlayable => gettext("Try another file, or another receiver."),
+        Reason::WifiDirectFailed => gettext(
+            "Make sure that it is on, near, and shows its screen mirroring page. Allow this computer there if it asks.",
+        ),
         Reason::ReceiverUnsupported => {
             gettext("It lacks something that is needed. The details say what.")
         }

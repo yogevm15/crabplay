@@ -1,4 +1,5 @@
 use std::fmt;
+use std::time::Duration;
 
 use crabplay_core::Stats;
 
@@ -34,15 +35,20 @@ impl fmt::Display for Rates {
 }
 
 impl Rates {
-    /// The elapsed time: `1:05`, `1:02:03`.
+    /// The elapsed time.
     pub fn clock(&self) -> String {
-        let s = self.elapsed_ms / 1000;
-        let (h, m, s) = (s / 3600, s / 60 % 60, s % 60);
-        if h > 0 {
-            format!("{h}:{m:02}:{s:02}")
-        } else {
-            format!("{m}:{s:02}")
-        }
+        clock(Duration::from_millis(self.elapsed_ms))
+    }
+}
+
+/// A time or a length: `1:05`, `1:02:03`.
+pub fn clock(time: Duration) -> String {
+    let s = time.as_secs();
+    let (h, m, s) = (s / 3600, s / 60 % 60, s % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
     }
 }
 

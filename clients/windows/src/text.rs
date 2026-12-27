@@ -200,6 +200,16 @@ texts! {
     pairing_lost_hint
     pin_late
     pin_late_hint
+    refused
+    refused_hint
+    blocked
+    blocked_hint
+    taken
+    taken_hint
+    not_playable
+    not_playable_hint
+    direct_failed
+    direct_failed_hint
     receiver_cannot
     receiver_cannot_hint
     computer_cannot

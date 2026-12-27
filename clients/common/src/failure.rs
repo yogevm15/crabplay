@@ -27,6 +27,16 @@ pub enum Reason {
     PairingFailed,
     /// The receiver has forgotten the pairing.
     PairingLost,
+    /// Somebody said no at the receiver.
+    Refused,
+    /// The receiver cannot connect to this computer: a firewall, mostly.
+    Blocked,
+    /// Something else plays there by now.
+    Taken,
+    /// The receiver plays no such file, in none of the forms it was offered.
+    NotPlayable,
+    /// The receiver could not be joined by Wi-Fi Direct.
+    WifiDirectFailed,
     /// The receiver lacks something.
     ReceiverUnsupported,
     /// This computer lacks something.
@@ -55,6 +65,11 @@ impl Reason {
             (Some("no-receiver" | "unreachable"), _) => Reason::NoAnswer,
             (Some("connection-lost"), _) => Reason::ConnectionLost,
             (Some("pairing-required"), _) => Reason::PairingLost,
+            (Some("refused"), _) => Reason::Refused,
+            (Some("blocked"), _) => Reason::Blocked,
+            (Some("taken"), _) => Reason::Taken,
+            (Some("not-playable"), _) => Reason::NotPlayable,
+            (Some("direct-failed"), _) => Reason::WifiDirectFailed,
             (Some("fairplay-required"), _) => Reason::ReceiverUnsupported,
             (_, ErrorKind::Auth) => Reason::PairingFailed,
             // Errors of the receiver's name it.
@@ -72,6 +87,11 @@ impl Reason {
             Reason::ConnectionLost => "The connection was lost",
             Reason::PairingFailed => "Pairing failed",
             Reason::PairingLost => return format!("{device} wants to be paired again"),
+            Reason::Refused => return format!("{device} did not allow it"),
+            Reason::Blocked => return format!("{device} cannot reach this computer"),
+            Reason::Taken => return format!("{device} plays something else"),
+            Reason::NotPlayable => return format!("{device} cannot play this file"),
+            Reason::WifiDirectFailed => return format!("Cannot connect to {device}"),
             Reason::ReceiverUnsupported => "This does not work with this receiver",
             Reason::ComputerUnsupported => "This computer cannot do this",
             Reason::NoCapture => "The screen cannot be shared",
@@ -95,6 +115,17 @@ impl Reason {
                 "After several wrong PINs, wait a few minutes, then try again."
             }
             Reason::PairingLost => "Try again, and enter the PIN it shows.",
+            Reason::Refused => "Try again, and allow CrabPlay when the TV asks.",
+            Reason::Blocked => {
+                "Allow CrabPlay in the firewall of this computer, then try again. Both have to be \
+                 on the same network."
+            }
+            Reason::Taken => "Try again to play this there instead.",
+            Reason::NotPlayable => "Try another file, or another receiver.",
+            Reason::WifiDirectFailed => {
+                "Make sure that it is on, near, and shows its screen mirroring page. Allow this \
+                 computer there if it asks."
+            }
             Reason::ReceiverUnsupported => {
                 "It lacks something that is needed. The details say what."
             }
@@ -163,6 +194,22 @@ mod tests {
                 .with_code("connection-lost")
                 .with_device("Living Room");
             assert_eq!(Reason::of(&e), Some(Reason::ConnectionLost));
+        }
+    }
+
+    #[test]
+    fn what_the_user_can_do_something_about() {
+        for (code, reason) in [
+            ("refused", Reason::Refused),
+            ("blocked", Reason::Blocked),
+            ("taken", Reason::Taken),
+            ("not-playable", Reason::NotPlayable),
+            ("direct-failed", Reason::WifiDirectFailed),
+        ] {
+            let e = Error::unsupported("x").with_code(code).with_device("Den");
+            let failure = Failure::of_error(&e).unwrap();
+            assert_eq!(failure.reason, reason);
+            assert!(failure.title.contains("Den"), "{}", failure.title);
         }
     }
 

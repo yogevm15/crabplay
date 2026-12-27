@@ -524,7 +524,7 @@ impl App {
         );
         let settings = self.settings.borrow().clone();
         let messages = self.messages.clone();
-        let stopper = crabplay_client::start(
+        let control = crabplay_client::start(
             job(&media, &settings),
             self.options(&media, &receiver, &settings),
             settings.sound,
@@ -533,7 +533,7 @@ impl App {
             },
         );
         self.running.replace(Some(Running {
-            stopper,
+            stopper: control.stopper,
             inhibitor,
             pin: None,
         }));

@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use crabplay_client::RateMeter;
+use crabplay_client::{clock, RateMeter};
 use crabplay_core::events::ReceiverState;
 use crabplay_core::{
     Device, Event, Kind, Need, Options, PlayState, Playback, Protocol, Session, Stopper,
@@ -326,16 +326,9 @@ fn session_options(args: &Args, kind: Kind) -> crabplay_core::Result<Options> {
 
 /// How a file plays that the receiver plays by itself: `1:23 of 45:00, paused`.
 fn playback(p: &Playback) -> String {
-    let time = |d: Duration| {
-        let secs = d.as_secs();
-        match (secs / 3600, secs / 60 % 60, secs % 60) {
-            (0, m, s) => format!("{m}:{s:02}"),
-            (h, m, s) => format!("{h}:{m:02}:{s:02}"),
-        }
-    };
-    let mut line = time(p.position);
+    let mut line = clock(p.position);
     if let Some(duration) = p.duration {
-        line += &format!(" of {}", time(duration));
+        line += &format!(" of {}", clock(duration));
     }
     line += match p.state {
         PlayState::Buffering => ", loading",

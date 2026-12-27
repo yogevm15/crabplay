@@ -9,7 +9,7 @@ use super::rejoin::{is_loss, Backoff};
 use super::ways::{self, How};
 use super::{connect_all, receiver_failed, resolve_all, PlayerConnector};
 use crate::ctx::Ctx;
-use crate::error::{Error, Result};
+use crate::error::{Error, ErrorKind, Result};
 use crate::events::{
     ConnectedEvent, EndInfo, EndReason, Event, ReceiverEnd, ReceiverEndInfo, ReceiverState,
     ReceiverStats,
@@ -138,7 +138,11 @@ pub(super) fn load<'a>(
         if let Err(e) = player.stop() {
             debug!("{}: stop: {e}", player.name());
         }
-        return Err(e);
+        // It takes none of the forms that there are of the file.
+        return Err(match (e.kind(), e.code()) {
+            (ErrorKind::Unsupported, None) => e.with_code("not-playable"),
+            _ => e,
+        });
     }
     Ok(Loaded {
         player,
@@ -283,7 +287,6 @@ fn reconnect(player: &mut dyn Player, loss: Error, window: Duration, ctx: &Ctx) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::ErrorKind;
     use crate::events::Events;
     use crate::net::http::{Conn, Headers, Request, Version};
     use crate::net::receiver::{self, tests::cast};
@@ -783,7 +786,7 @@ mod tests {
     /// alone does not ask for it either.
     #[test]
     fn a_refused_file_is_told_from_a_blocked_connection() {
-        for code in [None, Some("blocked")] {
+        for (code, expected) in [(None, "not-playable"), (Some("blocked"), "blocked")] {
             let refuse = move || {
                 let e = Error::unsupported("no");
                 match code {
@@ -796,7 +799,7 @@ mod tests {
             let e = result.unwrap_err();
             assert_eq!(
                 (e.kind(), e.code()),
-                (ErrorKind::Unsupported, code)
+                (ErrorKind::Unsupported, Some(expected))
             );
         }
     }

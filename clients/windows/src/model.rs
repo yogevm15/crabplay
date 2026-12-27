@@ -424,6 +424,11 @@ fn explain(reason: Reason, receiver: &str) -> (String, &'static str) {
         Reason::ConnectionLost => (t.connection_over, t.connection_over_hint),
         Reason::PairingFailed => (t.pairing_failed, t.pairing_failed_hint),
         Reason::PairingLost => (t.pairing_lost, t.pairing_lost_hint),
+        Reason::Refused => (t.refused, t.refused_hint),
+        Reason::Blocked => (t.blocked, t.blocked_hint),
+        Reason::Taken => (t.taken, t.taken_hint),
+        Reason::NotPlayable => (t.not_playable, t.not_playable_hint),
+        Reason::WifiDirectFailed => (t.direct_failed, t.direct_failed_hint),
         Reason::ReceiverUnsupported => (t.receiver_cannot, t.receiver_cannot_hint),
         Reason::ComputerUnsupported => (t.computer_cannot, t.computer_cannot_hint),
         Reason::NoCapture => (t.no_capture, t.no_capture_hint),
@@ -864,7 +869,7 @@ impl State {
                 });
             }
             Msg::Paired => session.answered = false,
-            Msg::NoSound => {}
+            Msg::NoSound | Msg::Asks | Msg::Playback(_) | Msg::Behind(_) => {}
         }
     }
 

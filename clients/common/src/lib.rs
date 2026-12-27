@@ -10,10 +10,12 @@ use std::sync::{mpsc, Arc, OnceLock};
 use std::time::Duration;
 
 use crabplay_core::events::ReceiverState;
-use crabplay_core::{pair_with, Event, Options, PinRequest, ScreenSource, Session, Stopper};
+use crabplay_core::{
+    pair_with, Event, Options, PinRequest, Playback, Remote, ScreenSource, Session, Stopper,
+};
 
 pub use failure::{Failure, Reason};
-pub use stats::{RateMeter, Rates};
+pub use stats::{clock, RateMeter, Rates};
 
 /// Logs to stderr: warnings, or what `$CRABPLAY_LOG` says (`error` to
 /// `trace`).
@@ -67,8 +69,17 @@ pub enum Msg {
     Playing,
     /// The connection was lost and is being restored.
     Reconnecting,
-    /// About every second while it plays.
+    /// The receiver asks its viewer whether to allow this. The job goes on
+    /// when somebody does.
+    Asks,
+    /// About every second while a picture is sent.
     Rates(Rates),
+    /// Instead of [`Msg::Rates`], how it goes with a file that the receiver
+    /// plays by itself: on every change, and about every second. Then
+    /// [`Control::remote`] works.
+    Playback(Playback),
+    /// The receiver shows the picture this much later than others would.
+    Behind(Duration),
     /// The screen is shared, but there is no sound to go with it.
     NoSound,
     /// The job is over, with what went wrong or that the receiver ended it.
@@ -76,21 +87,34 @@ pub enum Msg {
     Ended(Option<Failure>),
 }
 
+/// What the user does with a running job.
+#[derive(Debug, Clone)]
+pub struct Control {
+    /// Works from the start, also while the job connects.
+    pub stopper: Stopper,
+    /// Pauses and moves a file that the receiver plays by itself. What comes
+    /// of it is in [`Msg::Playback`].
+    pub remote: Remote,
+}
+
 /// Starts `job` with `options` (which name the receiver) on a thread of its
-/// own and returns at once. The stopper works from the start; the job has
-/// ended when [`Msg::Ended`] comes.
+/// own and returns at once. The job has ended when [`Msg::Ended`] comes.
 pub fn start(
     job: Job,
     mut options: Options,
     sound: bool,
     send: impl Fn(Msg) + Clone + Send + 'static,
-) -> Stopper {
+) -> Control {
     let screen = matches!(job, Job::Screen(_));
     // An audio file without its sound would be nothing.
     if !sound && !matches!(job, Job::Audio(_)) {
         options = options.no_audio();
     }
-    let stopper = Stopper::new();
+    let control = Control {
+        stopper: Stopper::new(),
+        remote: Remote::new(),
+    };
+    let mut playing = false;
     let mut meter = RateMeter::default();
     let (events, pins) = (send.clone(), send.clone());
     let answered = Arc::new(AtomicBool::new(false));
@@ -107,7 +131,8 @@ pub fn start(
         pin
     };
     let options = options
-        .stopper(stopper.clone())
+        .stopper(control.stopper.clone())
+        .remote(control.remote.clone())
         .on_pin(ask.clone())
         .on_event(move |e| match e {
             Event::Started(s) => {
@@ -117,6 +142,7 @@ pub fn start(
                 }
             }
             Event::Paired(_) => events(Msg::Paired),
+            Event::Receiver(r) if r.state == ReceiverState::Asks => events(Msg::Asks),
             Event::Receiver(r) if r.state == ReceiverState::Lost => {
                 events(Msg::Reconnecting);
             }
@@ -124,9 +150,17 @@ pub fn start(
                 events(Msg::Playing);
             }
             Event::Stats(s) => events(Msg::Rates(meter.next(s))),
+            Event::Playback(p) => {
+                // It began before the first news of it.
+                if !std::mem::replace(&mut playing, true) {
+                    events(Msg::Playing);
+                }
+                events(Msg::Playback(*p));
+            }
+            Event::Behind(b) => events(Msg::Behind(b.by)),
             _ => {}
         });
-    let asked = stopper.clone();
+    let asked = control.stopper.clone();
     std::thread::spawn(move || {
         #[cfg(windows)]
         let _awake = awake::Awake::new(screen);
@@ -154,7 +188,7 @@ pub fn start(
         // What fails because the user stopped it is not news.
         send(Msg::Ended(failure.filter(|_| !asked.stopped())));
     });
-    stopper
+    control
 }
 
 /// Keeps the computer from going to sleep: nobody touches it while it plays
@@ -200,8 +234,8 @@ mod tests {
     fn run(job: Job, options: Options, sound: bool) -> (Stopper, mpsc::Receiver<Msg>) {
         let (tx, rx) = mpsc::channel();
         let options = options.storage(Storage::memory());
-        let stopper = start(job, options, sound, move |m| tx.send(m).unwrap());
-        (stopper, rx)
+        let control = start(job, options, sound, move |m| tx.send(m).unwrap());
+        (control.stopper, rx)
     }
 
     fn end(rx: &mpsc::Receiver<Msg>) -> Option<Failure> {

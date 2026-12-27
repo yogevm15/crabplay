@@ -178,13 +178,16 @@ impl App {
         self.lister = None;
         let (over, ended) = mpsc::channel();
         let events = cx.completion();
-        let stopper = crabplay_client::start(job, options, sound, move |msg| {
+        let control = crabplay_client::start(job, options, sound, move |msg| {
             if matches!(msg, Msg::Ended(_)) {
                 let _ = over.send(());
             }
             let _ = events.clone().complete(Message::Session(msg));
         });
-        self.running = Some(Running { stopper, ended });
+        self.running = Some(Running {
+            stopper: control.stopper,
+            ended,
+        });
         // Its multicasts compete with the stream for the Wi-Fi.
         if let Some(discovery) = &self.discovery {
             discovery.pause();
