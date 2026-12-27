@@ -374,6 +374,36 @@ fn does_what_the_receiver_asks_for() {
     wait("pictures again", || !tv.pictures().is_empty());
 }
 
+/// The sound alone needs more than the network carries. Both go on, and what
+/// arrives is no older than usual.
+#[test]
+fn a_slow_network_gets_sound_and_picture() {
+    let tv = FakeSink::tv();
+    let mut session = Session::start(&tv).unwrap();
+    session.play(10).unwrap();
+    tv.slow_down(1_200_000 / 8);
+    session.play(10).unwrap();
+    tv.pictures();
+    let heard = tv.sound();
+    session.play(3 * FPS).unwrap();
+    let pictures = tv.pictures();
+    assert!(pictures.len() > 50, "{}", pictures.len());
+    let late = pictures
+        .iter()
+        .map(|p| p.at.saturating_duration_since(p.due));
+    assert!(late.max().unwrap() < Duration::from_millis(100));
+    let heard = tv.sound() - heard;
+    assert!(heard > Duration::from_secs(1), "{heard:?}");
+
+    // Nothing that is old follows.
+    tv.slow_down(0);
+    let heard = tv.sound();
+    session.play(10).unwrap();
+    let heard = tv.sound() - heard;
+    assert!(heard < Duration::from_millis(600), "{heard:?}");
+    session.sink.stop().unwrap();
+}
+
 #[test]
 fn notices_every_way_to_leave() {
     for request in ["TEARDOWN", "hang up"] {

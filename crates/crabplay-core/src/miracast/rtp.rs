@@ -3,12 +3,13 @@
 //!
 //! A picture leaves in small bursts, because a keyframe sent at once overruns
 //! the receiver's buffers. Sound goes in between, so it does not wait for
-//! large pictures. The receiver does not say what it lost, but a wireless
-//! network that is too slow holds the packets back here: pictures that wait
-//! too long are dropped, up to the next keyframe.
+//! large pictures, nor they for it. The receiver does not say what it lost, but
+//! a wireless network that is too slow holds the packets back here: pictures
+//! that wait too long are dropped, up to the next keyframe, and so is sound
+//! that is due before it leaves.
 //!
 //! Receivers expect sound all the time once it was announced. Whatever does
-//! not come in time is replaced by silence.
+//! not come in time from the source is replaced by silence.
 //!
 //! Sources: Miracast Specification 2.3, Annex B.2 (RTP); RFC 2250 (MPEG-TS in
 //! RTP), RFC 3550.
@@ -63,8 +64,6 @@ const TICK: Duration = Duration::from_millis(25);
 const GUARD: u64 = ticks(Duration::from_millis(20));
 /// Frames of sound that come too late in a row before a warning.
 const LATE_FRAMES: u32 = 100;
-/// The most silence to send at once, after a pause.
-const MAX_GAP: u64 = ticks(Duration::from_secs(1));
 
 /// When a receiver gets keyframes besides those that it needs: at first it
 /// may still be starting its player and lose what comes.
@@ -360,9 +359,10 @@ impl SoundLine {
         })
     }
 
-    /// What to send for `frame`: maybe silence first. Nothing if silence has
-    /// taken its place already.
-    fn take(&mut self, frame: SoundFrame) -> Vec<SoundFrame> {
+    /// What to send at `now` for `frame`: maybe silence first. Nothing if
+    /// silence has taken its place already, or if the network held it back
+    /// until it was due.
+    fn take(&mut self, frame: SoundFrame, now: u64) -> Vec<SoundFrame> {
         if frame.pts + self.frame / 2 < self.next {
             self.late += 1;
             if self.late == LATE_FRAMES {
@@ -372,15 +372,19 @@ impl SoundLine {
             return Vec::new();
         }
         self.late = 0;
-        let mut out = self.fill(frame.pts.saturating_sub(self.frame / 2));
+        if frame.pts < now {
+            self.next = frame.pts + self.frame;
+            return Vec::new();
+        }
+        let mut out = self.fill(now, frame.pts.saturating_sub(self.frame / 2));
         self.next = frame.pts + self.frame;
         out.push(frame);
         out
     }
 
-    /// Silence for the frames that are due by `until`.
-    fn fill(&mut self, until: u64) -> Vec<SoundFrame> {
-        self.next = self.next.max(until.saturating_sub(MAX_GAP));
+    /// Silence for the frames that are due between `now` and `until`.
+    fn fill(&mut self, now: u64, until: u64) -> Vec<SoundFrame> {
+        self.next = self.next.max(now);
         let mut out = Vec::new();
         while self.next < until {
             out.push(SoundFrame {
@@ -412,6 +416,8 @@ pub struct Sender {
     last_pts: u64,
     /// When the next burst may leave.
     next_burst: Instant,
+    /// Sound went last: a burst comes first now, however much sound waits.
+    sounded: bool,
     next_tick: Instant,
     sequence: u16,
     ssrc: [u8; 4],
@@ -447,6 +453,7 @@ impl Sender {
             queued: now,
             last_pts: 0,
             next_burst: now,
+            sounded: false,
             next_tick: now,
             sequence: u16::from_le_bytes(random_array()?),
             ssrc: random_array()?,
@@ -458,7 +465,8 @@ impl Sender {
         loop {
             let done = match self.next(shared) {
                 Next::Sound(frame) => {
-                    let frames = self.sound.as_mut().map(|line| line.take(frame));
+                    let now = self.clock.at(Instant::now());
+                    let frames = self.sound.as_mut().map(|line| line.take(frame, now));
                     self.send_sound(frames.unwrap_or_default());
                     Ok(())
                 }
@@ -494,8 +502,11 @@ impl Sender {
             }
             // The time in the first packet must not come after a later one.
             let begun = self.picture.is_empty() || self.out > 0;
-            if begun {
+            let burst_is_due = now >= self.next_burst;
+            let sounded = std::mem::take(&mut self.sounded);
+            if begun && !(sounded && burst_is_due) {
                 if let Some(frame) = st.sound.pop_front() {
+                    self.sounded = true;
                     return Next::Sound(frame);
                 }
                 if now >= self.next_tick {
@@ -503,12 +514,14 @@ impl Sender {
                 }
             }
             let mut until = self.next_tick;
-            if now < self.next_burst {
+            if !burst_is_due {
                 until = until.min(self.next_burst);
             } else if !self.picture.is_empty() {
                 return Next::Burst;
             } else if let Some(picture) = st.next_picture(now, self.wait) {
                 return Next::Picture(picture);
+            } else if sounded {
+                continue;
             }
             let wait = until.saturating_duration_since(now);
             st = shared
@@ -571,7 +584,7 @@ impl Sender {
         }
         self.next_tick = now + TICK;
         if let Some(line) = &mut self.sound {
-            let silence = line.fill(time + GUARD);
+            let silence = line.fill(time, time + GUARD);
             let next = line.next.saturating_sub(time + GUARD);
             let next = Duration::from_micros(next * 1000 / 90);
             self.next_tick = self.next_tick.min(now + next);
@@ -722,7 +735,7 @@ mod tests {
         let sound = |pts| SoundFrame { pts, data: vec![1] };
         let mut line = SoundLine::new(Sound::Lpcm, 9000).unwrap();
         let mut take = |pts| -> Vec<(u64, bool)> {
-            let frames = line.take(sound(pts));
+            let frames = line.take(sound(pts), 0);
             let silent = |f: SoundFrame| (f.pts, f.data.len() == 1920);
             frames.into_iter().map(silent).collect()
         };
@@ -734,12 +747,19 @@ mod tests {
         assert_eq!(take(14_400), [(13_505, true), (14_400, false)]);
 
         // It stays away: silence takes its place, also when it comes late.
-        let filled: Vec<u64> = line.fill(17_000).iter().map(|f| f.pts).collect();
+        let filled: Vec<u64> = line.fill(0, 17_000).iter().map(|f| f.pts).collect();
         assert_eq!(filled, [15_300, 16_200]);
-        assert!(line.take(sound(16_300)).is_empty());
-        assert_eq!(line.take(sound(17_000)).len(), 1);
+        assert!(line.take(sound(16_300), 0).is_empty());
+        assert_eq!(line.take(sound(17_000), 0).len(), 1);
         // Not an hour of it after a pause.
-        assert!(line.fill(3600 * 90_000).len() <= 100);
+        let hour = 3600 * 90_000;
+        assert_eq!(line.fill(hour, hour + GUARD).len(), 2);
+
+        // Neither sound nor silence for what the network held back.
+        let late = hour + GUARD + 9000;
+        assert!(line.take(sound(late - 900), late).is_empty());
+        let next: Vec<u64> = line.take(sound(late), late).iter().map(|f| f.pts).collect();
+        assert_eq!(next, [late]);
 
         let aac = SoundLine::new(Sound::Aac, 0).unwrap();
         assert_eq!((aac.frame, &aac.silence[..2]), (1920, &[0xff, 0xf1][..]));
