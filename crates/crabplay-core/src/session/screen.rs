@@ -1,16 +1,29 @@
 //! Screen sharing: a session whose input is the screen or a window.
 //!
+//! The picture comes from one of two:
+//!
 //! - **portal** (Linux on Wayland, with the `portal` feature): the
-//!   desktop's ScreenCast portal and PipeWire (`media::portal`); [`play`]
-//!   encodes the frames with ffmpeg (`media::live`) or, without one, the
-//!   built-in encoder.
-//! - **ffmpeg** (elsewhere): ffmpeg input arguments for this OS
+//!   desktop's ScreenCast portal and PipeWire (`media::portal`).
+//! - **ffmpeg** (elsewhere): an ffmpeg that only captures
+//!   (`media::capture`), with input arguments for this OS
 //!   (`media::screencap`: x11grab, ddagrab/gfxcapture, avfoundation).
-//!   [`play`] encodes the frames as it does the portal's
-//!   (`media::capture`), or leaves everything to one ffmpeg when that
-//!   captures the sound, too.
+//!
+//! The sound is recorded beside it (`media::monitor`), on Wayland and X11.
+//! There is none on Windows and macOS: ffmpeg cannot record there what the
+//! computer plays.
+//!
+//! [`play`] gets both as one source (`media::desktop`) and encodes the
+//! frames with ffmpeg (`media::live`) or, without one, the built-in encoder.
 
 use super::*;
+#[cfg(feature = "ffmpeg")]
+use crate::media::{
+    desktop::{Desktop, DesktopSource},
+    monitor::{self, MonitorAudio},
+    pacer::FramePacer,
+};
+#[cfg(feature = "ffmpeg")]
+use crate::opts::RawVideoSpec;
 use crate::opts::ScreenTarget;
 
 /// Highest capture rate asked of the desktop.
@@ -59,12 +72,52 @@ fn check_receivers(opts: &PlayOptions, ctx: &Ctx) -> Result<()> {
     keep_working("reachable", results).map(drop)
 }
 
+/// Shares what `capture` puts into `desktop`, frames as in `video`, together
+/// with the sound unless `opts` say otherwise. `pacer`: see
+/// [`DesktopSource::new`].
+#[cfg(feature = "ffmpeg")]
+fn share(
+    desktop: Arc<Desktop>,
+    capture: impl Send + 'static,
+    video: RawVideoSpec,
+    pacer: FramePacer,
+    opts: PlayOptions,
+    ctx: &Ctx,
+) -> Result<()> {
+    let audio = if opts.no_audio {
+        None
+    } else {
+        MonitorAudio::start(&desktop, opts.ffmpeg.as_deref())
+            .inspect_err(|e| warn!("screen: no sound: {e}"))
+            .ok()
+    };
+    let raw_audio = audio.is_some().then_some(monitor::FORMAT);
+    let (keyframe, stop) = (Arc::<AtomicBool>::default(), ctx.stop.clone());
+    let capture = (capture, audio);
+    let source = DesktopSource::new(desktop, capture, video.fps, pacer, keyframe.clone(), stop);
+    play(
+        PlayOptions {
+            no_audio: raw_audio.is_none(),
+            looped: false,
+            realtime: Some(false),
+            raw_video: Some(video),
+            raw_audio,
+            input: InputSpec::Frames,
+            ..opts
+        },
+        Frames {
+            source: Box::new(source),
+            keyframe,
+        },
+        ctx,
+    )
+}
+
 /// The portal engine: frames from the desktop's ScreenCast portal over
-/// PipeWire, and the output's sound.
+/// PipeWire.
 #[cfg(all(target_os = "linux", feature = "portal"))]
 fn screen_portal(target: ScreenTarget, opts: PlayOptions, ctx: &Ctx) -> Result<()> {
-    use crate::media::portal::{self, PortalCapture, PortalSource};
-    use crate::opts::{RawAudioSpec, RawVideoSpec};
+    use crate::media::portal::PortalCapture;
     /// What the built-in encoder manages.
     const BUILTIN_SIZE: Size = Size {
         width: 1280,
@@ -81,51 +134,24 @@ fn screen_portal(target: ScreenTarget, opts: PlayOptions, ctx: &Ctx) -> Result<(
             }
         };
     let fps = opts.fps.unwrap_or(default_fps);
-    let fps_int = capture_fps(fps);
-    let cap = PortalCapture::start(&target, fps_int, &ctx.stop)?;
-    let audio = if opts.no_audio {
-        None
-    } else {
-        match cap.start_audio(opts.ffmpeg.as_deref()) {
-            Ok(a) => Some(a),
-            Err(e) => {
-                warn!("screen: no sound: {e}");
-                None
-            }
-        }
-    };
-    let raw_video = RawVideoSpec {
+    let rate = Ratio::integer(capture_fps(fps));
+    let desktop = Arc::<Desktop>::default();
+    let cap = PortalCapture::start(&desktop, &target, rate.num, &ctx.stop)?;
+    let video = RawVideoSpec {
         size: Size {
             width: cap.width(),
             height: cap.height(),
         },
-        fps: Ratio::integer(fps_int),
+        fps: rate,
         pix_fmt: cap.format().to_owned(),
     };
-    let raw_audio = audio.as_ref().map(|_| RawAudioSpec {
-        sample_rate: portal::AUDIO_RATE,
-        channels: portal::AUDIO_CHANNELS,
-    });
-    let keyframe = Arc::<AtomicBool>::default();
-    let source = PortalSource::new(cap, fps_int, audio, keyframe.clone(), ctx.stop.clone());
-    play(
-        PlayOptions {
-            size: Some(opts.size.unwrap_or(default_size)),
-            fps: Some(fps),
-            no_audio: raw_audio.is_none(),
-            looped: false,
-            realtime: Some(false),
-            raw_video: Some(raw_video),
-            raw_audio,
-            input: InputSpec::Frames,
-            ..opts
-        },
-        Frames {
-            source: Box::new(source),
-            keyframe,
-        },
-        ctx,
-    )
+    let opts = PlayOptions {
+        size: Some(opts.size.unwrap_or(default_size)),
+        fps: Some(fps),
+        ..opts
+    };
+    // Some desktops send every frame of a faster screen.
+    share(desktop, cap, video, FramePacer::new(rate), opts, ctx)
 }
 
 #[cfg(not(feature = "ffmpeg"))]
@@ -133,12 +159,11 @@ fn screen_ffmpeg(_target: ScreenTarget, _opts: PlayOptions, _ctx: &Ctx) -> Resul
     Err(Error::feature("ffmpeg", "screen capture"))
 }
 
-/// The ffmpeg engine: [`play`] with this OS's capture arguments.
+/// The ffmpeg engine: frames that ffmpeg captures with this OS's arguments.
 #[cfg(feature = "ffmpeg")]
 fn screen_ffmpeg(target: ScreenTarget, opts: PlayOptions, ctx: &Ctx) -> Result<()> {
     use crate::media::capture::{FfmpegCapture, PIX_FMT};
     use crate::media::screencap;
-    use crate::opts::RawVideoSpec;
     use std::process::{Command, Stdio};
     /// ffmpeg's capture devices struggle beyond this without a choice.
     const FFMPEG_FPS: Ratio = Ratio::integer(30);
@@ -184,43 +209,27 @@ fn screen_ffmpeg(target: ScreenTarget, opts: PlayOptions, ctx: &Ctx) -> Result<(
     }
     info!("screen: ffmpeg {}", input.args.join(" "));
     let size = opts.size.unwrap_or(DEFAULT_SIZE);
-    let (raw_video, frames, spec) = if input.audio {
-        let args = input.args.into_iter().map(OsString::from).collect();
-        (None, Frames::none(), InputSpec::FfmpegArgs(args))
-    } else {
-        let video = RawVideoSpec {
-            size: Size {
-                width: (size.width & !1).max(2),
-                height: (size.height & !1).max(2),
-            },
-            fps: Ratio::integer(capture_fps(fps)),
-            pix_fmt: PIX_FMT.to_owned(),
-        };
-        let bin = crate::media::ffmpeg::locate(opts.ffmpeg.as_deref())?;
-        let (keyframe, stop) = (Arc::<AtomicBool>::default(), ctx.stop.clone());
-        let source = FfmpegCapture::start(&bin, &input.args, &video, keyframe.clone(), stop)?;
-        let frames = Frames {
-            source: Box::new(source),
-            keyframe,
-        };
-        (Some(video), frames, InputSpec::Frames)
-    };
-    play(
-        PlayOptions {
-            size: Some(size),
-            fps: Some(fps),
-            no_audio: !input.audio,
-            looped: false,
-            realtime: Some(false),
-            raw_video,
-            raw_audio: None,
-            input: spec,
-            ..opts
+    let video = RawVideoSpec {
+        size: Size {
+            width: (size.width & !1).max(2),
+            height: (size.height & !1).max(2),
         },
-        frames,
-        ctx,
-    )
-    .map_err(|e| match (e.code(), e.device()) {
+        fps: Ratio::integer(capture_fps(fps)),
+        pix_fmt: PIX_FMT.to_owned(),
+    };
+    let bin = crate::media::ffmpeg::locate(opts.ffmpeg.as_deref())?;
+    let desktop = Arc::<Desktop>::default();
+    let capture = FfmpegCapture::start(&desktop, &bin, &input.args, &video)?;
+    // It keeps to the rate by itself; to pace that would only skip the frames
+    // that come a little early.
+    let pacer = FramePacer::cutting(video.fps, video.fps);
+    let opts = PlayOptions {
+        size: Some(size),
+        fps: Some(fps),
+        no_audio: !input.audio,
+        ..opts
+    };
+    share(desktop, capture, video, pacer, opts, ctx).map_err(|e| match (e.code(), e.device()) {
         // Neither the network nor a receiver: ffmpeg could not go on.
         (None, None) => e.with_code("capture-failed"),
         _ => e,

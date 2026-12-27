@@ -1,126 +1,76 @@
-//! A screen or a window that ffmpeg captures, as raw frames for the live
-//! encoder (`media::live`).
+//! The picture of a screen or a window that ffmpeg captures, as raw frames
+//! for the live encoder (`media::live`).
 //!
 //! Some of ffmpeg's captures (`gfxcapture`) give a frame only when the
 //! picture changes. Encoding them in the same ffmpeg would hold the last
 //! change back until the next one, and then make up for the whole pause in
 //! between. So this ffmpeg only captures: a thread reads its frames as soon
-//! as they come, and [`FfmpegCapture`] gives out the newest one, again and
-//! again while it stays the same.
+//! as they come and puts them into a [`Desktop`], which has only the newest.
+//! The sound has a process of its own (`media::monitor`): ffmpeg would make
+//! the picture wait for it.
 
 use std::ffi::OsString;
-use std::io;
 use std::path::Path;
 use std::process::ChildStdout;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
 use crate::log::Level;
+use crate::media::desktop::Desktop;
 use crate::media::ffmpeg::Process;
-use crate::media::input::{Stop, STOP_POLL};
 use crate::media::live;
 use crate::media::nut::NutReader;
-use crate::media::packet::{Buffer, Kind, Packet, PacketSource, Pool};
+use crate::media::packet::Pool;
 use crate::opts::RawVideoSpec;
-
-/// How often a still screen's frame is sent again (receivers and the
-/// encoder want frames now and then).
-pub const STILL: Duration = Duration::from_millis(100);
 
 /// The pixel format of the frames.
 pub const PIX_FMT: &str = "nv12";
 
-#[derive(Default)]
-struct State {
-    /// The newest frame, with its capture time in microseconds.
-    frame: Option<(u64, Arc<Buffer>)>,
-    /// It was not given out yet.
-    fresh: bool,
-    /// ffmpeg ended, or wrote something unexpected.
-    ended: Option<Result<()>>,
-}
-
-#[derive(Default)]
-struct Shared {
-    state: Mutex<State>,
-    changed: Condvar,
-}
-
-impl Shared {
-    fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
-    }
-}
-
-/// Frames of what ffmpeg captures: the module documentation. Ends when
-/// stopped or when there is nothing left to capture (the window was
-/// closed); fails when the capture breaks.
+/// ffmpeg while it captures: the module documentation. Killed on drop.
 pub struct FfmpegCapture {
-    process: Process,
+    process: Arc<Mutex<Process>>,
     reader: Option<JoinHandle<()>>,
-    shared: Arc<Shared>,
-    interval: Duration,
-    /// A keyframe is wanted: they come by frame count, so do not let a
-    /// still screen delay it.
-    hurry: Arc<AtomicBool>,
-    stop: Stop,
-    epoch: Instant,
-    last_sent: Option<Instant>,
-    last_pts: u64,
+}
+
+fn lock(process: &Mutex<Process>) -> MutexGuard<'_, Process> {
+    process.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl FfmpegCapture {
-    /// Captures what the `input` arguments say, in frames as in `video`
-    /// ([`PIX_FMT`]).
+    /// Captures what the `input` arguments say into `desktop`, in frames as
+    /// in `video` ([`PIX_FMT`]). It ends when there is nothing left to
+    /// capture (the window was closed).
     pub fn start(
+        desktop: &Arc<Desktop>,
         ffmpeg: &Path,
         input: &[String],
         video: &RawVideoSpec,
-        hurry: Arc<AtomicBool>,
-        stop: Stop,
     ) -> Result<FfmpegCapture> {
         let frame_size = video.frame_size()?;
         let mut process = Process::spawn_logging(ffmpeg, &arguments(input, video), Level::Warn)?;
         let stdout = process
             .take_stdout()
             .ok_or_else(|| Error::process("ffmpeg stdout not piped"))?;
-        let shared = Arc::<Shared>::default();
-        let epoch = Instant::now();
+        let process = Arc::new(Mutex::new(process));
         let reader = {
-            let shared = shared.clone();
+            let (desktop, process) = (desktop.clone(), process.clone());
             std::thread::Builder::new()
                 .name("capture".into())
                 .spawn(move || {
-                    let end = read_frames(stdout, frame_size, epoch, &shared);
-                    shared.lock().ended = Some(end);
-                    shared.changed.notify_all();
+                    let end = read_frames(stdout, frame_size, &desktop);
+                    // What ffmpeg says tells more than what is wrong with
+                    // its output.
+                    let end = lock(&process).failure().map_or(end, Err);
+                    desktop.end(end.map_err(|e| e.with_code("capture-failed")));
                 })
                 .map_err(|e| Error::io("spawn the capture thread", e))?
         };
         Ok(FfmpegCapture {
             process,
             reader: Some(reader),
-            shared,
-            interval: Duration::from_secs_f64(1.0 / video.fps.as_f64().max(1.0)),
-            hurry,
-            stop,
-            epoch,
-            last_sent: None,
-            last_pts: 0,
         })
-    }
-
-    /// Why there are no more frames.
-    fn ending(&mut self, end: Result<()>) -> io::Result<Option<Packet>> {
-        // What ffmpeg says tells more than what is wrong with its output.
-        let failed = self.process.failure().map_or(end, Err);
-        match failed {
-            Ok(()) => Ok(None),
-            Err(e) => Err(io::Error::other(e.with_code("capture-failed"))),
-        }
     }
 }
 
@@ -145,12 +95,12 @@ fn arguments(input: &[String], video: &RawVideoSpec) -> Vec<OsString> {
     args.into_iter().map(OsString::from).collect()
 }
 
-fn read_frames(stdout: ChildStdout, size: usize, epoch: Instant, shared: &Shared) -> Result<()> {
+fn read_frames(stdout: ChildStdout, size: usize, desktop: &Desktop) -> Result<()> {
     let mut nut = NutReader::new(stdout)?;
     let pool = Pool::default();
-    let mut clock = Clock::default();
+    let (start, mut clock) = (Instant::now(), Clock::default());
     while let Some((pts_us, len)) = nut.next()? {
-        let at = clock.time(pts_us as i64, epoch.elapsed().as_micros() as i64);
+        let at = clock.time(pts_us as i64, start.elapsed().as_micros() as i64);
         if len != size {
             return Err(Error::protocol(format!(
                 "ffmpeg captured a frame of {len} bytes instead of {size}"
@@ -158,11 +108,7 @@ fn read_frames(stdout: ChildStdout, size: usize, epoch: Instant, shared: &Shared
         }
         let mut frame = pool.get(size);
         nut.read_frame(&mut frame)?;
-        let mut st = shared.lock();
-        st.frame = Some((at, Arc::new(frame)));
-        st.fresh = true;
-        drop(st);
-        shared.changed.notify_all();
+        desktop.push_frame(start + Duration::from_micros(at), frame);
     }
     Ok(())
 }
@@ -192,60 +138,9 @@ impl Clock {
     }
 }
 
-impl PacketSource for FfmpegCapture {
-    fn epoch(&self) -> Option<Instant> {
-        Some(self.epoch)
-    }
-
-    fn next_packet(&mut self) -> io::Result<Option<Packet>> {
-        let shared = self.shared.clone();
-        let mut st = shared.lock();
-        loop {
-            if self.stop.requested() {
-                return Ok(None);
-            }
-            let now = Instant::now();
-            let still = match self.hurry.load(Ordering::Relaxed) {
-                true => self.interval,
-                false => STILL.max(self.interval),
-            };
-            let due = self.last_sent.map_or(now, |t| t + still);
-            let fresh = std::mem::take(&mut st.fresh);
-            match &st.frame {
-                Some((at, frame)) if fresh || (now >= due && st.ended.is_none()) => {
-                    let at = match fresh {
-                        true => *at,
-                        false => (now - self.epoch).as_micros() as u64,
-                    };
-                    self.last_sent = Some(now);
-                    self.last_pts = at.max(self.last_pts + 1);
-                    return Ok(Some(Packet {
-                        kind: Kind::Video,
-                        pts_us: self.last_pts,
-                        payload: frame.clone(),
-                    }));
-                }
-                _ => {}
-            }
-            if let Some(end) = st.ended.take() {
-                drop(st);
-                return self.ending(end);
-            }
-            let wait = due
-                .saturating_duration_since(now)
-                .clamp(Duration::from_millis(1), STOP_POLL);
-            st = shared
-                .changed
-                .wait_timeout(st, wait)
-                .unwrap_or_else(|e| e.into_inner())
-                .0;
-        }
-    }
-}
-
 impl Drop for FfmpegCapture {
     fn drop(&mut self) {
-        self.process.kill();
+        lock(&self.process).kill();
         if let Some(t) = self.reader.take() {
             let _ = t.join();
         }
@@ -255,18 +150,25 @@ impl Drop for FfmpegCapture {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::media::desktop::DesktopSource;
     use crate::media::ffmpeg::tests::real_ffmpeg;
+    use crate::media::input::Stop;
+    use crate::media::pacer::FramePacer;
+    use crate::media::packet::PacketSource;
     use crate::opts::Size;
     use crate::util::ratio::Ratio;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    type Source = DesktopSource<FfmpegCapture>;
 
     /// A picture that changes only every `secs` seconds, like a window in
     /// `gfxcapture`; `None` without an ffmpeg.
-    pub(crate) fn still(secs: u32) -> Option<(FfmpegCapture, RawVideoSpec, Arc<AtomicBool>)> {
+    pub(crate) fn still(secs: u32) -> Option<(Source, RawVideoSpec, Arc<AtomicBool>)> {
         let picture = format!("testsrc2=s=160x90:r=1/{secs},settb=1/10000000,realtime=limit=60");
         capture(&["-f", "lavfi", "-i", &picture])
     }
 
-    fn capture(input: &[&str]) -> Option<(FfmpegCapture, RawVideoSpec, Arc<AtomicBool>)> {
+    fn capture(input: &[&str]) -> Option<(Source, RawVideoSpec, Arc<AtomicBool>)> {
         let (bin, _) = real_ffmpeg()?;
         let video = RawVideoSpec {
             size: Size {
@@ -278,8 +180,12 @@ pub(crate) mod tests {
         };
         let input: Vec<String> = input.iter().map(|a| a.to_string()).collect();
         let hurry = Arc::<AtomicBool>::default();
-        let source = FfmpegCapture::start(&bin, &input, &video, hurry.clone(), Stop::new());
-        Some((source.unwrap(), video, hurry))
+        let desktop = Arc::<Desktop>::default();
+        let capture = FfmpegCapture::start(&desktop, &bin, &input, &video).unwrap();
+        let pacer = FramePacer::cutting(video.fps, video.fps);
+        let (fps, stop) = (video.fps, Stop::new());
+        let source = DesktopSource::new(desktop, capture, fps, pacer, hurry.clone(), stop);
+        Some((source, video, hurry))
     }
 
     #[test]
@@ -324,7 +230,11 @@ pub(crate) mod tests {
         for _ in 0..15 {
             source.next_packet().unwrap().unwrap();
         }
-        assert!(t0.elapsed() < STILL * 15, "{:?}", t0.elapsed());
+        assert!(
+            t0.elapsed() < Duration::from_millis(100) * 15,
+            "{:?}",
+            t0.elapsed()
+        );
     }
 
     #[test]

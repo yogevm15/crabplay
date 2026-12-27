@@ -67,7 +67,7 @@ pub mod contract;
 mod files;
 mod rejoin;
 mod screen;
-#[cfg(all(test, target_os = "linux", feature = "portal"))]
+#[cfg(all(test, feature = "ffmpeg"))]
 mod soak;
 mod ways;
 

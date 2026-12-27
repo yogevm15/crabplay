@@ -10,6 +10,8 @@ pub mod capture;
 pub mod clock;
 #[cfg(feature = "h264")]
 pub mod convert;
+#[cfg(feature = "ffmpeg")]
+pub mod desktop;
 pub mod fanout;
 #[cfg(feature = "ffmpeg")]
 pub mod ffmpeg;
@@ -23,6 +25,8 @@ pub mod item;
 pub mod live;
 #[cfg(feature = "ffmpeg")]
 pub mod mkv;
+#[cfg(feature = "ffmpeg")]
+pub mod monitor;
 #[cfg(feature = "ffmpeg")]
 pub mod nut;
 pub mod opus;

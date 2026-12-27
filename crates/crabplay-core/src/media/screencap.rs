@@ -5,16 +5,16 @@
 //! |---|---|---|---|
 //! | macOS | `avfoundation` "Capture screen N-1" | — | — (needs a virtual device) |
 //! | Windows | `ddagrab` (Desktop Duplication) output N-1 of the first graphics adapter, `gfxcapture` (Windows.Graphics.Capture, ffmpeg 8.1) `hmonitor=` for those of others | `gfxcapture` `hwnd=`, else `gdigrab` `title=`, of a window from `EnumWindows` | — (no WASAPI loopback in ffmpeg) |
-//! | Linux (X11) | `x11grab`, the monitor's area from `xrandr --listmonitors` | `x11grab -window_id` from `xwininfo -root -tree` | PulseAudio/PipeWire `@DEFAULT_MONITOR@` |
+//! | Linux (X11) | `x11grab`, the monitor's area from `xrandr --listmonitors` | `x11grab -window_id` from `xwininfo -root -tree` | `media::monitor` |
 //!
 //! Wayland sessions are refused (`x11grab` sees only X11 clients; the
-//! portal capture, `media::portal`, is for them). The OS is a string
-//! (`std::env::consts::OS`) and the helper programs' output is passed in,
-//! so every OS's arguments are tested everywhere.
+//! portal capture, `media::portal`, is for them). The arguments are only
+//! for the picture; `media::monitor` records the sound, where that works.
+//! The OS is a string (`std::env::consts::OS`) and the helper programs'
+//! output is passed in, so every OS's arguments are tested everywhere.
 //!
-//! Sources: ffmpeg's device documentation (avfoundation, gdigrab, x11grab,
-//! pulse) and filter documentation (ddagrab, gfxcapture, hwdownload);
-//! PulseAudio's special source names (`@DEFAULT_MONITOR@`).
+//! Sources: ffmpeg's device documentation (avfoundation, gdigrab, x11grab)
+//! and filter documentation (ddagrab, gfxcapture, hwdownload).
 
 use crate::error::{Error, Result};
 use crate::opts::ScreenTarget;
@@ -23,7 +23,8 @@ use crate::opts::ScreenTarget;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScreenInput {
     pub args: Vec<String>,
-    /// Whether the arguments capture sound.
+    /// Whether to share the sound, too: it was asked for, and
+    /// `media::monitor` can record it on this OS.
     pub audio: bool,
     /// Warnings to show (no sound on this OS, ...).
     pub notes: Vec<String>,
@@ -69,8 +70,8 @@ pub struct Env<'a> {
     pub filter: &'a dyn Fn(&str) -> bool,
 }
 
-/// ffmpeg input arguments that capture `target` at `fps`, with the
-/// system's sound when `audio` and the OS allows.
+/// ffmpeg input arguments that capture `target` at `fps`. `audio`: the
+/// system's sound is wanted, too.
 pub fn ffmpeg_input(
     env: &Env,
     target: &ScreenTarget,
@@ -383,18 +384,6 @@ fn x11(env: &Env, target: &ScreenTarget, fps: &str, audio: bool) -> Result<Scree
             ))
         }
     }
-    if audio {
-        // The monitor of the default output (PulseAudio, and PipeWire's
-        // pulse server).
-        args.extend(strings(&[
-            "-f",
-            "pulse",
-            "-thread_queue_size",
-            "64",
-            "-i",
-            "@DEFAULT_MONITOR@",
-        ]));
-    }
     Ok(ScreenInput {
         args,
         audio,
@@ -550,8 +539,7 @@ mod tests {
         let i = ffmpeg_input(&e, &ScreenTarget::Display(1), 30, true).unwrap();
         assert_eq!(
             joined(&i),
-            "-f x11grab -framerate 30 -draw_mouse 1 -video_size 1920x1080 -i :1+0,0 \
-             -f pulse -thread_queue_size 64 -i @DEFAULT_MONITOR@"
+            "-f x11grab -framerate 30 -draw_mouse 1 -video_size 1920x1080 -i :1+0,0"
         );
         assert!(i.audio);
         let i = ffmpeg_input(&e, &ScreenTarget::Display(2), 30, false).unwrap();
@@ -559,6 +547,7 @@ mod tests {
             joined(&i),
             "-f x11grab -framerate 30 -draw_mouse 1 -video_size 2560x1440 -i :1+1920,0"
         );
+        assert!(!i.audio);
         assert!(ffmpeg_input(&e, &ScreenTarget::Display(3), 30, false)
             .unwrap_err()
             .to_string()

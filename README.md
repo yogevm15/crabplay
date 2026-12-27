@@ -83,9 +83,10 @@ The apps' READMEs say how to build them.
 ## Screen sharing that stays smooth
 
 A screen share has to keep up with the screen for hours, on a laptop that
-gets warm and on Wi-Fi that gets worse. On Wayland crabplay
+gets warm and on Wi-Fi that gets worse. On Linux and Windows crabplay
 
-- encodes on the GPU (VA-API, NVENC) when that works, else with x264;
+- encodes on the GPU (VA-API, NVENC; on Windows also QSV, AMF and Media
+  Foundation) when that works, else with x264;
 - never queues frames: when something is too slow, frames are skipped and the
   delay stays the same;
 - switches to a cheaper x264 preset when the computer cannot keep up, and
@@ -109,8 +110,9 @@ cargo test --workspace
 Tests that need ffmpeg skip themselves without it.
 
 A screen share can pass every short test and still get worse over minutes. In
-its path (`media/portal.rs`, `media/live.rs`, `airplay/sink.rs`,
-`cast/mirror.rs`, `dlna/live.rs`, `miracast/rtp.rs` in the core):
+its path (`media/portal.rs`, `media/capture.rs`, `media/monitor.rs`,
+`media/desktop.rs`, `media/live.rs`, `airplay/sink.rs`, `cast/mirror.rs`,
+`dlna/live.rs`, `miracast/rtp.rs` in the core):
 
 - nothing queues frames without a limit in time: replace or drop them, encoded
   ones only up to the next keyframe;
@@ -122,7 +124,7 @@ network that drops to 6 for ten seconds. Run it before and after a change:
 
 ```sh
 SECS=60 MBIT=40 DIP=6 DIP_FROM=10 DIP_TO=20 LOG=1 \
-  cargo test --release -p crabplay-core --features portal soak -- --ignored --nocapture
+  cargo test --release -p crabplay-core soak -- --ignored --nocapture
 ```
 
 The receiver speaks AirPlay; `SINK=cast`, `SINK=miracast` and `SINK=dlna` choose the
