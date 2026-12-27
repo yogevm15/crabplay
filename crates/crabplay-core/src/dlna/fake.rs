@@ -85,6 +85,8 @@ pub enum Trouble {
     None,
     /// It is not on the network.
     Gone,
+    /// It does not answer.
+    Deaf,
     /// It refuses every file.
     Refuses,
     /// It cannot reach this computer.
@@ -316,6 +318,11 @@ impl Shared {
         let Ok(request) = conn.read_request() else {
             return;
         };
+        if self.lock().trouble == Trouble::Deaf {
+            // Until the other side hangs up.
+            let _ = conn.read_request();
+            return;
+        }
         let (status, body) = match &*request.target {
             "/dev/desc.xml" => (200, self.description()),
             "/dev/cm" => (200, protocol_info(self.habits.sink)),

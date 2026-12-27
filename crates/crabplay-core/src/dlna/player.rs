@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::control::{Look, Transport, PAUSE};
-use super::device::{Device, Offered, BEGIN, POLL, SLACK};
+use super::device::{Device, Offered, BEGIN, LOST, POLL, SLACK};
 use super::formats::{self, Description, Didl, Offer};
 use super::http::AGENT;
 use super::soap::Failure;
@@ -23,8 +23,6 @@ use crate::net::serve::{Body, MediaServer, Resource, Shelf};
 use crate::net::target::Target;
 use crate::types::{PlayState, Playback, Player};
 
-/// How long questions may go unanswered before the renderer counts as lost.
-const LOST: Duration = Duration::from_secs(5);
 /// A wait that a viewer notices.
 const NOTICEABLE: Duration = Duration::from_secs(2);
 /// How close to the end it stops when a file is over.
@@ -313,7 +311,6 @@ impl Player for DlnaPlayer {
                     return Err(Error::protocol(what));
                 }
             }
-            // One lost answer is no news.
             Err(e) if shown.last_answer.elapsed() < LOST => debug!("{}: {e}", self.device.name),
             Err(e) => return Err(e),
         }
@@ -646,6 +643,25 @@ pub mod tests {
 
     fn ctx() -> Ctx {
         Ctx::new(Storage::memory())
+    }
+
+    /// A busy TV leaves one unanswered now and then.
+    #[test]
+    fn a_lost_answer_is_no_loss() {
+        let mut session = Session::start(Habits::default(), &ctx());
+        session.load(&film(), Duration::ZERO).unwrap();
+        session.wait(PlayState::Playing);
+        session.fake.set_trouble(Trouble::Deaf);
+        let since = Instant::now();
+        // The question takes that long.
+        while since.elapsed() < POLL {
+            session.player.status(Duration::from_millis(20)).unwrap();
+        }
+        assert!(since.elapsed() > POLL * 3, "{:?}", since.elapsed());
+        session.fake.set_trouble(Trouble::None);
+        let now = session.player.status(Duration::ZERO).unwrap();
+        assert_eq!(now.state, PlayState::Playing);
+        assert!(now.position > secs(4), "{now:?}");
     }
 
     #[test]

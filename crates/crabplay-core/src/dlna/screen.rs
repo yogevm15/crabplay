@@ -11,7 +11,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use super::control::{Look, Transport};
-use super::device::{Device, Offered};
+use super::device::{Device, Offered, LOST};
 use super::formats::{live_forms, Didl, LiveForm};
 use super::governor::{self, Action, Governor, Known};
 use super::live::{Kind, Stream, HUNG, SAMPLE_RATE, SOUND_FRAME, STUCK};
@@ -53,9 +53,6 @@ const MUTE_FORM: &str = "dlna.live.mute";
 const DELAY: &str = "dlna.delay";
 const MUTE_DELAY: &str = "dlna.delay.mute";
 
-/// How long questions may go unanswered before the renderer counts as lost: it
-/// has something to show for a while.
-const LOST: Duration = Duration::from_secs(8);
 /// How long it may play without a connection.
 const ALONE: Duration = Duration::from_secs(4);
 /// One that stops within this time after it began does not like the form.
