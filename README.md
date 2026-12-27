@@ -6,7 +6,7 @@ Written in Rust.
 
 | Path | What |
 |---|---|
-| `clients/gnome` | GNOME app for Wayland (GTK 4, libadwaita): screen, video and audio files. |
+| `clients/gnome` | GNOME app (GTK 4, libadwaita): screen, video and audio files. |
 | `clients/windows` | Windows app (WinUI 3): the same. |
 | `clients/android` | Android app (Kotlin UI, Rust core through JNI): the same. |
 | `clients/common` | What the desktop apps share: running a job, what to say when one fails. |
@@ -44,8 +44,14 @@ What to expect:
   one that changes). crabplay says so when that seems to be the reason.
 - Google Cast, Miracast and DLNA are new, and were only tried with receivers that
   are programs, such as Google's own, Kodi and gmediarender. Real TVs may differ.
-- Miracast receivers must not insist on encryption or a PIN. Those that are not on
-  the same network need Wi-Fi Direct; the Android app leads through what that takes.
+- Miracast receivers must not insist on encryption or a PIN.
+- Miracast receivers that are not on the same network need Wi-Fi Direct. The app
+  looks for them when asked to: on Linux with a Wi-Fi card that can do it and
+  NetworkManager ("Look for Miracast Devices Nearby"); on Android it leads through
+  what that takes. Windows lets no program do this, so there the app opens
+  Windows' own panel for casting the screen.
+- The Windows app sends the screen without the computer's sound: ffmpeg cannot
+  record it there.
 - Films with copy protection, subtitles and the volume of the receiver are not
   supported.
 
@@ -98,7 +104,7 @@ With AirPlay, the picture is shown 0.1 to 0.75 s after it was captured, dependin
 on the receiver: LG TVs, for example, stutter or stay silent with less than
 0.75 s when there is sound. The apps' "Delay" setting overrides that, for the
 other protocols as well. Only DLNA receivers decide for themselves: they put
-seconds of the picture aside, and the command line says how many.
+seconds of the picture aside, and crabplay says how many.
 
 ## Development
 
