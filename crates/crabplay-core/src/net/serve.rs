@@ -192,9 +192,16 @@ impl MediaServer {
         self.shelf().add(resource, extension)
     }
 
-    /// Offers nothing any more, until something is added again.
-    pub fn clear(&self) {
-        self.shared.resources().clear();
+    /// Offers nothing any more, until something is added again. That is then at
+    /// the address which this computer has by now.
+    pub fn renew(&mut self) -> Result<()> {
+        let receiver = &self.shared.receiver;
+        if iface::local_addr_for(receiver.addr.ip())? == self.shared.addr.ip() {
+            self.shared.resources().clear();
+        } else {
+            *self = MediaServer::start(&receiver.clone())?;
+        }
+        Ok(())
     }
 
     /// See [`Shelf::asked`].
@@ -675,12 +682,28 @@ mod tests {
     }
 
     #[test]
-    fn what_was_cleared_is_gone() {
-        let (server, path) = serve(Stream::new("film", false).0, &[]);
-        let get = || raw(&server, &format!("GET {path} HTTP/1.0\r\n\r\n"));
-        assert!(get().starts_with("HTTP/1.1 200 "));
-        server.clear();
-        assert!(get().starts_with("HTTP/1.1 404 "));
+    fn a_new_one_offers_nothing_and_is_where_this_computer_is() {
+        let (mut server, path) = serve(Stream::new("film", false).0, &[]);
+        let get = |server: &MediaServer| raw(server, &format!("GET {path} HTTP/1.0\r\n\r\n"));
+        assert!(get(&server).starts_with("HTTP/1.1 200 "));
+        let before = server.shared.addr;
+        server.renew().unwrap();
+        assert_eq!(server.shared.addr, before);
+        assert!(get(&server).starts_with("HTTP/1.1 404 "));
+
+        // It had another address when that one began.
+        let mut old = MediaServer {
+            shared: Arc::new(Shared {
+                receiver: receiver([127, 0, 0, 1], &[]),
+                addr: ([127, 0, 0, 9], 1).into(),
+                resources: Mutex::default(),
+                asked: AtomicBool::new(false),
+                stop: Stop::new(),
+            }),
+            listener: None,
+        };
+        old.renew().unwrap();
+        assert!(get(&old).starts_with("HTTP/1.1 404 "));
     }
 
     #[test]

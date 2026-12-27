@@ -337,6 +337,11 @@ pub struct Playback {
     pub seekable: bool,
 }
 
+/// The error code of a [`Player`] that stopped in the middle of the file: it
+/// could not fetch more of it, say, and may play on once the file is loaded
+/// again from there.
+pub const BROKE_OFF: &str = "broke-off";
+
 /// A receiver that fetches a file and plays it by itself.
 ///
 /// Lifecycle: connect (returns the player) → `load()` → `status()` again and
@@ -361,7 +366,9 @@ pub trait Player: Send {
 
     /// Waits up to `wait` for news, then says how it stands. The position is
     /// one in the file, also when a converted one began later;
-    /// [`PlayState::Buffering`] is for waits that a viewer would notice.
+    /// [`PlayState::Buffering`] is for waits that a viewer would notice. Fails
+    /// with the code [`BROKE_OFF`] when the file is over before its end, but
+    /// nobody ended it.
     fn status(&mut self, wait: Duration) -> Result<Playback>;
 
     /// Connects again after a loss; `Ok` once the receiver answers. It goes on

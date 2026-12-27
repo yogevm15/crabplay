@@ -396,8 +396,8 @@ impl Control {
             }
             return Ok(());
         }
-        if let Err(e) = media.update(status) {
-            debug!("cast: {}: {e}", self.name);
+        media.update(status);
+        if media.broke_off {
             return self.load_again();
         }
         if media.state == PlayState::Playing {

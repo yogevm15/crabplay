@@ -21,7 +21,7 @@ use crate::media::item::{Item, Refused};
 use crate::net::http::Headers;
 use crate::net::serve::{Body, MediaServer, Resource, Shelf};
 use crate::net::target::Target;
-use crate::types::{PlayState, Playback, Player};
+use crate::types::{PlayState, Playback, Player, BROKE_OFF};
 use crate::util::stop::Stop;
 
 /// How long questions may go unanswered before the renderer counts as lost.
@@ -311,7 +311,7 @@ impl Player for DlnaPlayer {
                 }
                 if look.failed && shown.follower.state == PlayState::Taken {
                     let what = format!("{} had a problem with the file", self.device.name);
-                    return Err(Error::protocol(what));
+                    return Err(Error::protocol(what).with_code(BROKE_OFF));
                 }
             }
             // One lost answer is no news.

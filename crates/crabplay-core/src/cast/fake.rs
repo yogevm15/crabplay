@@ -154,6 +154,18 @@ impl State {
         }
     }
 
+    /// It cannot go on with the film: it `says` so, or forgets about it.
+    pub fn break_off(&mut self, says: bool) {
+        match &mut self.media {
+            Some(media) if says => {
+                (media.state, media.reason) = ("IDLE", Some("ERROR"));
+                media.position = Duration::ZERO;
+                self.media_news += 1;
+            }
+            _ => self.media = None,
+        }
+    }
+
     /// Another sender has the app play something.
     pub fn play_other(&mut self) {
         self.loads += 1;

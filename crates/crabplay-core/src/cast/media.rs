@@ -23,7 +23,7 @@ use crate::net::http::Headers;
 use crate::net::serve::{MediaServer, Resource};
 use crate::net::target::Target;
 use crate::storage::Memory;
-use crate::types::{PlayState, Playback, Player};
+use crate::types::{PlayState, Playback, Player, BROKE_OFF};
 
 /// Google's app that plays any URL.
 pub const DEFAULT_MEDIA_RECEIVER: &str = "CC1AD845";
@@ -40,6 +40,8 @@ const ANSWER: Duration = Duration::from_secs(5);
 const ASK_AGAIN: Duration = Duration::from_secs(5);
 /// Waits for more data that are shorter are not worth mentioning.
 const STALLED: Duration = Duration::from_secs(5);
+/// How close to its end a file is over that nobody says anything about.
+const NEAR_END: Duration = Duration::from_secs(5);
 /// How often the player may close before anything played. On some TVs it does
 /// so when it is the first thing to run.
 const LAUNCHES: u32 = 3;
@@ -87,6 +89,8 @@ pub struct Media {
     /// Its number: every file that is loaded gets another one.
     pub session: i64,
     pub state: PlayState,
+    /// The receiver could not play it to its end.
+    pub broke_off: bool,
     /// Waiting for data, since then.
     waits: Option<Instant>,
     position: Duration,
@@ -101,6 +105,7 @@ impl Media {
         Media {
             session,
             state: PlayState::Buffering,
+            broke_off: false,
             waits: None,
             position: Duration::ZERO,
             at: Instant::now(),
@@ -110,7 +115,9 @@ impl Media {
     }
 
     /// Takes in what a `MEDIA_STATUS` says about it.
-    pub fn update(&mut self, status: &Value) -> Result<()> {
+    pub fn update(&mut self, status: &Value) {
+        // Once it is over, it may be at 0.
+        let before = self.playback();
         let seconds = |v: &Value| Duration::try_from_secs_f64(v.as_f64()?).ok();
         self.position = seconds(&status["currentTime"]).unwrap_or(self.position);
         self.at = Instant::now();
@@ -127,18 +134,27 @@ impl Media {
             (Some("IDLE"), Some("FINISHED")) => PlayState::Ended,
             (Some("IDLE"), Some("CANCELLED" | "INTERRUPTED")) => PlayState::Taken,
             (Some("IDLE"), Some("ERROR")) => {
-                return Err(Error::protocol(
-                    "the receiver cannot play the file any further",
-                ));
+                self.broke_off = true;
+                self.state
             }
-            // It is over, but not why.
-            (Some("IDLE"), _) if self.state != PlayState::Buffering => PlayState::Ended,
+            (Some("IDLE"), _) if self.state != PlayState::Buffering => {
+                return self.is_over(before);
+            }
             _ => {
                 self.waits = waited.or(Some(self.at));
                 self.state
             }
         };
-        Ok(())
+    }
+
+    /// It is over, but nobody says why: it played to its end, or the receiver
+    /// gave up while nobody was listening. It was at `before`.
+    fn is_over(&mut self, before: Playback) {
+        let end = before.duration.unwrap_or_default();
+        match before.position + NEAR_END < end {
+            true => self.broke_off = true,
+            false => self.state = PlayState::Ended,
+        }
     }
 
     pub fn playback(&self) -> Playback {
@@ -378,8 +394,9 @@ impl CastPlayer {
                 self.media = self.media.filter(|m| Some(m.session) == ours);
                 self.before = None;
             }
-            if let Err(e) = self.take_in(&said) {
-                return refused(e.to_string());
+            self.take_in(&said);
+            if self.media.is_some_and(|m| m.broke_off) {
+                return refused(said.payload.to_string());
             }
             let state = self.media.map(|m| m.state);
             if matches!(state, Some(PlayState::Playing | PlayState::Paused)) {
@@ -392,18 +409,18 @@ impl CastPlayer {
         })
     }
 
-    /// Takes in what the player says. An error: it cannot play the file.
-    fn take_in(&mut self, said: &Said) -> Result<()> {
+    /// Takes in what the player says.
+    fn take_in(&mut self, said: &Said) {
         if said.namespace != namespace::MEDIA || said.kind() != "MEDIA_STATUS" {
-            return Ok(());
+            return;
         }
         let status = &said.payload["status"][0];
         let Some(session) = status["mediaSessionId"].as_i64() else {
             // Nothing is loaded any more.
             if let Some(media) = &mut self.media {
-                media.state = PlayState::Ended;
+                media.is_over(media.playback());
             }
-            return Ok(());
+            return;
         };
         match &mut self.media {
             Some(media) if media.session == session => media.update(status),
@@ -411,9 +428,8 @@ impl CastPlayer {
                 if status["playerState"] != "IDLE" {
                     media.state = PlayState::Taken;
                 }
-                Ok(())
             }
-            None if self.before == Some(session) => Ok(()),
+            None if self.before == Some(session) => {}
             None => self.media.insert(Media::new(session)).update(status),
         }
     }
@@ -432,7 +448,7 @@ impl CastPlayer {
             if answer && said.kind() != "MEDIA_STATUS" {
                 return Err(Error::protocol(format!("cast: {}", said.kind())));
             }
-            self.take_in(&said)?;
+            self.take_in(&said);
             if answer {
                 return Ok(true);
             }
@@ -493,6 +509,9 @@ impl Player for CastPlayer {
             };
             match outcome {
                 Outcome::Plays => {
+                    if let Some(media) = &mut self.media {
+                        media.duration = media.duration.or(contents.duration);
+                    }
                     // What all receivers play was not refused for its kind.
                     if refused_as_it_is && plays(contents) == Plays::Some {
                         self.remember_refused(contents);
@@ -538,13 +557,17 @@ impl Player for CastPlayer {
             self.session.send_app(namespace::MEDIA, request)?;
         }
         if let Some(said) = self.session.receive(wait)? {
-            self.take_in(&said)?;
+            self.take_in(&said);
         }
         let runs = self.session.has_app();
         let media = self.media.as_mut();
         let media = media.ok_or_else(|| Error::usage("no file is loaded"))?;
         if !runs && media.state != PlayState::Ended {
             media.state = PlayState::Taken;
+        }
+        if media.broke_off && media.state != PlayState::Taken {
+            let e = Error::protocol("the receiver cannot play the file any further");
+            return Err(e.with_code(BROKE_OFF));
         }
         Ok(media.playback())
     }
@@ -575,7 +598,7 @@ impl Player for CastPlayer {
 mod tests {
     use super::*;
     use crate::cast::fake::FakeCast;
-    use crate::events::{Event, Events, ReceiverState};
+    use crate::events::{EndReason, Event, Events, ReceiverState};
     use crate::media::item::AudioTrack;
     use crate::net::target::Wanted;
     use crate::opts::FileOptions;
@@ -894,6 +917,44 @@ mod tests {
             [Connected, Lost, Reconnected, Stopped]
         );
         assert_eq!(tv.state().log, ["LAUNCH CC1AD845", "LOAD 0.0", "STOP"]);
+    }
+
+    /// Its data ran out while the network was away, so it has nothing loaded any
+    /// more when it is back. Or it says that it cannot go on.
+    #[test]
+    fn a_film_that_breaks_off_goes_on_where_it_was() {
+        // How long the film goes on, whether the network is away, and whether
+        // the film is loaded once more.
+        for (left, vanishes, again) in [(40, true, true), (40, false, true), (3, true, false)] {
+            let tv = Arc::new(FakeCast::default());
+            let mut ctx = ctx();
+            let receiver = tv.clone();
+            let mut broken = false;
+            let events = Mutex::new(move |e: Event| match e {
+                Event::Playback(_) if broken && again => receiver.finish(),
+                Event::Receiver(r) if r.state == ReceiverState::Connected => {
+                    broken = true;
+                    receiver.state().break_off(!vanishes);
+                    if vanishes {
+                        receiver.vanish();
+                    }
+                }
+                Event::Receiver(r) if r.state == ReceiverState::Lost => receiver.come_back(),
+                Event::End(end) => assert_eq!(end.reason, EndReason::Eof),
+                _ => {}
+            });
+            ctx.events = Events::to(move |e| events.lock().unwrap()(e));
+            let mut opts = options();
+            opts.start_at = LENGTH - Duration::from_secs(left);
+            play(&tv, &film(), &ctx, &opts).unwrap();
+            let log = std::mem::take(&mut tv.state().log);
+            assert_eq!(log.len(), if again { 4 } else { 3 }, "{log:?}");
+            let loads = log.iter().filter_map(|l| l.strip_prefix("LOAD "));
+            for at in loads.map(|at| at.parse::<f64>().unwrap()) {
+                let begin = opts.start_at.as_secs_f64();
+                assert!((begin..begin + 15.0).contains(&at), "{log:?}");
+            }
+        }
     }
 
     /// The file starts over just when somebody starts something else.

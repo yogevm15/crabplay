@@ -19,11 +19,14 @@ use crate::net::receiver::Kind;
 use crate::net::serve::MediaServer;
 use crate::net::target::{self, Target, Wanted};
 use crate::opts::FileOptions;
-use crate::types::{PlayState, Playback, Player, Protocol};
+use crate::types::{PlayState, Playback, Player, Protocol, BROKE_OFF};
 
 /// How long a wait for news of the receiver may take: a stop and the user's
 /// wishes wait for its end.
 const POLL: Duration = Duration::from_millis(100);
+/// How far a file has to get beyond the place at which it broke off last to be
+/// loaded again when it breaks off once more. Else it is the file that is broken.
+const PROGRESS: Duration = Duration::from_secs(10);
 
 /// Controls a file that the receiver plays by itself. Made up front and given
 /// to [`Options::remote`](crate::Options::remote); cloning shares it.
@@ -164,7 +167,7 @@ pub(super) fn run(loaded: Loaded<'_>, opts: &FileOptions, ctx: &Ctx) -> Result<(
     let Loaded {
         mut player,
         protocol,
-        server,
+        mut server,
         item,
     } = loaded;
     let name = player.name().to_owned();
@@ -175,7 +178,7 @@ pub(super) fn run(loaded: Loaded<'_>, opts: &FileOptions, ctx: &Ctx) -> Result<(
         }],
         picture: None,
     }));
-    let result = match play_file(&mut *player, item, &server, opts, ctx) {
+    let result = match play_file(&mut *player, item, &mut server, opts, ctx) {
         Err(e) if ctx.stop.requested() => {
             debug!("{name}: after the stop request: {e}");
             Ok(EndReason::Stopped)
@@ -214,20 +217,20 @@ pub(super) fn run(loaded: Loaded<'_>, opts: &FileOptions, ctx: &Ctx) -> Result<(
 fn play_file(
     player: &mut dyn Player,
     item: &Item,
-    server: &MediaServer,
+    server: &mut MediaServer,
     opts: &FileOptions,
     ctx: &Ctx,
 ) -> Result<EndReason> {
     let mut last: Option<Playback> = None;
-    let mut over = false;
+    // Where to load the file again.
+    let mut again = None;
+    // Where it broke off last.
+    let mut broke_off: Option<Duration> = None;
     while !ctx.stop.requested() {
-        let loaded = match over {
-            true => {
-                // Each round adds what it offers.
-                server.clear();
-                player.load(item, server, Duration::ZERO)
-            }
-            false => Ok(()),
+        let loaded = match again {
+            // Each time adds what it offers.
+            Some(at) => server.renew().and_then(|()| player.load(item, server, at)),
+            None => Ok(()),
         };
         let news = loaded
             .and_then(|()| opts.remote.carry_out(player))
@@ -241,6 +244,19 @@ fn play_file(
                 reconnect(player, e, opts.reconnect, ctx)?;
                 continue;
             }
+            Err(e) if e.code() == Some(BROKE_OFF) => {
+                let first = || start(opts.start_at, item.contents.duration);
+                let at = last.map_or_else(first, |last| last.position);
+                if broke_off.is_some_and(|before| at.abs_diff(before) < PROGRESS) {
+                    return Err(e);
+                }
+                info!("{}: {e}; loading it again from {at:?}", player.name());
+                (again, broke_off) = (Some(at), Some(at));
+                if last.is_some_and(|last| last.state == PlayState::Paused) {
+                    opts.remote.lock().playing.get_or_insert(false);
+                }
+                continue;
+            }
             Err(e) => return Err(e),
         };
         now.duration = now.duration.or(item.contents.duration);
@@ -251,7 +267,8 @@ fn play_file(
         match now.state {
             PlayState::Taken => return Ok(EndReason::ReceiversGone),
             PlayState::Ended if !opts.looped => return Ok(EndReason::Eof),
-            state => over = state == PlayState::Ended,
+            PlayState::Ended => (again, broke_off) = (Some(Duration::ZERO), None),
+            _ => again = None,
         }
     }
     Ok(EndReason::Stopped)
@@ -720,6 +737,43 @@ mod tests {
         use ReceiverState::*;
         assert_eq!(played.states(), [Connected, Lost, Reconnected, Stopped]);
         assert!(played.playbacks().iter().any(|p| p.position == secs(30)));
+    }
+
+    /// It ran out of data while the network was away, say.
+    #[test]
+    fn a_file_that_breaks_off_goes_on() {
+        let broke_off = || Error::protocol("it cannot fetch it").with_code(BROKE_OFF);
+        let opts = options();
+        let remote = opts.remote.clone();
+        let played = play(&opts, ctx(), move |look, receiver| {
+            match look {
+                5 | 20 => {
+                    // Not where it is then.
+                    receiver.position = Duration::ZERO;
+                    return Err(broke_off());
+                }
+                // It stays paused.
+                18 => remote.set_playing(false),
+                22 => remote.set_playing(true),
+                _ => {}
+            }
+            Ok(())
+        });
+        played.result.as_ref().unwrap();
+        let log = [
+            "load 0", "load 4", "pause", "load 17", "pause", "play", "stop",
+        ];
+        assert_eq!(played.log, log);
+        assert_eq!(played.end().0, EndReason::Eof);
+        assert_eq!(played.playbacks().last().unwrap().position, LENGTH);
+
+        // But not for ever at the same place.
+        let played = play(&options(), ctx(), move |look, _| match look {
+            ..15 => Ok(()),
+            _ => Err(broke_off()),
+        });
+        assert_eq!(played.result.unwrap_err().kind(), ErrorKind::Protocol);
+        assert_eq!(played.log, ["load 0", "load 14", "stop"]);
     }
 
     #[test]
