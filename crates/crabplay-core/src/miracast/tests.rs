@@ -1,3 +1,4 @@
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -5,12 +6,14 @@ use super::fake_sink::{Behaviour, FakeSink};
 use crate::ctx::Ctx;
 use crate::error::{ErrorKind, Result};
 use crate::media::clock::{MediaClock, SessionClock, Tolerance};
-use crate::net::target::UNREACHABLE;
+use crate::net::direct::{Direct, DirectGroup, DirectLink};
+use crate::net::receiver::{tests::display, Receiver};
+use crate::net::target::{Place, Target, UNREACHABLE};
 use crate::session::contract::{self, Screen};
 use crate::storage::Storage;
 use crate::types::{
-    AudioInfo, EncodedFrame, KeyframeNeed, Sink, SinkStatus, TrackKind, VideoCodec, VideoInfo,
-    Wish, PCM_FRAME, VIDEO_CLOCK_RATE,
+    AudioInfo, EncodedFrame, KeyframeNeed, Protocol, Sink, SinkStatus, TrackKind, VideoCodec,
+    VideoInfo, Wish, PCM_FRAME, VIDEO_CLOCK_RATE,
 };
 use crate::util::ratio::Ratio;
 use crate::util::vectors;
@@ -50,6 +53,15 @@ fn tone(sample: u32) -> [i16; 2] {
     [((turn * std::f64::consts::TAU).sin() * 8000.0) as i16; 2]
 }
 
+/// The configuration of a picture that nobody can decode, but whose parameter
+/// sets are real.
+fn vector() -> Vec<u8> {
+    let vectors = vectors::load("airplay-mirror/video.txt");
+    let record = "avcC record for codec packet";
+    let record = vectors.iter().find(|v| v.name() == record);
+    record.unwrap().hex("payload")
+}
+
 /// A sink that plays a picture and a tone.
 struct Session {
     sink: Box<dyn Sink>,
@@ -59,17 +71,12 @@ struct Session {
 }
 
 impl Session {
-    /// With a picture that nobody can decode, but whose parameter sets are
-    /// real.
     fn start(tv: &FakeSink) -> Result<Session> {
-        let vectors = vectors::load("airplay-mirror/video.txt");
-        let record = "avcC record for codec packet";
-        let record = vectors.iter().find(|v| v.name() == record);
-        Session::start_with(tv, record.unwrap().hex("payload"))
+        Session::start_on(tv.open(&WISH, &ctx())?, vector())
     }
 
-    fn start_with(tv: &FakeSink, avcc: Vec<u8>) -> Result<Session> {
-        let mut sink = tv.open(&WISH, &ctx())?;
+    /// `avcc`: the decoder configuration of the pictures to come.
+    fn start_on(mut sink: Box<dyn Sink>, avcc: Vec<u8>) -> Result<Session> {
         let video = VideoInfo {
             codec: VideoCodec::H264,
             width: 640,
@@ -159,7 +166,8 @@ fn a_session_from_beginning_to_end() {
         return;
     };
     let tv = FakeSink::tv();
-    let mut session = Session::start_with(&tv, config.to_bytes().unwrap()).unwrap();
+    let mut session =
+        Session::start_on(tv.open(&WISH, &ctx()).unwrap(), config.to_bytes().unwrap()).unwrap();
     for frame in &frames {
         session.show(frame.keyframe, frame.data.to_vec()).unwrap();
     }
@@ -375,4 +383,106 @@ fn notices_every_way_to_leave() {
         tv.ask(request);
         session.plays_until_finished();
     }
+}
+
+/// A TV that Wi-Fi Direct found, and `there` on the network as well.
+fn nearby(there: Option<SocketAddr>) -> Target {
+    let mut display = display("TV", "127.0.0.1");
+    display.mac = Some([2, 0, 0, 0, 0, 1]);
+    match there {
+        Some(addr) => display.endpoint.as_mut().unwrap().port = addr.port(),
+        None => display.endpoint = None,
+    }
+    let receiver = Receiver {
+        miracast: Some(display),
+        ..Receiver::default()
+    };
+    let place = Place::Found(Box::new(receiver));
+    place.target(Protocol::Miracast).unwrap()
+}
+
+fn ctx_with(link: impl DirectLink + 'static) -> Ctx {
+    Ctx {
+        direct: Some(Direct::new(link)),
+        ..ctx()
+    }
+}
+
+#[test]
+fn joins_a_receiver_that_is_not_on_the_network() {
+    let tv = FakeSink::start(Behaviour {
+        stumbles: true,
+        ..Behaviour::default()
+    });
+    let ctx = ctx_with(tv.link());
+    for _ in 0..2 {
+        let sink = tv.open_at(&nearby(None), &WISH, &ctx).unwrap();
+        assert_eq!(sink.capabilities().max_height, 1080);
+        let mut session = Session::start_on(sink, vector()).unwrap();
+        session.play(5).unwrap();
+        wait("the pictures", || tv.recorded().pictures.len() == 5);
+        tv.pictures();
+        assert!(!tv.recorded().stopped);
+        session.sink.stop().unwrap();
+        wait("the end of the group", || {
+            std::mem::take(&mut tv.recorded().stopped)
+        });
+    }
+
+    // Less is sent over a slow channel.
+    let mut link = tv.link();
+    link.mhz = 2437;
+    let sink = tv.open_at(&nearby(None), &WISH, &ctx_with(link)).unwrap();
+    let caps = sink.capabilities();
+    assert_eq!(caps.max_height, 720);
+    assert_eq!(caps.max_bitrate_kbps, Some(6_000));
+
+    let e = tv.open_at(&nearby(None), &WISH, &self::ctx()).err();
+    let e = e.unwrap();
+    assert_eq!(e.kind(), ErrorKind::Unsupported);
+    assert!(e.message().starts_with("TV is not on the network"), "{e}");
+}
+
+#[test]
+fn prefers_the_network_to_wifi_direct() {
+    /// Is not needed.
+    struct Unused;
+    impl DirectLink for Unused {
+        fn open(&self, _: &str, _: u16, _: &dyn Fn() -> bool) -> Result<DirectGroup> {
+            panic!("it is on the network")
+        }
+        fn close(&self) {}
+    }
+    let tv = FakeSink::tv();
+    let target = nearby(Some(tv.addr));
+    tv.open_at(&target, &WISH, &ctx_with(Unused)).unwrap();
+
+    // It is found there, but does not answer.
+    let target = nearby(Some(([127, 0, 0, 1], 9).into()));
+    let ctx = ctx_with(tv.link());
+    tv.open_at(&target, &WISH, &ctx).unwrap();
+    // If neither works, that is what is wrong.
+    let tv = FakeSink::start(Behaviour {
+        video: "none",
+        ..Behaviour::default()
+    });
+    let e = tv.open_at(&target, &WISH, &ctx_with(tv.link())).err();
+    assert_eq!(e.unwrap().code(), Some(UNREACHABLE));
+}
+
+#[test]
+fn a_stop_ends_the_wait_for_wifi_direct() {
+    let tv = FakeSink::start(Behaviour {
+        hesitates: true,
+        ..Behaviour::default()
+    });
+    let ctx = ctx_with(tv.link());
+    let stop = ctx.stop.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        stop.request();
+    });
+    let e = tv.open_at(&nearby(None), &WISH, &ctx).err().unwrap();
+    assert_eq!(e.code(), Some("stopped"));
+    assert!(tv.recorded().stopped);
 }

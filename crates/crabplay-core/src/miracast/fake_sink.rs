@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
@@ -15,6 +15,7 @@ use super::MiracastSink;
 use crate::ctx::Ctx;
 use crate::error::Result;
 use crate::media::ts::PACKET;
+use crate::net::direct::{DirectGroup, DirectLink};
 use crate::net::http::{Request, Response};
 use crate::net::target::Target;
 use crate::session::contract::{Arrival, Screen};
@@ -85,7 +86,8 @@ pub struct Recorded {
     /// The least that a time of the stream was behind our clock, in ticks:
     /// the packets that took no time to arrive.
     offset: Option<i64>,
-    /// The sender said that the projection is over.
+    /// The sender said that the projection is over, or left the Wi-Fi Direct
+    /// group.
     pub stopped: bool,
 }
 
@@ -152,7 +154,19 @@ impl FakeSink {
         }
     }
 
+    /// The way to it by Wi-Fi Direct, in the fast band.
+    pub fn link(&self) -> FakeLink {
+        FakeLink {
+            state: self.state.clone(),
+            mhz: 5180,
+        }
+    }
+
     pub fn open(&self, wish: &Wish, ctx: &Ctx) -> Result<Box<dyn Sink>> {
+        self.open_at(&self.target(), wish, ctx)
+    }
+
+    pub fn open_at(&self, target: &Target, wish: &Wish, ctx: &Ctx) -> Result<Box<dyn Sink>> {
         let rate = self.state.rate.clone();
         let plug = move |socket| -> Box<dyn Wire> {
             Box::new(Network {
@@ -161,7 +175,7 @@ impl FakeSink {
                 free: Mutex::new(Instant::now()),
             })
         };
-        let sink = MiracastSink::connect(&self.target(), wish, ctx, Box::new(plug))?;
+        let sink = MiracastSink::connect(target, wish, ctx, Box::new(plug))?;
         Ok(Box::new(sink))
     }
 }
@@ -201,6 +215,42 @@ impl Screen for FakeSink {
         // The sender fills gaps with silence.
         let heard = |u: &&Unit| u.data.iter().any(|b| *b != 0);
         Duration::from_millis(10) * recorded.sound.iter().filter(heard).count() as u32
+    }
+}
+
+/// Joins the fake by Wi-Fi Direct.
+pub struct FakeLink {
+    state: Arc<State>,
+    /// The channel of the connection.
+    pub mhz: u32,
+}
+
+impl DirectLink for FakeLink {
+    fn open(&self, mac: &str, port: u16, stopped: &dyn Fn() -> bool) -> Result<DirectGroup> {
+        assert_eq!(mac, "02:00:00:00:00:01");
+        if self.state.behaviour.hesitates {
+            while !stopped() {
+                thread::sleep(Duration::from_millis(5));
+            }
+            return Err(super::stopped());
+        }
+        // It connects before we know our address.
+        let state = self.state.clone();
+        thread::spawn(move || {
+            if state.behaviour.stumbles {
+                TcpStream::connect((Ipv4Addr::LOCALHOST, port))?;
+            }
+            converse(TcpStream::connect((Ipv4Addr::LOCALHOST, port))?, &state)
+        });
+        thread::sleep(Duration::from_millis(50));
+        Ok(DirectGroup {
+            address: Ipv4Addr::LOCALHOST,
+            mhz: Some(self.mhz),
+        })
+    }
+
+    fn close(&self) {
+        self.state.recorded.lock().unwrap().stopped = true;
     }
 }
 

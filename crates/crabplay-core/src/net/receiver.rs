@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 
 use super::device::{eq_name, Device, Endpoint, Known, MAX_MISSED};
+use super::direct::{format_mac, parse_mac, DirectPeer};
 use super::dns::Name;
 use super::mdns::Cache;
 use crate::airplay::txt::AirPlayTxt;
@@ -30,6 +31,9 @@ pub enum Need {
     /// A password, which cannot be given yet. Some receivers announce their
     /// PIN this way.
     Password,
+    /// A connection by Wi-Fi Direct, which the program has to bring
+    /// ([`Options::direct`](crate::Options::direct)): it is not on the network.
+    WifiDirect,
 }
 
 /// A Google Cast receiver (`_googlecast._tcp`).
@@ -128,12 +132,19 @@ impl Miracast {
         endpoints.map(receiver).collect()
     }
 
+    /// One that Wi-Fi Direct found.
+    fn direct(peer: &DirectPeer) -> Miracast {
+        Miracast {
+            name: peer.name.clone(),
+            mac: Some(peer.mac),
+            endpoint: None,
+        }
+    }
+
     /// One for each way it was found. The network comes first: Wi-Fi Direct is
     /// only searched when the user asks for it.
     fn ids(&self) -> Vec<String> {
-        let mac = self
-            .mac
-            .map(|mac| mac.map(|b| format!("{b:02x}")).join(":"));
+        let mac = self.mac.map(format_mac);
         let on_network = self.endpoint.is_some() || mac.is_none();
         let name = on_network.then(|| self.name.clone());
         name.into_iter().chain(mac).collect()
@@ -198,6 +209,8 @@ pub struct Around {
     cast: Kept<Cast>,
     dlna: Kept<Dlna>,
     miracast: Kept<Miracast>,
+    /// Whoever looks for these knows how long they stay.
+    direct: Vec<DirectPeer>,
 }
 
 impl Around {
@@ -209,13 +222,22 @@ impl Around {
         self.miracast.round(found.miracast);
     }
 
+    /// Takes all that Wi-Fi Direct finds now; false if nothing changed.
+    pub fn set_direct(&mut self, peers: Vec<DirectPeer>) -> bool {
+        let changed = self.direct != peers;
+        self.direct = peers;
+        changed
+    }
+
     /// Every receiver, by name.
     pub fn receivers(&self) -> Vec<Receiver> {
+        let mut miracast = self.miracast.services();
+        miracast.extend(self.direct.iter().map(Miracast::direct));
         merge(Found {
             airplay: self.airplay.devices(),
             cast: self.cast.services(),
             dlna: self.dlna.services(),
-            miracast: self.miracast.services(),
+            miracast,
         })
     }
 }
@@ -288,6 +310,11 @@ impl Receiver {
             }
         };
         Some(SocketAddr::new(endpoint.addr(), endpoint.port))
+    }
+
+    /// Whether its Miracast side is not on the network.
+    pub fn only_direct(&self) -> bool {
+        self.miracast.as_ref().is_some_and(|m| m.endpoint.is_none())
     }
 
     /// Whether `address`, with a port or without, is one of its own.
@@ -435,21 +462,15 @@ impl Receiver {
     /// What it asks for with `protocol`. A PIN is only needed until it is
     /// `paired`.
     pub fn needs(&self, protocol: Protocol, paired: bool) -> Option<Need> {
+        if protocol == Protocol::Miracast {
+            return self.only_direct().then_some(Need::WifiDirect);
+        }
         match self.mirroring()? {
             _ if paired || protocol != Protocol::AirPlay => None,
             txt if txt.pin_required() => Some(Need::Pin),
             txt => txt.password_required().then_some(Need::Password),
         }
     }
-}
-
-/// `AA:BB:CC:DD:EE:FF`.
-fn parse_mac(s: &str) -> Option<[u8; 6]> {
-    let bytes: Option<Vec<u8>> = s
-        .split(':')
-        .map(|part| u8::from_str_radix(part, 16).ok())
-        .collect();
-    bytes?.try_into().ok()
 }
 
 /// Puts the services of each physical receiver together, by name.

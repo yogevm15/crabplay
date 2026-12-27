@@ -3,8 +3,9 @@
 //!
 //! The roles are the wrong way round at first sight: the receiver connects to
 //! the sender, which asks it what it takes. How it learns where to connect is
-//! the only thing that differs between Wi-Fi Direct and the local network
-//! ([`mice`]). Then come the questions and the terms ([`rtsp`], [`wfd`]), and
+//! the only thing that differs between the local network ([`mice`]) and Wi-Fi
+//! Direct, by which receivers can be reached that are on no network, or behind
+//! a firewall. Then come the questions and the terms ([`rtsp`], [`wfd`]), and
 //! a transport stream with H.264 and PCM or AAC over UDP ([`rtp`]).
 //!
 //! [`connect`] goes as far as knowing what the receiver takes. Which picture
@@ -12,7 +13,7 @@
 //! two threads: `miracast-control` answers the receiver and asks whether it is
 //! still there; `miracast-media` sends the stream.
 
-use std::net::{IpAddr, TcpListener, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream, UdpSocket};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -25,6 +26,7 @@ use crate::media::clock::{SessionClock, SinkClock, Tolerance};
 use crate::media::h264::{self, nal_type, AvcConfig};
 use crate::media::pcm::Pcm;
 use crate::media::ts::Sound;
+use crate::net::direct::{Direct, Joined};
 use crate::net::iface;
 use crate::net::target::Target;
 use crate::types::{
@@ -32,6 +34,7 @@ use crate::types::{
     TrackKind, VideoInfo, VideoProgress, Wish, VIDEO_CLOCK_RATE,
 };
 use crate::util::ratio::Ratio;
+use crate::util::stop::Stop;
 use crate::util::thread::join_until;
 use crate::util::time::ticks_to_duration;
 
@@ -50,6 +53,9 @@ use wfd::Offer;
 /// The usual port for the receiver to connect to: a firewall can have a rule
 /// for it. It is told another one if this is taken.
 const PORT: u16 = 7236;
+/// Some receivers with a Broadcom chip connect to this one after they were
+/// joined by Wi-Fi Direct, whatever they were told.
+const BROADCOM_PORT: u16 = 8554;
 /// How long a receiver may take to connect to us.
 const DIAL_BACK: Duration = Duration::from_secs(30);
 /// One that has not done so by now most likely asks its viewer first.
@@ -70,6 +76,12 @@ const AAC_LEAD_MS: u32 = 140;
 /// Without CABAC and B-frames, more is hardly worth it over Wi-Fi.
 const MAX_BITRATE_KBPS: u32 = 12_000;
 
+/// Below this frequency, in MHz, is the slow band of Wi-Fi, which is shared
+/// with the neighbours. A picture over Wi-Fi Direct is smaller there.
+const FAST_MHZ: u32 = 3000;
+const SLOW_LINES: u32 = 720;
+const SLOW_BITRATE_KBPS: u32 = 6_000;
+
 /// We ask the receiver this often whether it is still there. It is lost when
 /// it says nothing for so long. (It would wait for 30 s for us.)
 const KEEPALIVE: Duration = Duration::from_secs(5);
@@ -87,49 +99,147 @@ fn ended() -> Error {
     Error::closed("the receiver ended the session")
 }
 
-/// Whether the receiver answers.
+/// Whether the receiver answers. One that is not on the network is only asked
+/// when it is joined.
 #[cfg(all(target_os = "linux", feature = "portal"))]
 pub fn check(target: &Target, ctx: &Ctx) -> Result<()> {
+    if direct_way(target, ctx).is_some() {
+        return Ok(());
+    }
+    if !target.on_network() {
+        return Err(needs_direct(target));
+    }
     mice::reach(target.addr, &ctx.stop).map(drop)
 }
 
-/// Connects to a receiver on the network and asks it what it takes.
+/// Connects to a receiver and asks it what it takes.
 pub fn connect(target: &Target, wish: &Wish, ctx: &Ctx) -> Result<Box<dyn Sink>> {
     let plug = |socket| -> Box<dyn Wire> { Box::new(socket) };
     let sink = MiracastSink::connect(target, wish, ctx, Box::new(plug))?;
     Ok(Box::new(sink))
 }
 
-/// A receiver that has connected to us, and where it was invited.
-struct Link {
-    control: Control,
-    invitation: Invitation,
-    peer: IpAddr,
+/// The Wi-Fi Direct address of the receiver and the means to join it, if both
+/// are there.
+fn direct_way<'a>(target: &Target, ctx: &'a Ctx) -> Option<([u8; 6], &'a Direct)> {
+    let mac = target.receiver.as_ref()?.miracast.as_ref()?.mac?;
+    Some((mac, ctx.direct.as_ref()?))
 }
 
-/// Has the receiver connect to us, and asks it what it takes. The stream will
-/// come from `media_port`.
-fn invite(target: &Target, local: IpAddr, media_port: u16, ctx: &Ctx) -> Result<(Link, Offer)> {
+fn needs_direct(target: &Target) -> Error {
+    Error::unsupported(format!(
+        "{} is not on the network, and Wi-Fi Direct is not available here",
+        target.label()
+    ))
+}
+
+/// A receiver that has connected to us, and what that depends on.
+struct Link {
+    control: Control,
+    peer: IpAddr,
+    /// Over the network.
+    invitation: Option<Invitation>,
+    /// Over Wi-Fi Direct. Last: the goodbyes of the others need it.
+    _joined: Option<Joined>,
+}
+
+/// What [`meet`] finds out.
+struct Contact {
+    link: Link,
+    offer: Offer,
+    /// Where the stream comes from.
+    socket: UdpSocket,
+    /// The connection does not carry the best picture.
+    slow: bool,
+}
+
+/// Has the receiver connect to us. Over the network if it is there: that
+/// leaves the Wi-Fi as it is.
+fn meet(target: &Target, ctx: &Ctx) -> Result<Contact> {
+    let direct = direct_way(target, ctx);
+    if !target.on_network() {
+        let (mac, direct) = direct.ok_or_else(|| needs_direct(target))?;
+        return join(target, mac, direct, ctx);
+    }
+    invite(target, ctx).or_else(|e| match direct {
+        Some((mac, direct)) if !matches!(e.code(), Some("stopped" | "refused")) => {
+            info!("miracast: {}: {e}; trying Wi-Fi Direct", target.label());
+            // The first one is what the user expects to work.
+            join(target, mac, direct, ctx).map_err(|second| match second.code() {
+                Some("stopped") => second,
+                _ => {
+                    debug!("miracast: {second}");
+                    e
+                }
+            })
+        }
+        _ => Err(e),
+    })
+}
+
+fn listen(ip: IpAddr, port: u16) -> Result<TcpListener> {
+    let listener = TcpListener::bind((ip, port)).and_then(|l| {
+        l.set_nonblocking(true)?;
+        Ok(l)
+    });
+    listener.map_err(|e| Error::io("miracast: listen for the receiver", e))
+}
+
+fn port_of(listener: &TcpListener) -> Result<u16> {
+    let addr = listener.local_addr();
+    Ok(addr
+        .map_err(|e| Error::io("miracast: listen for the receiver", e))?
+        .port())
+}
+
+/// Takes the connection of whoever is waiting at `listener`, if `is_receiver`,
+/// and asks what it takes. The stream will come from `media_port`. A
+/// connection that comes to nothing goes to `failure`: another one may follow.
+fn answer(
+    listener: &TcpListener,
+    is_receiver: impl Fn(&TcpStream, IpAddr) -> bool,
+    media_port: u16,
+    stop: &Stop,
+    failure: &mut Option<Error>,
+) -> Option<(Control, IpAddr, String)> {
+    let (socket, from) = listener.accept().ok()?;
+    // Anybody else on the network would get to see the screen.
+    if !is_receiver(&socket, from.ip()) {
+        debug!("miracast: {} is not the receiver", from.ip());
+        return None;
+    }
+    match Control::open(socket, media_port, wfd::QUESTIONS, stop) {
+        Ok((control, answers)) => Some((control, from.ip(), answers)),
+        Err(e) => {
+            debug!("miracast: {}: {e}", from.ip());
+            *failure = Some(e);
+            None
+        }
+    }
+}
+
+/// The receiver is there, but does not connect to us.
+fn blocked(target: &Target, port: u16) -> Error {
+    Error::timeout(format!(
+        "{} answered, but did not connect to this computer: somebody has to allow it there, or \
+         a firewall is in the way here (allow CrabPlay to receive connections, TCP port {port})",
+        target.label()
+    ))
+    .with_code("blocked")
+}
+
+/// Tells a receiver on the network where to connect.
+fn invite(target: &Target, ctx: &Ctx) -> Result<Contact> {
     let stop = &ctx.stop;
-    let failed = |e| Error::io("miracast: listen for the receiver", e);
-    let listener = TcpListener::bind((local, PORT))
-        .or_else(|_| TcpListener::bind((local, 0)))
-        .map_err(failed)?;
-    listener.set_nonblocking(true).map_err(failed)?;
-    let port = listener.local_addr().map_err(failed)?.port();
+    let local = iface::local_addr_for(target.addr.ip())?;
+    let (media, media_port) = media_socket(local)?;
+    let listener = listen(local, PORT).or_else(|_| listen(local, 0))?;
+    let port = port_of(&listener)?;
     let send = |dialect| {
         let socket = mice::reach(target.addr, stop)?;
         Invitation::send(socket, port, dialect)
     };
     let name = target.label();
-    let blocked = || {
-        Error::timeout(format!(
-            "{name} answered, but did not connect to this computer: somebody has to allow it \
-             there, or a firewall is in the way here (allow CrabPlay to receive connections, \
-             TCP port {port})"
-        ))
-        .with_code("blocked")
-    };
 
     let mut invitation = send(Dialect::Microsoft)?;
     let mut dialect = Dialect::Microsoft;
@@ -148,31 +258,24 @@ fn invite(target: &Target, local: IpAddr, media_port: u16, ctx: &Ctx) -> Result<
         }
         // First: it may close this connection once it has made the other.
         let status = invitation.status();
-        match listener.accept() {
-            // Anybody else on the network would get to see the screen.
-            Ok((_, from)) if !target.is_at(from.ip()) => {
-                debug!("miracast: {} is not {name}", from.ip());
-            }
-            Ok((socket, peer)) => match Control::open(socket, media_port, wfd::QUESTIONS, stop) {
-                Ok((control, answers)) => {
-                    let link = Link {
-                        control,
-                        invitation,
-                        peer: peer.ip(),
-                    };
-                    return Ok((link, Offer::parse(&answers)?));
-                }
-                // It may try again.
-                Err(e) => {
-                    debug!("miracast: {name}: {e}");
-                    failure = Some(e);
-                }
-            },
-            Err(_) => std::thread::sleep(POLL),
+        let is_receiver = |_: &TcpStream, from| target.is_at(from);
+        let answered = answer(&listener, is_receiver, media_port, stop, &mut failure);
+        if let Some((control, peer, answers)) = answered {
+            return Ok(Contact {
+                link: Link {
+                    control,
+                    peer,
+                    invitation: Some(invitation),
+                    _joined: None,
+                },
+                offer: Offer::parse(&answers)?,
+                socket: media,
+                slow: false,
+            });
         }
         match status {
-            Status::Open if Instant::now() < until => {}
-            Status::Open => return Err(failure.unwrap_or_else(blocked)),
+            Status::Open if Instant::now() < until => std::thread::sleep(POLL),
+            Status::Open => return Err(failure.unwrap_or_else(|| blocked(target, port))),
             Status::Stopped => {
                 let e = Error::closed(format!("{name} declined the connection"));
                 return Err(e.with_code("refused"));
@@ -180,11 +283,60 @@ fn invite(target: &Target, local: IpAddr, media_port: u16, ctx: &Ctx) -> Result<
             Status::Closed if dialect == Dialect::Microsoft && sent.elapsed() < CONFUSED => {
                 debug!("miracast: {name} hung up; trying the other kind of invitation");
                 dialect = Dialect::Alliance;
-                invitation = send(dialect).map_err(|_| blocked())?;
+                invitation = send(dialect).map_err(|_| blocked(target, port))?;
                 sent = Instant::now();
             }
-            Status::Closed => return Err(failure.unwrap_or_else(blocked)),
+            Status::Closed => return Err(failure.unwrap_or_else(|| blocked(target, port))),
         }
+    }
+}
+
+/// Joins a receiver by Wi-Fi Direct, which is how it learns our address.
+fn join(target: &Target, mac: [u8; 6], direct: &Direct, ctx: &Ctx) -> Result<Contact> {
+    let (stop, name) = (&ctx.stop, target.label());
+    // Before the address exists: it may connect as soon as it does. So this
+    // waits at every address, and `is_receiver` below looks at the right one.
+    let everywhere = Ipv4Addr::UNSPECIFIED.into();
+    let mut listeners = vec![listen(everywhere, PORT).or_else(|_| listen(everywhere, 0))?];
+    let port = port_of(&listeners[0])?;
+    listeners.extend(listen(everywhere, BROADCOM_PORT));
+
+    // Most do at the first time.
+    ctx.events.receiver(&name, ReceiverState::Asks, None);
+    let (group, joined) = direct.join(mac, port, stop)?;
+    let local = IpAddr::from(group.address);
+    debug!("miracast: joined {name}, {local} on {:?} MHz", group.mhz);
+    let (media, media_port) = media_socket(local)?;
+    let is_receiver = |socket: &TcpStream, from| {
+        let here = socket.local_addr().is_ok_and(|a| a.ip() == local);
+        here && iface::is_neighbour(local, from)
+    };
+    let until = Instant::now() + DIAL_BACK;
+    let mut failure = None;
+    loop {
+        for listener in &listeners {
+            let answered = answer(listener, is_receiver, media_port, stop, &mut failure);
+            if let Some((control, peer, answers)) = answered {
+                return Ok(Contact {
+                    link: Link {
+                        control,
+                        peer,
+                        invitation: None,
+                        _joined: Some(joined),
+                    },
+                    offer: Offer::parse(&answers)?,
+                    socket: media,
+                    slow: group.mhz.is_some_and(|mhz| mhz < FAST_MHZ),
+                });
+            }
+        }
+        if stop.requested() {
+            return Err(stopped());
+        }
+        if Instant::now() > until {
+            return Err(failure.unwrap_or_else(|| blocked(target, port)));
+        }
+        std::thread::sleep(POLL);
     }
 }
 
@@ -281,10 +433,16 @@ struct MiracastSink {
 impl MiracastSink {
     fn connect(target: &Target, wish: &Wish, ctx: &Ctx, plug: Plug) -> Result<MiracastSink> {
         let name = target.label();
-        let local = iface::local_addr_for(target.addr.ip())?;
-        let (socket, port) = media_socket(local)?;
-        let (link, offer) = invite(target, local, port, ctx)?;
-        let modes = offer.modes();
+        let Contact {
+            link,
+            offer,
+            socket,
+            slow,
+        } = meet(target, ctx)?;
+        let mut modes = offer.modes();
+        if slow && modes.iter().any(|m| m.height <= SLOW_LINES) {
+            modes.retain(|m| m.height <= SLOW_LINES);
+        }
         let most = |f: fn(&Mode) -> u32| modes.iter().map(f).max().unwrap_or(0);
         let sound = offer.sound.filter(|_| wish.audio);
         let lead = match sound {
@@ -299,7 +457,11 @@ impl MiracastSink {
             max_fps: Ratio::integer(most(|m| m.fps)),
             profile: Profile::ConstrainedBaseline,
             audio_rate: sound.map(|_| rtp::SOUND_RATE),
-            max_bitrate_kbps: Some(MAX_BITRATE_KBPS),
+            max_bitrate_kbps: Some(if slow {
+                SLOW_BITRATE_KBPS
+            } else {
+                MAX_BITRATE_KBPS
+            }),
             min_latency_ms: Some(lead),
             modes,
         };
@@ -430,7 +592,8 @@ fn converse(shared: &Shared, link: Link) {
             Err(e) => break End::Failed(e),
         }
         // One of the Wi-Fi Alliance's kind may close it once it has connected.
-        if invitation.status() == Status::Stopped {
+        let status = invitation.as_mut().map(Invitation::status);
+        if status == Some(Status::Stopped) {
             break End::Finished;
         }
         let silent = control.heard().elapsed();

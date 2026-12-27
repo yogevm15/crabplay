@@ -2,7 +2,7 @@
 //! protocol a session connects to.
 
 use std::fmt;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use crate::error::{Error, Result};
@@ -55,7 +55,9 @@ impl Place {
                 receiver: None,
             }),
             Place::Found(r) => {
-                let addr = r.addr(protocol).ok_or_else(|| {
+                let direct = protocol == Protocol::Miracast && r.only_direct();
+                let nowhere = || direct.then_some((Ipv4Addr::UNSPECIFIED, 0).into());
+                let addr = r.addr(protocol).or_else(nowhere).ok_or_else(|| {
                     Error::unsupported(format!("{} does not speak {protocol}", r.name()))
                 })?;
                 Ok(Target {
@@ -81,6 +83,7 @@ impl Place {
 pub struct Target {
     /// What `addr` speaks.
     pub protocol: Protocol,
+    /// Unspecified if it has none before it is joined by Wi-Fi Direct.
     pub addr: SocketAddr,
     /// All that discovery knows about it, unless an address was given.
     pub receiver: Option<Box<Receiver>>,
@@ -114,6 +117,11 @@ impl Target {
     pub fn is_at(&self, ip: IpAddr) -> bool {
         let found = self.receiver.as_ref();
         self.addr.ip() == ip || found.is_some_and(|r| r.addrs().contains(&ip))
+    }
+
+    /// Whether it is on the network; else only Wi-Fi Direct gets there.
+    pub fn on_network(&self) -> bool {
+        !self.addr.ip().is_unspecified()
     }
 
     /// The name to show, else the address.
@@ -158,9 +166,9 @@ pub fn resolve(wanted: &Wanted) -> Result<Place> {
 }
 
 /// Looks a receiver up again, which may have a new address by now; the known
-/// one if browsing does not find it.
+/// one if browsing does not find it, or cannot.
 pub fn look_up(target: &Target) -> Target {
-    let Some(known) = &target.receiver else {
+    let Some(known) = target.receiver.as_ref().filter(|_| target.on_network()) else {
         return target.clone();
     };
     discover::find_again(known, target.protocol, DISCOVER_TIMEOUT)
