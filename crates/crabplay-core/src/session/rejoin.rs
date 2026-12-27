@@ -33,7 +33,7 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::airplay::pair::Target;
+use crate::airplay::pair::{self, Target};
 use crate::airplay::MirrorOptions;
 use crate::ctx::Ctx;
 use crate::error::{Error, ErrorKind, Result};
@@ -87,9 +87,9 @@ impl Rejoin {
         Rejoin {
             window,
             backoff: Backoff::DEFAULT,
-            look_up: Arc::new(crate::airplay::pair::look_up),
+            look_up: Arc::new(pair::look_up),
             events: ctx.events.clone(),
-            connect: Arc::new(move |t, m| super::connect_one(t, m, &ctx)),
+            connect: Arc::new(move |t, m| pair::on_any_port(t, |t| super::connect_one(t, m, &ctx))),
         }
     }
 }
@@ -564,6 +564,27 @@ mod tests {
             d = b.next(d);
         }
         assert_eq!(seen, [1, 2, 4, 8, 16, 30, 30, 30]);
+    }
+
+    /// A receiver may announce a port at which nobody listens, and be lost.
+    #[test]
+    fn connects_again_at_the_other_port_that_it_announces() {
+        use crate::airplay::fake_mirror::{Behaviour, FakeMirror};
+        let tv = FakeMirror::start(Behaviour::default());
+        let mut device = crate::net::device::tests::lan_devices().remove(0);
+        let raop = device.airplay.clone().unwrap();
+        device.raop.insert(raop).endpoint.port = tv.addr.port();
+        let nobody = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let target = Target {
+            addr: nobody.local_addr().unwrap(),
+            device: Some(device),
+        };
+        drop(nobody);
+        let ctx = Ctx::new(crate::storage::Storage::memory());
+        let rejoin = Rejoin::system(Duration::ZERO, &ctx);
+        // The fake refuses this kind of pairing: it was there.
+        let answer = (rejoin.connect)(&target, &MirrorOptions::default()).map(drop);
+        assert_eq!(answer.unwrap_err().kind(), ErrorKind::Auth);
     }
 
     #[test]

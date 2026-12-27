@@ -101,6 +101,16 @@ impl Target {
         })
     }
 
+    /// The same with the port of its RAOP service, if it has another. UxPlay
+    /// 1.68 and older announce an AirPlay port at which nobody listens.
+    fn other_port(&self) -> Option<Target> {
+        let port = self.device.as_ref()?.raop.as_ref()?.endpoint.port;
+        (port != self.addr.port()).then(|| Target {
+            addr: SocketAddr::new(self.addr.ip(), port),
+            device: self.device.clone(),
+        })
+    }
+
     /// The device's display name, else the address.
     pub fn label(&self) -> String {
         self.device
@@ -174,6 +184,18 @@ fn find_again(target: &Target) -> Result<Target> {
     }
 }
 
+/// Runs `connect` with `target`, and with the other port that it announces when
+/// nothing answers at the first.
+pub fn on_any_port<T>(target: &Target, mut connect: impl FnMut(&Target) -> Result<T>) -> Result<T> {
+    match (connect(target), target.other_port()) {
+        (Err(e), Some(other)) if e.code() == Some(UNREACHABLE) => {
+            debug!("{e}; trying port {}", other.addr.port());
+            connect(&other)
+        }
+        (result, _) => result,
+    }
+}
+
 /// Runs `connect` with `target`, and once more with the receiver's new
 /// address when nothing answers at the known one.
 pub fn reach<T>(target: &Target, connect: impl FnMut(&Target) -> Result<T>) -> Result<T> {
@@ -185,14 +207,14 @@ fn reach_with<T>(
     mut connect: impl FnMut(&Target) -> Result<T>,
     look_up: impl FnOnce(&Target) -> Target,
 ) -> Result<T> {
-    match connect(target) {
+    match on_any_port(target, &mut connect) {
         Err(e) if e.code() == Some(UNREACHABLE) && target.device.is_some() => {
             let again = look_up(target);
             if again.addr == target.addr {
                 return Err(e);
             }
             info!("{} moved to {}", again.label(), again.addr);
-            connect(&again)
+            on_any_port(&again, connect)
         }
         result => result,
     }
@@ -932,6 +954,13 @@ mod tests {
         assert!(reach_with(&at(1), connect, |_| at(2)).is_ok());
         assert!(reach_with(&at(1), connect, |_| at(1)).is_err());
         assert!(reach_with(&at(1), connect, |_| at(3)).is_err());
+        // Before that at the other port that it announces.
+        let mut two = at(1);
+        let device = two.device.as_mut().unwrap();
+        let raop = device.airplay.clone().unwrap();
+        device.raop.insert(raop).endpoint.port = 2;
+        let port = |t: &Target| connect(t).map(|()| t.addr.port());
+        assert_eq!(reach_with(&two, port, |_| panic!()).unwrap(), 2);
         // Not for other errors, and not for a plain address.
         let refuse = |_: &Target| Err::<(), _>(Error::auth("x"));
         assert!(reach_with(&at(1), refuse, |_| panic!()).is_err());
