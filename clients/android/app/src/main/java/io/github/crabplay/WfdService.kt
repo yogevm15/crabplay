@@ -32,6 +32,8 @@ class WfdService(context: Context) : IWfdService.Stub() {
 
     /** What the phone's own Miracast had announced. */
     private var before: WifiP2pWfdInfo? = null
+    private var announced = false
+    private var streaming = false
 
     init {
         val shell = ShellContext(context)
@@ -41,6 +43,7 @@ class WfdService(context: Context) : IWfdService.Stub() {
 
     override fun announce(port: Int): Boolean {
         if (before == null) before = current()
+        announced = true
         return set(
             WifiP2pWfdInfo().apply {
                 isEnabled = true
@@ -55,9 +58,11 @@ class WfdService(context: Context) : IWfdService.Stub() {
     override fun silence() {
         set(before ?: WifiP2pWfdInfo())
         before = null
+        announced = false
     }
 
     override fun setStreaming(on: Boolean) {
+        streaming = on
         try {
             // 1: a Miracast source, 0: none. Not for apps, but here nothing keeps from it.
             WifiP2pManager::class.java.getMethod("setMiracastMode", Int::class.java).invoke(manager, if (on) 1 else 0)
@@ -66,7 +71,12 @@ class WfdService(context: Context) : IWfdService.Stub() {
         }
     }
 
-    override fun destroy(): Unit = exitProcess(0)
+    /** The app may have died during a session. Android would keep what it was told until it restarts. */
+    override fun destroy() {
+        if (streaming) setStreaming(false)
+        if (announced) silence()
+        exitProcess(0)
+    }
 
     private fun current(): WifiP2pWfdInfo? {
         val answer = CompletableFuture<WifiP2pWfdInfo?>()
