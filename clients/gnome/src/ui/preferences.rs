@@ -34,10 +34,9 @@ pub fn preferences(settings: &Shared) -> adw::PreferencesDialog {
     size.set_subtitle(&gettext("Larger films cannot be paused"));
     let names = LATENCIES.map(|ms| match ms {
         0 => gettext("Automatic"),
-        100 => gettext("Shortest (0.1 s)"),
-        250 => gettext("Short (0.25 s)"),
-        500 => gettext("Medium (0.5 s)"),
-        _ => gettext("Long (1 s)"),
+        100 => gettext("Short (0.1 s)"),
+        1000 => gettext("Long (1 s)"),
+        _ => gettext("Longest (2 s)"),
     });
     let latency = choice(
         settings,

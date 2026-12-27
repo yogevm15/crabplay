@@ -23,8 +23,8 @@ const AUTOMATIC: &str = "Automatic";
 pub const FPS: [u32; 4] = [30, 60, 120, 144];
 
 /// The latencies to choose from, in milliseconds. 0 leaves it to the
-/// receiver.
-pub const LATENCIES: [u32; 5] = [0, 100, 250, 500, 1000];
+/// receiver, which can take 750, so the long ones are longer.
+pub const LATENCIES: [u32; 4] = [0, 100, 1000, 2000];
 
 /// A receiver the user added by address.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,8 +130,10 @@ impl Settings {
             fps: number("fps")
                 .filter(|fps| FPS.contains(fps))
                 .unwrap_or(default.fps),
-            // It used to be any number.
-            latency_ms: number("latency-ms").map_or(default.latency_ms, nearest_latency),
+            // Older versions had others, shorter than some receivers need.
+            latency_ms: number("latency-ms")
+                .filter(|ms| LATENCIES.contains(ms))
+                .unwrap_or(default.latency_ms),
             sound: switch("sound", default.sound),
             pick: switch("ask-what-to-share", default.pick),
             hardware_encoding: switch("hardware-encoding", default.hardware_encoding),
@@ -170,14 +172,6 @@ impl Settings {
     }
 }
 
-/// The step for a latency that is not one; not automatic, unless it is 0.
-fn nearest_latency(ms: u32) -> u32 {
-    let steps = LATENCIES
-        .into_iter()
-        .filter(|step| (*step == 0) == (ms == 0));
-    steps.min_by_key(|step| step.abs_diff(ms)).unwrap_or(0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,7 +201,7 @@ mod tests {
             ],
             size: Some((3840, 2160)),
             fps: 120,
-            latency_ms: 250,
+            latency_ms: 1000,
             sound: false,
             pick: true,
             hardware_encoding: false,
@@ -239,14 +233,12 @@ mod tests {
             }],
             size: Some((2560, 1440)),
             fps: 144,
-            latency_ms: 250,
+            latency_ms: 0,
             sound: false,
             pick: true,
             hardware_encoding: false,
             ..Settings::default()
         };
         assert_eq!(s, expected);
-        assert_eq!(nearest_latency(10), 100);
-        assert_eq!(nearest_latency(0), 0);
     }
 }
