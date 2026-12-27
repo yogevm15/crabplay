@@ -224,14 +224,14 @@
     <string name="settings">Settings</string>
     <string name="picture">Picture</string>
     <string name="resolution">Resolution</string>
-    <string name="resolution_text">720p is less sharp, but better for slow Wi-Fi.</string>
+    <string name="resolution_text">720p is less sharp, but better for slow Wi-Fi. Larger videos can’t be paused then.</string>
     <string name="lines">%1$dp</string>
     <string name="frame_rate">Frame rate for screen sharing</string>
     <string name="frame_rate_text">60 fps is smoother. 30 fps is easier on the battery and slow Wi-Fi.</string>
     <string name="frames">%1$d fps</string>
     <string name="sound">Sound</string>
     <string name="send_sound">Send sound</string>
-    <string name="send_sound_text">Your screen and videos play with sound on the receiver.</string>
+    <string name="send_sound_text">Your screen and videos play with sound on the receiver. Without it, videos can’t be paused.</string>
     <string name="send_sound_blocked">To send sound while sharing your screen, allow the microphone permission.</string>
     <string name="delay">Delay between phone and receiver</string>
     <string name="delay_automatic">Automatic</string>
