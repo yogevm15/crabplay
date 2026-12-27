@@ -28,6 +28,54 @@ fun titleOf(context: Context, uri: Uri): String? = try {
     null
 }
 
+/**
+ * When a file's media times play, on the clock of [System.nanoTime]. It starts
+ * once the receiver [isReady], or the file's beginning would be lost.
+ */
+class Timeline(private val firstUs: Long, private val isReady: () -> Boolean) {
+    private var startNs = Long.MAX_VALUE
+
+    /** [Long.MAX_VALUE] until it starts. */
+    @Synchronized
+    fun timeNs(ptsUs: Long): Long {
+        if (startNs == Long.MAX_VALUE) {
+            if (!isReady()) return Long.MAX_VALUE
+            // Enough for one more placeholder: the receiver takes nothing before that keyframe.
+            startNs = System.nanoTime() + 300_000_000
+        }
+        return startNs + (ptsUs - firstUs) * 1000
+    }
+}
+
+/** Skips the pictures of a video that the phone decodes too slowly, so that the rest is on time. */
+class LatePictures {
+    private var shownNs = 0L
+
+    /** When to show the picture for [timeNs]; null: not at all, it is late and the last one is not old yet. */
+    fun show(timeNs: Long, nowNs: Long): Long? {
+        val earliest = nowNs - LATE_NS
+        if (timeNs < earliest && nowNs - shownNs < Session.REPEAT_MS * 1_000_000) return null
+        shownNs = nowNs
+        // An older time would hold up the sound: the core keeps the two together.
+        return maxOf(timeNs, earliest)
+    }
+
+    private companion object {
+        const val LATE_NS = 50_000_000L
+    }
+}
+
+/** Goes to the first keyframe from [us] on. False when there is none: it goes on where it was. */
+fun MediaExtractor.skipTo(us: Long): Boolean {
+    val here = sampleTime
+    seekTo(us, MediaExtractor.SEEK_TO_NEXT_SYNC)
+    if (sampleTime >= us) return true
+    seekTo(here, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+    // Samples are not quite in the order of their times. Not every format seeks precisely.
+    while (sampleTime != here && sampleTime < here + 1_000_000 && advance()) {}
+    return false
+}
+
 /** What the two kinds of file have in common. */
 abstract class FileSession(context: Context, job: Job, options: Options) : Session(context, job, options) {
 
@@ -37,20 +85,27 @@ abstract class FileSession(context: Context, job: Job, options: Options) : Sessi
         job = job.copy(media = job.media.copy(title = title))
     }
 
-    /** When the file's media times play, on the clock of [System.nanoTime]. */
-    protected class Timeline(private val firstUs: Long) {
-        // Enough for the decoders to start.
-        val startNs = System.nanoTime() + 300_000_000
+    protected fun timeline(firstUs: Long) = Timeline(firstUs) { Native.streamStarted(stream) }
 
-        fun timeNs(ptsUs: Long) = startNs + (ptsUs - firstUs) * 1000
+    /**
+     * Waits until [ptsUs] plays and returns when that is; null when the session is over.
+     * Calls [meanwhile] every [REPEAT_MS].
+     */
+    protected fun Timeline.await(ptsUs: Long, meanwhile: () -> Unit = {}): Long? {
+        while (true) {
+            val timeNs = timeNs(ptsUs)
+            val next = minOf(timeNs, System.nanoTime() + REPEAT_MS * 1_000_000)
+            if (!sleepUntil(next)) return null
+            if (next == timeNs) return timeNs
+            meanwhile()
+        }
     }
 
     /** Sends the sound at the time it plays; the receiver does the buffering. */
     protected fun playAudio(audio: AudioDecoder, timeline: Timeline) {
         while (!isOver && !audio.ended) {
             val chunk = audio.poll() ?: continue
-            val timeNs = timeline.timeNs(chunk.ptsUs)
-            if (!sleepUntil(timeNs)) return
+            val timeNs = timeline.await(chunk.ptsUs) ?: return
             Native.streamAudio(stream, chunk.pcm, chunk.pcm.size, timeNs / 1000)
         }
     }
@@ -89,7 +144,7 @@ class VideoSession(context: Context, job: Job, options: Options) : FileSession(c
                 connect(width, height, fps, audio?.rate ?: 0, audio?.channels ?: 0)
                 // The file's rate is an average: a phone's video varies around it.
                 Encoder(this, width, height, fps, MAX_FPS).use { encoder ->
-                    val timeline = Timeline(minOf(extractor.sampleTime, audio?.firstPtsUs ?: Long.MAX_VALUE))
+                    val timeline = timeline(minOf(extractor.sampleTime, audio?.firstPtsUs ?: Long.MAX_VALUE))
                     val threads = listOfNotNull(
                         startThread("video") { playVideo(extractor, format, decoder, encoder.surface, timeline) },
                         audio?.let { startThread("audio") { playAudio(it, timeline) } },
@@ -126,17 +181,29 @@ class VideoSession(context: Context, job: Job, options: Options) : FileSession(c
                 codec.configure(format, canvas.input, null, 0)
                 codec.start()
                 val info = MediaCodec.BufferInfo()
+                val late = LatePictures()
                 var inputDone = false
+                var moreKeyframes = true
                 while (!isOver) {
                     if (!inputDone) inputDone = extractor.feed(codec)
                     val i = codec.dequeueOutputBuffer(info, 5_000)
                     if (i < 0) continue
-                    val picture = info.size > 0
-                    val timeNs = timeline.timeNs(info.presentationTimeUs)
-                    if (picture && !sleepUntil(timeNs)) return
-                    codec.releaseOutputBuffer(i, picture)
-                    if (picture) canvas.draw(timeNs)
-                    if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) return
+                    val end = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
+                    if (info.size == 0) {
+                        codec.releaseOutputBuffer(i, false)
+                        if (end) return else continue
+                    }
+                    val timeNs = timeline.await(info.presentationTimeUs, canvas::drawAgain) ?: return
+                    val now = System.nanoTime()
+                    val showNs = late.show(timeNs, now)
+                    codec.releaseOutputBuffer(i, showNs != null)
+                    showNs?.let(canvas::draw)
+                    if (end) return
+                    // The decoder does not catch up by itself; the sound does not wait for it.
+                    if (now - timeNs > TOO_LATE_NS && moreKeyframes && !inputDone) {
+                        moreKeyframes = extractor.skipTo(info.presentationTimeUs + (now - timeNs) / 1000)
+                        if (moreKeyframes) codec.flush()
+                    }
                 }
             } finally {
                 codec.release()
@@ -146,6 +213,7 @@ class VideoSession(context: Context, job: Job, options: Options) : FileSession(c
 
     private companion object {
         const val MAX_FPS = 60
+        const val TOO_LATE_NS = 500_000_000L
     }
 }
 
@@ -157,17 +225,18 @@ class AudioSession(context: Context, job: Job, options: Options) : FileSession(c
         AudioDecoder(context, uri).use { audio ->
             connect(CARD_WIDTH, CARD_HEIGHT, 30, audio.rate, audio.channels)
             Encoder(this, CARD_WIDTH, CARD_HEIGHT, 30).use { encoder ->
-                val timeline = Timeline(audio.firstPtsUs)
+                val timeline = timeline(audio.firstPtsUs)
                 val sound = startThread("audio") { playAudio(audio, timeline) }
                 val card = startThread("title-card") {
                     while (sound.isAlive && !isOver) {
                         val canvas = encoder.surface.lockHardwareCanvas()
                         try {
-                            draw(canvas, (System.nanoTime() - timeline.startNs) / 1e9f, audio.durationUs / 1e6f)
+                            val elapsedNs = System.nanoTime() - timeline.timeNs(audio.firstPtsUs)
+                            draw(canvas, elapsedNs / 1e9f, audio.durationUs / 1e6f)
                         } finally {
                             encoder.surface.unlockCanvasAndPost(canvas)
                         }
-                        sleepUntil(System.nanoTime() + 200_000_000)
+                        sleepUntil(System.nanoTime() + REPEAT_MS * 1_000_000)
                     }
                 }
                 playToEnd(listOf(sound, card), encoder, audio.durationUs)
