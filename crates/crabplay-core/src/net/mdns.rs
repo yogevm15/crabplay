@@ -243,8 +243,13 @@ impl BrowseOptions {
     pub const MDNS: SocketAddrV4 = SocketAddrV4::new(MDNS_GROUP, MDNS_PORT);
 }
 
-/// Browses until the timeout. After every received packet, `remaining` may
-/// say how much longer is enough for what the cache has (zero: stop now).
+/// How often [`browse`] asks whether it may end, also when nothing came: what
+/// is looked for may be found in another way meanwhile.
+const CHECK: Duration = Duration::from_millis(250);
+
+/// Browses until the timeout. After every received packet and every quarter of
+/// a second, `remaining` may say how much longer is enough for what the cache
+/// has (zero: stop now).
 pub fn browse(
     opts: &BrowseOptions,
     mut remaining: impl FnMut(&Cache) -> Option<Duration>,
@@ -323,7 +328,8 @@ pub fn browse(
         }
         let wait = next_query
             .min(deadline)
-            .saturating_duration_since(Instant::now());
+            .saturating_duration_since(Instant::now())
+            .min(CHECK);
         match rx.recv_timeout(wait.max(Duration::from_millis(1))) {
             Ok((from, bytes)) => {
                 trace!(
@@ -332,12 +338,7 @@ pub fn browse(
                     hex::encode(&bytes)
                 );
                 match Message::parse(&bytes) {
-                    Ok(msg) => {
-                        cache.insert(from.ip(), &msg);
-                        if let Some(d) = remaining(&cache) {
-                            deadline = deadline.min(Instant::now() + d);
-                        }
-                    }
+                    Ok(msg) => cache.insert(from.ip(), &msg),
                     Err(e) => debug!("ignoring packet from {from}: {e}"),
                 }
             }
@@ -345,6 +346,9 @@ pub fn browse(
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 break Err(Error::closed("mdns: all receive sockets failed"))
             }
+        }
+        if let Some(d) = remaining(&cache) {
+            deadline = deadline.min(Instant::now() + d);
         }
     };
     stop.store(true, Ordering::Relaxed);
@@ -362,7 +366,7 @@ pub fn browse(
 const LIVE_MDNS_ENV: &str = "CRABPLAY_LIVE_MDNS";
 
 #[cfg(test)]
-fn live_network_allowed() -> bool {
+pub(super) fn live_network_allowed() -> bool {
     [LIVE_MDNS_ENV, "CRABPLAY_TEST_RECEIVER"]
         .iter()
         .any(|v| std::env::var_os(v).is_some_and(|v| !v.is_empty()))

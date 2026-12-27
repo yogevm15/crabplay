@@ -2,6 +2,7 @@
 //! they go out through.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::error::Error;
 use crate::types::Playback;
@@ -22,6 +23,10 @@ pub enum Event {
     /// and about once a second while it moves on. Comes instead of
     /// [`Started`](Event::Started) and [`Stats`](Event::Stats).
     Playback(Playback),
+    /// How far a receiver is behind that keeps seconds of the picture in its
+    /// memory, as DLNA renderers do: once that is known, and whenever it
+    /// changed by a second or more.
+    Behind(Behind),
     /// Pairing needs the PIN the TV shows.
     PinRequired(PinRequest),
     /// Pairing succeeded and was verified.
@@ -258,6 +263,17 @@ pub struct Stats {
     pub quality_lowered: bool,
     /// Per receiver.
     pub receivers: Vec<ReceiverStats>,
+}
+
+/// How far a receiver is behind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Behind {
+    /// The receiver.
+    pub name: String,
+    /// The time from the screen here to the picture there. It may be wrong by
+    /// a second.
+    pub by: Duration,
 }
 
 /// Pairing needs a PIN.

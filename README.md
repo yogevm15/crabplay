@@ -68,7 +68,8 @@ cargo test --workspace
 Tests that need ffmpeg skip themselves without it.
 
 A screen share can pass every short test and still get worse over minutes. In
-its path (`media/portal.rs`, `media/live.rs`, `airplay/sink.rs` in the core):
+its path (`media/portal.rs`, `media/live.rs`, `airplay/sink.rs`, `dlna/live.rs`
+in the core):
 
 - nothing queues frames without a limit in time: replace or drop them, encoded
   ones only up to the next keyframe;
@@ -83,8 +84,15 @@ SECS=60 MBIT=40 DIP=6 DIP_FROM=10 DIP_TO=20 LOG=1 \
   cargo test --release -p crabplay-core --features portal soak -- --ignored --nocapture
 ```
 
+`SINK=dlna` in front measures a DLNA renderer that keeps two seconds of the
+picture in its memory: after the slow time it has to come back to that.
+
 To try a real session without a TV, run [UxPlay](https://github.com/FDH2/UxPlay).
-It pairs differently from TVs, so changes to pairing need a TV as well.
+It pairs differently from TVs, so changes to pairing need a TV as well. For
+DLNA there are [gmediarender](https://github.com/hzeller/gmrender-resurrect) and
+Kodi (Settings, Services, UPnP / DLNA: allow remote control). They have to run on
+another computer or in a network namespace: renderers at our own address are not
+listed.
 
 ## License
 

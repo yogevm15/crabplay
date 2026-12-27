@@ -87,15 +87,30 @@ pub fn sink<S: Screen>(start: impl Fn() -> S + Sync) {
     });
 }
 
-const FPS: u32 = 30;
+pub const FPS: u32 = 30;
 
 /// The time between two pictures.
 fn frame() -> Duration {
     Duration::from_secs(1) / FPS
 }
 
+/// The stream that the pictures are of.
+pub fn video() -> VideoInfo {
+    VideoInfo {
+        codec: VideoCodec::H264,
+        width: 1920,
+        height: 1080,
+        fps: Ratio::integer(FPS),
+        avcc: vectors::load("airplay-mirror/video.txt")
+            .iter()
+            .find(|v| v.name() == "avcC record for codec packet")
+            .unwrap()
+            .hex("payload"),
+    }
+}
+
 /// A picture of `bytes` bytes. Nothing decodes it: only its beginning is real.
-fn picture(n: u32, keyframe: bool, bytes: usize) -> EncodedFrame {
+pub fn picture(n: u32, keyframe: bool, bytes: usize) -> EncodedFrame {
     let unit = if keyframe { 0x65 } else { 0x41 };
     let mut data = Vec::new();
     data.extend((bytes as u32 + 2).to_be_bytes());
@@ -137,18 +152,7 @@ impl Session {
         let mut sink = receiver.connect(&wish).unwrap();
         let clock = SessionClock::new(Arc::new(MediaClock::new()));
         sink.set_clock(clock.clone());
-        let video = VideoInfo {
-            codec: VideoCodec::H264,
-            width: 1920,
-            height: 1080,
-            fps: Ratio::integer(FPS),
-            avcc: vectors::load("airplay-mirror/video.txt")
-                .iter()
-                .find(|v| v.name() == "avcC record for codec packet")
-                .unwrap()
-                .hex("payload"),
-        };
-        sink.start(&video, audio.as_ref()).unwrap();
+        sink.start(&video(), audio.as_ref()).unwrap();
         let epoch = Instant::now();
         let clock = clock.clock();
         clock.schedule(0, VIDEO_CLOCK_RATE, epoch, Tolerance::DEFAULT);

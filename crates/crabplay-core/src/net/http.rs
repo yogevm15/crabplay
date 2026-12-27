@@ -1,5 +1,6 @@
 //! RTSP message framing (RFC 2326), which is HTTP/1.1's without transfer
-//! codings; receivers may answer with an HTTP version.
+//! codings; receivers may answer with an HTTP version. Real HTTP servers do
+//! use them: [`Conn::read_last_response`].
 //!
 //! [`Conn`] wraps any `Read + Write` stream (a `TcpStream`, or the
 //! encrypted AirPlay control channel) with a read buffer, and reads and
@@ -401,6 +402,28 @@ impl<S: Read + Write> Conn<S> {
 
     /// Reads one response.
     pub fn read_response(&mut self) -> Result<Response> {
+        self.response(Self::read_body)
+    }
+
+    /// Reads the response of an HTTP server that was asked to close the
+    /// connection after it: its body may come in chunks, or without a length.
+    pub fn read_last_response(&mut self) -> Result<Response> {
+        self.response(|conn, headers| {
+            let coding = headers.get("Transfer-Encoding");
+            if coding.is_some_and(|c| c.eq_ignore_ascii_case("chunked")) {
+                conn.read_chunks()
+            } else if headers.contains("Content-Length") {
+                conn.read_body(headers)
+            } else {
+                conn.read_to_end()
+            }
+        })
+    }
+
+    fn response(
+        &mut self,
+        read_body: impl FnOnce(&mut Self, &Headers) -> Result<Vec<u8>>,
+    ) -> Result<Response> {
         let (start, headers) = self.read_head()?;
         let mut parts = start.splitn(3, ' ');
         let version = Version::parse(parts.next().unwrap_or(""))?;
@@ -416,7 +439,7 @@ impl<S: Read + Write> Conn<S> {
         let body = if bodyless {
             Vec::new()
         } else {
-            self.read_body(&headers)?
+            read_body(self, &headers)?
         };
         Ok(Response {
             version,
@@ -492,20 +515,63 @@ impl<S: Read + Write> Conn<S> {
 
     fn read_body(&mut self, headers: &Headers) -> Result<Vec<u8>> {
         let n = headers.content_length()?.unwrap_or(0);
-        if n > self.limits.max_body {
-            return Err(Error::malformed(format!(
-                "http: body of {n} bytes exceeds the limit of {}",
-                self.limits.max_body
-            )));
+        self.check_body(n)?;
+        self.take(n)
+    }
+
+    /// Whether a body of `n` bytes is not too long.
+    fn check_body(&self, n: usize) -> Result<()> {
+        match self.limits.max_body {
+            max if n > max => Err(Error::malformed(format!(
+                "http: body of {n} bytes exceeds the limit of {max}"
+            ))),
+            _ => Ok(()),
         }
+    }
+
+    /// The next `n` bytes.
+    fn take(&mut self, n: usize) -> Result<Vec<u8>> {
         while self.end - self.start < n {
             if self.fill()? == 0 {
                 return Err(Error::closed("http: connection closed mid-body"));
             }
         }
-        let body = self.buf[self.start..self.start + n].to_vec();
+        let bytes = self.buf[self.start..self.start + n].to_vec();
         self.start += n;
+        Ok(bytes)
+    }
+
+    /// Reads a chunked body (RFC 9112 §7.1) and drops its trailer.
+    fn read_chunks(&mut self) -> Result<Vec<u8>> {
+        let mut body = Vec::new();
+        loop {
+            let line = self.read_line(&mut 0, false)?;
+            let size = line.split(';').next().unwrap_or_default().trim();
+            let size = usize::from_str_radix(size, 16)
+                .map_err(|_| Error::malformed(format!("http: bad chunk size {line:?}")))?;
+            self.check_body(body.len().saturating_add(size))?;
+            if size == 0 {
+                break;
+            }
+            body.extend(self.take(size)?);
+            if !self.read_line(&mut 0, false)?.is_empty() {
+                return Err(Error::malformed("http: chunk longer than its size"));
+            }
+        }
+        let mut trailer = 0;
+        while !self.read_line(&mut trailer, false)?.is_empty() {}
         Ok(body)
+    }
+
+    /// Reads a body that ends with the connection.
+    fn read_to_end(&mut self) -> Result<Vec<u8>> {
+        loop {
+            let n = self.end - self.start;
+            self.check_body(n)?;
+            if self.fill()? == 0 {
+                return self.take(n);
+            }
+        }
     }
 
     /// Reads one line without its terminator (CRLF, or bare LF). The
@@ -786,6 +852,43 @@ pub(crate) mod tests {
             conn.read_response().unwrap_err().kind(),
             ErrorKind::Malformed
         );
+    }
+
+    #[test]
+    fn the_last_response_may_have_no_length() {
+        let read = |raw: &[u8], piece| {
+            let limits = Limits {
+                max_body: 10,
+                ..Limits::default()
+            };
+            let mut stream = Duplex::new(raw);
+            stream.piece = piece;
+            let mut conn = Conn::with_limits(stream, limits);
+            conn.read_last_response().map(|r| r.body)
+        };
+        let chunked = |body: &str| {
+            let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+            [head, body].concat().into_bytes()
+        };
+        for piece in [1, 3, usize::MAX] {
+            for whole in [
+                &b"HTTP/1.1 200 OK\r\n\r\nhello"[..],
+                b"HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\nhello, more",
+                &chunked("2\r\nhe\r\n003;x=y\r\nllo\r\n0\r\nA: b\r\n\r\n"),
+            ] {
+                assert_eq!(read(whole, piece).unwrap(), b"hello");
+            }
+            for bad in [
+                &b"HTTP/1.1 200 OK\r\n\r\nlonger than that"[..],
+                &chunked("8\r\n12345678\r\n3\r\nabc\r\n0\r\n\r\n"),
+                &chunked("ffffffffffffffff\r\n"),
+                &chunked("-1\r\n"),
+                &chunked("2\r\nhello\r\n0\r\n\r\n"),
+                &chunked("2\r\nhe\r\n"),
+            ] {
+                assert!(read(bad, piece).is_err());
+            }
+        }
     }
 
     #[test]

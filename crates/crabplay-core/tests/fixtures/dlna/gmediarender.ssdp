@@ -1,0 +1,12 @@
+HTTP/1.1 200 OK
+CACHE-CONTROL: max-age=100
+DATE: Sun, 27 Dec 2026 07:33:47 GMT
+EXT:
+LOCATION: http://192.168.1.50:49494/description.xml
+OPT: "http://schemas.upnp.org/upnp/1/0/"; ns=01
+01-NLS: 9ef1c9b6-0000-4000-8000-0000000000a2
+SERVER: Linux/6.8.0, UPnP/1.0, Portable SDK for UPnP devices/17.1.9
+X-User-Agent: redsonic
+ST: urn:schemas-upnp-org:device:MediaRenderer:1
+USN: uuid:9ef1c9b6-0000-4000-8000-0000000000a2::urn:schemas-upnp-org:device:MediaRenderer:1
+

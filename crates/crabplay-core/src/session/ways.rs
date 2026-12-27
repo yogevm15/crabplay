@@ -22,16 +22,18 @@ use crate::types::{Player, Protocol, Sink, Wish};
 pub fn connect(t: &Target, wish: &Wish, ctx: &Ctx) -> Result<Box<dyn Sink>> {
     match t.protocol {
         Protocol::AirPlay => crate::airplay::sink::connect_mirror(t, &wish.into(), &ctx.storage),
+        Protocol::Dlna => crate::dlna::connect(t, wish, ctx),
         other => Err(unsupported(other)),
     }
 }
 
 /// Connects a receiver that plays files by itself.
-pub fn connect_player(t: &Target, _: &Ctx) -> Result<Box<dyn Player>> {
+pub fn connect_player(t: &Target, ctx: &Ctx) -> Result<Box<dyn Player>> {
     match t.protocol {
         Protocol::AirPlay => Err(Error::unsupported(
             "files are only mirrored to AirPlay receivers",
         )),
+        Protocol::Dlna => crate::dlna::connect_player(t, ctx),
         other => Err(unsupported(other)),
     }
 }
@@ -42,6 +44,7 @@ pub fn check(t: &Target, ctx: &Ctx) -> Result<()> {
     use crate::airplay::{credentials::Store, pair};
     match t.protocol {
         Protocol::AirPlay => pair::check(t, &mut Store::open(&ctx.storage)?),
+        Protocol::Dlna => crate::dlna::check(t, ctx),
         other => Err(unsupported(other)),
     }
 }

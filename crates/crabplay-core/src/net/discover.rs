@@ -7,14 +7,16 @@ use super::device::{self, Device};
 use super::iface;
 use super::mdns::{self, BrowseOptions, Cache};
 use super::receiver::{self, merge, Found, Kind, Need, Receiver};
+use super::ssdp::{Renderers, Search, SSDP};
 use crate::airplay::credentials::Store;
 use crate::error::{Error, Result};
 use crate::storage::Memory;
 use crate::types::Protocol;
 
-/// Browses for `timeout`.
-pub fn discover(timeout: Duration) -> Result<Found> {
-    browse(timeout, |_| None)
+/// Browses for `timeout`. Takes and leaves in `renderers` what is known of
+/// those.
+pub fn discover(timeout: Duration, renderers: &Renderers) -> Result<Found> {
+    browse(timeout, renderers, |_| None)
 }
 
 /// How long to wait for the rest of a receiver of which some records are
@@ -24,7 +26,7 @@ const GRACE: Duration = Duration::from_millis(1500);
 /// Finds a receiver by name, by a part of it or by id (see
 /// [`receiver::select`]). Stops early once one has exactly that name or id.
 pub fn resolve(query: &str, timeout: Duration) -> Result<Receiver> {
-    let found = browse(timeout, |found| {
+    let found = browse(timeout, &Renderers::default(), |found| {
         // It may speak other protocols, too.
         merge(found).iter().any(|r| r.is(query)).then_some(GRACE)
     })?;
@@ -34,7 +36,7 @@ pub fn resolve(query: &str, timeout: Duration) -> Result<Receiver> {
 /// Finds a receiver again that may have a new address or name, by its
 /// `protocol` side.
 pub fn find_again(known: &Receiver, protocol: Protocol, timeout: Duration) -> Result<Receiver> {
-    let found = browse(timeout, |found| {
+    let found = browse(timeout, &Renderers::default(), |found| {
         again(&merge(found), known, protocol).map(|(_, wait)| wait)
     })?;
     match again(&merge(found), known, protocol) {
@@ -73,17 +75,26 @@ fn again<'a>(
 
 /// Browses for `timeout`, or for as much longer as `enough` says once it is
 /// content with what is there.
-fn browse(timeout: Duration, mut enough: impl FnMut(Found) -> Option<Duration>) -> Result<Found> {
+fn browse(
+    timeout: Duration,
+    renderers: &Renderers,
+    mut enough: impl FnMut(Found) -> Option<Duration>,
+) -> Result<Found> {
     let opts = BrowseOptions {
         services: device::services(),
         interfaces: iface::browse_addrs(),
         timeout,
         target: BrowseOptions::MDNS,
     };
+    let search = Search::start(&opts.interfaces, SSDP, renderers);
+    let found = |cache: &Cache| Found {
+        dlna: search.found(),
+        ..found(cache)
+    };
     mdns::browse(&opts, |cache| enough(found(cache))).map(|cache| found(&cache))
 }
 
-/// The services that answered.
+/// The services that answered by mDNS.
 fn found(cache: &Cache) -> Found {
     Found {
         airplay: device::devices(cache),

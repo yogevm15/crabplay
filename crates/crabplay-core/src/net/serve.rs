@@ -43,6 +43,10 @@ const MAX_PAUSE: Duration = Duration::from_millis(50);
 /// longer only when reading the file itself hangs.
 const STOP_WAIT: Duration = Duration::from_secs(1);
 const CHUNK: usize = 64 * 1024;
+/// The kernel's send buffer for a body that is made while it is sent. Left to
+/// itself it grows to megabytes, and what waits in there can no longer be left
+/// out when the network is slow.
+const LIVE_BUFFER: usize = 128 * 1024;
 
 /// The receiver may be a web page (Google Cast), which can read only what
 /// these allow.
@@ -186,28 +190,54 @@ impl MediaServer {
         })
     }
 
-    /// Serves `resource` and returns its URL, a new one each time: players
-    /// keep what they fetched by URL. It ends in `.extension`, which some
-    /// players go by.
+    /// See [`Shelf::add`].
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "no protocol that plays files is there yet")
     )]
     pub fn add(&self, resource: Resource, extension: &str) -> Result<String> {
-        let path = format!("/{}.{extension}", hex::encode(&random_array::<16>()?));
-        let url = format!("http://{}{path}", self.shared.addr);
-        self.shared.resources().insert(path, Arc::new(resource));
-        Ok(url)
+        self.shelf().add(resource, extension)
     }
 
-    /// Whether the receiver asked for anything yet. If not, something between
-    /// the two, such as a firewall, may be in the way.
+    /// See [`Shelf::asked`].
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "no protocol that plays files is there yet")
     )]
     pub fn asked(&self) -> bool {
-        self.shared.asked.load(Ordering::Relaxed)
+        self.shelf().asked()
+    }
+
+    /// For a player that adds more while the file plays.
+    pub fn shelf(&self) -> Shelf {
+        Shelf(self.shared.clone())
+    }
+}
+
+/// What a server has to offer. It does not keep the server running.
+#[derive(Clone)]
+pub struct Shelf(Arc<Shared>);
+
+impl Shelf {
+    /// Serves `resource` and returns its URL, a new one each time: players
+    /// keep what they fetched by URL. It ends in `.extension`, which some
+    /// players go by.
+    pub fn add(&self, resource: Resource, extension: &str) -> Result<String> {
+        let path = format!("/{}.{extension}", hex::encode(&random_array::<16>()?));
+        let url = format!("http://{}{path}", self.0.addr);
+        self.0.resources().insert(path, Arc::new(resource));
+        Ok(url)
+    }
+
+    /// Whether the receiver asked for anything yet. If not, something between
+    /// the two, such as a firewall, may be in the way.
+    pub fn asked(&self) -> bool {
+        self.0.asked.load(Ordering::Relaxed)
+    }
+
+    /// Whether `url` leads here, also in the words of a receiver.
+    pub fn has(&self, url: &str) -> bool {
+        url.contains(&format!("//{}/", self.0.addr))
     }
 }
 
@@ -347,6 +377,11 @@ fn converse(socket: TcpStream, shared: &Shared) -> Result<()> {
                 let chunked = part.len.is_none() && !last;
                 if chunked {
                     response.headers.set("Transfer-Encoding", "chunked");
+                }
+                if part.len.is_none() {
+                    let socket = SockRef::from(&conn.get_mut().socket);
+                    let limited = socket.set_send_buffer_size(LIVE_BUFFER);
+                    limited.map_err(|e| Error::io("socket options", e))?;
                 }
                 let data = (request.method != "HEAD").then(|| part.body.open(part.from));
                 let data = data.transpose()?;
