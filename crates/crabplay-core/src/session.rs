@@ -62,6 +62,7 @@ use crate::types::{
 #[cfg(any(feature = "ffmpeg", feature = "h264"))]
 use crate::types::{EncodePlan, VideoPlan};
 use crate::util::ratio::Ratio;
+use crate::util::stop::Stop;
 use crate::util::time::ticks_to_duration;
 
 #[cfg(all(test, feature = "ffmpeg"))]
@@ -192,13 +193,13 @@ fn parse_ffprobe(text: &str) -> InputInfo {
 }
 
 /// What ffprobe says about a file or URL, if there is an ffmpeg.
-fn probe_with_ffmpeg(tools: &mut Tools<'_>, url: &OsString) -> InputInfo {
+fn probe_with_ffmpeg(tools: &mut Tools<'_>, url: &OsString, stop: &Stop) -> InputInfo {
     match tools.get() {
         #[cfg(feature = "ffmpeg")]
-        Ok((bin, _)) => probe_input(bin, url),
+        Ok((bin, _)) => probe_input(bin, url, stop),
         #[cfg(not(feature = "ffmpeg"))]
         Ok((_, never)) => {
-            let _ = url;
+            let _ = (url, stop);
             match *never {}
         }
         Err(e) => {
@@ -210,7 +211,7 @@ fn probe_with_ffmpeg(tools: &mut Tools<'_>, url: &OsString) -> InputInfo {
 
 /// Runs ffprobe on a file or URL. Any failure means "unknown".
 #[cfg(feature = "ffmpeg")]
-fn probe_input(ffmpeg: &Path, url: &OsString) -> InputInfo {
+fn probe_input(ffmpeg: &Path, url: &OsString, stop: &Stop) -> InputInfo {
     let Some(ffprobe) = ffmpeg::locate_sibling(ffmpeg, "ffprobe") else {
         debug!("ffprobe not found; not probing the input");
         return InputInfo::default();
@@ -220,7 +221,7 @@ fn probe_input(ffmpeg: &Path, url: &OsString) -> InputInfo {
         .args(["-v", "error", "-show_entries", PROBED])
         .args(["-of", "compact"])
         .arg(url);
-    match ffmpeg::output_within(&mut ffprobe, PROBE_TIMEOUT) {
+    match ffmpeg::output_within(&mut ffprobe, PROBE_TIMEOUT, stop) {
         Ok(out) => {
             let info = parse_ffprobe(&out);
             debug!("ffprobe: {info:?}");
@@ -895,12 +896,12 @@ fn play_with(
     }
     let builtin = use_builtin(&opts, encoded, &mut tools)?;
     let input = match &opts.input {
-        InputSpec::Path(p) => probe_with_ffmpeg(&mut tools, p),
+        InputSpec::Path(p) => probe_with_ffmpeg(&mut tools, p, stop),
         // Its picture is made here.
         InputSpec::Audio(p) => InputInfo {
             has_audio: Some(true),
             has_video: Some(true),
-            contents: probe_with_ffmpeg(&mut tools, p).contents,
+            contents: probe_with_ffmpeg(&mut tools, p, stop).contents,
             ..InputInfo::default()
         },
         InputSpec::TestPattern => InputInfo {

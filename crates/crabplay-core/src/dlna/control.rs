@@ -50,7 +50,7 @@ pub struct Look {
 pub struct Control {
     transport: Service,
     connections: Option<Service>,
-    stop: Stop,
+    pub stop: Stop,
 }
 
 impl Control {

@@ -13,6 +13,8 @@ use crate::media::ffmpeg::{self, ArgList, Process};
 use crate::media::mkv::Demuxer;
 use crate::net::serve::Body;
 use crate::types::{Encoder, Profile, VideoCodec};
+use crate::util::stop::Stop;
+use crate::util::thread::unless_stopped;
 
 /// The video of a converted file: what every receiver decodes that plays
 /// files at all, H.264 level 4.1.
@@ -121,10 +123,11 @@ impl Converter {
 
     /// The converted file, and where in the file it begins: with copied video,
     /// up to a keyframe distance before [`Recipe::from`]. ffmpeg runs for as
-    /// long as someone reads it, and no faster than they do.
-    pub fn body(&self, recipe: &Recipe) -> Result<(Arc<dyn Body>, Duration)> {
+    /// long as someone reads it, and no faster than they do. Gives up when
+    /// `stop` is requested, as whatever takes its time here does.
+    pub fn body(&self, recipe: &Recipe, stop: &Stop) -> Result<(Arc<dyn Body>, Duration)> {
         let start = match recipe.copy_video && !recipe.from.is_zero() {
-            true => self.start(recipe)?,
+            true => self.start(recipe, stop)?,
             false => recipe.from,
         };
         let body = Converted {
@@ -137,13 +140,16 @@ impl Converter {
     /// Where `recipe` begins. Which keyframe ffmpeg goes to depends on the
     /// format of the file, so it is asked, for the first frame with the times
     /// of the file.
-    fn start(&self, recipe: &Recipe) -> Result<Duration> {
+    fn start(&self, recipe: &Recipe, stop: &Stop) -> Result<Duration> {
         let timed = Recipe {
             container: Container::Matroska,
             copy_audio: false,
             ..*recipe
         };
-        let first = self.frames(&timed, recipe.from)?.next_frame()?;
+        let converter = self.clone();
+        let first = unless_stopped("first-frame", stop, move || {
+            converter.frames(&timed, timed.from)?.next_frame()
+        })?;
         let time = first.and_then(|frame| u64::try_from(frame.pts_ns).ok());
         Ok(time.map_or(recipe.from, Duration::from_nanos))
     }
@@ -159,7 +165,7 @@ impl Converter {
     /// Finds the keyframes of the video, which plays for `length`. ffprobe
     /// jumps from place to place with the index that the file has; reading
     /// all of it would take minutes.
-    pub fn keyframes(&self, length: Duration) -> Result<Keyframes> {
+    pub fn keyframes(&self, length: Duration, stop: &Stop) -> Result<Keyframes> {
         let ffprobe = ffmpeg::locate_sibling(&self.ffmpeg, "ffprobe")
             .ok_or_else(|| Error::not_found("ffprobe"))?;
         let length = length.as_secs_f64();
@@ -174,7 +180,7 @@ impl Converter {
             .args(["-read_intervals", &places.join(",")])
             .args(["-show_entries", INDEXED, "-of", "compact"])
             .arg(&self.file);
-        let out = ffmpeg::output_within(&mut ffprobe, INDEX_TIMEOUT)?;
+        let out = ffmpeg::output_within(&mut ffprobe, INDEX_TIMEOUT, stop)?;
         Ok(parse_keyframes(&out))
     }
 
@@ -350,7 +356,7 @@ mod tests {
             .unwrap();
         assert!(made.success());
         let converter = Converter::new(bin.clone(), Encoder::X264, film);
-        let (body, start) = converter.body(recipe).unwrap();
+        let (body, start) = converter.body(recipe, &Stop::new()).unwrap();
         assert_eq!(body.size(), None);
         let out = dir.join("out");
         let mut file = std::fs::File::create(&out).unwrap();
@@ -463,7 +469,7 @@ mod tests {
                 from: Duration::from_secs(1),
             };
             let mut out = Vec::new();
-            let (body, _) = converter.body(&recipe).unwrap();
+            let (body, _) = converter.body(&recipe, &Stop::new()).unwrap();
             body.open(0).unwrap().read_to_end(&mut out).unwrap();
             out
         };
@@ -486,7 +492,7 @@ mod tests {
             copy_audio: true,
             from: Duration::ZERO,
         };
-        let (body, _) = converter.body(&recipe).unwrap();
+        let (body, _) = converter.body(&recipe, &Stop::new()).unwrap();
         let mut body = body.open(0).unwrap();
         assert!(body.read(&mut [0; 100]).is_err());
     }

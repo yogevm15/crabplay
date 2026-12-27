@@ -21,6 +21,7 @@ use crate::types::{
     AudioInfo, EncodePlan, Encoder, Profile, TrackKind, VideoCodec, VideoPlan, PCM_FRAME,
 };
 use crate::util::ratio::Ratio;
+use crate::util::stop::Stop;
 
 /// Environment variable naming the ffmpeg binary.
 pub const FFMPEG_ENV: &str = "CRABPLAY_FFMPEG";
@@ -92,8 +93,9 @@ pub fn command(program: &Path) -> Command {
     c
 }
 
-/// What `command` prints, if it succeeds within `limit`.
-pub fn output_within(command: &mut Command, limit: Duration) -> Result<String> {
+/// What `command` prints, if it succeeds within `limit`, and before `stop` is
+/// requested.
+pub fn output_within(command: &mut Command, limit: Duration, stop: &Stop) -> Result<String> {
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -112,15 +114,20 @@ pub fn output_within(command: &mut Command, limit: Duration) -> Result<String> {
     let err = read(child.stderr.take().map(|p| Box::new(p) as _));
     let deadline = Instant::now() + limit;
     let status = loop {
-        match child.try_wait()? {
-            Some(status) => break status,
-            None if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
-            None => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(Error::timeout("it did not finish"));
-            }
+        if let Some(status) = child.try_wait()? {
+            break status;
         }
+        let late = Instant::now() >= deadline;
+        let result = match late {
+            true => Err(Error::timeout("it did not finish")),
+            false => stop.check(),
+        };
+        if let Err(e) = result {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
+        std::thread::sleep(Duration::from_millis(20));
     };
     let out = out.join().unwrap_or_default();
     let err = err.join().unwrap_or_default();

@@ -307,7 +307,8 @@ impl CastPlayer {
             Form::Hls { copy_video } => {
                 let converter = item.converter.as_ref();
                 let converter = converter.ok_or_else(|| Error::unsupported("no converter"))?;
-                let hls = self.hls.insert(Hls::new(converter, contents, copy_video)?);
+                let hls = Hls::new(converter, contents, copy_video, &self.ctx.stop)?;
+                let hls = self.hls.insert(hls);
                 let mut media = json!({
                     "contentId": hls.serve(server, at)?,
                     "contentType": hls::PLAYLIST,
@@ -751,6 +752,40 @@ mod tests {
         user.join().unwrap();
         player.stop().unwrap();
         assert_eq!(tv.state().log, ["LAUNCH CC1AD845", "STOP"]);
+    }
+
+    /// The film is on a disk that sleeps, or a pipe that nobody writes to.
+    #[cfg(all(unix, feature = "ffmpeg"))]
+    #[test]
+    fn a_stop_ends_the_search_for_keyframes() {
+        use crate::media::remux::Converter;
+        use crate::types::Encoder;
+        let Some((bin, _)) = crate::media::ffmpeg::tests::real_ffmpeg() else {
+            return;
+        };
+        let dir = crate::storage::tests::temp_dir("cast-slow");
+        let pipe = dir.join("film.mkv");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        let mut film = film_in_mkv();
+        film.converter = Some(Converter::new(bin, Encoder::X264, pipe));
+
+        let tv = FakeCast::default();
+        let ctx = ctx();
+        let mut player = tv.connect(&ctx).unwrap();
+        let server = MediaServer::start(&tv.target()).unwrap();
+        let user = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(1));
+            ctx.stop.request();
+            Instant::now()
+        });
+        let e = player.load(&film, &server, Duration::ZERO).unwrap_err();
+        assert_eq!(e.code(), Some("stopped"));
+        let took = user.join().unwrap().elapsed();
+        assert!(took < Duration::from_millis(500), "{took:?}");
+        player.stop().unwrap();
+        assert_eq!(tv.state().log, ["LAUNCH CC1AD845", "STOP"]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// On some TVs, the first app after standby closes at once.

@@ -29,6 +29,7 @@ use crate::net::http::Headers;
 use crate::net::serve::{Body, MediaServer, Resource};
 use crate::types::{VideoCodec, VideoInfo, VIDEO_CLOCK_RATE};
 use crate::util::ratio::Ratio;
+use crate::util::stop::Stop;
 
 /// The type of a playlist.
 pub const PLAYLIST: &str = "application/x-mpegurl";
@@ -97,14 +98,20 @@ struct State {
 }
 
 impl Hls {
-    /// Plans the segments of a file with these `contents`.
-    pub fn new(converter: &Converter, contents: &Contents, copy_video: bool) -> Result<Hls> {
+    /// Plans the segments of a file with these `contents`, unless `stop` is
+    /// requested.
+    pub fn new(
+        converter: &Converter,
+        contents: &Contents,
+        copy_video: bool,
+        stop: &Stop,
+    ) -> Result<Hls> {
         let length = contents.duration;
         let length = length.filter(|d| !d.is_zero() && *d <= MAX_LENGTH);
         let length =
             length.ok_or_else(|| Error::unsupported("the file does not say how long it is"))?;
         let (times, reordered) = if copy_video {
-            let keyframes = converter.keyframes(length)?;
+            let keyframes = converter.keyframes(length, stop)?;
             (plan(&keyframes.times, length)?, keyframes.reordered)
         } else {
             (grid(length), 0)
@@ -675,7 +682,8 @@ mod tests {
                 duration: Some(Duration::from_secs_f64(length)),
                 ..Contents::default()
             };
-            let hls = Hls::new(&converter(&self.0), &contents, copy_video).unwrap();
+            let stop = Stop::new();
+            let hls = Hls::new(&converter(&self.0), &contents, copy_video, &stop).unwrap();
             let here = Target::at(Protocol::Cast, ([127, 0, 0, 1], 0).into());
             let server = MediaServer::start(&here).unwrap();
             let url = hls.serve(&server, Duration::ZERO).unwrap();
@@ -799,7 +807,7 @@ mod tests {
                 return;
             };
             let keyframes = converter(&film.0)
-                .keyframes(Duration::from_secs(40))
+                .keyframes(Duration::from_secs(40), &Stop::new())
                 .unwrap();
             assert_eq!(keyframes.reordered, 2);
             let times: Vec<f64> = keyframes.times.iter().map(Duration::as_secs_f64).collect();
@@ -943,10 +951,11 @@ mod tests {
             duration: Some(Duration::from_secs(40)),
             ..Contents::default()
         };
-        let hls = Hls::new(&missing, &contents, false).unwrap();
+        let new = |copy| Hls::new(&missing, &contents, copy, &Stop::new());
+        let hls = new(false).unwrap();
         assert!(hls.0.init().is_err());
         assert!(hls.0.segment(3).is_err());
-        assert!(Hls::new(&missing, &contents, true).is_err());
+        assert!(new(true).is_err());
     }
 
     #[test]

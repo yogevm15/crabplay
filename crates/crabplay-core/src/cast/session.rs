@@ -106,7 +106,7 @@ impl Session {
     /// Connects to `target`, and hears what it runs.
     pub fn connect(target: &Target, ctx: &Ctx) -> Result<Session> {
         let mut session = Session {
-            channel: Channel::connect(target.addr)?,
+            channel: Channel::connect(target.addr, &ctx.stop)?,
             ctx: ctx.clone(),
             name: target.label(),
             last: 0,
@@ -130,10 +130,7 @@ impl Session {
 
     /// An error once the user stopped the session.
     pub fn check_stop(&self) -> Result<()> {
-        match self.ctx.stop.requested() {
-            true => Err(Error::closed("stopped").with_code("stopped")),
-            false => Ok(()),
-        }
+        self.ctx.stop.check()
     }
 
     /// Opens a connection to a destination, which has to come first.
