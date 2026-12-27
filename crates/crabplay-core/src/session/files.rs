@@ -210,7 +210,11 @@ fn play_file(
     let mut over = false;
     while !ctx.stop.requested() {
         let loaded = match over {
-            true => player.load(item, server, Duration::ZERO),
+            true => {
+                // Each round adds what it offers.
+                server.clear();
+                player.load(item, server, Duration::ZERO)
+            }
             false => Ok(()),
         };
         let news = loaded
@@ -380,6 +384,8 @@ mod tests {
             let body = item.file.clone();
             let url = server.add(Resource { body, headers }, item.contents.extension())?;
             assert!(url.ends_with(".mp4"), "{url}");
+            // Nothing is left of the times before when it is looped.
+            assert_eq!(Arc::strong_count(&item.file), 2);
             let mut tv = self.command(format!("load {}", at.as_secs()))?;
             if tv.refuses {
                 return Err(Error::unsupported("no player for it"));

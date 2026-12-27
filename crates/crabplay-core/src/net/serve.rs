@@ -192,6 +192,11 @@ impl MediaServer {
         self.shelf().add(resource, extension)
     }
 
+    /// Offers nothing any more, until something is added again.
+    pub fn clear(&self) {
+        self.shared.resources().clear();
+    }
+
     /// See [`Shelf::asked`].
     pub fn asked(&self) -> bool {
         self.shelf().asked()
@@ -667,6 +672,15 @@ mod tests {
         }
         // The other connection reads on its own.
         assert_eq!(get(&mut connect(&server), &path, None).body, data);
+    }
+
+    #[test]
+    fn what_was_cleared_is_gone() {
+        let (server, path) = serve(Stream::new("film", false).0, &[]);
+        let get = || raw(&server, &format!("GET {path} HTTP/1.0\r\n\r\n"));
+        assert!(get().starts_with("HTTP/1.1 200 "));
+        server.clear();
+        assert!(get().starts_with("HTTP/1.1 404 "));
     }
 
     #[test]

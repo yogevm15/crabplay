@@ -64,7 +64,8 @@ const MAX_SEGMENT_SIZE: usize = 225 << 20;
 /// Samples in an AAC frame.
 const SOUND_FRAME: u64 = aac::FRAME as u64;
 
-/// A file under conversion. Dropping it ends that.
+/// A file under conversion. Dropping it ends that, and what was made is gone,
+/// though the server may still offer it.
 pub struct Hls(Arc<Shared>);
 
 struct Shared {
@@ -146,7 +147,10 @@ impl Hls {
 
 impl Drop for Hls {
     fn drop(&mut self) {
-        self.0.lock().closed = true;
+        let mut state = self.0.lock();
+        state.closed = true;
+        state.init = None;
+        state.segments.clear();
         self.0.changed.notify_all();
     }
 }
@@ -246,6 +250,9 @@ impl Shared {
 
     /// Runs ffmpeg from the segment `first` on, and no longer from elsewhere.
     fn start(self: &Arc<Self>, state: &mut State, first: usize) -> Result<()> {
+        if state.closed {
+            return Err(Error::closed("the file plays no more"));
+        }
         state.run += 1;
         state.wanted = first;
         state.next = Some(first);
@@ -337,7 +344,12 @@ impl Shared {
             length,
         )?;
         let init = cutter.muxer.init().into();
-        self.lock().init.get_or_insert(init);
+        let mut state = self.lock();
+        if state.closed {
+            return Ok(());
+        }
+        state.init.get_or_insert(init);
+        drop(state);
         self.changed.notify_all();
         for i in first..self.count() {
             let segment = cutter.cut(i as u32 + 1, self.times[i + 1])?.into();
@@ -946,9 +958,16 @@ mod tests {
         let shared = served.hls.0.clone();
         // It waits for a run that makes nothing.
         shared.lock().next = Some(5);
-        let waiting = std::thread::spawn(move || shared.segment(6).is_err());
+        let waits = shared.clone();
+        let waiting = std::thread::spawn(move || waits.segment(6).is_err());
         std::thread::sleep(Duration::from_millis(100));
-        drop(served);
+        let made = Vec::from("one").into();
+        shared.lock().segments.insert(5, made);
+        // The server goes on, as when the file is looped.
+        drop(Hls(shared.clone()));
         assert!(waiting.join().unwrap());
+        assert!(shared.segment(0).is_err() && shared.init().is_err());
+        let state = shared.lock();
+        assert!(state.init.is_none() && state.segments.is_empty());
     }
 }
