@@ -38,7 +38,6 @@ impl Ratio {
     }
 
     /// Rounded up to the next integer (for GOP sizes and the like).
-    #[cfg(any(feature = "ffmpeg", feature = "h264", test))]
     pub fn ceil(self) -> u32 {
         if self.den == 0 {
             0

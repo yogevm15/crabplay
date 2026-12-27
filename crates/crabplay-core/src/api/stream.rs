@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use super::options::{Options, PixelFormat, VideoSpec};
 use super::session::{ReceiverInfo, Session, SessionState, Stopper};
 use crate::error::{Error, Result};
-use crate::events::{EndInfo, Event, Started, Stats};
+use crate::events::{EndInfo, Event, Picture, Started, Stats};
 use crate::media::pacer::FramePacer;
 use crate::media::packet::{Buffer, Kind, Packet, PacketSource, Pool};
 use crate::opts::InputSpec;
@@ -639,6 +639,13 @@ impl Stream {
     /// The latest counters.
     pub fn stats(&self) -> Option<Stats> {
         self.session().stats()
+    }
+
+    /// How to encode the pictures for [`write_h264`](Stream::write_h264), once
+    /// the receivers are connected: within what they take, which may be less
+    /// than [`Options::h264`] said.
+    pub fn picture(&self) -> Option<Picture> {
+        self.session().picture()
     }
 
     /// The plan, once streaming started.

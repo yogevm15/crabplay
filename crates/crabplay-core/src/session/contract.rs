@@ -282,6 +282,9 @@ fn shows_pictures_when_they_were_taken(receiver: &impl Screen) {
         arrived.extend(receiver.pictures());
         (arrived.len() == COUNT as usize).then_some(())
     });
+    assert!(arrived.iter().all(|a| a.bytes >= 1_000), "{arrived:?}");
+    let in_time = arrived.iter().filter(|a| a.at <= a.due).count();
+    assert!(in_time * 2 > arrived.len(), "{arrived:?}");
     let delays = (0..).zip(&arrived).map(|(n, a): (u32, &Arrival)| {
         let taken = session.epoch + frame() * n;
         a.due

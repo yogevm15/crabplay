@@ -164,6 +164,7 @@ pub(super) fn run(loaded: Loaded<'_>, opts: &FileOptions, ctx: &Ctx) -> Result<(
     let name = player.name().to_owned();
     ctx.events.emit(Event::Connected(ConnectedEvent {
         receivers: vec![name.clone()],
+        picture: None,
     }));
     let result = match play_file(&mut *player, item, &server, opts, ctx) {
         Err(e) if ctx.stop.requested() => {
@@ -873,8 +874,8 @@ mod tests {
         assert!(pictures > 40, "{pictures}");
         assert!(!events.iter().any(|e| playback(e).is_some()));
         // Nobody hears of the refusal.
-        let started = |e: &&Event| matches!(e, Event::Connected(_) | Event::Started(_));
-        assert_eq!(events.iter().filter(started).count(), 2);
+        let connected = |e: &Event| matches!(e, Event::Connected(c) if c.picture.is_some());
+        assert_eq!(events.iter().filter(|e| connected(e)).count(), 1);
         let failed =
             |e: &Event| matches!(e, Event::Receiver(r) if r.state == ReceiverState::Failed);
         assert!(!events.iter().any(failed), "{events:?}");

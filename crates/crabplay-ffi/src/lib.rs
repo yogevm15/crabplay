@@ -3,7 +3,7 @@
 //!
 //! The Android app encodes H.264 itself (MediaCodec) and hands the access
 //! units and PCM to a [`Stream`]; this library does discovery, pairing
-//! and the AirPlay session.
+//! and the session with the receiver.
 //!
 //! Java holds streams as ids into a [`Table`], so a call that comes after the
 //! stream is gone (a thread that ends late) does nothing. Failures throw
@@ -18,13 +18,13 @@ use std::time::Duration;
 
 use crabplay_core::events::{EndReason, ReceiverState};
 use crabplay_core::{
-    ConfigFormat, Device, Discovery, ErrorKind, Kind, Need, Options, SessionState, Stopper,
-    Storage, Stream, H264,
+    ConfigFormat, Device, Discovery, ErrorKind, Kind, Need, Options, Picture, SessionState,
+    Stopper, Storage, Stream, H264,
 };
 use jni::objects::{
     GlobalRef, JByteBuffer, JClass, JObject, JShortArray, JString, JThrowable, JValue,
 };
-use jni::sys::{jboolean, jint, jlong, jlongArray, jobjectArray};
+use jni::sys::{jboolean, jint, jintArray, jlong, jlongArray, jobjectArray};
 use jni::{JNIEnv, JavaVM};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -297,18 +297,15 @@ pub extern "system" fn Java_io_github_crabplay_Native_streamConnect(
     audio_rate: jint,
     audio_channels: jint,
     pin: JObject,
-) {
-    throwing(&mut env, (), |env| {
-        let Some(live) = STREAMS.get(id) else {
-            return Ok(());
-        };
+) -> jintArray {
+    throwing(&mut env, std::ptr::null_mut(), |env| {
+        let live = STREAMS.get(id).ok_or("the stream has ended")?;
         let (vm, pin) = (env.get_java_vm()?, env.new_global_ref(pin)?);
+        let (width, height) = (u32::try_from(width)?, u32::try_from(height)?);
         let mut o = options_to(env.get_string(&receiver)?.into())
-            .h264(
-                u32::try_from(width)?,
-                u32::try_from(height)?,
-                u32::try_from(fps)?,
-            )
+            .h264(width, height, u32::try_from(fps)?)
+            // The user chose it: all that the receiver decodes will do.
+            .size(width, height)
             .stopper(live.stopper.clone())
             // What Kotlin throws there reaches the caller of this method.
             .on_pin(move |_| ask_pin(&vm, &pin).unwrap_or_default());
@@ -320,9 +317,20 @@ pub extern "system" fn Java_io_github_crabplay_Native_streamConnect(
         } else {
             o.no_audio()
         };
-        *lock(&live.stream) = Some(crabplay_core::stream(o)?);
-        Ok(())
-    });
+        let stream = crabplay_core::stream(o)?;
+        let picture = stream.picture().ok_or("no picture is wanted")?;
+        *lock(&live.stream) = Some(stream);
+        let array = env.new_int_array(5)?;
+        env.set_int_array_region(&array, 0, &numbers(&picture))?;
+        Ok(array.into_raw())
+    })
+}
+
+/// Width, height, pictures a second, 1 for no more than Constrained Baseline,
+/// and the highest bitrate in kbit/s (0: any).
+fn numbers(p: &Picture) -> [jint; 5] {
+    let max_kbps = p.max_kbps.unwrap_or(0);
+    [p.width, p.height, p.fps, p.baseline.into(), max_kbps].map(|n| n as jint)
 }
 
 /// Calls Kotlin's `PinSource.ask()`, which waits for the user; `None`: gave up.

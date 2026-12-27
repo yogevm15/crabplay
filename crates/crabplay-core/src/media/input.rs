@@ -556,8 +556,8 @@ impl EncodedState {
         )?;
         let want = &self.video.size;
         if (sps.width, sps.height) != (want.width, want.height) {
-            warn!(
-                "the program's H.264 is {}x{}, it said {}x{}",
+            debug!(
+                "the program's H.264 is {}x{}, the receivers want {}x{}",
                 sps.width, sps.height, want.width, want.height
             );
         }

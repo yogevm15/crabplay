@@ -256,8 +256,9 @@ impl Options {
         self
     }
 
-    /// The program's own H.264 of this size and rate
-    /// ([`Stream::write_h264`](crate::Stream::write_h264)).
+    /// The program's own H.264 ([`Stream::write_h264`](crate::Stream::write_h264)),
+    /// at best of this size and rate:
+    /// [`Stream::picture`](crate::Stream::picture) says what the receivers take.
     pub fn h264(mut self, width: u32, height: u32, fps: u32) -> Self {
         self.video = Some(VideoSpec {
             width,

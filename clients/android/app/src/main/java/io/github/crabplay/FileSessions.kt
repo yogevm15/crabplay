@@ -15,6 +15,8 @@ import android.text.TextUtils
 import android.text.format.DateUtils.formatElapsedTime
 import android.util.Log
 import android.view.Surface
+import androidx.core.util.component1
+import androidx.core.util.component2
 
 /** A file's name for people; null if it has none, like what the photo picker gives (`1000012.mp4`). */
 fun titleOf(context: Context, uri: Uri): String? = try {
@@ -124,9 +126,6 @@ abstract class FileSession(context: Context, job: Job, options: Options) : Sessi
 
 /** Plays a video file: decoded, and encoded again as mirroring needs it. */
 class VideoSession(context: Context, job: Job, options: Options) : FileSession(context, job, options) {
-    private val width = options.resolution.width
-    private val height = options.resolution.height
-
     override fun play() {
         setTitle(titleOf(context, uri))
         val extractor = MediaExtractor()
@@ -141,12 +140,16 @@ class VideoSession(context: Context, job: Job, options: Options) : FileSession(c
                 ?: throw CodedException("unplayable", "no decoder for ${format.getString(MediaFormat.KEY_MIME)}")
             val audio = if (options.sound) openAudio() else null
             try {
-                connect(width, height, fps, audio?.rate ?: 0, audio?.channels ?: 0)
-                // The file's rate is an average: a phone's video varies around it.
-                Encoder(this, width, height, fps, MAX_FPS).use { encoder ->
+                val (width, height) = options.resolution
+                val picture = connect(width, height, fps, audio?.rate ?: 0, audio?.channels ?: 0)
+                // The file's rate is an average: a phone's video varies around it. The receiver's is a limit.
+                val maxFps = if (picture.fps < fps) picture.fps else MAX_FPS
+                Encoder(this, picture, maxFps).use { encoder ->
                     val timeline = timeline(minOf(extractor.sampleTime, audio?.firstPtsUs ?: Long.MAX_VALUE))
                     val threads = listOfNotNull(
-                        startThread("video") { playVideo(extractor, format, decoder, encoder.surface, timeline) },
+                        startThread("video") {
+                            playVideo(extractor, format, decoder, encoder.surface, picture, timeline)
+                        },
                         audio?.let { startThread("audio") { playAudio(it, timeline) } },
                     )
                     playToEnd(threads, encoder, format.getLong(MediaFormat.KEY_DURATION, 0))
@@ -167,13 +170,14 @@ class VideoSession(context: Context, job: Job, options: Options) : FileSession(c
     }
 
     private fun playVideo(
-        extractor: MediaExtractor, format: MediaFormat, codecName: String, output: Surface, timeline: Timeline,
+        extractor: MediaExtractor, format: MediaFormat, codecName: String,
+        output: Surface, picture: Picture, timeline: Timeline,
     ) {
         val rotation = format.getInteger(MediaFormat.KEY_ROTATION, 0)
         // The canvas turns the pictures, so the decoder must not.
         format.setInteger(MediaFormat.KEY_ROTATION, 0)
         VideoCanvas(
-            output, width, height,
+            output, picture.width, picture.height,
             format.getInteger(MediaFormat.KEY_WIDTH), format.getInteger(MediaFormat.KEY_HEIGHT), rotation,
         ).use { canvas ->
             val codec = MediaCodec.createByCodecName(codecName)
@@ -226,8 +230,8 @@ class AudioSession(context: Context, job: Job, options: Options) : FileSession(c
     override fun play() {
         setTitle(tagged() ?: titleOf(context, uri))
         AudioDecoder(context, uri).use { audio ->
-            connect(CARD_WIDTH, CARD_HEIGHT, 30, audio.rate, audio.channels)
-            Encoder(this, CARD_WIDTH, CARD_HEIGHT, 30).use { encoder ->
+            val picture = connect(CARD_WIDTH, CARD_HEIGHT, 30, audio.rate, audio.channels)
+            Encoder(this, picture).use { encoder ->
                 val timeline = timeline(audio.firstPtsUs)
                 val sound = startThread("audio") { playAudio(audio, timeline) }
                 val card = startThread("title-card") {
@@ -277,6 +281,10 @@ class AudioSession(context: Context, job: Job, options: Options) : FileSession(c
     private fun draw(canvas: Canvas, elapsed: Float, duration: Float) {
         val at = elapsed.coerceIn(0f, if (duration > 0) duration else Float.MAX_VALUE)
         canvas.drawColor(context.getColor(R.color.card))
+        // The receiver may want another size than the one this is laid out for.
+        val scale = minOf(canvas.width / CARD_WIDTH.toFloat(), canvas.height / CARD_HEIGHT.toFloat())
+        canvas.translate((canvas.width - CARD_WIDTH * scale) / 2, (canvas.height - CARD_HEIGHT * scale) / 2)
+        canvas.scale(scale, scale)
         canvas.drawText(name, CARD_WIDTH / 2f, 340f, title)
         val total = if (duration > 0) " / ${formatElapsedTime(duration.toLong())}" else ""
         canvas.drawText(formatElapsedTime(at.toLong()) + total, CARD_WIDTH / 2f, 410f, time)

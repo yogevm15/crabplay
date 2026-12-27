@@ -516,6 +516,7 @@ mod tests {
             }
             ctx.events.emit(Event::Connected(ConnectedEvent {
                 receivers: vec!["TV".into()],
+                picture: None,
             }));
             while !ctx.stop.requested() {
                 std::thread::sleep(Duration::from_millis(5));

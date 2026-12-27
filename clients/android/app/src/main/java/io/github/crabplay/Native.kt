@@ -23,6 +23,17 @@ data class Receiver(
     fun matches(saved: String?) = saved == id || saved in otherIds
 }
 
+/** What to encode for the receiver, by the numbers of [Native.streamConnect]: it may take less than it was offered. */
+class Picture(numbers: IntArray) {
+    val width = numbers[0]
+    val height = numbers[1]
+    val fps = numbers[2]
+    /** It decodes nothing beyond the Constrained Baseline profile. */
+    val baseline = numbers[3] != 0
+    /** The highest bitrate it takes; null: any. */
+    val maxKbps = numbers[4].takeIf { it > 0 }
+}
+
 /** A failure the app has words for: [code] says which, the message is technical. */
 @Keep
 class CodedException(val code: String, message: String) : RuntimeException(message)
@@ -59,12 +70,13 @@ object Native {
     /**
      * Connects (blocks for seconds), pairs first if needed, with the PIN from
      * [pin] on the calling thread. [receiver] is a [Receiver.id] or an
-     * address. [latencyMs] 0: automatic; [audioRate] 0: no sound.
+     * address. [latencyMs] 0: automatic; [audioRate] 0: no sound. Returns the
+     * numbers of the [Picture] to encode.
      */
     @JvmStatic external fun streamConnect(
         stream: Long, receiver: String, width: Int, height: Int, fps: Int,
         latencyMs: Int, audioRate: Int, audioChannels: Int, pin: PinSource,
-    )
+    ): IntArray
     /** Whether the receiver is set up, a while after it is connected; what it was sent before is lost. */
     @JvmStatic external fun streamStarted(stream: Long): Boolean
     /** The encoder's SPS and PPS (Annex B). */

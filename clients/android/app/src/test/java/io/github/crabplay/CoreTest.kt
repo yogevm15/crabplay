@@ -22,7 +22,9 @@ class CoreTest {
     /** Only connects. */
     private inner class Dial(address: String) :
         Session(context, Job(Media(Kind.SCREEN), Receiver(address, "TV")), Options()) {
-        override fun play() = connect(1280, 720, 30, 44_100, 2)
+        override fun play() {
+            connect(1280, 720, 30, 44_100, 2)
+        }
     }
 
     @Before

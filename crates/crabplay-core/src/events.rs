@@ -143,6 +143,27 @@ impl ReceiverEvent {
 pub struct ConnectedEvent {
     /// The receivers that connected, by name.
     pub receivers: Vec<String>,
+    /// The picture they get; `None` when a receiver plays the file by itself.
+    pub picture: Option<Picture>,
+}
+
+/// A picture that every receiver takes, as near as possible to the wanted one.
+/// A program that encodes its own H.264 makes it like this
+/// ([`Stream::picture`](crate::Stream::picture)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Picture {
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels. Some receivers take only a few sizes: the picture
+    /// then needs bars where it has another shape.
+    pub height: u32,
+    /// Frames per second.
+    pub fps: u32,
+    /// A receiver decodes nothing beyond the Constrained Baseline profile.
+    pub baseline: bool,
+    /// The highest bitrate, if there is one.
+    pub max_kbps: Option<u32>,
 }
 
 /// The video being sent.

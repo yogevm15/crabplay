@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::ctx::Ctx;
 use crate::error::{Error, Result};
-use crate::events::{EndInfo, EndReason, Event, Events, ReceiverState, Started, Stats};
+use crate::events::{EndInfo, EndReason, Event, Events, Picture, ReceiverState, Started, Stats};
 use crate::types::Playback;
 use crate::util::stop::Stop;
 
@@ -72,6 +72,7 @@ struct State {
     stats: Option<Stats>,
     playback: Option<Playback>,
     connected: bool,
+    picture: Option<Picture>,
     end: Option<EndInfo>,
     /// The session thread returned (with this result, taken by `wait`).
     done: Option<Result<()>>,
@@ -105,7 +106,10 @@ impl Shared {
                     },
                 );
             }
-            Event::Connected(_) => st.connected = true,
+            Event::Connected(c) => {
+                st.connected = true;
+                st.picture = c.picture;
+            }
             Event::Started(s) => st.started = Some(s.clone()),
             Event::Stats(s) => st.stats = Some(s.clone()),
             Event::Playback(p) => st.playback = Some(*p),
@@ -344,6 +348,11 @@ impl Session {
     /// The plan, once streaming started.
     pub fn started(&self) -> Option<Started> {
         self.shared.lock().started.clone()
+    }
+
+    /// What the receivers get, once they are connected.
+    pub(crate) fn picture(&self) -> Option<Picture> {
+        self.shared.lock().picture
     }
 
     /// A handle that stops the session from another thread.

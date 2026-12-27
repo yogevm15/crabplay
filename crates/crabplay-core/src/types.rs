@@ -86,10 +86,6 @@ pub struct Wish {
 /// The H.264 profiles that receivers are told apart by, the lesser first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Profile {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no receiver so far is limited to it")
-    )]
     ConstrainedBaseline,
     High,
 }

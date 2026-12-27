@@ -91,14 +91,16 @@ abstract class Session(
     /** Makes the session's threads end. */
     protected fun end() = over.countDown()
 
-    protected fun connect(width: Int, height: Int, fps: Int, audioRate: Int, audioChannels: Int) {
+    /** Offers this picture and sound; returns the picture that the receiver takes. */
+    protected fun connect(width: Int, height: Int, fps: Int, audioRate: Int, audioChannels: Int): Picture {
         while (true) {
             val asked = pinsAsked
             try {
-                return Native.streamConnect(
+                val numbers = Native.streamConnect(
                     stream, job.receiver.id, width, height, fps,
                     options.latencyMs, audioRate, audioChannels, this,
                 )
+                return Picture(numbers)
             } catch (e: CodedException) {
                 // A wrong PIN; the TV shows a new one.
                 if (e.code != "pairing-rejected" || pinsAsked == asked || isOver) throw e

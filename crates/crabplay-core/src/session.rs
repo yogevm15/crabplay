@@ -22,7 +22,6 @@
 //!    stop request, or when every receiver has ended the session. Every
 //!    sink's `stop()` runs and the input finishes (ffmpeg is reaped).
 
-#[cfg(any(feature = "ffmpeg", feature = "h264"))]
 use std::cmp::Reverse;
 use std::ffi::OsString;
 #[cfg(feature = "ffmpeg")]
@@ -37,8 +36,8 @@ use std::time::{Duration, Instant};
 use crate::ctx::Ctx;
 use crate::error::{Error, Result};
 use crate::events::{
-    self, AudioStarted, ConnectedEvent, EndInfo, Event, Progress, ReceiverEnd, ReceiverEndInfo,
-    ReceiverState, ReceiverStats, Started, Stats, Step, VideoStarted,
+    self, AudioStarted, ConnectedEvent, EndInfo, Event, Picture, Progress, ReceiverEnd,
+    ReceiverEndInfo, ReceiverState, ReceiverStats, Started, Stats, Step, VideoStarted,
 };
 #[cfg(feature = "h264")]
 use crate::media::builtin::{BuiltinInput, BuiltinOptions, VideoOut};
@@ -58,10 +57,11 @@ use crate::net::receiver::Kind;
 use crate::net::target::{self, Target, Wanted};
 use crate::opts::{FileOptions, InputSpec, PlayOptions, Size};
 use crate::types::{
-    AudioInfo, Capabilities, Encoder, Player, Sink, StreamInfo, TrackKind, VideoCodec, Wish,
+    AudioInfo, Capabilities, Encoder, Mode, Player, Profile, Sink, StreamInfo, TrackKind,
+    VideoCodec, Wish,
 };
 #[cfg(any(feature = "ffmpeg", feature = "h264"))]
-use crate::types::{EncodePlan, Mode, Profile, VideoPlan};
+use crate::types::{EncodePlan, VideoPlan};
 use crate::util::ratio::Ratio;
 
 #[cfg(test)]
@@ -369,7 +369,6 @@ fn audio_label(a: &AudioInfo) -> String {
 
 /// The picture to encode: the wanted one within what every receiver takes.
 /// In a receiver's fixed mode it gets bars where its shape differs.
-#[cfg(any(feature = "ffmpeg", feature = "h264"))]
 fn picture(d: &Desired, caps: &[&Capabilities]) -> Result<(Size, Ratio)> {
     let max_w = caps.iter().map(|c| c.max_width).min().unwrap_or(0);
     let max_h = caps.iter().map(|c| c.max_height).min().unwrap_or(0);
@@ -412,6 +411,30 @@ fn picture(d: &Desired, caps: &[&Capabilities]) -> Result<(Size, Ratio)> {
     Ok((size, Ratio::integer(mode.fps)))
 }
 
+/// The profile that every receiver decodes.
+fn profile(caps: &[&Capabilities]) -> Profile {
+    let lowest = caps.iter().map(|c| c.profile).min();
+    lowest.unwrap_or(Profile::High)
+}
+
+/// The bitrate that no receiver wants exceeded.
+fn max_bitrate(caps: &[&Capabilities]) -> Option<u32> {
+    let limits = caps.iter().filter_map(|c| c.max_bitrate_kbps);
+    limits.filter(|&kbps| kbps > 0).min()
+}
+
+/// What a program that encodes by itself has to make.
+fn program_picture(d: &Desired, caps: &[&Capabilities]) -> Result<Picture> {
+    let (size, fps) = picture(d, caps)?;
+    Ok(Picture {
+        width: size.width,
+        height: size.height,
+        fps: fps.ceil(),
+        baseline: profile(caps) == Profile::ConstrainedBaseline,
+        max_kbps: max_bitrate(caps),
+    })
+}
+
 /// The encode plan: `d` clamped by every sink's capabilities.
 #[cfg(any(feature = "ffmpeg", feature = "h264"))]
 fn plan(
@@ -424,16 +447,12 @@ fn plan(
         return Err(Error::usage("no receivers"));
     }
     let (size, fps) = picture(d, caps)?;
-    let profile = caps.iter().map(|c| c.profile).min();
-    let bitrate = caps
-        .iter()
-        .filter_map(|c| c.max_bitrate_kbps.filter(|&b| b > 0))
-        .fold(d.bitrate_kbps, u32::min);
+    let bitrate = max_bitrate(caps).map_or(d.bitrate_kbps, |max| max.min(d.bitrate_kbps));
     Ok(EncodePlan {
         video: VideoPlan {
             codec: VideoCodec::H264,
             encoder,
-            profile: profile.unwrap_or(Profile::High),
+            profile: profile(caps),
             width: size.width,
             height: size.height,
             fps,
@@ -879,8 +898,17 @@ fn play_with(
             }
         }
     }
+    let caps: Vec<&Capabilities> = sinks.iter().map(|s| s.capabilities()).collect();
+    let picture = match program_picture(&d, &caps) {
+        Ok(picture) => picture,
+        Err(e) => {
+            stop_all(sinks);
+            return Err(e);
+        }
+    };
     ctx.events.emit(Event::Connected(ConnectedEvent {
         receivers: sinks.iter().map(|s| s.name().to_owned()).collect(),
+        picture: Some(picture),
     }));
     if stop.requested() {
         stop_all(sinks);
@@ -935,10 +963,12 @@ fn open_input(
     let program_sound = || opts.raw_audio.clone().filter(|_| sound.is_some());
     match route {
         Route::Encoded => {
-            let video = opts
+            let mut video = opts
                 .raw_video
                 .clone()
                 .ok_or_else(|| Error::usage("encoded frames need a video format"))?;
+            // As the program was told with `Connected`.
+            (video.size, video.fps) = picture(d, &caps)?;
             let i = EncodedInput::open(
                 frames.source,
                 EncodedOptions {
@@ -1473,6 +1503,34 @@ mod tests {
         let other = receiver(&MODES[..2]);
         assert_eq!(choose(&MODES, want, &[&other]), Some((1280, 720, 30)));
         assert_eq!(choose(&MODES[2..], want, &[&other]), None);
+    }
+
+    #[test]
+    fn a_program_is_told_what_to_encode() {
+        let d = wanted(1920, 1080, Ratio::integer(60));
+        let told = |caps: &[&Capabilities]| program_picture(&d, caps).unwrap();
+        let free = Picture {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            baseline: false,
+            max_kbps: None,
+        };
+        let tv = receiver(&[]);
+        assert_eq!(told(&[&tv]), free);
+        let strict = Capabilities {
+            profile: Profile::ConstrainedBaseline,
+            max_bitrate_kbps: Some(5_000),
+            ..receiver(&[(1280, 720, 30)])
+        };
+        let limited = Picture {
+            width: 1280,
+            height: 720,
+            fps: 30,
+            baseline: true,
+            max_kbps: Some(5_000),
+        };
+        assert_eq!(told(&[&tv, &strict]), limited);
     }
 
     #[test]

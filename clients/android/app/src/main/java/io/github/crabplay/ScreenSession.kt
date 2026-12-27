@@ -55,9 +55,9 @@ class ScreenSession(
         val sound = options.sound &&
             context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         val (width, height) = options.resolution
-        connect(width, height, options.fps, if (sound) AUDIO_RATE else 0, 2)
-        Encoder(this, width, height, options.fps).use { encoder ->
-            val video = startThread("screen") { capture(projection, encoder.surface) }
+        val picture = connect(width, height, options.fps, if (sound) AUDIO_RATE else 0, 2)
+        Encoder(this, picture).use { encoder ->
+            val video = startThread("screen") { capture(projection, encoder.surface, picture) }
             val audio = if (sound) startThread("screen-audio") { captureAudio(projection) } else null
             try {
                 monitor(encoder, silent = options.sound && !sound)
@@ -70,8 +70,8 @@ class ScreenSession(
     }
 
     /** The screen only gives a picture when something on it changes; the canvas goes on with the last one. */
-    private fun capture(projection: MediaProjection, output: Surface) {
-        val (width, height) = options.resolution
+    private fun capture(projection: MediaProjection, output: Surface, picture: Picture) {
+        val (width, height) = picture.width to picture.height
         VideoCanvas(output, width, height, width, height).use { canvas ->
             // The system fits the screen into the picture, however the phone is turned.
             val display = projection.createVirtualDisplay(
