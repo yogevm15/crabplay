@@ -27,6 +27,21 @@ Receivers are found with mDNS (a Wi-Fi multicast lock is held while
 looking). A receiver that needs a PIN is asked for it while the session
 connects, which then goes on by itself.
 
+### Miracast without a network
+
+Miracast receivers on the same network need nothing special. Those that are not
+are reached by Wi-Fi Direct (`WifiDirect.kt`), which the user has to ask for.
+Such a receiver only connects to a phone that announces itself as a Miracast
+sender, and Android keeps that from apps. From Android 14 on, the shell may do
+it, so the app borrows its rights through
+[Shizuku](https://github.com/RikkaApps/Shizuku): `WfdService` runs in a process
+of the shell, sets the announcement and takes it back. All the rest, the search,
+the connection and the stream, is the app's own. What is in the way at the
+moment, and in which order to remove it, is in `Nearby`.
+
+The tests only cover this with a phone, a Shizuku and a receiver that are not
+real; try changes on a phone.
+
 ## Code
 
 - `State.kt` is what the app can be doing, `Controller` holds the current

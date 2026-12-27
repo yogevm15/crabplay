@@ -18,11 +18,11 @@ use std::time::Duration;
 
 use crabplay_core::events::{EndReason, ReceiverState};
 use crabplay_core::{
-    ConfigFormat, Device, Discovery, ErrorKind, Kind, Need, Options, Picture, SessionState,
-    Stopper, Storage, Stream, H264,
+    ConfigFormat, Device, DirectGroup, DirectLink, DirectPeer, Discovery, ErrorKind, Kind, Need,
+    Options, Picture, SessionState, Stopper, Storage, Stream, H264,
 };
 use jni::objects::{
-    GlobalRef, JByteBuffer, JClass, JObject, JShortArray, JString, JThrowable, JValue,
+    GlobalRef, JByteBuffer, JClass, JObject, JObjectArray, JShortArray, JString, JThrowable, JValue,
 };
 use jni::sys::{jboolean, jint, jintArray, jlong, jlongArray, jobjectArray};
 use jni::{JNIEnv, JavaVM};
@@ -191,6 +191,33 @@ pub extern "system" fn Java_io_github_crabplay_Native_forgetReceivers(_: JNIEnv,
     *lock(&DISCOVERY) = None;
 }
 
+#[no_mangle]
+pub extern "system" fn Java_io_github_crabplay_Native_directPeers(
+    mut env: JNIEnv,
+    _: JClass,
+    names: JObjectArray,
+    macs: JObjectArray,
+) {
+    throwing(&mut env, (), |env| {
+        let mut peers = Vec::new();
+        for i in 0..env.get_array_length(&names)? {
+            // Frees what it makes for each.
+            env.with_local_frame(4, |env| -> Result<()> {
+                let name = JString::from(env.get_object_array_element(&names, i)?);
+                let mac = JString::from(env.get_object_array_element(&macs, i)?);
+                let (name, mac): (String, String) =
+                    (env.get_string(&name)?.into(), env.get_string(&mac)?.into());
+                peers.extend(DirectPeer::new(&name, &mac));
+                Ok(())
+            })?;
+        }
+        if let Some(discovery) = &*lock(&DISCOVERY) {
+            discovery.set_direct(peers);
+        }
+        Ok(())
+    });
+}
+
 /// The receivers found so far that take pictures.
 fn screens() -> Vec<Device> {
     let mut found = lock(&DISCOVERY)
@@ -219,12 +246,13 @@ fn receiver<'local>(env: &mut JNIEnv<'local>, d: &Device) -> Result<JObject<'loc
     let need = d.needs(Kind::Video);
     let receiver = env.new_object(
         "io/github/crabplay/Receiver",
-        "(Ljava/lang/String;Ljava/lang/String;ZZLjava/util/List;)V",
+        "(Ljava/lang/String;Ljava/lang/String;ZZZLjava/util/List;)V",
         &[
             JValue::Object(&id),
             JValue::Object(&name),
             (need == Some(Need::Pin)).into(),
             (need == Some(Need::Password)).into(),
+            (need == Some(Need::WifiDirect)).into(),
             others.borrow(),
         ],
     )?;
@@ -297,16 +325,22 @@ pub extern "system" fn Java_io_github_crabplay_Native_streamConnect(
     audio_rate: jint,
     audio_channels: jint,
     pin: JObject,
+    link: JObject,
 ) -> jintArray {
     throwing(&mut env, std::ptr::null_mut(), |env| {
         let live = STREAMS.get(id).ok_or("the stream has ended")?;
         let (vm, pin) = (env.get_java_vm()?, env.new_global_ref(pin)?);
+        let link = Link {
+            vm: env.get_java_vm()?,
+            link: env.new_global_ref(link)?,
+        };
         let (width, height) = (u32::try_from(width)?, u32::try_from(height)?);
         let mut o = options_to(env.get_string(&receiver)?.into())
             .h264(width, height, u32::try_from(fps)?)
             // The user chose it: all that the receiver decodes will do.
             .size(width, height)
             .stopper(live.stopper.clone())
+            .direct(link)
             // What Kotlin throws there reaches the caller of this method.
             .on_pin(move |_| ask_pin(&vm, &pin).unwrap_or_default());
         if latency_ms > 0 {
@@ -343,6 +377,102 @@ fn ask_pin(vm: &JavaVM, source: &GlobalRef) -> Result<Option<String>> {
         return Ok(None);
     }
     Ok(Some(env.get_string(&JString::from(pin))?.into()))
+}
+
+/// Kotlin's `DirectLink`.
+struct Link {
+    vm: JavaVM,
+    link: GlobalRef,
+}
+
+/// The codes of the exceptions that `DirectLink.open` throws.
+const LINK_CODES: [&str; 8] = [
+    "stopped",
+    "wifi-off",
+    "needs-permission",
+    "location-off",
+    "needs-shizuku",
+    "needs-android-14",
+    "direct-busy",
+    "direct-failed",
+];
+
+impl DirectLink for Link {
+    fn open(
+        &self,
+        mac: &str,
+        port: u16,
+        // Kotlin's session knows it by itself.
+        _: &dyn Fn() -> bool,
+    ) -> crabplay_core::Result<DirectGroup> {
+        self.call(|env| {
+            let mac = env.new_string(mac)?;
+            let arguments = [JValue::Object(&mac), JValue::Int(port.into())];
+            let signature = "(Ljava/lang/String;I)Lio/github/crabplay/DirectGroup;";
+            let group = env.call_method(&self.link, "open", signature, &arguments)?;
+            let group = group.l()?;
+            let address = text(env, &group, "getAddress")?;
+            let mhz = env.call_method(&group, "getMhz", "()I", &[])?.i()?;
+            Ok(DirectGroup {
+                address: address.parse()?,
+                mhz: u32::try_from(mhz).ok().filter(|mhz| *mhz > 0),
+            })
+        })
+    }
+
+    fn close(&self) {
+        // Whatever Kotlin throws, there is nothing left to do.
+        let _ = self.call(|env| Ok(env.call_method(&self.link, "close", "()V", &[])?.v()?));
+    }
+}
+
+impl Link {
+    /// Runs `f`, on a thread of the core. What Kotlin throws there becomes the
+    /// error.
+    fn call<T>(&self, f: impl FnOnce(&mut JNIEnv) -> Result<T>) -> crabplay_core::Result<T> {
+        let other = |message| crabplay_core::Error::new(ErrorKind::Unsupported, message);
+        let mut env = self
+            .vm
+            .attach_current_thread()
+            .map_err(|e| other(e.to_string()))?;
+        let mut thrown = None;
+        let result = env.with_local_frame(16, |env| {
+            f(env).inspect_err(|_| thrown = take_exception(env))
+        });
+        result.map_err(|e| match thrown {
+            Some((Some(code), message)) => other(message).with_code(code),
+            Some((None, message)) => other(message),
+            None => other(e.to_string()),
+        })
+    }
+}
+
+/// What `object.method()` returns, a string.
+fn text(env: &mut JNIEnv, object: &JObject, method: &str) -> Result<String> {
+    let text = env.call_method(object, method, "()Ljava/lang/String;", &[])?;
+    Ok(env.get_string(&JString::from(text.l()?))?.into())
+}
+
+/// Clears the exception that Kotlin threw, or no other JNI call would work.
+/// Returns its code, if it is one of [`LINK_CODES`], and what it says.
+fn take_exception(env: &mut JNIEnv) -> Option<(Option<&'static str>, String)> {
+    if !env.exception_check().ok()? {
+        return None;
+    }
+    let exception = env.exception_occurred().ok()?;
+    env.exception_clear().ok()?;
+    let mut read = |method| {
+        let text = text(env, &exception, method);
+        if text.is_err() {
+            // Other exceptions have no code, which is one more.
+            let _ = env.exception_clear();
+        }
+        text.ok()
+    };
+    let code = read("getCode");
+    let message = read("getMessage").or_else(|| read("toString"));
+    let code = code.and_then(|code| LINK_CODES.into_iter().find(|known| *known == code));
+    Some((code, message.unwrap_or_default()))
 }
 
 #[no_mangle]

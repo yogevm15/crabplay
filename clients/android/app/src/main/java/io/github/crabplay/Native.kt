@@ -16,6 +16,8 @@ data class Receiver(
     val needsPin: Boolean = false,
     /** It asks for a password, which the core cannot give. */
     val needsPassword: Boolean = false,
+    /** It is not on the network: only [WifiDirect] gets there. */
+    val needsWifiDirect: Boolean = false,
     /** What may have been saved for it before [id] was known, or by an older version. */
     val otherIds: List<String> = emptyList(),
 ) : Parcelable {
@@ -44,6 +46,27 @@ fun interface PinSource {
     @Keep fun ask(): String?
 }
 
+/** The phone's side of a connection by Wi-Fi Direct. */
+@Keep
+class DirectGroup(
+    /** The phone's IPv4 address. */
+    val address: String,
+    /** The frequency of the channel; 0: unknown. */
+    val mhz: Int,
+)
+
+/** How the core gets to receivers that are not on the network. It calls this on threads of its own. */
+interface DirectLink {
+    /**
+     * Joins the receiver with this Wi-Fi Direct address, like `aa:bb:cc:dd:ee:ff`, and tells it
+     * that the phone waits on [port]. Blocks until both are connected. Throws [CodedException];
+     * the codes have to be in the `LINK_CODES` of `crabplay-ffi`.
+     */
+    @Keep fun open(mac: String, port: Int): DirectGroup
+    /** Leaves it. Comes after every [open], also after one that failed; must not take longer than two seconds. */
+    @Keep fun close()
+}
+
 /**
  * The Rust core (`crates/crabplay-ffi`).
  *
@@ -62,6 +85,8 @@ object Native {
     @JvmStatic external fun discover(on: Boolean)
     /** Starts over: what was found is on another network. */
     @JvmStatic external fun forgetReceivers()
+    /** All Miracast receivers that Wi-Fi Direct finds now, instead of the last ones: their names and addresses. */
+    @JvmStatic external fun directPeers(names: Array<String>, macs: Array<String>)
     /** The receivers found so far that take pictures; also while paused. */
     @JvmStatic external fun receivers(): Array<Receiver>
 
@@ -70,12 +95,12 @@ object Native {
     /**
      * Connects (blocks for seconds), pairs first if needed, with the PIN from
      * [pin] on the calling thread. [receiver] is a [Receiver.id] or an
-     * address. [latencyMs] 0: automatic; [audioRate] 0: no sound. Returns the
-     * numbers of the [Picture] to encode.
+     * address, and may be reached through [link]. [latencyMs] 0: automatic;
+     * [audioRate] 0: no sound. Returns the numbers of the [Picture] to encode.
      */
     @JvmStatic external fun streamConnect(
         stream: Long, receiver: String, width: Int, height: Int, fps: Int,
-        latencyMs: Int, audioRate: Int, audioChannels: Int, pin: PinSource,
+        latencyMs: Int, audioRate: Int, audioChannels: Int, pin: PinSource, link: DirectLink,
     ): IntArray
     /** Whether the receiver is set up, a while after it is connected; what it was sent before is lost. */
     @JvmStatic external fun streamStarted(stream: Long): Boolean

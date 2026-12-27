@@ -55,6 +55,9 @@ class AppTest {
         override fun dismiss() { state = State.Idle }
         override fun setOptions(options: Options) { this@AppTest.options = options }
         override fun allowSound() { done += "sound" }
+        override fun lookNearby(on: Boolean) { done += "nearby" }
+        override fun remove(obstacle: Obstacle) { done += obstacle }
+        override fun openBuiltIn() { done += "built-in" }
     }
 
     private fun show() = rule.setContent {

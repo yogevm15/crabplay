@@ -22,6 +22,13 @@ fun Resources.ended(over: State.Over): Pair<String, String> {
         "connection-lost", "record-closed" -> R.string.error_connection to R.string.error_connection_text
         "unreadable" -> R.string.error_unreadable to R.string.error_unreadable_text
         "unplayable" -> R.string.error_unplayable to R.string.error_unplayable_text
+        "wifi-off" -> R.string.error_wifi_off to R.string.error_wifi_off_text
+        "needs-permission" -> R.string.error_not_permitted to R.string.error_not_permitted_text
+        "location-off" -> R.string.error_location_off to R.string.error_location_off_text
+        "needs-shizuku" -> R.string.error_shizuku to R.string.error_shizuku_text
+        "needs-android-14" -> R.string.error_android to R.string.error_android_text
+        "direct-busy" -> R.string.error_direct_busy to R.string.error_direct_busy_text
+        "direct-failed" -> R.string.error_direct to R.string.error_direct_text
         "not-captured" -> R.string.error_not_captured to R.string.error_not_captured_text
         else -> R.string.error_other to R.string.error_other_text
     }

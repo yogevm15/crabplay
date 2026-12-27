@@ -34,6 +34,8 @@ abstract class Session(
     private val error = AtomicReference<Throwable>()
     @Volatile private var cancelled = false
 
+    private val direct = WifiDirect.of(context).link(::isOver)
+
     val stream = Native.streamNew()
     val isOver get() = over.count == 0L
 
@@ -52,6 +54,8 @@ abstract class Session(
         } catch (e: RuntimeException) {
             error.compareAndSet(null, e)
         }
+        // A receiver that was being reconnected is not wanted any more.
+        end()
         val failure = error.get()?.let(::failure)
         return when {
             cancelled -> End.Quiet
@@ -98,7 +102,7 @@ abstract class Session(
             try {
                 val numbers = Native.streamConnect(
                     stream, job.receiver.id, width, height, fps,
-                    options.latencyMs, audioRate, audioChannels, this,
+                    options.latencyMs, audioRate, audioChannels, this, direct,
                 )
                 return Picture(numbers)
             } catch (e: CodedException) {

@@ -13,6 +13,7 @@ import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -20,6 +21,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
@@ -41,6 +43,8 @@ data class Home(
     val media: Media? = null,
     /** Where [media] plays without asking: the only receiver around, and the one used last. */
     val obvious: Receiver? = null,
+    /** Receivers that are not on the network. */
+    val nearby: Nearby = Nearby(),
 )
 
 /** Finds the receivers and remembers the user's choices. */
@@ -48,6 +52,7 @@ data class Home(
 class MainViewModel(app: Application, private val saved: SavedStateHandle) : AndroidViewModel(app) {
 
     private val preferences = Preferences(app)
+    private val wifiDirect = WifiDirect.of(app)
 
     private val media = saved.getStateFlow<Media?>(MEDIA, null)
     private val chosen = MutableStateFlow(preferences.receiver)
@@ -90,6 +95,8 @@ class MainViewModel(app: Application, private val saved: SavedStateHandle) : And
             media = media,
             obvious = usable.singleOrNull()?.takeIf { it.matches(lastUsed) && it in around },
         )
+    }.combine(wifiDirect.state) { home, nearby ->
+        home.copy(nearby = nearby)
         // Turning the phone does not start the search anew.
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), Home())
 
@@ -104,23 +111,35 @@ class MainViewModel(app: Application, private val saved: SavedStateHandle) : And
         val lock = app.getSystemService(WifiManager::class.java).createMulticastLock("crabplay-discovery")
         lock.acquire()
         try {
-            while (true) {
-                val network = networks.activeNetwork
-                if (network != searched || since == 0L) {
-                    // Another network has other receivers, maybe of the same name.
-                    Native.forgetReceivers()
-                    searched = network
-                    since = SystemClock.elapsedRealtime()
+            coroutineScope {
+                launch {
+                    wifiDirect.search { peers ->
+                        Native.directPeers(peers.map { it.name }.toTypedArray(), peers.map { it.mac }.toTypedArray())
+                    }
                 }
-                Native.discover(true)
-                emit(Found(Native.receivers().asList(), SystemClock.elapsedRealtime() - since > HELP_AFTER_MS))
-                delay(POLL_MS)
+                emitAll(found(networks))
             }
         } finally {
             Native.discover(false)
             lock.release()
         }
     }.distinctUntilChanged().flowOn(Dispatchers.IO)
+
+    /** Those that the core finds. */
+    private fun found(networks: ConnectivityManager): Flow<Found> = flow {
+        while (true) {
+            val network = networks.activeNetwork
+            if (network != searched || since == 0L) {
+                // Another network has other receivers, maybe of the same name.
+                Native.forgetReceivers()
+                searched = network
+                since = SystemClock.elapsedRealtime()
+            }
+            Native.discover(true)
+            emit(Found(Native.receivers().asList(), SystemClock.elapsedRealtime() - since > HELP_AFTER_MS))
+            delay(POLL_MS)
+        }
+    }
 
     fun select(receiver: Receiver) {
         chosen.value = receiver.id

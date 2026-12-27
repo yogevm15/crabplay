@@ -17,6 +17,10 @@ License (crates/crabplay-core/LICENSES).
 The AAC encoder is ruaac (https://github.com/jmg049/ruaac), Copyright Jack
 Geraghty, licensed under the MIT License (crates/crabplay-core/LICENSES).
 
+The Android app contains the API library of Shizuku
+(https://github.com/RikkaApps/Shizuku-API), Copyright RikkaW, licensed under
+the MIT License (crates/crabplay-core/LICENSES).
+
 crates/crabplay-fairplay is derived from doubletake
 (https://github.com/omarroth/doubletake), Copyright the doubletake authors,
 and licensed under the GNU Lesser General Public License, version 3 or later
