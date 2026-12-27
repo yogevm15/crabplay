@@ -4,27 +4,42 @@ import androidx.activity.ComponentActivity
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.hasStateDescription
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performImeAction
+import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.swipeDown
 import io.github.crabplay.ui.App
 import io.github.crabplay.ui.AppActions
 import io.github.crabplay.ui.CrabPlayTheme
+import io.github.crabplay.ui.unwrapped
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -45,17 +60,20 @@ class AppTest {
 
     private val actions = object : AppActions {
         override fun select(receiver: Receiver) { home = home.copy(selected = receiver) }
+        override fun choose(receiver: Receiver, method: Protocol?) { done += receiver.id to method }
         override fun setAddress(address: String?) { done += address }
         override fun start(job: Job) { done += job }
         override fun setMedia(media: Media?) { home = home.copy(media = media) }
         override fun answerExplanation(allow: Boolean) { done += allow }
         override fun cancelStart() { done += "cancel" }
         override fun answerPin(pin: String) { done += pin }
+        override fun setPlaying(on: Boolean) { done += if (on) "play" else "pause" }
+        override fun seek(ms: Long) { done += ms }
         override fun stop() { done += "stop" }
         override fun dismiss() { state = State.Idle }
         override fun setOptions(options: Options) { this@AppTest.options = options }
         override fun allowSound() { done += "sound" }
-        override fun lookNearby(on: Boolean) { done += "nearby" }
+        override fun lookNearby(on: Boolean) { home = home.copy(nearby = home.nearby.copy(wanted = on)) }
         override fun remove(obstacle: Obstacle) { done += obstacle }
         override fun openBuiltIn() { done += "built-in" }
     }
@@ -97,7 +115,7 @@ class AppTest {
         show()
         rule.onNodeWithText("Still looking…").assertIsDisplayed()
         home = home.copy(late = true)
-        click("Receiver not listed?")
+        click("TV or speaker not listed?")
         rule.onNodeWithText("Is a VPN active?").assertIsDisplayed()
     }
 
@@ -115,7 +133,7 @@ class AppTest {
     @Test
     fun `helps when nothing is found`() {
         show()
-        rule.onNodeWithText("Looking for receivers…").assertIsDisplayed()
+        rule.onNodeWithText("Looking for TVs and speakers…").assertIsDisplayed()
         home = Home(late = true)
         rule.onNodeWithText("Is a VPN active?").assertIsDisplayed()
         rule.onNodeWithText("Connect by address").performScrollTo().performClick()
@@ -147,7 +165,7 @@ class AppTest {
         show()
         rule.waitForIdle()
         assertEquals(emptyList<Any>(), done)
-        home = home.copy(lastUsed = TV.id, obvious = TV)
+        home = home.copy(lastUsed = TV.ids, obvious = TV)
         rule.waitForIdle()
         assertEquals(listOf(Job(film, TV)), done)
         // The user said no to something; no second try.
@@ -159,11 +177,76 @@ class AppTest {
     @Test
     fun `the receiver used last is known by what older versions saved`() {
         val bed = Receiver("airplay:Bedroom", "Bedroom", otherIds = listOf("Bedroom"))
-        home = Home(listOf(TV, bed), lastUsed = "Bedroom", media = Media(Kind.VIDEO))
+        home = Home(listOf(TV, bed), lastUsed = setOf("Bedroom"), media = Media(Kind.VIDEO))
         show()
         rule.onNodeWithText("Last used").assertIsDisplayed()
-        assertTrue(bed.matches(bed.id))
-        assertFalse(TV.matches(home.lastUsed) || bed.matches(null))
+        assertTrue(bed.matches(bed.ids))
+        assertFalse(TV.matches(home.lastUsed) || bed.matches(emptySet()))
+    }
+
+    @Test
+    fun `says one thing about a receiver, by what is sent`() {
+        fun tv(vararg methods: Protocol) = Receiver("tv", "TV", Kind.entries.associateWith { methods.toList() })
+        val airplay = tv(Protocol.AIRPLAY, Protocol.DLNA)
+        fun allNeed(need: Need) = Kind.entries.associateWith { need }
+        val resources = rule.activity.resources
+        for ((receiver, kind, note) in listOf(
+            Triple(TV, null, null),
+            Triple(TV.copy(missing = true), null, "Not found right now"),
+            Triple(SPEAKER, null, "Music only"),
+            Triple(SPEAKER, Kind.VIDEO, "Music only"),
+            Triple(SPEAKER, Kind.AUDIO, null),
+            Triple(tv(Protocol.DLNA), null, "Screen several seconds behind"),
+            Triple(tv(Protocol.DLNA), Kind.SCREEN, "Screen several seconds behind"),
+            Triple(tv(Protocol.DLNA), Kind.VIDEO, null),
+            Triple(airplay, null, null),
+            Triple(airplay.copy(chosen = Protocol.DLNA), null, "Using DLNA"),
+            // It does not speak that any more.
+            Triple(airplay.copy(chosen = Protocol.CAST), null, null),
+            Triple(airplay.copy(needs = allNeed(Need.PIN)), null, "Needs a PIN"),
+            Triple(airplay.copy(needs = mapOf(Kind.SCREEN to Need.PIN)), null, "Needs a PIN for the screen"),
+            Triple(airplay.copy(needs = mapOf(Kind.SCREEN to Need.PIN)), Kind.SCREEN, "Needs a PIN"),
+            Triple(airplay.copy(needs = mapOf(Kind.SCREEN to Need.PIN)), Kind.VIDEO, null),
+            Triple(airplay.copy(needs = allNeed(Need.PASSWORD)), null, "Password-protected, not supported"),
+            Triple(BEAMER, null, "Nearby, not on your network"),
+        )) {
+            assertEquals("$receiver for $kind", note, resources.note(receiver, kind))
+        }
+    }
+
+    @Test
+    fun `a speaker only takes music, and the app says so`() {
+        home = Home(listOf(TV, SPEAKER), SPEAKER)
+        show()
+        rule.onNodeWithText("Kitchen only plays music").assertIsDisplayed()
+        rule.onNodeWithText("Share screen").assertIsNotEnabled()
+        rule.onNodeWithText("Play video").assertIsNotEnabled()
+        click("Play music")
+        assertEquals(listOf(Job(Media(Kind.AUDIO), SPEAKER)), done)
+        click("Living Room")
+        rule.onAllNodesWithText("Kitchen only plays music").assertCountEquals(0)
+        rule.onNodeWithText("Share screen").assertIsEnabled()
+        home = home.copy(media = Media(Kind.VIDEO))
+        rule.onNodeWithText("Kitchen").assertIsNotEnabled()
+        home = home.copy(media = Media(Kind.AUDIO))
+        rule.onNodeWithText("Kitchen").assertIsEnabled()
+    }
+
+    @Test
+    fun `how to connect is only asked where there is a choice`() {
+        val both = TV.copy(protocols = Kind.entries.associateWith { listOf(Protocol.CAST, Protocol.AIRPLAY) })
+        home = Home(listOf(both, SPEAKER), both)
+        show()
+        rule.onAllNodesWithContentDescription("How to connect to Kitchen").assertCountEquals(0)
+        rule.onNodeWithContentDescription("How to connect to Living Room").performClick()
+        rule.onNodeWithText("Automatic (recommended)").assertIsSelected()
+        click("Google Cast")
+        rule.onAllNodesWithText("Automatic (recommended)").assertCountEquals(0)
+        home = Home(listOf(both.copy(chosen = Protocol.CAST), SPEAKER), both)
+        rule.onNodeWithText("Using Google Cast").assertIsDisplayed()
+        rule.onNodeWithContentDescription("How to connect to Living Room").performClick()
+        click("Automatic (recommended)")
+        assertEquals(listOf("tv" to Protocol.CAST, "tv" to null), done)
     }
 
     @Test
@@ -206,6 +289,124 @@ class AppTest {
     }
 
     @Test
+    fun `says when somebody has to allow it on the TV, and how late the picture is`() {
+        state = State.Running(SCREEN, Phase.Connecting(asks = true))
+        show()
+        rule.onNodeWithText("Allow CrabPlay on your TV").assertIsDisplayed()
+        state = State.Running(SCREEN, Phase.Playing(startedAt = 0))
+        rule.onAllNodesWithText("behind", substring = true).assertCountEquals(0)
+        state = State.Running(SCREEN, Phase.Playing(startedAt = 0, behindMs = 3_400))
+        rule.onNodeWithText("About 3 seconds behind").assertIsDisplayed()
+        state = State.Running(SCREEN, Phase.Playing(startedAt = 0, behindMs = 600))
+        rule.onNodeWithText("About 1 second behind").assertIsDisplayed()
+    }
+
+    @Test
+    fun `a file that the receiver plays has the controls of a player`() {
+        fun there(state: Playback.State, seekable: Boolean = true) =
+            State.Running(Job(Media(Kind.VIDEO, title = "Norway"), TV), Phase.Remote(Playback(state, 60_000, 180_000, seekable)))
+        state = there(Playback.State.PLAYING)
+        show()
+        rule.onNodeWithText("Playing on Living Room").assertIsDisplayed()
+        rule.onAllNodesWithText("Details").assertCountEquals(0)
+        rule.onNodeWithContentDescription("Pause").performClick()
+        rule.onNodeWithContentDescription("Forward 10 seconds").performClick()
+        // The receiver is not there yet.
+        rule.onNodeWithContentDescription("Forward 10 seconds").performClick()
+        rule.onNodeWithContentDescription("Position")
+            .assert(hasStateDescription("01:20 of 03:00"))
+            .performSemanticsAction(SemanticsActions.SetProgress) { assertTrue(it(120_000f)) }
+        assertEquals(listOf<Any>("pause", 70_000L, 80_000L, 120_000L), done)
+        done.clear()
+
+        state = there(Playback.State.PAUSED)
+        rule.onNodeWithText("Paused on Living Room").assertIsDisplayed()
+        rule.onNodeWithContentDescription("Play").performClick()
+        state = there(Playback.State.PLAYING, seekable = false)
+        rule.onAllNodesWithContentDescription("Forward 10 seconds").assertCountEquals(0)
+        rule.onNodeWithContentDescription("Position").assert(hasStateDescription("02:00 of 03:00"))
+        click("Stop")
+        assertEquals(listOf<Any>("play", "stop"), done)
+    }
+
+    @Test
+    fun `the keyboard plays, too`() {
+        state = State.Running(SCREEN, Phase.Remote(Playback(Playback.State.PLAYING, 60_000, 180_000, seekable = true)))
+        show()
+        rule.onRoot().performKeyInput {
+            pressKey(Key.Spacebar)
+            pressKey(Key.DirectionLeft)
+            pressKey(Key.DirectionRight)
+        }
+        assertEquals(listOf<Any>("pause", 50_000L, 60_000L), done)
+    }
+
+    @Test
+    fun `a receiver nearby gets its steps first, then the job goes on`() {
+        fun needs(vararg obstacles: Obstacle) { home = home.copy(nearby = home.nearby.copy(obstacles = obstacles.toList())) }
+        home = Home(listOf(TV, BEAMER), BEAMER, nearby = Nearby(exists = true))
+        needs(Obstacle.NOT_PERMITTED, Obstacle.SHIZUKU_MISSING)
+        show()
+        click("Share screen")
+        rule.onNodeWithText("Install Shizuku").assertExists()
+        rule.onNodeWithText("Allow").performScrollTo().performClick()
+        needs(Obstacle.SHIZUKU_MISSING)
+        rule.onAllNodesWithContentDescription("Done").assertCountEquals(1)
+        rule.onNodeWithText("Get Shizuku").performScrollTo().performClick()
+        needs(Obstacle.SHIZUKU_STOPPED)
+        rule.onNodeWithText("Open Shizuku").performScrollTo().performClick()
+        needs(Obstacle.SHIZUKU_NOT_ALLOWED)
+        rule.onAllNodesWithContentDescription("Done").assertCountEquals(3)
+        assertTrue(home.nearby.wanted)
+        needs()
+        rule.waitForIdle()
+        rule.mainClock.advanceTimeBy(1_000)
+        rule.onAllNodesWithText("Install Shizuku").assertCountEquals(0)
+        val job = Job(Media(Kind.SCREEN), BEAMER)
+        assertEquals(listOf(Obstacle.NOT_PERMITTED, Obstacle.SHIZUKU_MISSING, Obstacle.SHIZUKU_STOPPED, job), done)
+    }
+
+    @Test
+    fun `offers the phone's own Miracast first, and nothing where nothing helps`() {
+        home = Home(listOf(TV), TV, nearby = Nearby(exists = true, obstacles = listOf(Obstacle.NOT_PERMITTED), builtIn = true))
+        show()
+        click("Look for Miracast devices nearby")
+        rule.onAllNodesWithText("Install Shizuku").assertCountEquals(0)
+        rule.onNodeWithText("Use CrabPlay instead").performScrollTo().performClick()
+        rule.onNodeWithText("Install Shizuku").assertExists()
+        home = home.copy(nearby = home.nearby.copy(obstacles = listOf(Obstacle.ANDROID_TOO_OLD)))
+        rule.onNodeWithText("This needs Android 14", substring = true).assertExists()
+        rule.onAllNodesWithText("Install Shizuku").assertCountEquals(0)
+        assertEquals(emptyList<Any>(), done)
+    }
+
+    @Test
+    fun `looks nearby only when asked to`() {
+        home = Home(listOf(TV), TV)
+        show()
+        rule.onAllNodesWithText("Look for Miracast devices nearby").assertCountEquals(0)
+        home = home.copy(nearby = Nearby(exists = true))
+        click("Look for Miracast devices nearby")
+        assertTrue(home.nearby.wanted)
+        click("Stop looking nearby")
+        assertFalse(home.nearby.wanted)
+    }
+
+    @Test
+    fun `every failure has words of its own`() {
+        val resources = rule.activity.resources
+        fun words(code: String) = resources.ended(State.Over(SCREEN, Failure(code, "")))
+        val codes = listOf("refused", "blocked", "taken", "not-playable") + Obstacle.entries.map { it.code } +
+            listOf("direct-busy", "direct-failed")
+        for (code in codes) assertNotEquals(code, words("other"), words(code))
+        assertEquals("Living Room cannot reach this phone", words("blocked").first)
+        val byHand = TV.copy(protocols = mapOf(Kind.SCREEN to listOf(Protocol.AIRPLAY, Protocol.CAST)), chosen = Protocol.CAST)
+        fun hint(code: String) = resources.ended(State.Over(Job(Media(Kind.SCREEN), byHand), Failure(code, ""))).second
+        assertTrue("You chose Google Cast for it." in hint("unreachable"))
+        assertFalse("You chose" in hint("locked"))
+    }
+
+    @Test
     fun `an error says what to do`() {
         state = State.Over(SCREEN, Failure("unreachable", "connect to 10.0.0.7: refused"))
         show()
@@ -241,9 +442,50 @@ class AppTest {
         rule.onNodeWithText("Share screen").assertIsDisplayed()
     }
 
+    @Test
+    fun `has the licences of what is inside`() {
+        show()
+        rule.onNodeWithContentDescription("Settings").performClick()
+        rule.onNodeWithText("Open-source licences").performScrollTo().performClick()
+        val list = rule.onNode(hasScrollAction())
+        val files = rule.activity.assets.list("licences")!!.toList() - "NOTICE"
+        assertTrue("$files", "opus, BSD-3-Clause" in files && "crabplay-fairplay, LGPL-3.0" in files)
+        for (file in files) list.performScrollToNode(hasText(file.substringBefore(", ")))
+        list.performScrollToNode(hasText("openh264"))
+        click("openh264")
+        rule.onNodeWithText("Copyright (c) 2013, Cisco Systems", substring = true).assertExists()
+        rule.onNodeWithContentDescription("Back").performClick()
+        rule.onNodeWithText("Resolution").assertExists()
+    }
+
+    @Test
+    fun `texts for a wide screen fit a narrow one`() {
+        val text = """
+            A sentence that was broken because it is longer than
+            the screen of a terminal.
+            A title
+
+              * A list that is broken for the very same reason and
+                goes on here
+              * and here
+        """.trimIndent()
+        val lines = listOf(
+            "A sentence that was broken because it is longer than the screen of a terminal.", "A title", "",
+            "  * A list that is broken for the very same reason and goes on here", "  * and here",
+        )
+        assertEquals(lines, unwrapped(text).lines())
+    }
+
     private companion object {
         val TV = Receiver("tv", "Living Room")
-        val BED = Receiver("bed", "Bedroom", needs = Kind.entries.associateWith { Need.PIN })
+        val SPEAKER = Receiver("speaker", "Kitchen", mapOf(Kind.AUDIO to listOf(Protocol.CAST)))
+        val BEAMER = Receiver(
+            "miracast:02", "Beamer",
+            Kind.entries.associateWith { listOf(Protocol.MIRACAST) }, Kind.entries.associateWith { Need.WIFI_DIRECT },
+        )
+        val BED = Receiver(
+            "bed", "Bedroom", Kind.entries.associateWith { listOf(Protocol.AIRPLAY) }, Kind.entries.associateWith { Need.PIN },
+        )
         val SCREEN = Job(Media(Kind.SCREEN), TV)
     }
 }

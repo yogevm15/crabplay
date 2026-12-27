@@ -97,7 +97,23 @@ val cargoNdk = tasks.register<Exec>("cargoNdk") {
         "build", "--release", "-p", "crabplay-ffi",
     )
 }
-tasks.named("preBuild") { dependsOn(cargoNdk) }
+
+// What the app says about the work of others is what the repository says: each file is named after
+// what it is for and its licence.
+val licences = tasks.register<Sync>("licences") {
+    from(workspace.resolve("NOTICE"))
+    from(workspace.resolve("LICENSE")) { rename { "CrabPlay, Apache-2.0" } }
+    from(workspace.resolve("crates/crabplay-core/LICENSES")) {
+        rename("""(BSD-\d-Clause|[A-Z]+)-(.+)\.txt""", "$2, $1")
+    }
+    from(workspace.resolve("crates/crabplay-fairplay")) {
+        include("LICENSE-*")
+        rename("LICENSE-(.+)", "crabplay-fairplay, $1")
+    }
+    into(layout.buildDirectory.dir("assets/licences"))
+}
+android.sourceSets.named("main") { assets.directories.add("build/assets") }
+tasks.named("preBuild") { dependsOn(cargoNdk, licences) }
 
 // The tests load the core built for this computer.
 val cargoHost = tasks.register<Exec>("cargoHost") {

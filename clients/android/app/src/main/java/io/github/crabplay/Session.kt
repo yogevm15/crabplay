@@ -124,9 +124,12 @@ abstract class Session(
         if (isOver) return null
         Controller.report(this, Phase.Pairing(again = pinsAsked++ > 0))
         val pin = pins.poll(PIN_TIMEOUT_MIN, TimeUnit.MINUTES)?.ifEmpty { null }
-        if (pin != null) Controller.report(this, Phase.Connecting)
+        if (pin != null) Controller.report(this, Phase.Connecting())
         return pin
     }
+
+    /** Called by the core while it connects. */
+    override fun asks() = Controller.report(this, Phase.Connecting(asks = true))
 
     fun answerPin(pin: String) {
         pins.offer(pin)
@@ -156,12 +159,17 @@ abstract class Session(
             if (startedAt == 0L) {
                 if (stats[0] == 0L) continue // still connecting
                 startedAt = SystemClock.elapsedRealtime() - stats[0]
-                Preferences(context).receiver = job.receiver.id
+                remember()
             }
             val (health, rates) = meter.next(stats, SystemClock.elapsedRealtime())
             encoder.quality = meter.quality
-            Controller.report(this, Phase.Playing(startedAt, health, rates, durationMs, silent))
+            Controller.report(this, Phase.Playing(startedAt, health, rates, durationMs, silent, behindMs = stats[5]))
         }
+    }
+
+    /** It works with this receiver: it is the one to offer the next time. */
+    protected fun remember() {
+        Preferences(context).receiver = job.receiver.ids
     }
 
     companion object {

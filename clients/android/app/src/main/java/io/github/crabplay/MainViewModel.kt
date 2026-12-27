@@ -5,6 +5,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.wifi.WifiManager
 import android.os.SystemClock
+import android.util.Log
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -25,9 +26,11 @@ import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.runningFold
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -35,8 +38,8 @@ import kotlinx.coroutines.withContext
 data class Home(
     val receivers: List<Receiver> = emptyList(),
     val selected: Receiver? = null,
-    /** The [Receiver.id] of the one used last. */
-    val lastUsed: String? = null,
+    /** The [Receiver.ids] of the one used last. */
+    val lastUsed: Set<String> = emptySet(),
     /** The search has gone on for a while: time to offer some help. */
     val late: Boolean = false,
     /** Waits for a receiver: another app shared it, or none was selected. */
@@ -57,6 +60,8 @@ class MainViewModel(app: Application, private val saved: SavedStateHandle) : And
     private val media = saved.getStateFlow<Media?>(MEDIA, null)
     private val chosen = MutableStateFlow(preferences.receiver)
     private val typed = MutableStateFlow(preferences.address)
+    /** What the user chose since the app started, by [Receiver.id]: the search says it only later. */
+    private val methods = MutableStateFlow(emptyMap<String, Protocol?>())
     private val chosenOptions = MutableStateFlow(preferences.options)
 
     val options: StateFlow<Options> = chosenOptions
@@ -73,32 +78,83 @@ class MainViewModel(app: Application, private val saved: SavedStateHandle) : And
     private data class Found(val receivers: List<Receiver> = emptyList(), val late: Boolean = false)
 
     // Not while streaming: it would share the Wi-Fi with the stream.
-    private val found = combine(Controller.state, media) { state, media ->
+    private val looks = combine(Controller.state, media) { state, media ->
         state !is State.Running || media != null
-    }.distinctUntilChanged().flatMapLatest { if (it) search() else emptyFlow() }
+    }.distinctUntilChanged()
+
+    private val found = looks.flatMapLatest { if (it) search() else emptyFlow() }
 
     /** Those that played since the app started: paired, even if the search does not know yet. */
     private val played = Controller.state.runningFold(emptySet<String>()) { played, state ->
-        if (state is State.Running && state.phase is Phase.Playing) played + state.job.receiver.id else played
+        if (state is State.Running && state.phase is Phase.Playing) played + state.job.receiver.ids else played
     }.distinctUntilChanged()
 
-    val home: StateFlow<Home> = combine(found, chosen, typed, media, played) { found, chosen, typed, media, played ->
-        val around = found.receivers.map { 
-            if (played.any(it::matches)) it.copy(needs = it.needs.filterValues { need -> need != Need.PIN }) else it
+    /** What answered at the typed address since the app started. */
+    private var answer: Receiver? = null
+
+    /** The receiver at the typed address, which is asked what it is until it answers. */
+    private val added = combine(looks, typed, ::Pair).flatMapLatest { (looks, address) ->
+        when {
+            !looks -> emptyFlow()
+            address == null -> flowOf(null)
+            else -> flow {
+                val unknown = Receiver(address, preferences.addressName ?: address)
+                var known = answer?.takeIf { it.id == address }
+                emit(known ?: unknown)
+                while (known == null) {
+                    known = ask(address)
+                    answer = known
+                    emit(known ?: unknown.copy(missing = true))
+                    if (known == null) delay(ASK_AGAIN_MS)
+                }
+            }.flowOn(Dispatchers.IO)
         }
-        val receivers = around + listOfNotNull(typed?.let { Receiver(id = it, name = it) })
-        val usable = receivers.filterNot { it.needs[Kind.VIDEO] == Need.PASSWORD }
+    }
+
+    /** Null: nothing answers there. */
+    private fun ask(address: String): Receiver? = try {
+        val found = Native.probe(address)
+        // The user may have typed another one meanwhile.
+        if (typed.value == address) preferences.addressName = found.name
+        // Its own id says nothing about where it is.
+        found.copy(id = address, otherIds = found.ids.toList())
+    } catch (e: CodedException) {
+        Log.i(Session.TAG, "no receiver at $address: ${e.message}")
+        null
+    }
+
+    /** All receivers, and whether the search has gone on for a while. */
+    private val around = combine(found, added, played, methods) { found, added, played, methods ->
+        // It may be found by now.
+        val same = added?.let { found.receivers.find { it.matches(added.ids) } }
+        val receivers = when {
+            added == null -> found.receivers
+            same == null -> found.receivers + added
+            else -> found.receivers.map { if (it == same) it.copy(otherIds = it.otherIds + added.id) else it }
+        }
+        found.copy(
+            receivers = receivers.map {
+                it.copy(
+                    needs = if (it.matches(played)) it.needs.filterValues { need -> need != Need.PIN } else it.needs,
+                    chosen = if (it.id in methods) methods[it.id] else it.chosen,
+                )
+            },
+        )
+    }
+
+    val home: StateFlow<Home> = combine(around, chosen, media, wifiDirect.state) { around, chosen, media, nearby ->
+        val usable = around.receivers.filterNot { it.isLocked }
         val lastUsed = preferences.receiver
         Home(
-            receivers = receivers,
+            receivers = around.receivers,
             selected = usable.find { it.matches(chosen) } ?: usable.singleOrNull(),
             lastUsed = lastUsed,
-            late = found.late,
+            late = around.late,
             media = media,
-            obvious = usable.singleOrNull()?.takeIf { it.matches(lastUsed) && it in around },
+            obvious = usable.singleOrNull { media == null || it.can(media.kind) }
+                ?.takeIf { it.matches(lastUsed) && !it.missing },
+            nearby = nearby,
         )
-    }.combine(wifiDirect.state) { home, nearby ->
-        home.copy(nearby = nearby)
         // Turning the phone does not start the search anew.
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), Home())
 
@@ -138,21 +194,32 @@ class MainViewModel(app: Application, private val saved: SavedStateHandle) : And
                 since = SystemClock.elapsedRealtime()
             }
             Native.discover(true)
-            val screens = Native.receivers().filter { Kind.VIDEO in it.protocols }
-            emit(Found(screens, SystemClock.elapsedRealtime() - since > HELP_AFTER_MS))
+            emit(Found(Native.receivers().asList(), SystemClock.elapsedRealtime() - since > HELP_AFTER_MS))
             delay(POLL_MS)
         }
     }
 
     fun select(receiver: Receiver) {
-        chosen.value = receiver.id
+        chosen.value = receiver.ids
+    }
+
+    /** Always uses [method] for [receiver], or (null) what suits best. */
+    fun choose(receiver: Receiver, method: Protocol?) {
+        methods.update { it + (receiver.id to method) }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                Native.choose(receiver.id, method?.id)
+            } catch (e: CodedException) {
+                Log.w(Session.TAG, "the choice is not kept", e)
+            }
+        }
     }
 
     /** Lists the receiver at [address] as well (null: no longer) and selects it. */
     fun setAddress(address: String?) {
         preferences.address = address
         typed.value = address
-        address?.let { chosen.value = it }
+        address?.let { chosen.value = setOf(it) }
     }
 
     fun setOptions(options: Options) {
@@ -196,5 +263,6 @@ class MainViewModel(app: Application, private val saved: SavedStateHandle) : And
         const val PENDING = "pending"
         const val POLL_MS = 500L
         const val HELP_AFTER_MS = 8_000
+        const val ASK_AGAIN_MS = 10_000L
     }
 }

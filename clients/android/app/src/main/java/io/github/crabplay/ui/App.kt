@@ -16,14 +16,18 @@ import io.github.crabplay.Home
 import io.github.crabplay.Job
 import io.github.crabplay.Media
 import io.github.crabplay.Nearby
+import io.github.crabplay.Need
 import io.github.crabplay.Obstacle
 import io.github.crabplay.Options
+import io.github.crabplay.Protocol
 import io.github.crabplay.Receiver
 import io.github.crabplay.State
 
 /** What the user can do. */
 interface AppActions {
     fun select(receiver: Receiver)
+    /** Always connects to it by [method], or (null) by what suits best. */
+    fun choose(receiver: Receiver, method: Protocol?)
     /** null: forget it. */
     fun setAddress(address: String?)
     /** Asks for the file or the screen if [job] lacks it. */
@@ -34,6 +38,10 @@ interface AppActions {
     /** Not even without the permissions. */
     fun cancelStart()
     fun answerPin(pin: String)
+    /** Plays the file on that the receiver plays by itself, or pauses it. */
+    fun setPlaying(on: Boolean)
+    /** Goes on from there in that file. */
+    fun seek(ms: Long)
     fun stop()
     fun dismiss()
     fun setOptions(options: Options)
@@ -46,7 +54,7 @@ interface AppActions {
     fun openBuiltIn()
 }
 
-private enum class Screen { HOME, PICKER, SETTINGS, SESSION }
+private enum class Screen { HOME, PICKER, SETTINGS, LICENCES, SESSION }
 
 @Composable
 fun App(
@@ -61,6 +69,7 @@ fun App(
     val running = state is State.Running
     val media = home.media
     var settings by rememberSaveable { mutableStateOf(false) }
+    var licences by rememberSaveable { mutableStateOf(false) }
     // What a screen is about, also while it goes away.
     var session by remember { mutableStateOf(state) }
     if (state != State.Idle) session = state
@@ -73,16 +82,41 @@ fun App(
     val shownOptions by rememberUpdatedState(options)
     val blocked by rememberUpdatedState(soundBlocked)
 
+    // Receivers that are not on the network may need some steps first; then goes on what waits for them.
+    var settingUp by rememberSaveable { mutableStateOf(false) }
+    var waiting by rememberSaveable { mutableStateOf<Job?>(null) }
+    val prepared = remember(actions) {
+        object : AppActions by actions {
+            override fun start(job: Job) {
+                val isNearby = job.receiver.needs[job.media.kind] == Need.WIFI_DIRECT
+                if (isNearby && shownHome.nearby.obstacles.isNotEmpty()) {
+                    waiting = job
+                    lookNearby(true)
+                } else {
+                    actions.start(job)
+                }
+            }
+
+            override fun lookNearby(on: Boolean) {
+                actions.lookNearby(on)
+                settingUp = on && shownHome.nearby.obstacles.isNotEmpty()
+            }
+        }
+    }
+
     // Once for each: the user may have refused the screen, or turned the phone since.
     var tried by rememberSaveable(media?.kind, media?.uri) { mutableStateOf(false) }
     LaunchedEffect(media, home.obvious, running) {
         if (media != null && home.obvious != null && !running && !tried) {
             tried = true
-            actions.start(Job(media, home.obvious))
+            prepared.start(Job(media, home.obvious))
         }
     }
     LaunchedEffect(running, media != null) {
-        if (running || media != null) settings = false
+        if (running || media != null) {
+            settings = false
+            licences = false
+        }
     }
 
     val screens = buildList {
@@ -91,7 +125,10 @@ fun App(
         when {
             media != null -> add(Screen.PICKER)
             state is State.Over -> add(Screen.SESSION)
-            settings && !running -> add(Screen.SETTINGS)
+            settings && !running -> {
+                add(Screen.SETTINGS)
+                if (licences) add(Screen.LICENCES)
+            }
         }
     }
     Surface(color = MaterialTheme.colorScheme.surfaceContainer) {
@@ -103,6 +140,7 @@ fun App(
                 when (screens.last()) {
                     Screen.PICKER -> actions.setMedia(null)
                     Screen.SETTINGS -> settings = false
+                    Screen.LICENCES -> licences = false
                     Screen.SESSION -> actions.dismiss()
                     Screen.HOME -> {}
                 }
@@ -113,12 +151,31 @@ fun App(
         ) { screen ->
             NavEntry(screen) {
                 when (screen) {
-                    Screen.HOME -> HomeScreen(shownHome, shownAddress, { settings = true }, actions)
-                    Screen.PICKER -> picked?.let { PickerScreen(it, shownHome, shownAddress, actions) }
-                    Screen.SETTINGS -> SettingsScreen(shownOptions, blocked, { settings = false }, actions)
-                    Screen.SESSION -> SessionScreen(session, actions)
+                    Screen.HOME -> HomeScreen(shownHome, shownAddress, { settings = true }, prepared)
+                    Screen.PICKER -> picked?.let { PickerScreen(it, shownHome, shownAddress, prepared) }
+                    Screen.SETTINGS ->
+                        SettingsScreen(shownOptions, blocked, { settings = false }, { licences = true }, actions)
+                    Screen.LICENCES -> LicencesScreen { licences = false }
+                    Screen.SESSION -> SessionScreen(session, prepared)
                 }
             }
+        }
+        if (settingUp) {
+            NearbySheet(
+                home.nearby,
+                onReady = {
+                    settingUp = false
+                    waiting?.let(actions::start)
+                    waiting = null
+                },
+                onClose = {
+                    settingUp = false
+                    waiting = null
+                    // Without these steps, nothing is found.
+                    if (home.nearby.findObstacle != null || home.nearby.isImpossible) actions.lookNearby(false)
+                },
+                actions,
+            )
         }
         if (explained.isNotEmpty()) PermissionDialog(explained, actions::answerExplanation, actions::cancelStart)
     }

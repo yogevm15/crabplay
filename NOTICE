@@ -23,7 +23,11 @@ LICENSES).
 
 The Android app contains the API library of Shizuku
 (https://github.com/RikkaApps/Shizuku-API), Copyright RikkaW, licensed under
-the MIT License (crates/crabplay-core/LICENSES).
+the MIT License (crates/crabplay-core/LICENSES). It also contains AndroidX
+(https://developer.android.com/jetpack/androidx), Copyright The Android Open
+Source Project, and the Kotlin libraries (https://kotlinlang.org), Copyright
+JetBrains s.r.o. and contributors, licensed under the Apache License, Version
+2.0 (see LICENSE).
 
 crates/crabplay-fairplay is derived from doubletake
 (https://github.com/omarroth/doubletake), Copyright the doubletake authors,

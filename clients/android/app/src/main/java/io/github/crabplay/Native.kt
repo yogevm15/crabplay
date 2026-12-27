@@ -5,9 +5,9 @@ import androidx.annotation.Keep
 import java.nio.ByteBuffer
 import kotlinx.parcelize.Parcelize
 
-/** A way to talk to a receiver; [id] is what the core calls it. */
-enum class Protocol(val id: String) {
-    AIRPLAY("airplay"), CAST("cast"), MIRACAST("miracast"), DLNA("dlna");
+/** A way to talk to a receiver; [id] is what the core calls it, [title] what everybody does. */
+enum class Protocol(val id: String, val title: String) {
+    AIRPLAY("airplay", "AirPlay"), CAST("cast", "Google Cast"), MIRACAST("miracast", "Miracast"), DLNA("dlna", "DLNA");
 
     companion object {
         fun of(id: String) = entries.find { it.id == id }
@@ -31,7 +31,7 @@ data class Receiver(
     /** Stays the same as long as its name does, unless a better one becomes known. */
     val id: String,
     val name: String,
-    /** What each kind can be sent with, the best first; nothing where it cannot do that. */
+    /** What each kind can be sent with, the best first; nothing where it cannot do that. All empty: not known (yet). */
     val protocols: Map<Kind, List<Protocol>> = emptyMap(),
     /** What it asks for before each kind; nothing where it goes on at once. */
     val needs: Map<Kind, Need> = emptyMap(),
@@ -39,9 +39,26 @@ data class Receiver(
     val chosen: Protocol? = null,
     /** What may have been saved for it before [id] was known, or by an older version. */
     val otherIds: List<String> = emptyList(),
+    /** The user gave its address, but nothing answers there now. */
+    val missing: Boolean = false,
 ) : Parcelable {
-    /** Whether [saved] is, or once was, its [id]. */
-    fun matches(saved: String?) = saved == id || saved in otherIds
+    /** All that it is known by. To be saved together: another one may be its [id] the next time. */
+    val ids get() = setOf(id) + otherIds
+
+    /** Whether one of [saved] is, or once was, its [id]. */
+    fun matches(saved: Set<String>) = ids.any(saved::contains)
+
+    /** Every way to talk to it. */
+    val methods get() = protocols.values.flatten().distinct().sorted()
+
+    /** In doubt it can; it says so if not. */
+    fun can(kind: Kind) = protocols.isEmpty() || kind in protocols
+
+    /** What [kind] is sent with first; null: not known. */
+    fun method(kind: Kind) = protocols[kind]?.let { ways -> chosen?.takeIf { it in ways } ?: ways.first() }
+
+    /** It wants a password, whatever is sent. */
+    val isLocked get() = protocols.isNotEmpty() && protocols.keys.all { needs[it] == Need.PASSWORD }
 
     companion object {
         /** Called by the core. [protocols], separated by commas, and [needs] are those of each [Kind]. */
@@ -91,8 +108,20 @@ class FileContents(
     val sampleRate: Int = 0,
 )
 
-/** How a file goes that the receiver plays by itself, by the numbers of [PlaybackListener]. */
-class Playback(numbers: LongArray) {
+/** How a file goes that the receiver plays by itself. */
+data class Playback(
+    val state: State,
+    val positionMs: Long = 0,
+    /** Null: not known. */
+    val durationMs: Long? = null,
+    /** Whether [Native.fileSeek] works. */
+    val seekable: Boolean = false,
+) {
+    /** By the numbers of [PlaybackListener]. */
+    constructor(numbers: LongArray) : this(
+        State.entries[numbers[0].toInt()], numbers[1], numbers[2].takeIf { it >= 0 }, numbers[3] != 0L,
+    )
+
     /** In the order of `crabplay-ffi`. */
     enum class State {
         LOADING, PLAYING, PAUSED,
@@ -101,13 +130,6 @@ class Playback(numbers: LongArray) {
         /** The TV asks its viewer whether to allow this. */
         ASKS,
     }
-
-    val state = State.entries[numbers[0].toInt()]
-    val positionMs = numbers[1]
-    /** Null: not known. */
-    val durationMs = numbers[2].takeIf { it >= 0 }
-    /** Whether [Native.fileSeek] works. */
-    val seekable = numbers[3] != 0L
 }
 
 /** Hears how a file goes: on every change, and about every second while it plays. */

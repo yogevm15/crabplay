@@ -13,7 +13,6 @@ import androidx.compose.material3.ButtonGroupDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.RadioButton
 import androidx.compose.material3.SegmentedListItem
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -33,7 +32,9 @@ import io.github.crabplay.R
 
 /** [soundBlocked]: the sound is on, but the permission it needs with the screen is missing. */
 @Composable
-fun SettingsScreen(options: Options, soundBlocked: Boolean, onBack: () -> Unit, actions: AppActions) {
+fun SettingsScreen(
+    options: Options, soundBlocked: Boolean, onBack: () -> Unit, openLicences: () -> Unit, actions: AppActions,
+) {
     Page(
         R.string.settings, width = 672.dp,
         navigation = { BarButton(R.drawable.ic_back, R.string.back, onBack) },
@@ -43,6 +44,13 @@ fun SettingsScreen(options: Options, soundBlocked: Boolean, onBack: () -> Unit, 
             Arrangement.spacedBy(ListItemDefaults.SegmentedGap),
         ) {
             Settings(options, soundBlocked, actions)
+            SectionTitle(R.string.about)
+            SegmentedListItem(
+                openLicences, ListItemDefaults.segmentedShapes(0, 1),
+                leadingContent = { Icon(painterResource(R.drawable.ic_licence), null) },
+                supportingContent = { Text(stringResource(R.string.licences_text)) },
+                colors = itemColors(),
+            ) { Text(stringResource(R.string.licences)) }
         }
     }
 }
@@ -83,14 +91,9 @@ private fun Settings(options: Options, soundBlocked: Boolean, actions: AppAction
     Column(Modifier.selectableGroup(), Arrangement.spacedBy(ListItemDefaults.SegmentedGap)) {
         Options.DELAYS_MS.zip(DelayTexts).forEachIndexed { i, (ms, texts) ->
             val (title, text) = texts
-            SegmentedListItem(
-                selected = options.latencyMs == ms,
-                onClick = { actions.setOptions(options.copy(latencyMs = ms)) },
-                shapes = ListItemDefaults.segmentedShapes(i, DelayTexts.size),
-                leadingContent = { RadioButton(options.latencyMs == ms, onClick = null) },
-                supportingContent = { Text(stringResource(text)) },
-                colors = plainColors(),
-            ) { Text(stringResource(title)) }
+            RadioItem(options.latencyMs == ms, stringResource(title), stringResource(text), i, DelayTexts.size) {
+                actions.setOptions(options.copy(latencyMs = ms))
+            }
         }
     }
 }
@@ -102,18 +105,6 @@ private val DelayTexts = listOf(
     R.string.delay_long to R.string.delay_long_text,
     R.string.delay_longest to R.string.delay_longest_text,
 )
-
-/** The switch or radio button already shows what is on. */
-@Composable
-private fun plainColors() = with(MaterialTheme.colorScheme) {
-    ListItemDefaults.segmentedColors(
-        containerColor = surfaceBright,
-        selectedContainerColor = surfaceBright,
-        selectedContentColor = onSurface,
-        selectedLeadingContentColor = onSurfaceVariant,
-        selectedSupportingContentColor = onSurfaceVariant,
-    )
-}
 
 /** One of a few values, next to each other. */
 @Composable

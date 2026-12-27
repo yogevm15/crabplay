@@ -39,6 +39,18 @@ object Controller {
         session?.answerPin(pin)
     }
 
+    /** Plays the file on that the receiver plays by itself, or pauses it. */
+    @Synchronized
+    fun setPlaying(on: Boolean) {
+        session?.let { Native.filePlaying(it.stream, on) }
+    }
+
+    /** Goes on from there in that file. */
+    @Synchronized
+    fun seek(ms: Long) {
+        session?.let { Native.fileSeek(it.stream, ms) }
+    }
+
     /** The user has seen how it ended. */
     @Synchronized
     fun dismiss() {
