@@ -23,7 +23,7 @@
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{ChildStdin, ChildStdout};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
@@ -106,8 +106,14 @@ impl std::fmt::Display for Engine {
 
 impl Engine {
     /// What to try for `wanted`, best first. A listed hardware encoder may
-    /// still not work here; starting it tells.
-    fn candidates(wanted: Encoder, probe: &ffmpeg::Probe, gpus: &[PathBuf]) -> Vec<Engine> {
+    /// still not work here; starting it tells. `gpus` are the devices for
+    /// VA-API, `hardware` the other encoders that may work on this system.
+    fn candidates(
+        wanted: Encoder,
+        probe: &ffmpeg::Probe,
+        gpus: &[PathBuf],
+        hardware: &[Encoder],
+    ) -> Vec<Engine> {
         if wanted == Encoder::Builtin {
             return Vec::new();
         }
@@ -123,13 +129,14 @@ impl Engine {
                 }));
             }
         }
-        // Without the driver ffmpeg says so but does not exit.
-        if any && has(Encoder::Nvenc) && Path::new("/dev/nvidiactl").exists() {
-            out.push(Engine::Hardware(Encoder::Nvenc));
-        }
-        if !matches!(wanted, Encoder::Auto | Encoder::Vaapi | Encoder::X264) && has(wanted) {
-            out.push(Engine::Hardware(wanted));
-        }
+        let named = !matches!(wanted, Encoder::Auto | Encoder::Vaapi | Encoder::X264);
+        let others = match any {
+            true => hardware,
+            false if named => &[wanted],
+            false => &[],
+        };
+        let others = others.iter().copied().filter(|e| has(*e));
+        out.extend(others.map(Engine::Hardware));
         if has(Encoder::X264) {
             out.push(Engine::X264(0));
         }
@@ -151,7 +158,7 @@ impl Engine {
 
 /// Whether this ffmpeg can encode live frames at all.
 pub fn available(wanted: Encoder, probe: &ffmpeg::Probe) -> bool {
-    !Engine::candidates(wanted, probe, &gpus()).is_empty()
+    !Engine::candidates(wanted, probe, &gpus(), ffmpeg::hardware()).is_empty()
 }
 
 /// The GPUs' render nodes.
@@ -169,6 +176,19 @@ fn gpus() -> Vec<PathBuf> {
     nodes
 }
 
+/// The converters default to BT.601, which receivers do not expect of HD:
+/// say (and tag) BT.709.
+const COLORS: &str = "out_color_matrix=bt709:out_range=tv";
+
+/// The filter that fits a picture into `w`x`h`, with bars where its shape
+/// differs.
+pub(super) fn fitted(w: u32, h: u32, format: &str) -> String {
+    format!(
+        "scale={w}:{h}:force_original_aspect_ratio=decrease:flags=bilinear:{COLORS},\
+         pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,format={format}"
+    )
+}
+
 /// ffmpeg's arguments: raw frames on stdin, FLV on stdout.
 fn arguments(engine: &Engine, input: &RawVideoSpec, out: &VideoPlan, kbps: u32) -> Vec<OsString> {
     let (w, h) = (out.width, out.height);
@@ -179,9 +199,6 @@ fn arguments(engine: &Engine, input: &RawVideoSpec, out: &VideoPlan, kbps: u32) 
     // About two frames, which keeps their sizes even.
     let buffer = u64::from(kbps) * 2 * u64::from(out.fps.den) / u64::from(out.fps.num.max(1));
     let buffer = format!("{}k", buffer.max(1));
-    // The converters default to BT.601, which receivers do not expect of
-    // HD: say (and tag) BT.709.
-    const COLORS: &str = "out_color_matrix=bt709:out_range=tv";
 
     let mut a: Vec<OsString> = Vec::new();
     let mut add = |args: &[&str]| a.extend(args.iter().map(OsString::from));
@@ -193,6 +210,10 @@ fn arguments(engine: &Engine, input: &RawVideoSpec, out: &VideoPlan, kbps: u32) 
     add(&["-thread_queue_size", "1", "-f", "rawvideo"]);
     add(&["-pixel_format", &input.pix_fmt]);
     add(&["-video_size", &format!("{iw}x{ih}"), "-framerate", &fps]);
+    if input.pix_fmt == "nv12" {
+        // `fitted` made it so; it would be taken for BT.601.
+        add(&["-colorspace", "bt709", "-color_range", "tv"]);
+    }
     add(&["-i", "pipe:0", "-an"]);
 
     let filter = match engine {
@@ -206,17 +227,8 @@ fn arguments(engine: &Engine, input: &RawVideoSpec, out: &VideoPlan, kbps: u32) 
             };
             format!("{pad}hwupload,scale_vaapi=w={w}:h={h}:format=nv12:{COLORS}")
         }
-        _ => {
-            let format = if engine.is_hardware() {
-                "nv12"
-            } else {
-                "yuv420p"
-            };
-            format!(
-                "scale={w}:{h}:force_original_aspect_ratio=decrease:flags=bilinear:{COLORS},\
-                 pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,format={format}"
-            )
-        }
+        Engine::Hardware(_) => fitted(w, h, "nv12"),
+        Engine::X264(_) => fitted(w, h, "yuv420p"),
     };
     add(&["-vf", &filter, "-fps_mode", "passthrough"]);
     add(&["-colorspace", "bt709", "-color_primaries", "bt709"]);
@@ -238,17 +250,7 @@ fn arguments(engine: &Engine, input: &RawVideoSpec, out: &VideoPlan, kbps: u32) 
                 "-c:v",
                 ffmpeg::encoder_name(*e, VideoCodec::H264).unwrap_or("?"),
             ]);
-            match e {
-                Encoder::Nvenc => {
-                    add(&["-preset", "p1", "-tune", "ull", "-zerolatency", "1"]);
-                    add(&["-rc", "cbr", "-delay", "0", "-forced-idr", "1"]);
-                }
-                Encoder::Qsv => {
-                    add(&["-preset", "veryfast", "-async_depth", "1"]);
-                    add(&["-forced_idr", "1"]);
-                }
-                _ => {}
-            }
+            add(ffmpeg::hardware_options(*e));
         }
     }
     add(&["-bf", "0", "-g", &gop]);
@@ -464,7 +466,7 @@ fn write_frames(mut stdin: ChildStdin, frames: &Receiver<Arc<Buffer>>) {
     use std::io::Write;
     // A frame through the default 64 KiB pipe is over a hundred switches
     // between the processes.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "portal"))]
     let _ = rustix::pipe::fcntl_setpipe_size(&stdin, 1 << 20);
     while let Ok(f) = frames.recv() {
         if let Err(e) = stdin.write_all(&f) {
@@ -796,7 +798,8 @@ impl LiveEncoder {
         };
         let kbps = opts.video_out.bitrate_kbps;
         let mut error = Error::unsupported("ffmpeg has no H.264 encoder we know");
-        for engine in Engine::candidates(opts.video_out.encoder, &opts.probe, &gpus()) {
+        let wanted = opts.video_out.encoder;
+        for engine in Engine::candidates(wanted, &opts.probe, &gpus(), ffmpeg::hardware()) {
             let trial = if engine.is_hardware() {
                 Running::trial(&opts, &engine, kbps, &live)
             } else {
@@ -955,7 +958,7 @@ fn read_source(
 enum Next {
     Frame(u64, Arc<Buffer>),
     /// The replacement encoder started, or did not.
-    Replacement(Result<Running>),
+    Replacement(Result<Box<Running>>),
     /// The running encoder ended by itself, or hangs.
     Died,
     /// The source ended and everything is encoded.
@@ -995,7 +998,7 @@ impl Supervisor {
                 Next::Frame(pts_us, frame) => self.running.send(pts_us, frame),
                 Next::Replacement(Ok(new)) => {
                     self.running.drain(&self.live);
-                    self.running = new;
+                    self.running = *new;
                     self.look_afresh();
                 }
                 Next::Replacement(Err(e)) => {
@@ -1056,7 +1059,7 @@ impl Supervisor {
                 };
                 if let Some(r) = r {
                     self.replacement = None;
-                    return Next::Replacement(r);
+                    return Next::Replacement(r.map(Box::new));
                 }
             }
             if self.running.has_room() {
@@ -1223,20 +1226,36 @@ mod tests {
         let all = probe(&["libx264", "h264_vaapi"]);
         let x264 = Engine::X264(0);
         assert_eq!(
-            Engine::candidates(Encoder::Auto, &all, &gpus),
+            Engine::candidates(Encoder::Auto, &all, &gpus, &[]),
             [vaapi(false), vaapi(true), x264.clone()]
         );
         assert_eq!(
-            Engine::candidates(Encoder::Auto, &all, &[]),
+            Engine::candidates(Encoder::Auto, &all, &[], &[]),
             std::slice::from_ref(&x264)
         );
         assert_eq!(
-            Engine::candidates(Encoder::X264, &all, &gpus),
+            Engine::candidates(Encoder::X264, &all, &gpus, &[Encoder::Nvenc]),
             std::slice::from_ref(&x264)
         );
-        assert!(Engine::candidates(Encoder::Builtin, &all, &gpus).is_empty());
+        assert!(Engine::candidates(Encoder::Builtin, &all, &gpus, &[]).is_empty());
         let old = probe(&["mpeg4"]);
-        assert!(Engine::candidates(Encoder::Auto, &old, &gpus).is_empty());
+        assert!(Engine::candidates(Encoder::Auto, &old, &gpus, &[]).is_empty());
+        // Windows: those ffmpeg has of all there are.
+        let some = probe(&["libx264", "h264_mf", "h264_nvenc"]);
+        let hardware = [Encoder::Nvenc, Encoder::Amf, Encoder::MediaFoundation];
+        let nvenc = Engine::Hardware(Encoder::Nvenc);
+        assert_eq!(
+            Engine::candidates(Encoder::Auto, &some, &[], &hardware),
+            [
+                nvenc.clone(),
+                Engine::Hardware(Encoder::MediaFoundation),
+                x264.clone()
+            ]
+        );
+        assert_eq!(
+            Engine::candidates(Encoder::Nvenc, &some, &[], &[]),
+            [nvenc, x264.clone()]
+        );
         assert_eq!(x264.cheaper(), Some(Engine::X264(1)));
         assert_eq!(Engine::X264(PRESETS.len() - 1).cheaper(), None);
         assert_eq!(vaapi(true).cheaper(), None);
@@ -1440,6 +1459,48 @@ mod tests {
         (video, audio)
     }
 
+    /// What `media::capture` fits and converts goes through as it is.
+    #[test]
+    fn captured_frames_keep_their_colors() {
+        use std::io::Write;
+        let Some((bin, probe)) = real_ffmpeg() else {
+            return;
+        };
+        let input = RawVideoSpec {
+            size: SIZE,
+            fps: Ratio::integer(30),
+            pix_fmt: "nv12".into(),
+        };
+        let out = VideoPlan {
+            codec: VideoCodec::H264,
+            encoder: Encoder::X264,
+            width: SIZE.width,
+            height: SIZE.height,
+            fps: input.fps,
+            bitrate_kbps: 2_000,
+            gop: 15,
+        };
+        assert!(available(Encoder::X264, &probe));
+        let args = arguments(&Engine::X264(0), &input, &out, 2_000);
+        let (mut encoder, mut stdin) = Process::spawn_fed(&bin, &args, Level::Warn).unwrap();
+        // Red in BT.709.
+        let pixels = (SIZE.width * SIZE.height) as usize;
+        let mut frame = vec![63; pixels];
+        frame.extend([102, 240].repeat(pixels / 4));
+        stdin.write_all(&frame).unwrap();
+        drop(stdin);
+        let shown = ffmpeg::command(&bin)
+            .args(["-v", "error", "-i", "pipe:0", "-f", "rawvideo"])
+            .args(["-pix_fmt", "yuv420p", "pipe:1"])
+            .stdin(encoder.take_stdout().unwrap())
+            .output()
+            .unwrap();
+        for (at, value) in [(0, 63u8), (pixels, 102), (pixels * 5 / 4, 240)] {
+            let got = shown.stdout[at];
+            assert!(got.abs_diff(value) <= 2, "{got} instead of {value}");
+        }
+    }
+
     fn parameter_sets_of(f: &EncodedFrame) -> Vec<Vec<u8>> {
         h264::avcc_nals(&f.data, 4)
             .map(|n| n.unwrap().to_vec())
@@ -1509,11 +1570,13 @@ mod tests {
 
     /// An ffmpeg whose `h264_qsv` encodes until `trouble` (a shell command
     /// with the encoder's process in `$pid`) strikes.
+    #[cfg(unix)]
     struct BrokenHardware {
         dir: PathBuf,
         probe: ffmpeg::Probe,
     }
 
+    #[cfg(unix)]
     impl BrokenHardware {
         fn new(name: &str, trouble: &str) -> Option<BrokenHardware> {
             use std::os::unix::fs::PermissionsExt;
@@ -1561,12 +1624,14 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl Drop for BrokenHardware {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn x264_takes_over_from_a_hardware_encoder_that_dies() {
         if let Some(gpu) = BrokenHardware::new("dies", "sleep 1.2; kill -9 $pid") {
@@ -1574,6 +1639,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn x264_takes_over_from_a_hardware_encoder_that_hangs() {
         if let Some(gpu) = BrokenHardware::new("hangs", "sleep 1.2; kill -STOP $pid") {
@@ -1587,7 +1653,7 @@ mod tests {
         let Some((bin, probe)) = real_ffmpeg() else {
             return;
         };
-        if !probe.has_encoder("h264_nvenc") || Path::new("/dev/nvidiactl").exists() {
+        if !probe.has_encoder("h264_nvenc") || std::path::Path::new("/dev/nvidiactl").exists() {
             return;
         }
         let t0 = Instant::now();

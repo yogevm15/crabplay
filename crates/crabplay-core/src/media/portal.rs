@@ -34,6 +34,7 @@ use pipewire as pw;
 use pw::spa;
 
 use crate::error::{Error, ErrorKind, Result};
+use crate::media::capture::STILL;
 use crate::media::ffmpeg::{self, Process};
 use crate::media::pacer::FramePacer;
 use crate::media::packet::{Buffer, Kind, Packet, PacketSource, Pool};
@@ -1058,10 +1059,6 @@ pub struct PortalSource {
     last_pts: u64,
     sent_seq: u64,
 }
-
-/// How often a still screen's frame is sent again (receivers and the
-/// encoder want frames now and then).
-const STILL: Duration = Duration::from_millis(100);
 
 impl PortalSource {
     pub fn new(

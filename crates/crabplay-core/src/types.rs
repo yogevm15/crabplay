@@ -109,9 +109,11 @@ pub enum Encoder {
     Nvenc,
     /// ffmpeg's h264_qsv (Intel).
     Qsv,
+    /// ffmpeg's h264_amf (AMD, on Windows).
+    Amf,
     /// ffmpeg's h264_vaapi (Linux).
     Vaapi,
-    /// ffmpeg's h264_mf (Windows).
+    /// ffmpeg's h264_mf (Windows), for whatever graphics card there is.
     MediaFoundation,
 }
 

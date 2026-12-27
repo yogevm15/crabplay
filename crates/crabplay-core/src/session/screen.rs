@@ -4,8 +4,11 @@
 //!   desktop's ScreenCast portal and PipeWire (`media::portal`); [`play`]
 //!   encodes the frames with ffmpeg (`media::live`) or, without one, the
 //!   built-in encoder.
-//! - **ffmpeg** (elsewhere): [`play`] with ffmpeg input arguments for this
-//!   OS (`media::screencap`: x11grab, ddagrab/gfxcapture, avfoundation).
+//! - **ffmpeg** (elsewhere): ffmpeg input arguments for this OS
+//!   (`media::screencap`: x11grab, ddagrab/gfxcapture, avfoundation).
+//!   [`play`] encodes the frames as it does the portal's
+//!   (`media::capture`), or leaves everything to one ffmpeg when that
+//!   captures the sound, too.
 
 use super::*;
 #[cfg(all(target_os = "linux", feature = "portal"))]
@@ -130,7 +133,9 @@ fn screen_ffmpeg(_target: ScreenTarget, _opts: PlayOptions, _ctx: &Ctx) -> Resul
 /// The ffmpeg engine: [`play`] with this OS's capture arguments.
 #[cfg(feature = "ffmpeg")]
 fn screen_ffmpeg(target: ScreenTarget, opts: PlayOptions, ctx: &Ctx) -> Result<()> {
+    use crate::media::capture::{FfmpegCapture, PIX_FMT};
     use crate::media::screencap;
+    use crate::opts::RawVideoSpec;
     /// ffmpeg's capture devices struggle beyond this without a choice.
     const FFMPEG_FPS: Ratio = Ratio::integer(30);
 
@@ -174,19 +179,41 @@ fn screen_ffmpeg(target: ScreenTarget, opts: PlayOptions, ctx: &Ctx) -> Result<(
         warn!("screen: {n}");
     }
     info!("screen: ffmpeg {}", input.args.join(" "));
+    let size = opts.size.unwrap_or(DEFAULT_SIZE);
+    let (raw_video, frames, spec) = if input.audio {
+        let args = input.args.into_iter().map(OsString::from).collect();
+        (None, Frames::none(), InputSpec::FfmpegArgs(args))
+    } else {
+        let video = RawVideoSpec {
+            size: Size {
+                width: (size.width & !1).max(2),
+                height: (size.height & !1).max(2),
+            },
+            fps: Ratio::integer(capture_fps(fps)),
+            pix_fmt: PIX_FMT.to_owned(),
+        };
+        let bin = crate::media::ffmpeg::locate(opts.ffmpeg.as_deref())?;
+        let (keyframe, stop) = (Arc::<AtomicBool>::default(), ctx.stop.clone());
+        let source = FfmpegCapture::start(&bin, &input.args, &video, keyframe.clone(), stop)?;
+        let frames = Frames {
+            source: Box::new(source),
+            keyframe,
+        };
+        (Some(video), frames, InputSpec::Frames)
+    };
     play(
         PlayOptions {
-            size: Some(opts.size.unwrap_or(DEFAULT_SIZE)),
+            size: Some(size),
             fps: Some(fps),
-            no_audio: opts.no_audio || !input.audio,
+            no_audio: !input.audio,
             looped: false,
             realtime: Some(false),
-            raw_video: None,
+            raw_video,
             raw_audio: None,
-            input: InputSpec::FfmpegArgs(input.args.into_iter().map(OsString::from).collect()),
+            input: spec,
             ..opts
         },
-        Frames::none(),
+        frames,
         ctx,
     )
     .map_err(|e| match (e.code(), e.device()) {
