@@ -243,17 +243,7 @@ impl Running {
         };
         self.show_health(sign, &health);
 
-        let note = match session.phase {
-            Phase::Connecting if session.media == Media::Screen => {
-                gettext("If your desktop asks, choose what to share.")
-            }
-            Phase::Pairing { slow: true } => {
-                gettext("After a wrong PIN, your TV may make you wait a minute.")
-            }
-            _ if session.silent => gettext("This computer’s sound could not be captured."),
-            _ => String::new(),
-        };
-        self.say(&self.note, &note);
+        self.say(&self.note, &session.note());
 
         reveal(&self.clock, session.played);
         self.clock
