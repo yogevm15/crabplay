@@ -56,11 +56,12 @@ use crate::net::target::{self, Target, Wanted};
 use crate::opts::{FileOptions, InputSpec, PlayOptions, Size};
 use crate::types::{
     AudioInfo, Capabilities, Encoder, Mode, Player, Profile, Protocol, Sink, StreamInfo, TrackKind,
-    VideoCodec, Wish,
+    VideoCodec, Wish, VIDEO_CLOCK_RATE,
 };
 #[cfg(any(feature = "ffmpeg", feature = "h264"))]
 use crate::types::{EncodePlan, VideoPlan};
 use crate::util::ratio::Ratio;
+use crate::util::time::ticks_to_duration;
 
 #[cfg(test)]
 pub mod contract;
@@ -226,6 +227,43 @@ fn probe_input(ffmpeg: &Path, url: &OsString) -> InputInfo {
             warn!("ffprobe: {e}; going on without it");
             InputInfo::default()
         }
+    }
+}
+
+/// What has to be left of a file where it starts. Less is over before anybody
+/// sees that it plays, and some receivers do not begin it.
+const LEFT: Duration = Duration::from_secs(2);
+
+/// Where a file of this `length` starts that is wanted from `at` on.
+fn start(at: Duration, length: Option<Duration>) -> Duration {
+    match length {
+        Some(length) if at < length.saturating_sub(LEFT) => at,
+        _ => Duration::ZERO,
+    }
+}
+
+/// Follows how far a file was sent as a picture.
+struct Place {
+    start: Duration,
+    length: Duration,
+    looped: bool,
+    /// Pictures that receivers got, and the position then.
+    seen: (u64, Duration),
+}
+
+impl Place {
+    /// The position once the picture `played` after the start was made, and the
+    /// receivers got so many `pictures` in all.
+    fn after(&mut self, played: Duration, pictures: u64) -> Duration {
+        if pictures > self.seen.0 {
+            let at = self.start + played;
+            let at = match self.looped {
+                true => Duration::from_nanos((at.as_nanos() % self.length.as_nanos()) as u64),
+                false => at.min(self.length),
+            };
+            self.seen = (pictures, at);
+        }
+        self.seen.1
     }
 }
 
@@ -598,16 +636,14 @@ fn item(opts: &PlayOptions, input: &InputInfo, tools: &mut Tools<'_>) -> Result<
     if opts.no_audio || !file.is_file() {
         return Ok(None);
     }
-    let contents = match opts.input {
-        InputSpec::Audio(_) => probe_with_ffmpeg(tools, path).contents,
-        _ if exceeds(opts, input, file.metadata()?.len()) => {
-            info!("the file is larger than what was asked for: sending a picture of it");
-            return Ok(None);
-        }
-        _ => input.contents.clone(),
-    };
+    // The limits are for pictures.
+    let video = matches!(opts.input, InputSpec::Path(_));
+    if video && exceeds(opts, input, file.metadata()?.len()) {
+        info!("the file is larger than what was asked for: sending a picture of it");
+        return Ok(None);
+    }
     let title = file.file_stem().unwrap_or_default().to_string_lossy();
-    let mut item = Item::new(title, contents, File::open(file)?)?;
+    let mut item = Item::new(title, input.contents.clone(), File::open(file)?)?;
     let (bin, probe) = tools.get()?;
     let encoder = ffmpeg::resolve_encoder(opts.encoder, VideoCodec::H264, probe)?;
     item.converter = Some(Converter::new(bin.to_owned(), encoder, file.to_owned()));
@@ -818,7 +854,14 @@ fn play_with(
     let builtin = use_builtin(&opts, encoded, &mut tools)?;
     let input = match &opts.input {
         InputSpec::Path(p) => probe_with_ffmpeg(&mut tools, p),
-        InputSpec::Audio(_) | InputSpec::TestPattern => InputInfo {
+        // Its picture is made here.
+        InputSpec::Audio(p) => InputInfo {
+            has_audio: Some(true),
+            has_video: Some(true),
+            contents: probe_with_ffmpeg(&mut tools, p).contents,
+            ..InputInfo::default()
+        },
+        InputSpec::TestPattern => InputInfo {
             has_audio: Some(true),
             has_video: Some(true),
             ..InputInfo::default()
@@ -866,7 +909,9 @@ fn play_with(
         info!("{} receivers on one timeline", contacts.len());
     }
     let open = |t: &Target, how| match (how, &whole) {
-        (How::Plays, Some(item)) => files::load(t, item, connect_player).map(Opened::Playing),
+        (How::Plays, Some(item)) => {
+            files::load(t, item, opts.start_at, connect_player).map(Opened::Playing)
+        }
         // The sink reconnects when its receiver drops out.
         _ => rejoin::wrap(t, connect(t, &wish), rejoin, &wish)
             .map(|sink| Opened::Mirrored(t.protocol, sink)),
@@ -885,6 +930,7 @@ fn play_with(
                 let opts = FileOptions {
                     protocol: opts.protocol,
                     reconnect: opts.reconnect,
+                    start_at: opts.start_at,
                     looped: opts.looped,
                     remote: opts.remote,
                 };
@@ -917,6 +963,15 @@ fn play_with(
     } else {
         Route::Ffmpeg
     };
+    let place = input.contents.duration.map(|length| {
+        let start = start(opts.start_at, Some(length));
+        Place {
+            start,
+            length,
+            looped: opts.looped,
+            seen: (0, start),
+        }
+    });
     let opened = open_input(
         route, &opts, &d, &input, audio, &sinks, frames, &mut tools, ctx,
     );
@@ -931,7 +986,7 @@ fn play_with(
             return Err(e);
         }
     };
-    if stream(input, route, latency_ms, sinks, ctx)? == EndReason::Interrupted {
+    if stream(input, place, route, latency_ms, sinks, ctx)? == EndReason::Interrupted {
         info!("stopped");
     }
     Ok(())
@@ -1093,15 +1148,23 @@ fn open_input(
 /// What ffmpeg reads for `opts`.
 #[cfg(feature = "ffmpeg")]
 fn ffmpeg_source(opts: &PlayOptions, input: &InputInfo) -> Result<Source> {
+    let contents = &input.contents;
+    let start = start(opts.start_at, contents.duration);
     Ok(match &opts.input {
         InputSpec::Path(p) => Source::Url {
             url: p.clone(),
             realtime: opts
                 .realtime
-                .unwrap_or(input.contents.duration.is_some() || Path::new(p).is_file()),
+                .unwrap_or(contents.duration.is_some() || Path::new(p).is_file()),
+            start,
+            looped: opts.looped,
+            mpeg: matches!(&*contents.mime, "video/mp2t" | "video/mpeg"),
+        },
+        InputSpec::Audio(p) => Source::Audio {
+            url: p.clone(),
+            start,
             looped: opts.looped,
         },
-        InputSpec::Audio(p) => Source::Audio(p.clone()),
         InputSpec::FfmpegArgs(a) => Source::Args(a.clone()),
         InputSpec::TestPattern => Source::TestPattern { clock: true },
         InputSpec::Frames => return Err(Error::usage("raw frames do not go to this input")),
@@ -1112,6 +1175,7 @@ fn ffmpeg_source(opts: &PlayOptions, input: &InputInfo) -> Result<Source> {
 /// are stopped on every path.
 fn stream(
     mut input: Box<dyn Input>,
+    mut place: Option<Place>,
     route: events::Route,
     latency_ms: u32,
     sinks: Vec<Box<dyn Sink>>,
@@ -1169,6 +1233,7 @@ fn stream(
     let t0 = Instant::now();
     let mut frames = [0u64; 2];
     let mut video_bytes = 0u64;
+    let mut played = Duration::ZERO;
     let mut input_error = None;
     let mut next_stats = t0 + STATS_INTERVAL;
     let end = loop {
@@ -1177,12 +1242,15 @@ fn stream(
         }
         if ctx.events.active() && Instant::now() >= next_stats {
             next_stats = Instant::now() + STATS_INTERVAL;
+            let sinks = fanout.stats();
+            let pictures = sinks.iter().map(|(_, st)| st.video_sent).sum();
             ctx.events.emit(Event::Stats(stats_event(
                 t0.elapsed(),
                 frames,
                 video_bytes,
                 input.quality_lowered(),
-                &fanout.stats(),
+                place.as_mut().map(|place| place.after(played, pictures)),
+                &sinks,
             )));
         }
         match input.next_frame() {
@@ -1190,6 +1258,7 @@ fn stream(
                 if f.track == TrackKind::Video {
                     frames[0] += 1;
                     video_bytes += f.data.len() as u64;
+                    played = ticks_to_duration(f.pts, VIDEO_CLOCK_RATE);
                 } else {
                     frames[1] += 1;
                 }
@@ -1332,6 +1401,7 @@ fn stats_event(
     frames: [u64; 2],
     video_bytes: u64,
     quality_lowered: bool,
+    position: Option<Duration>,
     stats: &[(String, SinkStats)],
 ) -> Stats {
     Stats {
@@ -1341,6 +1411,7 @@ fn stats_event(
         receivers: stats.iter().map(|(n, st)| receiver_stats(n, st)).collect(),
         video_bytes,
         quality_lowered,
+        position,
     }
 }
 
@@ -1475,6 +1546,50 @@ mod tests {
         assert_eq!(song.contents.video, None);
         assert_eq!(song.contents.mime, "audio/mpeg");
         assert_eq!(song.contents.duration, None);
+    }
+
+    #[test]
+    fn a_file_starts_where_something_is_left_of_it() {
+        let secs = Duration::from_secs;
+        for (at, length, expected) in [
+            (0, Some(60), 0),
+            (57, Some(60), 57),
+            (58, Some(60), 0),
+            (60, Some(60), 0),
+            (u64::MAX, Some(60), 0),
+            (1, Some(1), 0),
+            // A live stream.
+            (10, None, 0),
+        ] {
+            let got = start(secs(at), length.map(secs));
+            assert_eq!(got, secs(expected), "{at} of {length:?}");
+        }
+    }
+
+    #[test]
+    fn a_position_waits_for_receivers_and_starts_over_with_the_file() {
+        let secs = Duration::from_secs;
+        let place = |looped| Place {
+            start: secs(50),
+            length: secs(60),
+            looped,
+            seen: (0, secs(50)),
+        };
+        let mut looped = place(true);
+        // Seconds played, pictures that arrived, and the position.
+        for (played, pictures, expected) in [
+            (1, 0, 50),
+            (2, 30, 52),
+            // Nobody is there.
+            (5, 30, 52),
+            (8, 31, 58),
+            (12, 60, 2),
+            (130, 90, 0),
+        ] {
+            assert_eq!(looped.after(secs(played), pictures), secs(expected));
+        }
+        // Lengths are not exact.
+        assert_eq!(place(false).after(secs(11), 1), secs(60));
     }
 
     #[test]

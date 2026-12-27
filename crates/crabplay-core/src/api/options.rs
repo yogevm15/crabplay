@@ -169,6 +169,7 @@ pub struct Options {
     pub(crate) encoder_threads: usize,
     pub(crate) ffmpeg: Option<PathBuf>,
     pub(crate) no_audio: bool,
+    pub(crate) start_at: Duration,
     pub(crate) looped: bool,
     pub(crate) realtime: Option<bool>,
     pub(crate) storage: Option<Storage>,
@@ -220,6 +221,7 @@ impl Options {
             encoder_threads: 0,
             ffmpeg: None,
             no_audio: false,
+            start_at: Duration::ZERO,
             looped: false,
             realtime: None,
             storage: None,
@@ -356,7 +358,17 @@ impl Options {
         self
     }
 
-    /// Starts a file over at its end.
+    /// Starts a file at this place, whether the receiver plays it by itself or
+    /// is sent a picture of it; [`Playback::position`](crate::Playback::position)
+    /// and [`Stats::position`](crate::Stats::position) say how far one got. A
+    /// file that has nothing left there starts at its beginning, and so does
+    /// what has no length, like a live stream.
+    pub fn start_at(mut self, position: Duration) -> Self {
+        self.start_at = position;
+        self
+    }
+
+    /// Starts a file over at its end, from its beginning.
     pub fn looped(mut self, looped: bool) -> Self {
         self.looped = looped;
         self
@@ -439,6 +451,7 @@ impl Options {
         FileOptions {
             protocol: self.protocol,
             reconnect: self.reconnect,
+            start_at: self.start_at,
             looped: self.looped,
             remote: self.remote.clone(),
         }
@@ -475,6 +488,7 @@ impl Options {
             bitrate_kbps: self.bitrate_kbps,
             encoder: self.encoder,
             no_audio: self.no_audio || (input == InputSpec::Frames && self.audio.is_none()),
+            start_at: self.start_at,
             looped: self.looped,
             remote: self.remote.clone(),
             #[cfg(feature = "ffmpeg")]

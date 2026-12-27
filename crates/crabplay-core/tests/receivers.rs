@@ -5,9 +5,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use crabplay_core::events::EndReason;
-use crabplay_core::{
-    Event, Input, Options, Playback, Protocol, Result, ScreenSource, Session, Storage,
-};
+use crabplay_core::{Event, Input, Options, Protocol, Result, ScreenSource, Session, Storage};
 
 /// Longer than any of these takes to begin to play.
 const PATIENCE: Duration = Duration::from_secs(60);
@@ -52,11 +50,16 @@ fn screen(options: Options) -> Result<Session> {
 /// By the clock of the renderer.
 #[test]
 #[ignore = "receivers.sh runs it"]
-fn a_renderer_plays_a_file() {
-    let start = |options: Options| crabplay_core::play(Input::path(var("FILE")), options);
+fn a_renderer_plays_a_file_from_the_middle() {
+    let middle = Duration::from_secs(10);
+    let start =
+        |options: Options| crabplay_core::play(Input::path(var("FILE")), options.start_at(middle));
     play("RENDERER", Protocol::Dlna, start, |event| {
-        let three = |p: &Playback| p.position >= Duration::from_secs(3);
-        matches!(event, Event::Playback(p) if three(p))
+        let Event::Playback(p) = event else {
+            return false;
+        };
+        assert!(p.position >= middle, "{p:?}");
+        p.position >= middle + Duration::from_secs(3)
     });
 }
 

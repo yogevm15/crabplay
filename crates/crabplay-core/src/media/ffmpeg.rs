@@ -398,14 +398,22 @@ pub fn profile_options(encoder: Encoder, profile: Profile) -> &'static [&'static
 /// Where ffmpeg reads from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
-    /// A file or URL. `realtime` adds `-re`; `looped` adds `-stream_loop -1`.
+    /// A file or URL. `realtime` adds `-re`; `looped` adds `-stream_loop -1`
+    /// (but see [`Source::afterwards`]).
     Url {
         url: OsString,
         realtime: bool,
+        start: Duration,
         looped: bool,
+        /// An MPEG stream, whose clock does not begin at 0.
+        mpeg: bool,
     },
     /// A paced audio source accompanied by a generated picture.
-    Audio(OsString),
+    Audio {
+        url: OsString,
+        start: Duration,
+        looped: bool,
+    },
     /// User-given input arguments (they include `-i`). The first input's
     /// first video stream is used, and the first audio stream of the
     /// first input, or of the last one when there are several (a screen
@@ -414,6 +422,24 @@ pub enum Source {
     /// `testsrc2` plus a beeping sine; `clock` burns in the wallclock with
     /// `drawtext` when ffmpeg has it.
     TestPattern { clock: bool },
+}
+
+impl Source {
+    /// What follows on this source, which is looped but starts part-way. The
+    /// two have to be apart: when ffmpeg loops one that starts part-way, its
+    /// times go back.
+    pub fn afterwards(&self) -> Option<Source> {
+        let mut source = self.clone();
+        match &mut source {
+            Source::Url { start, looped, .. } | Source::Audio { start, looped, .. }
+                if *looped && !start.is_zero() =>
+            {
+                *start = Duration::ZERO;
+                Some(source)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// A built command line and how its Matroska tracks map to our tracks.
@@ -467,6 +493,15 @@ fn push_realtime(a: &mut ArgList, probe: &Probe) {
     }
 }
 
+/// Where the next input starts, or whether it starts over at its end.
+fn push_span(a: &mut ArgList, start: Duration, looped: bool) {
+    if !start.is_zero() {
+        a.push("-ss").push(format!("{:.3}", start.as_secs_f64()));
+    } else if looped {
+        a.extend(["-stream_loop", "-1"]);
+    }
+}
+
 fn push_inputs(
     a: &mut ArgList,
     source: &Source,
@@ -477,7 +512,9 @@ fn push_inputs(
         Source::Url {
             url,
             realtime,
+            start,
             looped,
+            mpeg,
         } => {
             // A paced local file with audio is opened twice, once per
             // stream: `-re` paces each input as a whole, and with files
@@ -486,14 +523,18 @@ fn push_inputs(
             // chunks) the reader stalls on one stream while it is ahead
             // on the other; ffmpeg then lags and never catches up (about
             // 0.88x real time). Separate inputs pace independently.
-            let split = *realtime && plan.audio.is_some() && std::path::Path::new(url).is_file();
+            // But ffmpeg 6.1 forgets where the clock of an MPEG stream began
+            // when it starts part-way and only one of its streams is read:
+            // the picture would come that much later than the sound.
+            let split = *realtime
+                && plan.audio.is_some()
+                && std::path::Path::new(url).is_file()
+                && !(*mpeg && !start.is_zero());
             for _ in 0..if split { 2 } else { 1 } {
                 if *realtime {
                     push_realtime(a, probe);
                 }
-                if *looped {
-                    a.extend(["-stream_loop", "-1"]);
-                }
+                push_span(a, *start, *looped);
                 a.extend(LOW_DELAY_INPUT).push("-i").push(url);
             }
             Ok(InputMaps {
@@ -502,16 +543,16 @@ fn push_inputs(
                 video_fps: None,
             })
         }
-        Source::Audio(input) => {
+        Source::Audio { url, start, looped } => {
             if plan.audio.is_none() {
                 return Err(Error::unsupported("the receiver does not accept audio"));
             }
             let mut card = String::from("color=c=0x14181f:s=1280x720:r=30");
             if probe.has_filter("drawtext") {
-                let title = if input.to_string_lossy().contains("://") {
+                let title = if url.to_string_lossy().contains("://") {
                     "Audio".into()
                 } else {
-                    std::path::Path::new(input)
+                    std::path::Path::new(url)
                         .file_stem()
                         .unwrap_or_default()
                         .to_string_lossy()
@@ -528,7 +569,8 @@ fn push_inputs(
             push_realtime(a, probe);
             a.extend(["-f", "lavfi", "-i"]).push(card);
             push_realtime(a, probe);
-            a.push("-i").push(input);
+            push_span(a, *start, *looped);
+            a.push("-i").push(url);
             Ok(InputMaps {
                 video: "0:v:0".into(),
                 audio: Some("1:a:0".into()),
@@ -721,7 +763,7 @@ pub fn build(
         (Some(_), None) => warn!("input has no audio; encoding video only"),
         (None, _) => {}
     }
-    if matches!(source, Source::Audio(_)) {
+    if matches!(source, Source::Audio { .. }) {
         a.push("-shortest");
     }
     // Use the smallest nonzero interleave limit. Zero makes ffmpeg wait
@@ -1104,7 +1146,9 @@ pub(crate) mod tests {
         let src = Source::Url {
             url: "movie file.mkv".into(),
             realtime: true,
+            start: Duration::ZERO,
             looped: false,
+            mpeg: false,
         };
         let inv = build(&src, &plan(), &probe(), "warning").unwrap();
         assert_eq!(inv.tracks, [TrackKind::Video, TrackKind::Audio]);
@@ -1135,7 +1179,9 @@ pub(crate) mod tests {
         let src = |realtime| Source::Url {
             url: file.clone().into_os_string(),
             realtime,
+            start: Duration::ZERO,
             looped: true,
+            mpeg: false,
         };
         let inv = build(&src(true), &plan(), &probe(), "warning").unwrap();
         let j = joined(&inv);
@@ -1199,7 +1245,11 @@ pub(crate) mod tests {
     #[test]
     fn audio_card_ends_with_its_audio_stream() {
         let invocation = build(
-            &Source::Audio("tone.wav".into()),
+            &Source::Audio {
+                url: "tone.wav".into(),
+                start: Duration::from_millis(61_500),
+                looped: false,
+            },
             &plan(),
             &probe(),
             "warning",
@@ -1208,7 +1258,7 @@ pub(crate) mod tests {
         let args = joined(&invocation);
         assert!(args.contains("-map 1:a:0 "));
         assert!(args.contains("-shortest "));
-        assert!(args.contains("-i tone.wav "));
+        assert!(args.contains("-ss 61.500 -i tone.wav "));
     }
 
     #[test]

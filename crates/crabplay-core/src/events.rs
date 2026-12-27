@@ -275,6 +275,11 @@ pub struct Stats {
     /// network does not carry the planned one (screen shares only; files keep
     /// theirs and lose frames).
     pub quality_lowered: bool,
+    /// How far a file was sent as a picture; `None` for anything else, and for
+    /// what has no length. It stays where it is while no receiver gets
+    /// anything, though the file goes on: another session can
+    /// [start](crate::Options::start_at) there.
+    pub position: Option<Duration>,
     /// Per receiver.
     pub receivers: Vec<ReceiverStats>,
 }

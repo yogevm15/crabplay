@@ -18,6 +18,7 @@ pub extern "system" fn Java_io_github_crabplay_Native_filePlay(
     fd: jint,
     title: JString,
     contents: JObject,
+    start_ms: jlong,
     only: jboolean,
     listener: JObject,
 ) -> jboolean {
@@ -42,6 +43,7 @@ pub extern "system" fn Java_io_github_crabplay_Native_filePlay(
         let options = options_to(receiver.clone())
             .stopper(live.stopper.clone())
             .remote(live.remote.clone())
+            .start_at(millis(start_ms))
             .on_event(move |event| {
                 if let Event::Connected(c) = event {
                     note(&protocol, c);
@@ -98,8 +100,12 @@ pub extern "system" fn Java_io_github_crabplay_Native_fileSeek(
     ms: jlong,
 ) {
     if let Some(live) = STREAMS.get(id) {
-        live.remote.seek(Duration::from_millis(ms.max(0) as u64));
+        live.remote.seek(millis(ms));
     }
+}
+
+fn millis(ms: jlong) -> Duration {
+    Duration::from_millis(ms.max(0) as u64)
 }
 
 /// The numbers of a Kotlin `Playback`: the position of the state in its

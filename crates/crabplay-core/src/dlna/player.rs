@@ -195,7 +195,7 @@ impl DlnaPlayer {
     }
 
     /// Moves a file that plays as it is.
-    fn seek_within(&mut self, to: Duration) -> Result<()> {
+    fn seek_within(&mut self, to: Duration) -> Result<(), Failure> {
         let paused = self.shown()?.follower.state == PlayState::Paused;
         let result = self.device.control.seek(to);
         let shown = self.shown()?;
@@ -235,7 +235,12 @@ impl Player for DlnaPlayer {
                         self.device.remember(REFUSED, &all.to_string());
                     }
                     if offer == Offer::File && !at.is_zero() {
-                        self.seek_within(at)?;
+                        match self.seek_within(at) {
+                            Err(Failure::Broken(e)) => return Err(e),
+                            // It plays, if only from the beginning.
+                            Err(refused) => info!("{}: {refused}", self.device.name),
+                            Ok(()) => {}
+                        }
                     }
                     return Ok(());
                 }
@@ -269,7 +274,7 @@ impl Player for DlnaPlayer {
         let end = shown.follower.duration.map(|d| d.saturating_sub(LAST));
         let to = end.map_or(to, |end| to.min(end));
         if shown.offer == Offer::File {
-            return self.seek_within(to);
+            return Ok(self.seek_within(to)?);
         }
         if shown.playback().state == PlayState::Paused {
             // To load it now would show it playing.
@@ -683,6 +688,10 @@ pub mod tests {
         assert!(session.wait(PlayState::Playing).seekable);
         assert!(session.player.seek(secs(30)).is_err());
         assert!(!session.wait(PlayState::Playing).seekable);
+        // It still plays what is to start there.
+        session.load(&film(), secs(30)).unwrap();
+        let now = session.wait(PlayState::Playing);
+        assert!(!now.seekable && now.position < secs(10), "{now:?}");
     }
 
     /// Not to the very end.

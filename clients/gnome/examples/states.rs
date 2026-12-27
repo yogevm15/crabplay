@@ -402,6 +402,7 @@ fn shots() -> Vec<Shot> {
             mbit_per_s: 11.6,
             dropped: 0,
             lowered: false,
+            position: None,
         })
     };
     let bad = |lowered| {
@@ -411,6 +412,7 @@ fn shots() -> Vec<Shot> {
             mbit_per_s: 3.4,
             dropped: 27,
             lowered,
+            position: None,
         })
     };
     // What the file manager has for a video, or an album.

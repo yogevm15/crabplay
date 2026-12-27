@@ -103,7 +103,7 @@ class CoreTest {
         val stream = Native.streamNew()
         val contents = FileContents("video/mp4", 60_000, "video/avc", audioMime = "audio/mp4a-latm")
         // Only an address, so an AirPlay receiver.
-        assertFalse(Native.filePlay(stream, "127.0.0.1:9", detached(file), "A film", contents, only = false) {})
+        assertFalse(Native.filePlay(stream, "127.0.0.1:9", detached(file), "A film", contents, startMs = 1000, only = false) {})
         Native.filePlaying(stream, false)
         Native.fileSeek(stream, 1000)
         assertFalse(Native.streamEnd(stream))

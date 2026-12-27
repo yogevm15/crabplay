@@ -117,7 +117,7 @@ abstract class FileSession(context: Context, job: Job, options: Options) : Sessi
         val file = context.contentResolver.openFileDescriptor(uri, "r") ?: throw FileNotFoundException("$uri")
         val title = job.media.title ?: context.getString(if (contents.videoMime.isEmpty()) R.string.music else R.string.a_video)
         return Native.filePlay(
-            stream, job.receiver.id, file.detachFd(), title, contents, only = !job.receiver.can(Kind.VIDEO),
+            stream, job.receiver.id, file.detachFd(), title, contents, startMs = 0, only = !job.receiver.can(Kind.VIDEO),
         ) { numbers -> follow(Playback(numbers)) { Native.fileSeek(stream, it) } }
     }
 

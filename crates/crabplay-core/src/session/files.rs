@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use super::rejoin::{is_loss, Backoff};
 use super::ways::{self, How};
-use super::{connect_all, receiver_failed, resolve_all, PlayerConnector};
+use super::{connect_all, receiver_failed, resolve_all, start, PlayerConnector};
 use crate::ctx::Ctx;
 use crate::error::{Error, ErrorKind, Result};
 use crate::events::{
@@ -109,7 +109,11 @@ fn play_item_with(
     }
     let mut contacts = contacts?;
     contacts.iter_mut().for_each(|c| c.only(How::Plays));
-    let loaded = connect_all(&contacts, &|t, _| load(t, item, connect), ctx);
+    let loaded = connect_all(
+        &contacts,
+        &|t, _| load(t, item, opts.start_at, connect),
+        ctx,
+    );
     if ctx.stop.requested() && loaded.is_err() {
         return Ok(());
     }
@@ -127,15 +131,17 @@ pub(super) struct Loaded<'a> {
     item: &'a Item,
 }
 
-/// Connects the receiver and has it begin to play `item`.
+/// Connects the receiver and has it begin to play `item`, from `at` on.
 pub(super) fn load<'a>(
     target: &Target,
     item: &'a Item,
+    at: Duration,
     connect: PlayerConnector<'_>,
 ) -> Result<Loaded<'a>> {
     let (mut player, reached) = target::reach(target, |t| Ok((connect(t)?, t.clone())))?;
     let server = MediaServer::start(&reached)?;
-    if let Err(e) = player.load(item, &server, Duration::ZERO) {
+    let at = start(at, item.contents.duration);
+    if let Err(e) = player.load(item, &server, at) {
         if let Err(e) = player.stop() {
             debug!("{}: stop: {e}", player.name());
         }
@@ -534,6 +540,7 @@ mod tests {
         FileOptions {
             protocol: None,
             reconnect: secs(20),
+            start_at: Duration::ZERO,
             looped: false,
             remote: Remote::new(),
         }
@@ -772,6 +779,30 @@ mod tests {
         assert_eq!(played.end(), (EndReason::Stopped, ReceiverEnd::Stopped));
     }
 
+    #[test]
+    fn a_file_starts_part_way_but_starts_over_from_its_beginning() {
+        let log = |start_at, looped| {
+            let mut opts = options();
+            (opts.start_at, opts.looped) = (start_at, looped);
+            let ctx = ctx();
+            let stop = ctx.stop.clone();
+            let played = play(&opts, ctx, move |look, _| {
+                if look == 70 {
+                    stop.request();
+                }
+                Ok(())
+            });
+            played.result.as_ref().unwrap();
+            // It is never seen anywhere else.
+            let first = played.playbacks()[0].position;
+            assert!(first >= start_at || start_at >= LENGTH, "{first:?}");
+            played.log
+        };
+        assert_eq!(log(secs(20), false), ["load 20", "stop"]);
+        assert_eq!(log(secs(20), true), ["load 20", "load 0", "stop"]);
+        assert_eq!(log(LENGTH, false), ["load 0", "stop"]);
+    }
+
     /// Fails to load the file, after something happened.
     struct Refuses<F>(F);
 
@@ -839,11 +870,11 @@ mod tests {
         assert!(!events.iter().any(connected), "{events:?}");
     }
 
-    /// Plays a film of two seconds from disk to a TV with AirPlay that `tv`
-    /// stands for, too. Returns what happened and the pictures it was sent.
-    /// `None` without ffmpeg.
+    /// Plays a film of four seconds from disk, from `start_at` on, to a TV with
+    /// AirPlay that `tv` stands for, too. Returns what happened and the
+    /// pictures it was sent. `None` without ffmpeg.
     #[cfg(feature = "ffmpeg")]
-    fn play_from_disk(name: &str, tv: &Tv) -> Option<(Vec<Event>, usize)> {
+    fn play_from_disk(name: &str, tv: &Tv, start_at: Duration) -> Option<(Vec<Event>, usize)> {
         use crate::airplay::fake_mirror::FakeMirror;
         use crate::media::ffmpeg;
         use crate::opts::InputSpec;
@@ -854,7 +885,7 @@ mod tests {
         let dir = crate::storage::tests::temp_dir(name);
         let film = dir.join("film.mp4");
         let made = ffmpeg::command(&bin)
-            .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:d=2"])
+            .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:d=4"])
             .args(["-c:v", "libx264", "-preset", "ultrafast"])
             .arg(&film)
             .status()
@@ -871,6 +902,7 @@ mod tests {
         };
         let mut opts = crate::Options::new()
             .ffmpeg_path(bin)
+            .start_at(start_at)
             .play_options(InputSpec::Path(film.into()));
         opts.to = vec![Wanted::Device(Box::new(receiver))];
 
@@ -896,7 +928,7 @@ mod tests {
     #[test]
     fn a_file_plays_by_itself_or_is_mirrored() {
         let tv = Tv::default();
-        let Some((events, pictures)) = play_from_disk("file-plays", &tv) else {
+        let Some((events, pictures)) = play_from_disk("file-plays", &tv, secs(1)) else {
             return;
         };
         assert_eq!(pictures, 0);
@@ -915,12 +947,20 @@ mod tests {
         };
         let last = events.iter().filter_map(playback).next_back().unwrap();
         // What ffprobe said.
-        assert_eq!(last.duration, Some(secs(2)));
+        assert_eq!(last.duration, Some(secs(4)));
+        assert_eq!(tv.lock().unwrap().log[0], "load 1");
 
         let tv = Tv::default();
         tv.refuse();
-        let (events, pictures) = play_from_disk("file-mirrored", &tv).unwrap();
-        assert!(pictures > 40, "{pictures}");
+        let (events, pictures) = play_from_disk("file-mirrored", &tv, secs(1)).unwrap();
+        // Three seconds of 25 each.
+        assert!((60..80).contains(&pictures), "{pictures}");
+        let position = |e: &Event| match e {
+            Event::Stats(s) => s.position.map(|p| p.as_secs_f64().round()),
+            _ => None,
+        };
+        let positions: Vec<_> = events.iter().filter_map(position).collect();
+        assert!(positions.starts_with(&[2.0, 3.0]), "{positions:?}");
         assert!(!events.iter().any(|e| playback(e).is_some()));
         assert_eq!(protocols(&events), [Protocol::AirPlay]);
         // Nobody hears of the refusal.

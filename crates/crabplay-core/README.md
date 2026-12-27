@@ -16,6 +16,7 @@ What it sends:
   Google Cast and DLNA receivers get the file itself, or converted by ffmpeg when
   they do not play it, and play it on their own: [`Event::Playback`] tells how it
   goes, and a [`Remote`] pauses and moves it. The others get a picture.
+  [`Options::start_at`] starts a file part-way.
 - **The screen** natively ([`screen`]): the desktop's ScreenCast portal and
   PipeWire on Wayland (feature `portal`), ffmpeg's x11grab / ddagrab /
   gfxcapture / avfoundation elsewhere.

@@ -15,6 +15,9 @@ pub struct Rates {
     pub dropped: u64,
     /// The quality is lowered for now, because the network is slow.
     pub lowered: bool,
+    /// How far a file was sent as a picture. It stays there while the
+    /// connection is lost, so another session can start there.
+    pub position: Option<Duration>,
 }
 
 /// `1:05 · 60 fps · 8.1 Mbit/s`
@@ -85,6 +88,7 @@ impl RateMeter {
             mbit_per_s: bytes as f64 * 8.0 / secs / 1e6,
             dropped,
             lowered: now.quality_lowered,
+            position: now.position,
         }
     }
 }
@@ -113,7 +117,9 @@ mod tests {
     #[test]
     fn shows_the_last_interval_and_not_the_average() {
         let mut line = RateMeter::default();
-        let s = stats(60_000, vec![receiver("TV", 3600, 60_000_000, 0)]);
+        let mut s = stats(60_000, vec![receiver("TV", 3600, 60_000_000, 0)]);
+        s.position = Some(Duration::from_secs(90));
+        assert_eq!(RateMeter::default().next(&s).position, s.position);
         assert_eq!(line.next(&s).to_string(), "1:00 · 60 fps · 8.0 Mbit/s");
         // Then the network stalls.
         let s = stats(62_000, vec![receiver("TV", 3610, 60_250_000, 110)]);

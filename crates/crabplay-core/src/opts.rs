@@ -82,6 +82,9 @@ pub struct PlayOptions {
     pub bitrate_kbps: Option<u32>,
     pub encoder: Encoder,
     pub no_audio: bool,
+    /// Where a file starts, if it is that long.
+    pub start_at: Duration,
+    /// Starts a file over at its end, from its beginning.
     pub looped: bool,
     /// For a file that the receiver plays by itself.
     pub remote: Remote,
@@ -103,7 +106,9 @@ pub struct FileOptions {
     pub protocol: Option<Protocol>,
     /// How long a lost receiver is reconnected (zero: never).
     pub reconnect: Duration,
-    /// Starts the file over at its end.
+    /// Where the file starts, if it is that long.
+    pub start_at: Duration,
+    /// Starts it over at its end, from its beginning.
     pub looped: bool,
     pub remote: Remote,
 }

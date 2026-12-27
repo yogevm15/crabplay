@@ -14,7 +14,7 @@
 use std::collections::VecDeque;
 use std::io;
 #[cfg(feature = "ffmpeg")]
-use std::path::Path;
+use std::path::{Path, PathBuf};
 #[cfg(feature = "ffmpeg")]
 use std::process::ChildStdout;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,7 +30,7 @@ use crate::error::{Error, Result};
 #[cfg(feature = "ffmpeg")]
 use crate::log::Level;
 #[cfg(feature = "ffmpeg")]
-use crate::media::ffmpeg::{self, Process, Source};
+use crate::media::ffmpeg::{self, Invocation, Process, Source};
 use crate::media::h264::{self, AvcConfig};
 use crate::media::packet::{Kind, Packet, PacketSource};
 #[cfg(feature = "ffmpeg")]
@@ -42,6 +42,8 @@ use crate::types::{
     AudioInfo, EncodedFrame, StreamInfo, TrackKind, VideoCodec, VideoInfo, PCM_FRAME,
     VIDEO_CLOCK_RATE,
 };
+#[cfg(feature = "ffmpeg")]
+use crate::util::time::{rescale, ticks_to_duration};
 
 /// How often blocking waits look at the stop flag.
 pub(crate) const STOP_POLL: Duration = Duration::from_millis(50);
@@ -163,12 +165,65 @@ impl Drop for Watcher {
     }
 }
 
+/// A running ffmpeg and what it writes.
 #[cfg(feature = "ffmpeg")]
-/// ffmpeg → Matroska → [`MediaReader`].
-pub struct FfmpegInput {
+struct Run {
     proc: Arc<Mutex<Process>>,
     watcher: Option<Watcher>,
     reader: MediaReader<ChildStdout>,
+}
+
+#[cfg(feature = "ffmpeg")]
+impl Run {
+    fn start(bin: &Path, inv: &Invocation, stop: &Stop) -> Result<Run> {
+        let mut proc = Process::spawn_logging(bin, &inv.args, stderr_level().1)?;
+        let stdout = proc
+            .take_stdout()
+            .ok_or_else(|| Error::process("ffmpeg stdout not piped"))?;
+        let proc = Arc::new(Mutex::new(proc));
+        let watcher = Some(Watcher::start(proc.clone(), stop.clone())?);
+        let reader = match MediaReader::new(stdout, &inv.tracks) {
+            Ok(r) => r,
+            Err(e) => return Err(lock(&proc).failure().unwrap_or(e)),
+        };
+        Ok(Run {
+            proc,
+            watcher,
+            reader,
+        })
+    }
+
+    /// See [`Input::finish`].
+    fn finish(&mut self, clean_eof: bool) -> Result<()> {
+        drop(self.watcher.take());
+        let mut p = lock(&self.proc);
+        if clean_eof {
+            return p.wait().map(|_| ());
+        }
+        p.kill();
+        let _ = p.wait();
+        Ok(())
+    }
+}
+
+/// How much ffmpeg says, and the level to log it at.
+#[cfg(feature = "ffmpeg")]
+fn stderr_level() -> (&'static str, Level) {
+    match crate::log::enabled(Level::Debug) {
+        true => ("info", Level::Debug),
+        false => ("warning", Level::Warn),
+    }
+}
+
+/// ffmpeg → Matroska → [`MediaReader`].
+#[cfg(feature = "ffmpeg")]
+pub struct FfmpegInput {
+    run: Run,
+    /// What to run once that is over ([`Source::afterwards`]).
+    next: Option<(PathBuf, Invocation)>,
+    /// The time at which `run` began, and that of the newest frame.
+    begin: Duration,
+    end: Duration,
     info: StreamInfo,
     encoder: crate::types::Encoder,
     /// ffmpeg captures a device.
@@ -186,32 +241,28 @@ impl FfmpegInput {
         plan: &EncodePlan,
         stop: Stop,
     ) -> Result<FfmpegInput> {
-        let (loglevel, level) = if crate::log::enabled(Level::Debug) {
-            ("info", Level::Debug)
-        } else {
-            ("warning", Level::Warn)
-        };
-        let inv = ffmpeg::build(source, plan, probe, loglevel)?;
-        let mut proc = Process::spawn_logging(bin, &inv.args, level)?;
-        let stdout = proc
-            .take_stdout()
-            .ok_or_else(|| Error::process("ffmpeg stdout not piped"))?;
-        let proc = Arc::new(Mutex::new(proc));
-        let watcher = Watcher::start(proc.clone(), stop.clone())?;
-        let reader = match MediaReader::new(stdout, &inv.tracks) {
-            Ok(r) => r,
-            Err(e) => return Err(lock(&proc).failure().unwrap_or(e)),
-        };
-        let info = reader.info().clone();
+        let build = |source: &Source| ffmpeg::build(source, plan, probe, stderr_level().0);
+        let inv = build(source)?;
+        let next = source.afterwards().map(|next| build(&next)).transpose()?;
+        let run = Run::start(bin, &inv, &stop)?;
         Ok(FfmpegInput {
-            proc,
-            watcher: Some(watcher),
-            reader,
-            info,
+            info: run.reader.info().clone(),
+            run,
+            next: next.map(|next| (bin.to_owned(), next)),
+            begin: Duration::ZERO,
+            end: Duration::ZERO,
             encoder: inv.encoder,
             capture: matches!(source, Source::Args(_)),
             stop,
         })
+    }
+
+    fn rate(&self, track: TrackKind) -> u32 {
+        let audio = self.info.audio.as_ref().map(|a| a.sample_rate);
+        match track {
+            TrackKind::Video => VIDEO_CLOCK_RATE,
+            TrackKind::Audio => audio.unwrap_or(VIDEO_CLOCK_RATE),
+        }
     }
 }
 
@@ -222,13 +273,31 @@ impl Input for FfmpegInput {
     }
 
     fn next_frame(&mut self) -> Result<Option<EncodedFrame>> {
-        match self.reader.next_frame() {
-            Ok(f) => Ok(f),
-            Err(e) if self.stop.requested() => {
-                debug!("demuxer after stop request: {e}");
-                Ok(None)
+        loop {
+            match self.run.reader.next_frame() {
+                Ok(Some(mut frame)) => {
+                    let rate = self.rate(frame.track);
+                    frame.pts += rescale(self.begin.as_nanos() as u64, 1_000_000_000, rate);
+                    self.end = self.end.max(ticks_to_duration(frame.pts, rate));
+                    return Ok(Some(frame));
+                }
+                Ok(None) if self.stop.requested() => return Ok(None),
+                Ok(None) => {
+                    let Some((bin, next)) = self.next.take() else {
+                        return Ok(None);
+                    };
+                    self.run.finish(true)?;
+                    // The last picture has its time, too.
+                    let fps = self.info.video.fps.as_f64();
+                    self.begin = self.end + Duration::from_secs_f64(1.0 / fps.max(1.0));
+                    self.run = Run::start(&bin, &next, &self.stop)?;
+                }
+                Err(e) if self.stop.requested() => {
+                    debug!("demuxer after stop request: {e}");
+                    return Ok(None);
+                }
+                Err(e) => return Err(lock(&self.run.proc).failure().unwrap_or(e)),
             }
-            Err(e) => Err(lock(&self.proc).failure().unwrap_or(e)),
         }
     }
 
@@ -241,14 +310,7 @@ impl Input for FfmpegInput {
     }
 
     fn finish(mut self: Box<Self>, clean_eof: bool) -> Result<()> {
-        drop(self.watcher.take());
-        let mut p = lock(&self.proc);
-        if clean_eof {
-            return p.wait().map(|_| ());
-        }
-        p.kill();
-        let _ = p.wait();
-        Ok(())
+        self.run.finish(clean_eof)
     }
 }
 
@@ -909,5 +971,99 @@ mod encoded_tests {
         assert_eq!(audio.len(), 500 * 882 / 352);
         assert_eq!(audio[0], 44_100 * 5 / 1000);
         assert!(audio.windows(2).all(|w| w[1] - w[0] == 352));
+    }
+}
+
+#[cfg(all(test, feature = "ffmpeg"))]
+mod ffmpeg_tests {
+    use super::*;
+    use crate::media::ffmpeg::tests::{plan, real_ffmpeg};
+
+    /// Plays a film of six seconds, of which the last two are neither black
+    /// nor silent, over and over, but from its fifth second on.
+    #[test]
+    fn a_looped_film_starts_part_way() {
+        let Some((bin, probe)) = real_ffmpeg() else {
+            return;
+        };
+        let dir = crate::storage::tests::temp_dir("start-part-way");
+        let film = dir.join("film.mp4");
+        let made = ffmpeg::command(&bin)
+            .args(["-v", "error", "-f", "lavfi", "-i"])
+            .arg("testsrc2=s=320x180:r=25:d=6,drawbox=t=fill:c=black:enable='lt(t,4)'")
+            .args(["-f", "lavfi", "-i", "sine=d=6,volume=0:enable='lt(t,4)'"])
+            .args(["-c:v", "libx264", "-g", "10", "-c:a", "aac"])
+            .arg(&film)
+            .status();
+        assert!(made.unwrap().success());
+        let play = |name: &str| {
+            let url = dir.join(name);
+            if url != film {
+                let copied = ffmpeg::command(&bin)
+                    .args(["-v", "error", "-i"])
+                    .arg(&film)
+                    .args(["-c", "copy"])
+                    .arg(&url)
+                    .status();
+                assert!(copied.unwrap().success());
+            }
+            let source = Source::Url {
+                url: url.into(),
+                realtime: true,
+                start: Duration::from_secs(5),
+                looped: true,
+                mpeg: name.ends_with(".ts"),
+            };
+            let mut input =
+                FfmpegInput::start(&bin, &probe, &source, &plan(), Stop::new()).unwrap();
+            let rate = input.info().audio.as_ref().unwrap().sample_rate;
+            // When there is something to see and to hear.
+            let mut times = [Vec::new(), Vec::new()];
+            let mut samples = 0;
+            loop {
+                let frame = input.next_frame().unwrap().unwrap();
+                let (times, rate, something) = match frame.track {
+                    TrackKind::Video => {
+                        let something = !frame.keyframe && frame.data.len() > 3000;
+                        (&mut times[0], VIDEO_CLOCK_RATE, something)
+                    }
+                    TrackKind::Audio => {
+                        samples += frame.data.len() / 4;
+                        let loud = |s: &[u8; 2]| i16::from_le_bytes(*s).unsigned_abs() > 500;
+                        let something = frame.data.as_chunks().0.iter().any(loud);
+                        (&mut times[1], rate, something)
+                    }
+                };
+                let at = ticks_to_duration(frame.pts, rate).as_secs_f64();
+                if at > 6.0 {
+                    break;
+                }
+                if something {
+                    times.push(at);
+                }
+            }
+            Box::new(input).finish(false).unwrap();
+            (times, samples as f64 / f64::from(rate))
+        };
+        std::thread::scope(|scope| {
+            for name in ["film.mp4", "film.mkv", "film.ts"] {
+                let play = &play;
+                scope.spawn(move || {
+                    let (times, seconds) = play(name);
+                    let near = |a: f64, b: f64| (a - b).abs() < 0.2;
+                    assert!(near(seconds, 6.0), "{name}: {seconds} s of sound");
+                    for times in times {
+                        // Its end, and the same place in the next round.
+                        let breaks = times.windows(2).filter(|w| w[1] - w[0] > 0.5);
+                        let breaks: Vec<_> = breaks.collect();
+                        let [[end, again]] = breaks[..] else {
+                            panic!("{name}: {breaks:?}");
+                        };
+                        assert!(near(*end, 1.0) && near(*again, 5.0), "{name}: {breaks:?}");
+                    }
+                });
+            }
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

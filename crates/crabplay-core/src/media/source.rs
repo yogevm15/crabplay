@@ -289,6 +289,7 @@ fn audio_info(t: &Track) -> Result<AudioInfo> {
 mod tests {
     use super::*;
     use crate::util::vectors;
+    use std::time::Duration;
 
     /// The tracks have to be the ones ffmpeg was asked for.
     #[test]
@@ -322,7 +323,9 @@ mod tests {
         let src = Source::Url {
             url: vectors::path("tests/fixtures/media/live.mkv").into(),
             realtime: false,
+            start: Duration::ZERO,
             looped: false,
+            mpeg: false,
         };
         let inv = ffmpeg::build(&src, &plan, &probe, "error").unwrap();
         let mut proc = Process::spawn(&bin, &inv.args).unwrap();

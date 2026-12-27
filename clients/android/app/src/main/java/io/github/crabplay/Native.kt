@@ -257,16 +257,17 @@ object Native {
     @JvmStatic external fun streamStats(stream: Long): LongArray?
     /**
      * Has the receiver play the file by itself, in its own quality; blocks until
-     * that is over. Takes [fd] over, which is from `detachFd()`. False: the
-     * receiver plays no files, not this one, it cannot fetch it from the phone,
-     * or it cannot be read more than once; [streamConnect] may still work on
-     * this [stream]. Where that cannot work either, and for a receiver that
+     * that is over. It starts at [startMs], or at the beginning if nothing is
+     * left there or [contents] do not say how long the file is. Takes [fd] over,
+     * which is from `detachFd()`. False: the receiver plays no files, not this
+     * one, it cannot fetch it from the phone, or it cannot be read more than
+     * once; [streamConnect] may still work on this [stream]. Where that cannot work either, and for a receiver that
      * takes [only] files, a speaker, that throws instead. [receiver] is as
      * there. [streamStop] and [streamEnd] end it as they end others.
      */
     @JvmStatic external fun filePlay(
-        stream: Long, receiver: String, fd: Int, title: String, contents: FileContents, only: Boolean,
-        listener: PlaybackListener,
+        stream: Long, receiver: String, fd: Int, title: String, contents: FileContents, startMs: Long,
+        only: Boolean, listener: PlaybackListener,
     ): Boolean
     /** Plays that file on, or pauses it; any thread, does not block. */
     @JvmStatic external fun filePlaying(stream: Long, on: Boolean)

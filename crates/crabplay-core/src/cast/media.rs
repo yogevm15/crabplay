@@ -800,6 +800,7 @@ mod tests {
         FileOptions {
             protocol: None,
             reconnect: Duration::from_secs(20),
+            start_at: Duration::ZERO,
             looped: false,
             remote: Remote::new(),
         }

@@ -294,6 +294,7 @@ mod scene {
                 fps: 60.0 - dropped as f64,
                 mbit_per_s: 8.14,
                 dropped,
+                position: None,
             })
         };
         let failure = |reason| Failure {
