@@ -34,7 +34,7 @@ Settings and pairings are in `%APPDATA%\crabplay`.
 
 ## Build
 
-On Windows, with Visual Studio's C++ build tools:
+On Windows, with Visual Studio's C++ build tools and CMake:
 
 ```sh
 cargo build --release -p crabplay-windows
@@ -48,7 +48,7 @@ the app needs into the directory `CrabPlay`.
 system. From Linux, the rest can be type-checked:
 
 ```sh
-sudo apt install gcc-mingw-w64-x86-64
+sudo apt install gcc-mingw-w64-x86-64 cmake
 rustup target add x86_64-pc-windows-gnu
 cargo clippy -p crabplay-windows --target x86_64-pc-windows-gnu
 ```

@@ -18,7 +18,7 @@ Needs GTK ≥ 4.14, libadwaita ≥ 1.5, libpipewire-0.3 and ffmpeg/ffprobe at
 runtime.
 
 ```sh
-sudo apt install pkg-config clang libgtk-4-dev libadwaita-1-dev libpipewire-0.3-dev ffmpeg
+sudo apt install pkg-config clang cmake libgtk-4-dev libadwaita-1-dev libpipewire-0.3-dev ffmpeg
 cargo run --release -p crabplay-gnome
 # install for the current user:
 install -Dm755 target/release/crabplay-gnome ~/.local/bin/crabplay-gnome

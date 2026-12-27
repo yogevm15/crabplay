@@ -61,7 +61,7 @@ when there is sound. The apps' "Delay" setting overrides that.
 ## Development
 
 ```sh
-sudo apt install pkg-config clang libgtk-4-dev libadwaita-1-dev libpipewire-0.3-dev ffmpeg
+sudo apt install pkg-config clang cmake libgtk-4-dev libadwaita-1-dev libpipewire-0.3-dev ffmpeg
 cargo test --workspace
 ```
 
