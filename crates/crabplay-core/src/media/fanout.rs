@@ -253,8 +253,9 @@ impl Fanout {
         Ok(fanout)
     }
 
-    /// Queues a frame for every sink. Never blocks on sinks.
-    pub fn push(&self, frame: &EncodedFrame) {
+    /// Queues a frame for every sink. Never blocks on sinks. Returns when the
+    /// frame is due, before any playout delay.
+    pub fn push(&self, frame: &EncodedFrame) -> Option<Instant> {
         let rate = match frame.track {
             TrackKind::Video => Some(VIDEO_CLOCK_RATE),
             TrackKind::Audio => self.audio_rate,
@@ -302,6 +303,7 @@ impl Fanout {
             drop(st);
             h.shared.cond.notify_one();
         }
+        at.map(|(_, at)| at)
     }
 
     /// Whether every sink's `start()` returned.

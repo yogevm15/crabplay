@@ -24,6 +24,7 @@
 //!    sink's `stop()` runs and the input finishes (ffmpeg is reaped).
 
 use std::cmp::Reverse;
+use std::collections::VecDeque;
 use std::ffi::OsString;
 #[cfg(feature = "ffmpeg")]
 use std::fs::File;
@@ -238,6 +239,9 @@ fn probe_input(ffmpeg: &Path, url: &OsString) -> InputInfo {
 const LEFT: Duration = Duration::from_secs(2);
 /// How often a file that waits looks for a receiver.
 const LOOK: Duration = Duration::from_millis(20);
+/// How long before its time a frame of a file is sent at the most: more than
+/// sound and picture are apart when they leave ffmpeg.
+const AHEAD: Duration = Duration::from_millis(100);
 
 /// Where a file of this `length` starts that is wanted from `at` on.
 fn start(at: Duration, length: Option<Duration>) -> Duration {
@@ -257,6 +261,9 @@ struct Place {
     begin: Duration,
     /// Pictures that receivers got, and the position then.
     seen: (u64, Duration),
+    /// The last keyframe that a receiver has shown, and those after it: when
+    /// each was made, and its timestamp.
+    made: VecDeque<(Instant, Duration)>,
     /// No receiver is there.
     waits: bool,
 }
@@ -269,6 +276,7 @@ impl Place {
             start,
             begin: Duration::ZERO,
             seen: (0, start),
+            made: VecDeque::new(),
             waits: false,
         }
     }
@@ -291,14 +299,23 @@ impl Place {
         self.seen.1
     }
 
-    /// Has the file wait, now that the picture `played` is made: it goes on
-    /// from where a receiver last showed it, `missed` ago. It takes a while to
-    /// notice that one is gone.
-    fn wait(&mut self, played: Duration, missed: Option<Duration>) {
-        let shown = played.saturating_sub(missed.unwrap_or(played));
-        let end = self.length.saturating_sub(LEFT);
-        self.start = self.of(shown).min(end);
+    /// The keyframe `played` was made `now`; a receiver has shown everything up
+    /// to `shown`.
+    fn made(&mut self, played: Duration, now: Instant, shown: Option<Instant>) {
+        self.made.push_back((now, played));
+        while self.made.get(1).is_some_and(|(at, _)| Some(*at) <= shown) {
+            self.made.pop_front();
+        }
+    }
+
+    /// Has the file wait: it goes on from what a receiver has `shown`. It takes
+    /// a while to notice that one is gone, and the computer may have slept.
+    fn wait(&mut self, shown: Option<Instant>) {
+        let last = self.made.iter().rfind(|(at, _)| Some(*at) <= shown);
+        let place = last.map_or(self.start, |(_, played)| self.of(*played));
+        self.start = place.min(self.length.saturating_sub(LEFT));
         self.seen.1 = self.start;
+        self.made.clear();
         self.waits = true;
     }
 
@@ -1301,7 +1318,7 @@ fn stream(
         let next = match &mut place {
             Some(place) if fanout.is_away() => {
                 if !place.waits {
-                    place.wait(played, fanout.shown().map(|at| at.elapsed()));
+                    place.wait(fanout.shown());
                     info!("no receiver is left; the file waits at {:?}", place.start);
                     next_stats = Instant::now();
                 }
@@ -1323,9 +1340,19 @@ fn stream(
                 } else {
                     frames[1] += 1;
                 }
-                fanout.push(&f);
+                let due = fanout.push(&f);
                 input.want_keyframe(fanout.keyframe_wanted());
                 input.network_wait(fanout.backlog());
+                if let Some(place) = &mut place {
+                    if f.track == TrackKind::Video && f.keyframe {
+                        place.made(played, Instant::now(), fanout.shown());
+                    }
+                    // Where it could not go on for a while, as the computer
+                    // slept, ffmpeg would make up for that.
+                    while due.is_some_and(|due| due > Instant::now() + AHEAD) && !stop.requested() {
+                        std::thread::sleep(LOOK);
+                    }
+                }
             }
             Ok(None) if stop.requested() => break EndReason::Interrupted,
             Ok(None) => break EndReason::Eof,
@@ -1642,8 +1669,15 @@ mod tests {
         }
         // Lengths are not exact.
         assert_eq!(place(false).after(secs(11), 1), secs(60));
-        // It goes on where it was seen, also when that is in the last round.
-        looped.wait(secs(131), Some(secs(3)));
+        // It goes on where it was seen, also when that is in the last round,
+        // however long ago that was.
+        let t0 = Instant::now();
+        let at = |n| t0 + secs(n);
+        for n in 120..=131 {
+            looped.made(secs(n), at(n), Some(at(n - 3)));
+        }
+        assert_eq!(looped.made.len(), 4);
+        looped.wait(Some(at(128)));
         assert_eq!(
             (looped.start, looped.after(secs(131), 95)),
             (secs(58), secs(58))
@@ -1652,14 +1686,17 @@ mod tests {
         assert_eq!(looped.after(secs(131), 95), secs(58));
         assert_eq!(looped.after(secs(136), 96), secs(2));
         // It is lost again before it shows anything.
-        looped.wait(secs(133), Some(secs(200)));
+        looped.made(secs(132), at(140), Some(at(128)));
+        looped.wait(Some(at(128)));
         assert_eq!(looped.start, secs(58));
         // Something has to be left.
         let mut film = place(false);
-        film.wait(secs(9), Some(Duration::ZERO));
+        film.made(secs(9), at(9), None);
+        film.wait(Some(at(9)));
         assert_eq!(film.start, secs(58));
         film.go_on(secs(10));
-        film.wait(secs(11), None);
+        film.made(secs(11), at(11), None);
+        film.wait(None);
         assert_eq!(film.start, secs(58));
     }
 
