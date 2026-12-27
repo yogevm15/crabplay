@@ -458,7 +458,7 @@ impl Component for App {
             Message::Drag(seconds) => state.control(|player, _| {
                 player.drag(Duration::try_from_secs_f64(seconds).unwrap_or_default());
             }),
-            Message::Touching(on) => state.control(|player, _| player.touched = on),
+            Message::Touching(on) => state.control(|player, remote| player.touch(on, remote)),
             Message::Release => state.control(Player::release),
             Message::Session(msg) => self.session(msg, cx),
             Message::ShowDetails(show) => {

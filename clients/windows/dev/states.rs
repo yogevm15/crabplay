@@ -163,7 +163,7 @@ mod scene {
                 Message::Drag(to) => {
                     let mouse_down = system::mouse_down();
                     state.control(|player, _| {
-                        match (mouse_down, player.touched) {
+                        match (mouse_down, player.touched()) {
                             (true, _) => println!("drag with the mouse"),
                             (_, true) => println!("drag with a finger"),
                             _ => println!("drag"),
@@ -171,7 +171,12 @@ mod scene {
                         player.drag(Duration::from_secs_f64(to));
                     });
                 }
-                Message::Touching(on) => state.control(|player, _| player.touched = on),
+                Message::Touching(on) => state.control(|player, remote| {
+                    if player.touched() && !on {
+                        println!("release");
+                    }
+                    player.touch(on, remote);
+                }),
                 Message::Session(msg) => state.handle(msg),
                 Message::Release => {
                     println!("release");

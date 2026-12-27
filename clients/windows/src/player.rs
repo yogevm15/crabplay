@@ -17,7 +17,7 @@ pub struct Player {
     /// Shown instead of its state.
     turn: Option<Turn>,
     /// A finger is on the slider.
-    pub touched: bool,
+    touched: bool,
 }
 
 /// Where the user wants the file to go on.
@@ -122,6 +122,19 @@ impl Player {
         });
     }
 
+    /// A finger was laid on the slider, or left it: then the slider is
+    /// released.
+    pub fn touch(&mut self, on: bool, remote: &Remote) {
+        if self.touched && !on {
+            self.release(remote);
+        }
+        self.touched = on;
+    }
+
+    pub fn touched(&self) -> bool {
+        self.touched
+    }
+
     /// The slider was released, or the key that moved it.
     pub fn release(&mut self, remote: &Remote) {
         self.touched = false;
@@ -189,17 +202,19 @@ mod tests {
     fn a_slider_that_rests_was_released_unless_it_is_held() {
         let remote = Remote::new();
         let mut p = Player::new(at(10));
-        p.drag(secs(50));
-        for (mouse_down, touched) in [(true, false), (false, true)] {
-            p.touched = touched;
-            (0..5).for_each(|_| p.tick(mouse_down, &remote));
+        for touched in [false, true] {
+            p.touch(touched, &remote);
+            p.drag(secs(50));
+            (0..5).for_each(|_| p.tick(!touched, &remote));
             p.update(at(16));
             assert!(!sent(&p));
             assert_eq!(p.position(), secs(50));
         }
-        p.release(&remote);
-        assert!(sent(&p) && !p.touched);
+        p.touch(false, &remote);
+        assert!(sent(&p));
+        // The mouse leaves it while it drags.
         p.drag(secs(60));
+        p.touch(false, &remote);
         p.tick(false, &remote);
         p.tick(false, &remote);
         assert!(!sent(&p));

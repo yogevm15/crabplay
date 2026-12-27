@@ -70,9 +70,8 @@ fn controls(session: &Session, player: &Player, state: &State, links: &Links, se
             .automation_name(t().position)
             .automation_help_text(spoken)
             .on_value_changed(send.callback(Message::Drag));
-        // A slider does not say that it was released, but lets go of the
-        // pointer then. Nor does it say that it is held; a finger comes
-        // pressed, unlike the mouse.
+        // A slider says neither that it is held nor that it was released. It
+        // lets go of the mouse then; a finger comes pressed and leaves.
         Border::new()
             .on_pointer_entered(send.callback(|pointer: PointerEventInfo| {
                 Message::Touching(pointer.is_left_button_pressed)
