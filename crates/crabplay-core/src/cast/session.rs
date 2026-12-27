@@ -5,6 +5,7 @@
 //! `cast/sender/`; Chromium (BSD-3-Clause)
 //! `components/media_router/common/providers/cast/channel/`.
 
+use std::collections::VecDeque;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -84,12 +85,15 @@ pub struct Session {
     standby: bool,
 }
 
-/// The runs of apps that this program launched, by their numbers: after the
-/// connection was lost, they tell what is left of a session from what somebody
-/// else started.
-static LAUNCHED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// The runs of apps that this program launched, by their numbers, the newest
+/// first: after the connection was lost, they tell what is left of a session
+/// from what somebody else started. They stay when an app was told to end: it
+/// may take its time, and a new connection may hear later that it did.
+static LAUNCHED: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+/// So many of them are enough.
+const MAX_LAUNCHED: usize = 50;
 
-fn launched() -> MutexGuard<'static, Vec<String>> {
+fn launched() -> MutexGuard<'static, VecDeque<String>> {
     LAUNCHED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -270,7 +274,9 @@ impl Session {
             if let Some(app) = self.find(id) {
                 self.greet(&app.transport)?;
                 if self.launching.take().is_some() {
-                    launched().push(app.session.clone());
+                    let mut launched = launched();
+                    launched.push_front(app.session.clone());
+                    launched.truncate(MAX_LAUNCHED);
                 }
                 self.app = Some(app);
                 return Ok(());
@@ -330,7 +336,9 @@ impl Session {
         // It may have been asked for only a moment ago.
         if let Some(id) = self.launching.take() {
             self.wait(STOP, |s| s.find(&id).is_some())?;
-            self.app = self.find(&id);
+            // The next session of this program may have found it first.
+            let app = self.find(&id);
+            self.app = app.filter(|a| !launched().contains(&a.session));
         }
         if !self.has_app() {
             return Ok(());
@@ -338,7 +346,6 @@ impl Session {
         if let Some(app) = self.app.clone() {
             // A receiver that is hung up on too early goes on.
             self.end(&app.session, STOP)?;
-            launched().retain(|session| *session != app.session);
         }
         let bye = json!({"type": "CLOSE"});
         self.channel.send(PLATFORM, namespace::CONNECTION, &bye)

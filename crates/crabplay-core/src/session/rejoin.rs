@@ -29,7 +29,6 @@
 //! Logs (INFO): "lost X (reason); reconnecting…", "X back after N s",
 //! "gave up on X after N s".
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -37,18 +36,19 @@ use std::time::{Duration, Instant};
 use super::ways;
 use crate::ctx::Ctx;
 use crate::error::{Error, ErrorKind, Result};
-use crate::events::{Events, ReceiverState};
+use crate::events::ReceiverState;
 use crate::media::clock::SessionClock;
 use crate::net::target::{self, Target};
 use crate::types::{
     AudioInfo, Capabilities, EncodedFrame, KeyframeNeed, Mode, Sink, SinkStatus, TrackKind,
     VideoInfo, VideoProgress, Wish,
 };
+use crate::util::stop::Stop;
 
 /// Looks a receiver up again.
 pub(super) type LookUp = Arc<dyn Fn(&Target) -> Target + Send + Sync>;
 /// Connects a target (like [`ways::connect`]).
-pub(super) type Connect = Arc<dyn Fn(&Target, &Wish) -> Result<Box<dyn Sink>> + Send + Sync>;
+pub(super) type Connect = Arc<dyn Fn(&Target, &Wish, &Ctx) -> Result<Box<dyn Sink>> + Send + Sync>;
 
 /// Retry delays: `first`, doubled up to `max`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,20 +76,19 @@ pub(super) struct Rejoin {
     pub backoff: Backoff,
     pub look_up: LookUp,
     pub connect: Connect,
-    /// Where `lost`, `reconnected` and `gave-up` go.
-    pub events: Events,
+    /// The session's.
+    pub ctx: Ctx,
 }
 
 impl Rejoin {
     /// Discovery and the real protocols.
     pub fn system(window: Duration, ctx: &Ctx) -> Rejoin {
-        let ctx = ctx.clone();
         Rejoin {
             window,
             backoff: Backoff::DEFAULT,
             look_up: Arc::new(target::look_up),
-            events: ctx.events.clone(),
-            connect: Arc::new(move |t, w| ways::connect(t, w, &ctx)),
+            connect: Arc::new(ways::connect),
+            ctx: ctx.clone(),
         }
     }
 }
@@ -103,7 +102,9 @@ pub(super) fn wrap(
     wish: &Wish,
 ) -> Result<Box<dyn Sink>> {
     let (sink, retry_record) = match initial {
-        Err(e) if e.code() == Some("record-closed") => ((rejoin.connect)(target, wish)?, false),
+        Err(e) if e.code() == Some("record-closed") => {
+            ((rejoin.connect)(target, wish, &rejoin.ctx)?, false)
+        }
         result => (result?, true),
     };
     Ok(Box::new(Rejoining {
@@ -203,7 +204,9 @@ enum State {
     Away {
         since: Instant,
         outcome: Receiver<Outcome>,
-        cancel: Arc<AtomicBool>,
+        /// Ends the attempts, also one under way: it could start an app on
+        /// the receiver after the session.
+        stop: Stop,
     },
     Gone,
 }
@@ -246,17 +249,21 @@ impl Rejoining {
         info!("lost {} ({e}); reconnecting…", self.name);
         self.job
             .rejoin
+            .ctx
             .events
             .receiver(&self.name, ReceiverState::Lost, Some(&e));
         let (tx, rx) = mpsc::channel();
-        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = self.job.rejoin.ctx.stop.part();
         let worker = Worker {
             job: self.job.clone(),
             clock: self.clock.clone(),
             caps: self.caps.clone(),
             video,
             audio,
-            cancel: cancel.clone(),
+            ctx: Ctx {
+                stop: stop.clone(),
+                ..self.job.rejoin.ctx.clone()
+            },
             outcome: tx,
             last: e,
         };
@@ -270,14 +277,19 @@ impl Rejoining {
         self.state = State::Away {
             since: Instant::now(),
             outcome: rx,
-            cancel,
+            stop,
         };
     }
 
     /// Takes the worker's outcome, if there is one; returns whether the
     /// receiver has ended the session. `Err` once the worker gave up.
     fn poll(&mut self) -> Result<bool> {
-        let State::Away { since, outcome, .. } = &self.state else {
+        let State::Away {
+            since,
+            outcome,
+            stop,
+        } = &self.state
+        else {
             return Ok(false);
         };
         let secs = since.elapsed().as_secs_f64();
@@ -287,6 +299,7 @@ impl Rejoining {
                 info!("{} back after {secs:.1} s", self.name);
                 self.job
                     .rejoin
+                    .ctx
                     .events
                     .receiver(&self.name, ReceiverState::Reconnected, None);
                 self.state = State::Live {
@@ -308,6 +321,7 @@ impl Rejoining {
                 );
                 self.job
                     .rejoin
+                    .ctx
                     .events
                     .receiver(&self.name, ReceiverState::GaveUp, Some(&e));
                 Err(e)
@@ -320,6 +334,8 @@ impl Rejoining {
                 self.state = State::Gone;
                 Err(e)
             }
+            // The session is about to end.
+            Err(TryRecvError::Disconnected) if stop.requested() => Ok(false),
             Err(TryRecvError::Disconnected) => {
                 self.state = State::Gone;
                 Err(Error::process(format!(
@@ -381,7 +397,13 @@ impl Sink for Rejoining {
             }
             self.retry_record = false;
             let _ = sink.stop();
-            let mut replacement = (self.job.rejoin.connect)(&self.job.target, &self.job.wish)?;
+            let Job {
+                target,
+                wish,
+                rejoin,
+                ..
+            } = &*self.job;
+            let mut replacement = (rejoin.connect)(target, wish, &rejoin.ctx)?;
             compatible(replacement.capabilities(), &self.caps, video)?;
             if let Some(clock) = &self.clock {
                 replacement.set_clock(clock.clone());
@@ -444,8 +466,8 @@ impl Sink for Rejoining {
                 self.retire(&*sink);
                 r
             }
-            State::Away { cancel, .. } => {
-                cancel.store(true, Ordering::Release);
+            State::Away { stop, .. } => {
+                stop.request();
                 Ok(())
             }
             State::Gone => Ok(()),
@@ -467,7 +489,8 @@ struct Worker {
     caps: Capabilities,
     video: VideoInfo,
     audio: Option<AudioInfo>,
-    cancel: Arc<AtomicBool>,
+    /// Its stop ends the attempts.
+    ctx: Ctx,
     outcome: Sender<Outcome>,
     /// Why the last attempt (or the stream) failed.
     last: Error,
@@ -490,11 +513,12 @@ impl Worker {
                 return;
             }
             match self.attempt() {
-                Attempt::Back(mut sink) => {
-                    if self.cancelled() {
-                        let _ = sink.stop();
-                        return;
-                    }
+                Attempt::Back(mut sink) if self.cancelled() => {
+                    let _ = sink.stop();
+                    return;
+                }
+                _ if self.cancelled() => return,
+                Attempt::Back(sink) => {
                     if let Err(mpsc::SendError(Outcome::Back(mut sink))) =
                         self.outcome.send(Outcome::Back(sink))
                     {
@@ -534,7 +558,7 @@ impl Worker {
     }
 
     fn cancelled(&self) -> bool {
-        self.cancel.load(Ordering::Acquire)
+        self.ctx.stop.requested()
     }
 
     fn attempt(&self) -> Attempt {
@@ -550,7 +574,7 @@ impl Worker {
             again: true,
             ..job.wish
         };
-        let mut sink = match (job.rejoin.connect)(&target, &wish) {
+        let mut sink = match (job.rejoin.connect)(&target, &wish, &self.ctx) {
             Ok(s) => s,
             Err(e) => return Attempt::Failed(e),
         };
@@ -580,7 +604,7 @@ mod tests {
     use super::*;
     use crate::types::{Profile, VideoCodec};
     use crate::util::ratio::Ratio;
-    use std::sync::atomic::AtomicU32;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
     #[test]
     fn backoff_doubles_up_to_the_cap() {
@@ -681,6 +705,8 @@ mod tests {
 
     use crate::airplay::fake_mirror::{Behaviour, FakeMirror};
     use crate::airplay::session::MirrorOptions;
+    use crate::cast::fake::FakeCast;
+    use crate::session::contract;
 
     const WISH: Wish = Wish {
         latency_ms: None,
@@ -695,7 +721,7 @@ mod tests {
         let mut rejoin = Rejoin::system(window, &ctx);
         rejoin.backoff.first = Duration::from_millis(50);
         let fake = fake.clone();
-        rejoin.connect = Arc::new(move |target, wish| {
+        rejoin.connect = Arc::new(move |target, wish, _| {
             let opts = MirrorOptions {
                 feedback_timeout: Duration::from_millis(2500),
                 ..wish.into()
@@ -747,12 +773,12 @@ mod tests {
         }));
         let target = Target::airplay(fake.addr, None);
         let mut rejoin = rejoin_to(&fake, Duration::from_secs(30));
-        let first = (rejoin.connect)(&target, &WISH);
+        let first = (rejoin.connect)(&target, &WISH, &rejoin.ctx);
         let again = Arc::new(AtomicBool::new(false));
         let (connect, seen) = (rejoin.connect, again.clone());
-        rejoin.connect = Arc::new(move |target, wish| {
+        rejoin.connect = Arc::new(move |target, wish, ctx| {
             seen.store(wish.again, Ordering::Release);
-            connect(target, wish)
+            connect(target, wish, ctx)
         });
         let mut sink = wrap(&target, first, &rejoin, &WISH).unwrap();
         sink.start(&video_info(864, 1920), None).unwrap();
@@ -785,10 +811,10 @@ mod tests {
         let fake = Arc::new(FakeMirror::start(Behaviour::default()));
         let target = Target::airplay(fake.addr, None);
         let mut rejoin = rejoin_to(&fake, Duration::from_secs(30));
-        let first = (rejoin.connect)(&target, &WISH);
+        let first = (rejoin.connect)(&target, &WISH, &rejoin.ctx);
         let attempts = Arc::new(AtomicU32::new(0));
         let count = attempts.clone();
-        rejoin.connect = Arc::new(move |_, wish| {
+        rejoin.connect = Arc::new(move |_, wish, _| {
             assert!(wish.again);
             count.fetch_add(1, Ordering::Relaxed);
             Err(Error::closed("another app").with_code("taken"))
@@ -804,6 +830,77 @@ mod tests {
         assert_eq!(attempts.load(Ordering::Relaxed), 1);
     }
 
+    /// Shows pictures on `tv`, which can be lost.
+    fn cast_to(tv: &FakeCast) -> Box<dyn Sink> {
+        let ctx = Ctx::new(crate::storage::Storage::memory());
+        let mut rejoin = Rejoin::system(Duration::from_secs(60), &ctx);
+        rejoin.look_up = Arc::new(|target| {
+            std::thread::sleep(Duration::from_millis(1500));
+            target.clone()
+        });
+        let first = (rejoin.connect)(&tv.target(), &WISH, &ctx);
+        let mut sink = wrap(&tv.target(), first, &rejoin, &WISH).unwrap();
+        sink.start(&video_info(1920, 1080), None).unwrap();
+        sink
+    }
+
+    /// Pushes keyframes until `done`, for 20 s at most. The receiver must not
+    /// end the session.
+    fn push_until(sink: &mut dyn Sink, mut done: impl FnMut(SinkStatus) -> bool) {
+        let t0 = Instant::now();
+        loop {
+            assert!(t0.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(20));
+            let status = sink.push(&keyframe(t0.elapsed().as_micros() as u64 * 9 / 100));
+            let status = status.unwrap();
+            assert_ne!(status, SinkStatus::Finished);
+            if done(status) {
+                return;
+            }
+        }
+    }
+
+    fn launches(tv: &FakeCast) -> usize {
+        let log = &tv.state().log;
+        log.iter().filter(|l| l.starts_with("LAUNCH")).count()
+    }
+
+    /// The old connection still works and ends the app, which takes the TV so
+    /// long that the new one finds it there.
+    #[test]
+    fn a_cast_receiver_that_was_not_heard_comes_back() {
+        let tv = FakeCast::default();
+        tv.state().stop_time = Duration::from_millis(2500);
+        let mut sink = cast_to(&tv);
+        tv.state().network.mute = true;
+        push_until(&mut *sink, |status| status == SinkStatus::Dropped);
+        tv.state().network.mute = false;
+        push_until(&mut *sink, |status| status == SinkStatus::Accepted);
+        assert_eq!(launches(&tv), 2);
+        tv.state().stop_time = Duration::ZERO;
+        sink.stop().unwrap();
+        assert_eq!(tv.state().runs(), None);
+    }
+
+    /// Else it would start its app after the end, and end that of the next
+    /// session.
+    #[test]
+    fn an_attempt_under_way_ends_with_the_session() {
+        let tv = FakeCast::default();
+        let mut sink = cast_to(&tv);
+        contract::Screen::vanish(&tv);
+        std::thread::sleep(Duration::from_millis(100));
+        contract::Renderer::come_back(&tv);
+        tv.state().launch_time = Duration::from_secs(3);
+        push_until(&mut *sink, |_| launches(&tv) == 2);
+        sink.stop().unwrap();
+        let mut next = cast_to(&tv);
+        let t0 = Instant::now();
+        push_until(&mut *next, |_| t0.elapsed() > Duration::from_secs(4));
+        assert_eq!(launches(&tv), 3);
+        next.stop().unwrap();
+    }
+
     #[test]
     fn record_eof_restarts_setup_once() {
         for audio in [true, false] {
@@ -814,7 +911,7 @@ mod tests {
             let target = Target::airplay(receiver.addr, None);
             let wish = Wish { audio, ..WISH };
             let rejoin = rejoin_to(&receiver, Duration::ZERO);
-            let first = (rejoin.connect)(&target, &wish);
+            let first = (rejoin.connect)(&target, &wish, &rejoin.ctx);
             let mut sink = wrap(&target, first, &rejoin, &wish).unwrap();
             sink.start(&video_info(320, 180), None).unwrap();
             sink.stop().unwrap();

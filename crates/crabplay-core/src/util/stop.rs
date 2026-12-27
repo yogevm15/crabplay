@@ -10,21 +10,36 @@ use std::sync::Arc;
 /// A cloneable stop request: [`request`](Stop::request) once, every clone
 /// sees [`requested`](Stop::requested).
 #[derive(Clone, Default)]
-pub struct Stop(Arc<AtomicBool>);
+pub struct Stop(Arc<Request>);
+
+#[derive(Default)]
+struct Request {
+    made: AtomicBool,
+    /// What this is a part of.
+    whole: Option<Stop>,
+}
 
 impl Stop {
     pub fn new() -> Stop {
         Stop::default()
     }
 
+    /// For a part of what this stops: it can end on its own, too.
+    pub fn part(&self) -> Stop {
+        Stop(Arc::new(Request {
+            made: AtomicBool::default(),
+            whole: Some(self.clone()),
+        }))
+    }
+
     /// Requests the stop.
     pub fn request(&self) {
-        self.0.store(true, Ordering::SeqCst);
+        self.0.made.store(true, Ordering::SeqCst);
     }
 
     /// Whether a stop was requested.
     pub fn requested(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        self.0.made.load(Ordering::SeqCst) || self.0.whole.as_ref().is_some_and(Stop::requested)
     }
 }
 
@@ -45,5 +60,16 @@ mod tests {
         assert!(!b.requested());
         a.request();
         assert!(b.requested());
+    }
+
+    #[test]
+    fn a_part_ends_alone_or_with_the_whole() {
+        let whole = Stop::new();
+        let (one, other) = (whole.part(), whole.part());
+        one.request();
+        assert!(one.requested());
+        assert!(!whole.requested() && !other.requested());
+        whole.request();
+        assert!(other.requested());
     }
 }

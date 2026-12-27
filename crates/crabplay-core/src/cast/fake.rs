@@ -47,6 +47,8 @@ pub struct State {
     pub hesitates: bool,
     /// It takes this long to launch an app.
     pub launch_time: Duration,
+    /// And this long to end one.
+    pub stop_time: Duration,
     /// What it says when it is asked to launch one.
     pub launch_says: Option<Value>,
     /// The app closes this many times when it was just launched.
@@ -68,6 +70,7 @@ pub struct State {
     app: Option<App>,
     launching: Option<(String, Instant)>,
     closing: Option<Instant>,
+    stopping: Option<Instant>,
     media: Option<Media>,
     loads: i64,
     /// Counts what everybody is told about.
@@ -231,6 +234,11 @@ impl State {
         }
         if self.closing.is_some_and(|t| t.elapsed() > CLOSES_AFTER) {
             self.closing = None;
+            self.end();
+        }
+        if self.stopping.is_some_and(|t| t.elapsed() >= self.stop_time) {
+            self.stopping = None;
+            self.media = None;
             self.end();
         }
         if let Some(media) = &mut self.media {
@@ -637,9 +645,8 @@ impl Connection {
                 state.log.push("STOP".into());
                 let session = state.app.as_ref().map(|a| a.session.clone());
                 if session.as_deref() == payload["sessionId"].as_str() {
-                    state.app = None;
-                    state.media = None;
-                    state.receiver_news += 1;
+                    state.stopping.get_or_insert_with(Instant::now);
+                    state.tick();
                 } else {
                     let complaint = format!("STOP of another session: {payload}");
                     state.complaints.push(complaint);

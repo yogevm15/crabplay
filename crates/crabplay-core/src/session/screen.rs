@@ -254,7 +254,7 @@ mod tests {
         };
         let ctx = Ctx::new(crate::storage::Storage::memory());
         let mut rejoin = Rejoin::system(Duration::from_millis(500), &ctx);
-        rejoin.connect = Arc::new(|_, _| Err(Error::timeout("no answer")));
+        rejoin.connect = Arc::new(|_, _, _| Err(Error::timeout("no answer")));
         let tv = fake.clone();
         let session = std::thread::spawn(move || {
             let connect = |_: &Target, wish: &Wish| tv.connect(wish);
