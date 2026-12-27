@@ -54,8 +54,9 @@ jobs:
       - run: cargo build --release -p crabplay-windows --all-features
       # What users get has to run without anything installed.
       - run: clients/windows/package.ps1 package
-      - run: clients/windows/dev/try.ps1 package
+      - run: clients/windows/dev/try.ps1 package target/release/crabplay-windows-listen.exe
       - name: Pictures of every state
+        if: ${{ !cancelled() }}
         run: clients/windows/dev/shots.ps1 target/release/crabplay-windows-states.exe shots
       - if: always()
         uses: actions/upload-artifact@v4

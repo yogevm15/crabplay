@@ -1,11 +1,15 @@
 # Uses the packaged app like a user, through UI Automation as a screen reader
 # does, and fails if it does not do what it should:
-#   try.ps1 <directory of the package>
-param([string]$Package)
+#   try.ps1 <directory of the package> [crabplay-windows-listen.exe]
+param([string]$Package, [string]$Listen)
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms
+Add-Type -Namespace Win -Name Input -MemberDefinition @"
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool SetForegroundWindow(System.IntPtr w);
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern System.IntPtr GetForegroundWindow();
+"@
 $ui = [System.Windows.Automation.AutomationElement]
-trap { Get-Content "$config/log.txt" -ErrorAction Ignore; break }
+trap { Get-Content "$config/log.txt", "$config/said.txt" -ErrorAction Ignore; break }
 
 # A receiver that takes connections and never answers, and one that is off.
 $silent = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
@@ -50,6 +54,27 @@ function Press([string]$Name) {
     (Find $Name ([System.Windows.Automation.InvokePattern])).Invoke()
 }
 
+# Lets the window have what is typed.
+function Use-Keyboard {
+    for ($i = 0; [Win.Input]::GetForegroundWindow() -ne $app.MainWindowHandle; $i++) {
+        if ($i -gt 20) { throw "The window does not come to the front" }
+        # Windows lets only a program do this that was just used.
+        [System.Windows.Forms.SendKeys]::SendWait("%")
+        [void][Win.Input]::SetForegroundWindow($app.MainWindowHandle)
+        Start-Sleep -Milliseconds 200
+    }
+}
+
+# What has the keyboard.
+function Test-Focus([string]$Name) {
+    for ($i = 0; $i -lt 50; $i++) {
+        $focused = $ui::FocusedElement.Current.Name
+        if ($focused -eq $Name) { return }
+        Start-Sleep -Milliseconds 100
+    }
+    throw "The keyboard is at '$focused' and not at '$Name'"
+}
+
 function Stop-App {
     [void]$app.CloseMainWindow()
     if (-not $app.WaitForExit(10000)) { throw "The app does not end" }
@@ -57,18 +82,37 @@ function Stop-App {
 }
 
 Start-App $off
+if ($Listen) {
+    $listener = Start-Process $Listen $app.MainWindowHandle -PassThru -RedirectStandardOutput "$config/said.txt"
+}
 # It uses its own Windows App Runtime and no installed one.
 $app.Modules | Where-Object ModuleName -in "Microsoft.ui.xaml.dll", "Microsoft.WindowsAppRuntime.dll" | ForEach-Object {
     $_.FileName
     if (-not $_.FileName.StartsWith((Resolve-Path $Package))) { throw "That is not the app's own" }
 }
-Press "Share screen"
+# The keyboard is at the first thing to do from the start.
+Use-Keyboard
+[System.Windows.Forms.SendKeys]::SendWait("{ENTER}")
 Press "Share to $off"
 [void](Find "Try again")
+Test-Focus "Try again"
+if ($Listen) {
+    Start-Sleep 1
+    Stop-Process $listener
+    $said = Get-Content -Raw "$config/said.txt"
+    foreach ($text in "Listening", "Connecting to $off", "isn't responding. Make sure") {
+        if (-not $said.Contains($text)) { throw "Screen readers were not told '$text', but: $said" }
+    }
+}
 Press "Details"
 Press "Copy"
 Start-Sleep 1
 if ((Get-Clipboard -Raw) -notmatch $off) { throw "It copied: $(Get-Clipboard -Raw)" }
+# A window can be closed with a dialog in it.
+Press "Connect by address"
+[void](Find "IP address")
+Stop-App
+Start-App
 Press "Settings"
 (Find "Send the sound of videos" ([System.Windows.Automation.TogglePattern])).Toggle()
 Stop-App
