@@ -1,12 +1,14 @@
 package io.github.crabplay
 
 import android.content.Context
+import android.media.AudioFormat
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
 import java.io.FileNotFoundException
 import java.io.IOException
+import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 /** Tells a file that cannot be read from one that Android has no decoder for. */
@@ -45,6 +47,69 @@ fun MediaExtractor.feed(codec: MediaCodec): Boolean {
     return false
 }
 
+/** Decoded sound as 16-bit samples: files with more bits are decoded to more, too. */
+fun samples(pcm: ByteBuffer, encoding: Int): ShortArray {
+    val data = pcm.slice().order(ByteOrder.nativeOrder())
+    return when (encoding) {
+        AudioFormat.ENCODING_PCM_FLOAT -> ShortArray(data.remaining() / 4) {
+            (data.getFloat(it * 4) * 32768).toInt().coerceIn(-32768, 32767).toShort()
+        }
+        AudioFormat.ENCODING_PCM_24BIT_PACKED -> ShortArray(data.remaining() / 3) { data.getShort(it * 3 + 1) }
+        AudioFormat.ENCODING_PCM_32BIT -> ShortArray(data.remaining() / 4) { data.getShort(it * 4 + 2) }
+        else -> ShortArray(data.remaining() / 2).also { data.asShortBuffer().get(it) }
+    }
+}
+
+/**
+ * Surround sound as stereo. The speech of a film is in the centre, so that and the channels at the
+ * sides and back go to both or their side, 3 dB quieter; the bass channel is left out. All of it is
+ * scaled so that nothing clips.
+ */
+class Downmix(private val channels: Int, mask: Int) {
+    private val left = FloatArray(channels)
+    private val right = FloatArray(channels)
+
+    init {
+        // The channels come in the order of their bits.
+        var rest = if (mask.countOneBits() == channels) mask else usualMask(channels)
+        for (i in 0 until channels) {
+            val position = rest.takeLowestOneBit()
+            rest -= position
+            val gain = if (position and AudioFormat.CHANNEL_OUT_STEREO != 0) 1f else .707f
+            if (position and (LEFT or CENTRE) != 0) left[i] = gain
+            if (position and (RIGHT or CENTRE) != 0) right[i] = gain
+        }
+        val most = maxOf(left.sum(), right.sum())
+        for (side in listOf(left, right)) for (i in side.indices) side[i] /= most
+    }
+
+    fun stereo(pcm: ShortArray) = ShortArray(pcm.size / channels * 2) {
+        val gains = if (it % 2 == 0) left else right
+        var sum = 0f
+        for (i in 0 until channels) sum += pcm[it / 2 * channels + i] * gains[i]
+        sum.toInt().toShort()
+    }
+
+    private companion object {
+        const val LEFT = AudioFormat.CHANNEL_OUT_FRONT_LEFT or AudioFormat.CHANNEL_OUT_FRONT_LEFT_OF_CENTER or
+            AudioFormat.CHANNEL_OUT_SIDE_LEFT or AudioFormat.CHANNEL_OUT_BACK_LEFT
+        const val RIGHT = AudioFormat.CHANNEL_OUT_FRONT_RIGHT or AudioFormat.CHANNEL_OUT_FRONT_RIGHT_OF_CENTER or
+            AudioFormat.CHANNEL_OUT_SIDE_RIGHT or AudioFormat.CHANNEL_OUT_BACK_RIGHT
+        const val CENTRE = AudioFormat.CHANNEL_OUT_FRONT_CENTER or AudioFormat.CHANNEL_OUT_BACK_CENTER
+
+        /** For decoders that do not say. */
+        fun usualMask(channels: Int) = when (channels) {
+            3 -> AudioFormat.CHANNEL_OUT_STEREO or AudioFormat.CHANNEL_OUT_FRONT_CENTER
+            4 -> AudioFormat.CHANNEL_OUT_QUAD
+            5 -> AudioFormat.CHANNEL_OUT_QUAD or AudioFormat.CHANNEL_OUT_FRONT_CENTER
+            6 -> AudioFormat.CHANNEL_OUT_5POINT1
+            7 -> AudioFormat.CHANNEL_OUT_5POINT1 or AudioFormat.CHANNEL_OUT_BACK_CENTER
+            8 -> AudioFormat.CHANNEL_OUT_7POINT1_SURROUND
+            else -> AudioFormat.CHANNEL_OUT_STEREO
+        }
+    }
+}
+
 /** A file's first audio track as 16-bit PCM, mono or stereo. */
 class AudioDecoder(context: Context, uri: Uri) : AutoCloseable {
     class Chunk(val pcm: ShortArray, val ptsUs: Long)
@@ -55,6 +120,8 @@ class AudioDecoder(context: Context, uri: Uri) : AutoCloseable {
     private var inputDone = false
     private var outputDone = false
     private var decodedChannels = 0
+    private var encoding = AudioFormat.ENCODING_PCM_16BIT
+    private var downmix: Downmix? = null
     private var first: Chunk? = null
 
     var rate = 0
@@ -90,6 +157,10 @@ class AudioDecoder(context: Context, uri: Uri) : AutoCloseable {
     private fun setOutput(format: MediaFormat) {
         rate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
         decodedChannels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+        encoding = format.getInteger(MediaFormat.KEY_PCM_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
+        downmix = if (decodedChannels <= 2) null else {
+            Downmix(decodedChannels, format.getInteger(MediaFormat.KEY_CHANNEL_MASK, 0))
+        }
     }
 
     /** Decodes on for a few milliseconds; the next PCM if there is some. */
@@ -103,16 +174,10 @@ class AudioDecoder(context: Context, uri: Uri) : AutoCloseable {
         val i = codec.dequeueOutputBuffer(info, 5_000)
         if (i == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) setOutput(codec.outputFormat)
         if (i < 0) return null
-        val pcm = ShortArray(info.size / 2)
-        codec.getOutputBuffer(i)!!.order(ByteOrder.nativeOrder()).asShortBuffer().get(pcm)
+        val pcm = samples(codec.getOutputBuffer(i)!!, encoding)
         codec.releaseOutputBuffer(i, false)
         if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outputDone = true
-        return if (pcm.isEmpty()) null else Chunk(firstTwoChannels(pcm), info.presentationTimeUs)
-    }
-
-    private fun firstTwoChannels(pcm: ShortArray): ShortArray {
-        val n = decodedChannels
-        return if (n <= 2) pcm else ShortArray(pcm.size / n * 2) { pcm[it / 2 * n + it % 2] }
+        return if (pcm.isEmpty()) null else Chunk(downmix?.stereo(pcm) ?: pcm, info.presentationTimeUs)
     }
 
     override fun close() {

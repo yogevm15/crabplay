@@ -7,6 +7,7 @@ import java.net.ServerSocket
 import kotlin.concurrent.thread
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -69,6 +70,14 @@ class CoreTest {
         Controller.report(old, Phase.Pairing())
         Controller.ended(old, Session.End.ByReceiver)
         assertEquals(State.Running(new.job), Controller.state.value)
+    }
+
+    @Test
+    fun `a stream that never connected has not started`() {
+        val stream = Native.streamNew()
+        assertFalse(Native.streamStarted(stream))
+        Native.streamEnd(stream)
+        assertFalse(Native.streamStarted(stream))
     }
 
     @Test

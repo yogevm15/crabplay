@@ -160,6 +160,8 @@ abstract class Session(
 
     companion object {
         const val TAG = "crabplay"
+        /** How often a still picture is sent again. */
+        const val REPEAT_MS = 100L
         private const val PIN_TIMEOUT_MIN = 5L
     }
 }

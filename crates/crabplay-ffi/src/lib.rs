@@ -9,6 +9,7 @@
 //! stream is gone (a thread that ends late) does nothing. Failures throw
 //! `CodedException` with a stable code, which the app has words for.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::path::PathBuf;
@@ -332,6 +333,17 @@ fn ask_pin(vm: &JavaVM, source: &GlobalRef) -> Result<Option<String>> {
     Ok(Some(env.get_string(&JString::from(pin))?.into()))
 }
 
+#[no_mangle]
+pub extern "system" fn Java_io_github_crabplay_Native_streamStarted(
+    _: JNIEnv,
+    _: JClass,
+    id: jlong,
+) -> jboolean {
+    with_stream(id, |s| s.started().is_some())
+        .unwrap_or(false)
+        .into()
+}
+
 /// The bytes of a direct buffer that `offset` and `size` select.
 fn direct<'a>(
     env: &mut JNIEnv,
@@ -382,7 +394,7 @@ pub extern "system" fn Java_io_github_crabplay_Native_streamVideo(
         let h264 = H264::new(micros(pts_us), keyframe != 0, true);
         // A frame the session has no room for is dropped; the stream then
         // asks for a keyframe.
-        let _ = with_stream(id, |s| s.write_h264(au, h264)).transpose()?;
+        let _ = with_stream(id, |s| s.write_h264(&padded(au), h264)).transpose()?;
         Ok(())
     });
 }
@@ -402,6 +414,19 @@ pub extern "system" fn Java_io_github_crabplay_Native_streamAudio(
         with_stream(id, |s| s.write_audio(&buf, micros(pts_us))).transpose()?;
         Ok(())
     });
+}
+
+/// A picture without changes takes a few bytes only. UxPlay decrypts it wrong
+/// if that is less than an AES block, and everything after it, too; so such a
+/// picture gets an SEI message of nothing but padding.
+fn padded(au: &[u8]) -> Cow<'_, [u8]> {
+    const PADDING: [u8; 16] = [
+        0, 0, 0, 1, 6, 3, 8, 255, 255, 255, 255, 255, 255, 255, 255, 0x80,
+    ];
+    if au.len() >= 32 {
+        return Cow::Borrowed(au);
+    }
+    Cow::Owned([&PADDING[..], au].concat())
 }
 
 fn micros(us: jlong) -> Duration {
@@ -479,6 +504,14 @@ pub extern "system" fn Java_io_github_crabplay_Native_streamEnd(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_picture_is_shorter_than_an_aes_block() {
+        let still = [0, 0, 0, 1, 0x41, 0x9a, 0x02, 0x04];
+        let sent = padded(&still);
+        assert!(sent.len() >= 16 && sent.ends_with(&still));
+        assert_eq!(*padded(&[7; 32]), [7; 32]);
+    }
 
     #[test]
     fn late_calls_find_nothing() {
