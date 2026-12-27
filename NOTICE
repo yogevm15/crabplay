@@ -10,6 +10,10 @@ h264enc/tables.rs) are derived in part from openh264
 (https://github.com/cisco/openh264), Copyright Cisco Systems, licensed under
 the BSD 2-Clause License (crates/crabplay-core/LICENSES).
 
+The Opus encoder is libopus (https://opus-codec.org), Copyright Xiph.Org, Skype
+Limited, Octasic, Jean-Marc Valin and others, licensed under the BSD 3-Clause
+License (crates/crabplay-core/LICENSES).
+
 The AAC encoder is ruaac (https://github.com/jmg049/ruaac), Copyright Jack
 Geraghty, licensed under the MIT License (crates/crabplay-core/LICENSES).
 

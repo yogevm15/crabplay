@@ -41,8 +41,8 @@ connects, which then goes on by itself.
 
 ## Build
 
-Needs the Android SDK (platform 37.1) with the NDK, a JDK 21, Rust with the
-Android targets and `cargo-ndk`:
+Needs the Android SDK (platform 37.1) with the NDK, a JDK 21, CMake, Rust with
+the Android targets and `cargo-ndk`:
 
 ```sh
 rustup target add aarch64-linux-android x86_64-linux-android
