@@ -96,7 +96,7 @@ fn error(e: ruaac::EncodeError) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::media::oracle::{chord, snr};
+    use crate::media::oracle::chord;
 
     #[test]
     fn frames_and_their_times() {
@@ -133,7 +133,8 @@ mod tests {
     #[test]
     #[cfg(feature = "ffmpeg")]
     fn ffmpeg_decodes_it() {
-        use crate::media::{ffmpeg::tests::real_ffmpeg, oracle::read_back};
+        use crate::media::ffmpeg::tests::real_ffmpeg;
+        use crate::media::oracle::{read_back, snr};
         if real_ffmpeg().is_none() {
             return;
         }

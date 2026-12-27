@@ -16,7 +16,7 @@ pub mod fanout;
 #[cfg(feature = "ffmpeg")]
 pub mod ffmpeg;
 // Until a player uses it.
-#[cfg_attr(not(test), expect(dead_code))]
+#[cfg_attr(not(all(test, feature = "ffmpeg")), expect(dead_code))]
 pub mod fmp4;
 pub mod h264;
 #[cfg(feature = "h264")]

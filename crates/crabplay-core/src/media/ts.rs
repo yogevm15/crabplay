@@ -330,8 +330,6 @@ fn crc32(data: &[u8]) -> u32 {
 mod tests {
     use super::*;
     use crate::codec::fuzz::Rng;
-    use crate::types::VIDEO_CLOCK_RATE;
-    use crate::util::time::rescale;
 
     fn config() -> AvcConfig {
         AvcConfig {
@@ -578,6 +576,8 @@ mod tests {
     #[cfg(feature = "ffmpeg")]
     fn ffmpeg_reads_it() {
         use crate::media::{aac, oracle};
+        use crate::types::VIDEO_CLOCK_RATE;
+        use crate::util::time::rescale;
         let Some((config, frames)) = oracle::h264(&["-tune", "zerolatency", "-g", "10"]) else {
             return;
         };
