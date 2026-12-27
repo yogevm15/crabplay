@@ -27,8 +27,6 @@ use std::ffi::OsString;
 #[cfg(feature = "ffmpeg")]
 use std::fs::File;
 use std::path::Path;
-#[cfg(feature = "ffmpeg")]
-use std::process::{Command as StdCommand, Stdio};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -213,59 +211,21 @@ fn probe_input(ffmpeg: &Path, url: &OsString) -> InputInfo {
         debug!("ffprobe not found; not probing the input");
         return InputInfo::default();
     };
-    let child = ffmpeg::command(&ffprobe)
+    let mut ffprobe = ffmpeg::command(&ffprobe);
+    ffprobe
         .args(["-v", "error", "-show_entries", PROBED])
         .args(["-of", "compact"])
-        .arg(url)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn();
-    let mut child = match child {
-        Ok(c) => c,
-        Err(e) => {
-            debug!("cannot run {}: {e}", ffprobe.display());
-            return InputInfo::default();
-        }
-    };
-    let read = |pipe: Option<Box<dyn std::io::Read + Send>>| {
-        std::thread::spawn(move || {
-            let mut s = Vec::new();
-            if let Some(mut p) = pipe {
-                let _ = p.read_to_end(&mut s);
-            }
-            String::from_utf8_lossy(&s).into_owned()
-        })
-    };
-    let out = read(child.stdout.take().map(|p| Box::new(p) as _));
-    let err = read(child.stderr.take().map(|p| Box::new(p) as _));
-    let deadline = Instant::now() + PROBE_TIMEOUT;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break Some(s),
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
-            _ => {
-                warn!("ffprobe did not finish; going on without it");
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-        }
-    };
-    let out = out.join().unwrap_or_default();
-    let err = err.join().unwrap_or_default();
-    match status {
-        Some(s) if s.success() => {
+        .arg(url);
+    match ffmpeg::output_within(&mut ffprobe, PROBE_TIMEOUT) {
+        Ok(out) => {
             let info = parse_ffprobe(&out);
             debug!("ffprobe: {info:?}");
             info
         }
-        Some(s) => {
-            let last = err.lines().last().unwrap_or("").trim();
-            warn!("ffprobe failed ({s}): {last}");
+        Err(e) => {
+            warn!("ffprobe: {e}; going on without it");
             InputInfo::default()
         }
-        None => InputInfo::default(),
     }
 }
 
