@@ -194,7 +194,12 @@ impl Contact {
         let name = self.label();
         let mut first = None;
         let mut remember = false;
+        let mut cut_off = false;
         for (i, way) in self.ways.iter().enumerate() {
+            // A renderer fetches the picture from here as it does the file.
+            if cut_off && way.protocol == Protocol::Dlna {
+                continue;
+            }
             let target = self.place.target(way.protocol);
             let e = match target.and_then(|target| open(&target, way.how)) {
                 Ok(opened) => {
@@ -213,7 +218,9 @@ impl Contact {
             }
             // Another file may do better, but a connection that fails takes
             // its time every time.
-            remember |= e.kind() != ErrorKind::Unsupported || e.code() == Some("blocked");
+            let blocked = e.code() == Some("blocked");
+            remember |= e.kind() != ErrorKind::Unsupported || blocked;
+            cut_off |= blocked && way.protocol == Protocol::Dlna;
             first.get_or_insert(e);
         }
         Err(first.unwrap_or_else(|| Error::unsupported(format!("{name} cannot play this"))))
@@ -484,5 +491,23 @@ mod tests {
         // But a firewall will be there again.
         assert_eq!(refused(Some("blocked")).len(), 3);
         assert_eq!(refused(None), ["airplay mirrors"]);
+    }
+
+    /// The user can open the firewall: nothing else may seem to work first.
+    #[test]
+    fn a_firewall_blocks_the_picture_like_the_file() {
+        let ctx = Ctx::new(Storage::memory());
+        let renderer = Receiver {
+            dlna: Some(dlna("TV", "10.0.0.5")),
+            ..Receiver::default()
+        };
+        let place = Place::Found(Box::new(renderer));
+        let contact = Contact::new(place, Kind::Video, None, &ctx.storage);
+        let (tried, e) = connect(&contact, &ctx, |way| match way {
+            "dlna plays" => Err(Error::unsupported("no request").with_code("blocked")),
+            _ => Ok(()),
+        });
+        assert_eq!(tried, ["dlna plays"]);
+        assert_eq!(e.unwrap().code(), Some("blocked"));
     }
 }

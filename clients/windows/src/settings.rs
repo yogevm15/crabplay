@@ -57,7 +57,7 @@ pub struct Added {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
     /// What the receiver used last was known by, its
-    /// [id](crate::model::Receiver::id) first.
+    /// [id](crate::receiver::Receiver::id) first.
     pub receiver: Vec<String>,
     pub added: Vec<Added>,
     pub resolution: Option<(u32, u32)>,

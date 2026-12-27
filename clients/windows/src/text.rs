@@ -130,6 +130,8 @@ texts! {
     cast_about
     miracast_about
     dlna_about
+    /// For every method of a speaker.
+    speaker_about
 
     // Windows' own wireless displays.
     nearby
@@ -173,6 +175,8 @@ texts! {
     // While it plays. `{}`: the name of a receiver.
     connecting
     waiting
+    /// After a while when it has to connect to this computer.
+    waiting_reach
     waiting_long
     /// The receiver may be asking whether to allow this.
     allow
@@ -235,7 +239,10 @@ texts! {
     copy
     firewall_settings
     /// Added when a method fails that the user chose; `{}`: a protocol.
+    you_chose
+    /// Buttons: with the best method instead of that one; with another file.
     try_automatic
+    another_file
     receiver_left
     receiver_left_hint
     no_answer

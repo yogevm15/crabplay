@@ -8,9 +8,10 @@ use crabplay_client::Msg;
 use crabplay_core::{Discovery, Kind, Options, Protocol, ScreenSource, Stopper};
 use windows_reactor::*;
 
-use crate::model::{self, Ffmpeg, Page, Prompt, Receiver, State, What};
+use crate::model::{self, Ffmpeg, Page, Prompt, State, What};
 use crate::player::Player;
 use crate::previews::{Lister, News};
+use crate::receiver::Receiver;
 use crate::settings::{self, Settings};
 use crate::system::{self, FileKind, Window};
 use crate::text::{self, Language};
@@ -61,8 +62,8 @@ pub enum Message {
     InstallFfmpeg,
     Installed(Result<(), String>),
 
-    PlayVideo,
-    PlayMusic,
+    /// A file of this kind.
+    Play(Kind),
     Picked(Option<What>, Receiver),
     Dropped(Vec<PathBuf>),
     Listed(News),
@@ -71,16 +72,26 @@ pub enum Message {
 
     Stop,
     PlayOrPause,
-    /// Forward or back.
-    Skip(bool),
+    Skip {
+        forward: bool,
+        /// The key is held down: only [`Message::Release`] sends the receiver
+        /// there.
+        held: bool,
+    },
     /// The slider is where the file should go on, in seconds.
     Drag(f64),
+    /// A finger is on the slider, or is not any more.
+    Touching(bool),
     Release,
     Session(Msg),
     ShowDetails(bool),
     ShowFailure(bool),
     CopyFailure,
     Retry,
+    /// The same with the best method instead of the one the user chose.
+    TryAutomatic,
+    /// Another file instead of the one that failed.
+    AnotherFile,
     Dismiss,
 
     Typed(String),
@@ -94,8 +105,7 @@ impl Message {
     pub fn send(kind: Kind) -> Message {
         match kind {
             Kind::Screen => Message::Go(Page::Share),
-            Kind::Video => Message::PlayVideo,
-            Kind::Audio => Message::PlayMusic,
+            Kind::Video | Kind::Audio => Message::Play(kind),
         }
     }
 }
@@ -154,6 +164,7 @@ impl App {
             state.found(discovery.devices());
             self.asked += 1;
         }
+        state.mouse_down = system::mouse_down();
         state.tick();
         if self.asked >= ASK_AGAIN {
             self.ask(self.state.unanswered(), cx);
@@ -190,6 +201,12 @@ impl App {
         self.ask(asked.into_iter().collect(), cx);
     }
 
+    fn retry(&mut self, cx: &ComponentContext<Self>) {
+        if let Some((what, to)) = self.state.failed() {
+            self.start(what, to, cx);
+        }
+    }
+
     fn go(&mut self, page: Page, cx: &ComponentContext<Self>) {
         self.state.open(page);
         self.lister = (page == Page::Share).then(|| {
@@ -200,10 +217,14 @@ impl App {
         });
     }
 
-    fn pick(&mut self, kind: FileKind, what: fn(PathBuf) -> What, cx: &ComponentContext<Self>) {
-        // The list may change while the user looks for the file.
-        let (Some(window), Some(to)) = (self.window, self.state.ready().cloned()) else {
+    /// Lets the user choose a file for `to`.
+    fn pick(&mut self, kind: Kind, to: Option<Receiver>, cx: &ComponentContext<Self>) {
+        let (Some(window), Some(to)) = (self.window, to) else {
             return;
+        };
+        let (files, what): (_, fn(PathBuf) -> What) = match kind {
+            Kind::Audio => (MUSIC, What::Audio),
+            Kind::Screen | Kind::Video => (VIDEO, What::Video),
         };
         // A double click asks twice.
         if std::mem::replace(&mut self.picking, true) {
@@ -211,7 +232,7 @@ impl App {
         }
         let done = cx.completion();
         std::thread::spawn(move || {
-            let file = system::pick_file(window, kind);
+            let file = system::pick_file(window, files);
             let _ = done.complete(Message::Picked(file.map(what), to));
         });
     }
@@ -385,8 +406,11 @@ impl Component for App {
                 };
             }
 
-            Message::PlayVideo => self.pick(VIDEO, What::Video, cx),
-            Message::PlayMusic => self.pick(MUSIC, What::Audio, cx),
+            // The list may change while the user looks for the file.
+            Message::Play(kind) => {
+                let to = state.ready().cloned();
+                self.pick(kind, to, cx);
+            }
             Message::Picked(what, to) => {
                 self.picking = false;
                 if let Some(what) = what {
@@ -425,10 +449,16 @@ impl Component for App {
                 }
             }
             Message::PlayOrPause => state.control(|player, remote| player.play_or_pause(remote)),
-            Message::Skip(forward) => state.control(|player, remote| player.skip(forward, remote)),
+            Message::Skip { forward, held } => state.control(|player, remote| {
+                player.skip(forward);
+                if !held {
+                    player.release(remote);
+                }
+            }),
             Message::Drag(seconds) => state.control(|player, _| {
                 player.drag(Duration::try_from_secs_f64(seconds).unwrap_or_default());
             }),
+            Message::Touching(on) => state.control(|player, remote| player.touch(on, remote)),
             Message::Release => state.control(Player::release),
             Message::Session(msg) => self.session(msg, cx),
             Message::ShowDetails(show) => {
@@ -446,9 +476,16 @@ impl Component for App {
                     system::copy_text(window, text);
                 }
             }
-            Message::Retry => {
-                if let Some(notice) = state.notice.take() {
-                    self.start(notice.what, notice.to, cx);
+            Message::Retry => self.retry(cx),
+            Message::TryAutomatic => {
+                if let Some((_, to)) = state.failed() {
+                    self.choose_method(to.id(), None, cx);
+                    self.retry(cx);
+                }
+            }
+            Message::AnotherFile => {
+                if let Some((kind, to)) = state.instead() {
+                    self.pick(kind, Some(to), cx);
                 }
             }
             Message::Dismiss => state.notice = None,

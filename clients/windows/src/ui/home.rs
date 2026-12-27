@@ -6,7 +6,8 @@ use windows_reactor::*;
 use super::parts::*;
 use super::{Links, Send};
 use crate::app::Message;
-use crate::model::{Ffmpeg, Look, Note, Notice, Receiver, State};
+use crate::model::{Ffmpeg, Look, Notice, Remedy, State};
+use crate::receiver::Receiver;
 use crate::text::{t, with};
 
 const FFMPEG: &str = "https://ffmpeg.org/download.html#build-windows";
@@ -112,8 +113,7 @@ fn top(state: &State, links: &Links, send: &Send) -> Grid {
 fn receivers(state: &State, send: &Send) -> View {
     let width = item_width(state, f64::INFINITY);
     let items = state.receivers.iter().map(|r| {
-        let note = r.note.as_ref().map(Note::text);
-        let spoken = [Some(r.name.clone()), note].into_iter().flatten();
+        let spoken = [Some(r.name.clone()), r.about()].into_iter().flatten();
         keyed(
             r.id(),
             GridViewItem::new()
@@ -126,7 +126,11 @@ fn receivers(state: &State, send: &Send) -> View {
     let select = send.clone();
     GridView::new()
         .automation_name(t().receivers)
-        .margin(OVERHANG)
+        // A grid view keeps some room below, too.
+        .margin(Thickness {
+            bottom: -14.0,
+            ..OVERHANG
+        })
         .keyed_items(items)
         .selected_index(state.chosen_index())
         .on_selection_changed(move |index: Option<usize>| {
@@ -139,19 +143,16 @@ fn receivers(state: &State, send: &Send) -> View {
 
 /// Whether there is a choice of how to reach it.
 fn several(r: &Receiver) -> bool {
-    r.methods.len() > 1
+    r.methods().len() > 1
 }
 
 /// Every row has room for a note: those of a grid view are as high as the first
 /// one.
 fn receiver(r: &Receiver, look: Look, width: f64, send: &Send) -> View {
-    let icon = match r.takes(Kind::Screen) || r.takes(Kind::Video) {
-        true => SCREEN,
-        false => SPEAKER,
-    };
+    let icon = if r.music_only() { SPEAKER } else { SCREEN };
     let mut words: Vec<View> = vec![line(body(&r.name)).tooltip(&*r.name)];
-    if let Some(note) = &r.note {
-        words.push(line(quiet(note.text(), 12.0, look)).into());
+    if let Some(about) = r.about() {
+        words.push(line(quiet(&about, 12.0, look)).tooltip(about));
     }
     let mut buttons: Vec<View> = Vec::new();
     if several(r) {
@@ -190,10 +191,8 @@ fn receiver(r: &Receiver, look: Look, width: f64, send: &Send) -> View {
 fn options(r: &Receiver, look: Look, send: &Send) -> View {
     let ask = with(t().how_to_connect, &r.name);
     let choice = |method: Option<Protocol>| {
-        let (name, about) = match method {
-            None => (t().automatic_best.to_owned(), t().automatic_about),
-            Some(p) => (p.to_string(), trade_off(p)),
-        };
+        let name = method.map_or(t().automatic_best.to_owned(), |m| m.to_string());
+        let about = r.trade_off(method);
         let (id, send) = (r.id().to_owned(), send.clone());
         RadioButton::new()
             .group_name(r.id())
@@ -205,8 +204,8 @@ fn options(r: &Receiver, look: Look, send: &Send) -> View {
             .content(column(1.0, (body(&name), quiet(about, 12.0, look))))
             .into()
     };
-    let methods = r.methods.iter().map(|m| choice(Some(*m)));
-    let choices: Vec<View> = [choice(None)].into_iter().chain(methods).collect();
+    let methods = r.methods().into_iter().map(Some);
+    let choices: Vec<View> = [None].into_iter().chain(methods).map(choice).collect();
     let choices = column(12.0, (strong(&ask), column(8.0, choices))).max_width(300.0);
     Button::new()
         .style(ButtonStyle::Subtle)
@@ -218,16 +217,6 @@ fn options(r: &Receiver, look: Look, send: &Send) -> View {
             Flyout::rich(Border::new().content(choices))
                 .placement(FlyoutPlacement::BottomEdgeAlignedRight),
         )
-}
-
-/// What speaks for a method, and against it.
-fn trade_off(method: Protocol) -> &'static str {
-    match method {
-        Protocol::AirPlay => t().airplay_about,
-        Protocol::Cast => t().cast_about,
-        Protocol::Miracast => t().miracast_about,
-        Protocol::Dlna => t().dlna_about,
-    }
 }
 
 /// The way to Windows' own wireless displays: it lets no program send to those
@@ -243,8 +232,8 @@ fn nearby(state: &State, send: &Send) -> View {
         .automation_name(format!("{}. {about}", t().nearby))
         .horizontal_alignment(HorizontalAlignment::Stretch)
         .horizontal_content_alignment(HorizontalAlignment::Stretch)
-        // Its icon is in line with those of the list.
-        .padding(Thickness::new(16.0, 8.0, 16.0, 8.0))
+        // Its icons are in line with those of the list.
+        .padding(Thickness::new(16.0, 8.0, 21.0, 8.0))
         .on_click(send.callback(|()| Message::Nearby))
         .content(
             Grid::new()
@@ -380,10 +369,8 @@ fn no_ffmpeg(state: &State, links: &Links, send: &Send) -> Option<View> {
                 .navigate_uri(FFMPEG)
                 .expect("a valid address")
                 .content(t().ffmpeg_download);
-            let buttons = row(
-                8.0,
-                (install(t().try_again), by_hand, toggle(*details, send)),
-            );
+            let hyperlinks = vec![by_hand.into(), toggle(*details, send).into()];
+            let buttons = to_do(vec![install(t().try_again).into()], hyperlinks);
             (t().ffmpeg_failed, t().ffmpeg_by_hand, buttons)
         }
     };
@@ -405,26 +392,37 @@ fn failed(notice: &Notice, look: Look, links: &Links, send: &Send) -> View {
     } else {
         t().start_again
     };
-    let first = Button::new().element_ref(&links.start.control);
-    let first = match notice.can_retry() {
-        true => first
-            .on_click(send.callback(|()| Message::Retry))
-            .content(again),
-        false => first
-            .on_click(send.callback(|()| Message::Dismiss))
-            .content(t().dismiss),
+    let button = |label: &str, message: fn() -> Message| {
+        Button::new()
+            .on_click(send.callback(move |()| message()))
+            .content(label)
     };
-    let mut buttons: Vec<View> = vec![first.into()];
+    let mut buttons: Vec<Button> = notice
+        .remedies
+        .iter()
+        .map(|remedy| match remedy {
+            Remedy::Again => button(again, || Message::Retry),
+            Remedy::Automatic => button(t().try_automatic, || Message::TryAutomatic),
+            Remedy::AnotherFile => button(t().another_file, || Message::AnotherFile),
+        })
+        .collect();
+    if buttons.is_empty() {
+        buttons.push(button(t().dismiss, || Message::Dismiss));
+    }
+    let first = buttons.remove(0).element_ref(&links.start.control);
+    let buttons = [first].into_iter().chain(buttons).map(Into::into).collect();
+    let mut hyperlinks: Vec<View> = Vec::new();
     if notice.blocked {
         let settings = HyperlinkButton::new()
             .navigate_uri(FIREWALL)
             .expect("a valid address")
             .content(t().firewall_settings);
-        buttons.push(settings.into());
+        hyperlinks.push(settings.into());
     }
     if !notice.detail.is_empty() {
-        buttons.push(toggle(notice.details, send).into());
+        hyperlinks.push(toggle(notice.details, send).into());
     }
+    let actions = to_do(buttons, hyperlinks);
     let tone = if notice.error {
         Tone::Critical
     } else {
@@ -435,13 +433,28 @@ fn failed(notice: &Notice, look: Look, links: &Links, send: &Send) -> View {
         look,
         &notice.title,
         &notice.hint,
-        Some(row(8.0, buttons)),
+        Some(actions),
         Some(send),
     )];
     if notice.details {
         lines.push(details(&notice.detail, send));
     }
     column(4.0, lines).into()
+}
+
+/// The buttons of a message, and the links beside or below them: more than two
+/// in a row do not fit into a narrow window.
+fn to_do(mut buttons: Vec<View>, mut hyperlinks: Vec<View>) -> StackPanel {
+    if buttons.len() + hyperlinks.len() <= 2 {
+        buttons.append(&mut hyperlinks);
+    }
+    let mut lines: Vec<View> = vec![row(8.0, buttons).into()];
+    if !hyperlinks.is_empty() {
+        // Their text begins where the sentence does.
+        let left = Thickness::new(-11.0, 0.0, 0.0, 0.0);
+        lines.push(row(0.0, hyperlinks).margin(left).into());
+    }
+    column(4.0, lines)
 }
 
 fn toggle(shown: bool, send: &Send) -> HyperlinkButton {
@@ -485,7 +498,7 @@ fn message(
         Tone::Caution => WARNING,
         Tone::Critical => ERROR,
     };
-    let mut lines: Vec<View> = vec![strong(title).into(), body(sentence).into()];
+    let mut lines: Vec<View> = vec![body(sentence).into()];
     if let Some(buttons) = buttons {
         lines.push(buttons.margin(above(8.0)).into());
     }
@@ -495,7 +508,14 @@ fn message(
             .margin(above(beside(look)))
             .vertical_alignment(VerticalAlignment::Top)
             .into(),
-        column(4.0, lines).grid_column(1).into(),
+        strong(title).grid_column(1).into(),
+        // Also below the button in the corner: the window may be narrow.
+        column(4.0, lines)
+            .grid_row(1)
+            .grid_column(1)
+            .grid_column_span(2)
+            .margin(above(4.0))
+            .into(),
     ];
     if let Some(send) = closing {
         parts.push(
@@ -503,8 +523,9 @@ fn message(
                 .grid_column(2)
                 .style(ButtonStyle::Subtle)
                 .vertical_alignment(VerticalAlignment::Top)
-                // In the corner, with its icon in line with the title.
-                .margin(Thickness::new(0.0, -6.0, -8.0, 0.0))
+                // In the corner, with its icon in line with the title, whose
+                // row it does not make higher.
+                .margin(Thickness::new(0.0, -6.0, -8.0, -12.0))
                 .automation_name(t().dismiss)
                 .on_click(send.callback(|()| Message::Dismiss))
                 .content(glyph(CLOSE, 12.0))
@@ -514,6 +535,7 @@ fn message(
     card(
         Grid::new()
             .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
+            .rows([GridLength::Auto, GridLength::Auto])
             .column_spacing(12.0)
             .margin(16.0)
             .children(parts),

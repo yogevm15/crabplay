@@ -53,12 +53,13 @@ function Shot([string]$Name, [string[]]$Arguments, [string]$Press) {
 $themes = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
 $access = "HKCU:\Software\Microsoft\Accessibility"
 New-Item -Force $themes, $access | Out-Null
-$states = @("searching", "nothing-found", "one", "several", "undecided", "away", "many", "notes", "speaker",
+$states = @("searching", "nothing-found", "one", "several", "undecided", "away", "many", "notes", "twins", "speaker",
     "nearby-failed", "no-ffmpeg", "installing", "not-installed", "address", "added", "added-only", "added-away",
-    "share", "share-closed", "connecting", "connecting-long", "allow", "allow-long", "pin", "pin-again", "playing",
+    "share", "share-closed", "connecting", "connecting-firewall", "connecting-long", "allow", "allow-long", "pin", "pin-again", "playing",
     "music", "player", "player-paused", "player-loading", "player-music", "player-plain", "player-reconnecting",
     "sharing-details", "sharing-soon", "sharing-behind", "slow", "lowered", "reconnecting", "error",
-    "error-details", "refused", "blocked", "taken", "not-playable", "only-music", "ended-by-receiver", "settings")
+    "error-details", "refused", "blocked", "taken", "not-playable", "method-failed", "method-blocked",
+    "only-music", "ended-by-receiver", "settings")
 $options = "How to connect to Living Room"
 
 foreach ($light in 1, 0) {
@@ -67,17 +68,19 @@ foreach ($light in 1, 0) {
     $theme = @("dark", "light")[$light]
     foreach ($s in $states) { Shot "$s-$theme" @($s) }
     Shot "methods-$theme" @("methods") $options
+    Shot "speaker-methods-$theme" @("speaker") "How to connect to Kitchen speaker"
 }
 Set-ItemProperty $themes AppsUseLightTheme 1 -Type DWord
 Shot "methods-narrow" @("methods", "340", "560") $options
-foreach ($s in "notes", "speaker", "share", "player", "player-plain", "sharing-details", "settings", "blocked", "error-details") {
+foreach ($s in "notes", "twins", "speaker", "share", "player", "player-plain", "sharing-soon", "sharing-details", "settings",
+    "not-installed", "blocked", "not-playable", "method-blocked", "connecting-long", "error-details") {
     Shot "$s-narrow" @($s, "340", "560")
     Shot "$s-wide" @($s, "980", "700")
 }
 Set-ItemProperty $access TextScaleFactor 200 -Type DWord
 Shot "methods-large-text" @("methods") $options
-foreach ($s in "notes", "speaker", "many", "nothing-found", "no-ffmpeg", "share", "allow-long", "pin", "player", "slow",
-    "sharing-details", "settings", "error-details") {
+foreach ($s in "notes", "twins", "speaker", "many", "nothing-found", "no-ffmpeg", "not-installed", "share", "allow-long", "pin", "player", "slow",
+    "sharing-soon", "sharing-details", "settings", "not-playable", "method-blocked", "error-details") {
     Shot "$s-large-text" @($s)
 }
 Set-ItemProperty $access TextScaleFactor 100 -Type DWord

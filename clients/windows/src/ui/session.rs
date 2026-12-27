@@ -52,6 +52,8 @@ pub fn view(session: &Session, state: &State, links: &Links, send: &Send) -> Vie
 fn controls(session: &Session, player: &Player, state: &State, links: &Links, send: &Send) -> View {
     /// As high as a slider, so that a bar takes its place.
     const HEIGHT: f64 = 32.0;
+    // Also after a loss: what has the keyboard keeps it, and Space never gets
+    // to the button that stops everything.
     let listens = session.playing().is_some();
     let (position, length) = (player.position(), player.length());
     let end = length.unwrap_or_default().as_secs_f64();
@@ -68,9 +70,13 @@ fn controls(session: &Session, player: &Player, state: &State, links: &Links, se
             .automation_name(t().position)
             .automation_help_text(spoken)
             .on_value_changed(send.callback(Message::Drag));
-        // A slider does not say that it was released, but lets go of the
-        // pointer then.
+        // A slider says neither that it is held nor that it was released. It
+        // lets go of the mouse then; a finger comes pressed and leaves.
         Border::new()
+            .on_pointer_entered(send.callback(|pointer: PointerEventInfo| {
+                Message::Touching(pointer.is_left_button_pressed)
+            }))
+            .on_pointer_exited(send.callback(|_: PointerEventInfo| Message::Touching(false)))
             .on_pointer_capture_lost(send.callback(|()| Message::Release))
             .content(slider)
             .into()
@@ -123,7 +129,10 @@ fn controls(session: &Session, player: &Player, state: &State, links: &Links, se
             .padding(0.0)
             .is_enabled(listens)
             .automation_name(&label)
-            .on_click(send.callback(move |()| Message::Skip(forward)))
+            .on_click(send.callback(move |()| Message::Skip {
+                forward,
+                held: false,
+            }))
             .content(glyph(icon, 20.0))
             .tooltip(label)
     };
@@ -196,8 +205,8 @@ fn status(session: &Session, state: &State) -> View {
         .max_width(item_width(state, f64::INFINITY) - ICON - GAP)
         .text_alignment(TextAlignment::Center)
         .into()];
-    let playing = session.phase == Phase::Playing;
-    if !words.is_empty() && (playing || session.needs_a_look()) {
+    let shows_picture = session.phase == Phase::Playing && session.player.is_none();
+    if shows_picture || session.needs_a_look() {
         let (icon, tone) = match (session.needs_a_look(), session.troubled()) {
             (_, true) => (WARNING, Tone::Caution),
             (true, _) => (INFO, Tone::Plain),
@@ -210,7 +219,10 @@ fn status(session: &Session, state: &State) -> View {
         parts.insert(0, icon.into());
     }
     row(GAP, parts)
-        .margin(above(4.0))
+        .margin(above(match session.player {
+            Some(_) => 16.0,
+            None => 4.0,
+        }))
         .min_height(2.0 * look.line(14.0))
         .horizontal_alignment(HorizontalAlignment::Center)
         .into()
