@@ -35,6 +35,8 @@ install -Dm755 target/release/crabplay-gnome ~/.local/bin/crabplay-gnome
 install -Dm644 -t ~/.local/share/applications clients/gnome/data/*.desktop
 install -Dm644 -t ~/.local/share/metainfo clients/gnome/data/*.metainfo.xml
 cp -r clients/gnome/data/icons ~/.local/share/
+# the desktop's PATH may lack ~/.local/bin:
+sed -i "s|^Exec=|&$HOME/.local/bin/|" ~/.local/share/applications/io.github.crabplay.Gnome.desktop
 # offer it in the file manager's "Open With":
 update-desktop-database ~/.local/share/applications
 ```

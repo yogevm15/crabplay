@@ -65,8 +65,12 @@ newer), for the current user:
 
 ```sh
 tar -xzf crabplay-*-linux-x86_64.tar.gz --strip-components=1 -C ~/.local
+sed -i "s|^Exec=|&$HOME/.local/bin/|" ~/.local/share/applications/io.github.crabplay.Gnome.desktop
 update-desktop-database ~/.local/share/applications
 ```
+
+With that path, the desktop finds the app at once. The command `crabplay` may need
+a new login, if there was no `~/.local/bin` before.
 
 All but the Android app need ffmpeg (6 or newer).
 
