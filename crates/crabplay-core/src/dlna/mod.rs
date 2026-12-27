@@ -1,0 +1,40 @@
+//! UPnP media renderers, which most TVs and network speakers are, by the name
+//! that people know: DLNA. A renderer gets a URL and fetches the file itself.
+
+mod control;
+mod description;
+#[cfg(test)]
+pub mod fake;
+mod formats;
+mod http;
+mod player;
+
+mod soap;
+mod xml;
+
+pub use http::Url;
+pub use player::connect_player;
+
+use crate::error::Result;
+use crate::net::receiver::Dlna;
+use crate::util::stop::Stop;
+use control::Control;
+
+/// Asks the device with the description at `url` for the renderers in it.
+pub fn describe(url: &Url) -> Result<Vec<Dlna>> {
+    let stop = Stop::new();
+    let found = |renderer: description::Renderer| {
+        let formats = Control::new(&renderer, stop.clone()).formats();
+        Dlna {
+            location: url.to_string(),
+            addr: url.addr.ip(),
+            udn: renderer.udn,
+            name: renderer.name,
+            model: renderer.model,
+            video: formats.plays("video/"),
+            audio: formats.plays("audio/"),
+        }
+    };
+    let renderers = description::fetch(url, &stop)?;
+    Ok(renderers.into_iter().map(found).collect())
+}

@@ -8,6 +8,7 @@ mod api;
 mod codec;
 mod crypto;
 mod ctx;
+mod dlna;
 mod error;
 pub mod events;
 mod media;

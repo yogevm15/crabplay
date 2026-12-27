@@ -27,11 +27,12 @@ pub fn connect(t: &Target, wish: &Wish, ctx: &Ctx) -> Result<Box<dyn Sink>> {
 }
 
 /// Connects a receiver that plays files by itself.
-pub fn connect_player(t: &Target, _: &Ctx) -> Result<Box<dyn Player>> {
+pub fn connect_player(t: &Target, ctx: &Ctx) -> Result<Box<dyn Player>> {
     match t.protocol {
         Protocol::AirPlay => Err(Error::unsupported(
             "files are only mirrored to AirPlay receivers",
         )),
+        Protocol::Dlna => crate::dlna::connect_player(t, ctx),
         other => Err(unsupported(other)),
     }
 }

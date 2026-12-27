@@ -40,10 +40,6 @@ pub mod pcm;
 #[cfg(all(target_os = "linux", feature = "portal"))]
 pub mod portal;
 #[cfg(feature = "ffmpeg")]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "no protocol that plays files is there yet")
-)]
 pub mod remux;
 #[cfg(feature = "ffmpeg")]
 pub mod screencap;

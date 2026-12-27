@@ -84,7 +84,11 @@ SECS=60 MBIT=40 DIP=6 DIP_FROM=10 DIP_TO=20 LOG=1 \
 ```
 
 To try a real session without a TV, run [UxPlay](https://github.com/FDH2/UxPlay).
-It pairs differently from TVs, so changes to pairing need a TV as well.
+It pairs differently from TVs, so changes to pairing need a TV as well. For
+DLNA there are [gmediarender](https://github.com/hzeller/gmrender-resurrect) and
+Kodi (Settings, Services, UPnP / DLNA: allow remote control). They have to run on
+another computer or in a network namespace: renderers at our own address are not
+listed.
 
 ## License
 

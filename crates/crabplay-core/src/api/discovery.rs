@@ -7,6 +7,7 @@ use super::Options;
 use crate::error::{Error, Result};
 use crate::net::discover::{self, DeviceInfo, CHOSEN};
 use crate::net::receiver::{merge, Around, Found, Receiver};
+use crate::net::ssdp::Renderers;
 use crate::storage::{Memory, Storage};
 use crate::types::Protocol;
 
@@ -18,7 +19,7 @@ pub fn discover(timeout: Duration) -> Result<Vec<DeviceInfo>> {
 
 /// [`discover`] with the storage of `options`.
 pub fn discover_with(options: &Options, timeout: Duration) -> Result<Vec<DeviceInfo>> {
-    let found = discover::discover(timeout)?;
+    let found = discover::discover(timeout, &Renderers::default())?;
     Ok(infos(merge(found), &options.ctx().storage))
 }
 
@@ -121,7 +122,10 @@ impl Discovery {
     /// Starts browsing (repeatedly, so devices that come later appear and
     /// those that are gone disappear).
     pub fn start(options: &Options) -> Result<Discovery> {
-        Discovery::spawn(options.ctx().storage, PAUSE, || discover::discover(ROUND))
+        let renderers = Renderers::default();
+        Discovery::spawn(options.ctx().storage, PAUSE, move || {
+            discover::discover(ROUND, &renderers)
+        })
     }
 
     fn spawn(

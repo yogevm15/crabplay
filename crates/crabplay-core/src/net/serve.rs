@@ -186,28 +186,54 @@ impl MediaServer {
         })
     }
 
-    /// Serves `resource` and returns its URL, a new one each time: players
-    /// keep what they fetched by URL. It ends in `.extension`, which some
-    /// players go by.
+    /// See [`Shelf::add`].
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "no protocol that plays files is there yet")
     )]
     pub fn add(&self, resource: Resource, extension: &str) -> Result<String> {
-        let path = format!("/{}.{extension}", hex::encode(&random_array::<16>()?));
-        let url = format!("http://{}{path}", self.shared.addr);
-        self.shared.resources().insert(path, Arc::new(resource));
-        Ok(url)
+        self.shelf().add(resource, extension)
     }
 
-    /// Whether the receiver asked for anything yet. If not, something between
-    /// the two, such as a firewall, may be in the way.
+    /// See [`Shelf::asked`].
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "no protocol that plays files is there yet")
     )]
     pub fn asked(&self) -> bool {
-        self.shared.asked.load(Ordering::Relaxed)
+        self.shelf().asked()
+    }
+
+    /// For a player that adds more while the file plays.
+    pub fn shelf(&self) -> Shelf {
+        Shelf(self.shared.clone())
+    }
+}
+
+/// What a server has to offer. It does not keep the server running.
+#[derive(Clone)]
+pub struct Shelf(Arc<Shared>);
+
+impl Shelf {
+    /// Serves `resource` and returns its URL, a new one each time: players
+    /// keep what they fetched by URL. It ends in `.extension`, which some
+    /// players go by.
+    pub fn add(&self, resource: Resource, extension: &str) -> Result<String> {
+        let path = format!("/{}.{extension}", hex::encode(&random_array::<16>()?));
+        let url = format!("http://{}{path}", self.0.addr);
+        self.0.resources().insert(path, Arc::new(resource));
+        Ok(url)
+    }
+
+    /// Whether the receiver asked for anything yet. If not, something between
+    /// the two, such as a firewall, may be in the way.
+    pub fn asked(&self) -> bool {
+        self.0.asked.load(Ordering::Relaxed)
+    }
+
+    /// Whether `url` leads here, also in the words of a receiver.
+    pub fn has(&self, url: &str) -> bool {
+        url.contains(&format!("//{}/", self.0.addr))
     }
 }
 

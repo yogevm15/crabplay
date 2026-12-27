@@ -107,6 +107,18 @@ impl Service for Dlna {
     fn addrs(&self) -> &[IpAddr] {
         std::slice::from_ref(&self.addr)
     }
+
+    /// Many put it at the end of their unique name, as the first version of
+    /// UUIDs has it. That tells for a TV with two addresses, one for each
+    /// network.
+    fn mac(&self) -> Option<[u8; 6]> {
+        let (_, node) = self.udn.rsplit_once('-')?;
+        let node = u64::from_str_radix(node, 16)
+            .ok()
+            .filter(|_| node.len() == 12)?;
+        let [_, _, mac @ ..] = node.to_be_bytes();
+        Some(mac)
+    }
 }
 
 impl Miracast {
@@ -510,9 +522,9 @@ fn place<'a, T: Service + 'a>(
     mut others: impl Iterator<Item = &'a T>,
 ) -> Option<usize> {
     let named = |r: &Receiver| r.names().iter().any(|n| eq_name(n, service.name()));
+    let mac = service.mac().map(plain);
+    let by_mac = |r: &Receiver| mac.is_some() && r.mac().map(plain) == mac;
     if service.addrs().is_empty() {
-        let mac = service.mac().map(plain);
-        let by_mac = |r: &Receiver| mac.is_some() && r.mac().map(plain) == mac;
         let twin = others.any(|o| eq_name(o.name(), service.name()));
         return only(rows, by_mac).or_else(|| only(rows, named).filter(|_| !twin));
     }
@@ -524,6 +536,7 @@ fn place<'a, T: Service + 'a>(
     only(rows, there)
         .filter(|_| alone)
         .or_else(|| only(rows, |r| there(r) && named(r)))
+        .or_else(|| only(rows, by_mac))
 }
 
 /// The only row for which `is` holds.
@@ -674,6 +687,22 @@ pub(crate) mod tests {
             );
             assert_eq!(all.len(), 13);
             assert!(rows(&all).contains(&("Livingroom (2)", "ACDM".into())));
+        }
+    }
+
+    /// With a cable it answers DLNA there, but AirPlay on Wi-Fi.
+    #[test]
+    fn a_renderer_on_another_address_is_known_by_its_mac() {
+        for (udn, merged) in [
+            ("uuid:9ab0c000-f668-11de-9976-aabbcc00000a", true),
+            ("uuid:9ab0c000-f668-11de-9976-aabbcc00000b", false),
+            ("uuid:0a", false),
+        ] {
+            let mut renderer = dlna("[TV] Model X", "10.0.0.5");
+            renderer.udn = udn.into();
+            let all = lan(vec![], vec![renderer], vec![]);
+            assert_eq!(all.len(), if merged { 13 } else { 14 }, "{udn}");
+            assert_eq!(tv(&all).dlna.is_some(), merged, "{udn}");
         }
     }
 

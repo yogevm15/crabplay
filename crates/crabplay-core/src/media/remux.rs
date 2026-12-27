@@ -22,23 +22,49 @@ const MAX_FPS: u32 = 30;
 const VIDEO_KBPS: u32 = 8000;
 /// Seconds from one keyframe to the next.
 const KEYFRAMES: u32 = 2;
-const AUDIO_KBPS: u32 = 192;
 
-/// What a file is packed in.
+/// What a file is packed in. The time in all but Matroska begins at 0,
+/// wherever in the file it begins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Container {
-    /// For receivers. Its time begins at 0, wherever in the file it begins.
+    /// For receivers.
     MpegTs,
+    /// MPEG-TS for TVs and players from before 2013, many of which know no
+    /// AAC in it.
+    MpegTsAc3,
+    /// MP4 that can be sent while it is made.
+    FragmentedMp4,
+    /// Bare samples, big-endian: the type `audio/L16` of 44.1 kHz.
+    L16,
+    Wav,
+    Mp3,
     /// For a muxer of our own. It keeps the times of the file.
     Matroska,
 }
 
 impl Container {
-    /// ffmpeg's name for it.
-    fn format(self) -> &'static str {
+    /// ffmpeg's options for it.
+    fn format(self) -> &'static [&'static str] {
+        const FRAGMENTED: &str = "frag_keyframe+empty_moov+default_base_moof";
         match self {
-            Container::MpegTs => "mpegts",
-            Container::Matroska => "matroska",
+            Container::MpegTs | Container::MpegTsAc3 => &["-f", "mpegts"],
+            Container::FragmentedMp4 => &["-f", "mp4", "-movflags", FRAGMENTED],
+            Container::L16 => &["-f", "s16be"],
+            Container::Wav => &["-f", "wav"],
+            Container::Mp3 => &["-f", "mp3"],
+            Container::Matroska => &["-f", "matroska"],
+        }
+    }
+
+    /// The codec for the sound, ffmpeg's options for its bitrate, and its
+    /// samples per second.
+    fn sound(self) -> (&'static str, &'static [&'static str], &'static str) {
+        match self {
+            Container::MpegTsAc3 => ("ac3", &["-b:a", "448k"], "48000"),
+            Container::L16 => ("pcm_s16be", &[], "44100"),
+            Container::Wav => ("pcm_s16le", &[], "44100"),
+            Container::Mp3 => ("libmp3lame", &["-b:a", "320k"], "44100"),
+            _ => ("aac", &["-b:a", "192k"], "48000"),
         }
     }
 }
@@ -50,7 +76,8 @@ pub struct Recipe {
     /// Takes the video as it is. Else it becomes H.264 with a keyframe every
     /// two seconds from `from` on.
     pub copy_video: bool,
-    /// Takes the sound as it is. Else it becomes stereo AAC at 48 kHz.
+    /// Takes the sound as it is. Else it becomes stereo, in the codec that
+    /// goes with the container: AAC at 48 kHz in most.
     pub copy_audio: bool,
     /// Where to begin; with copied video, at the last keyframe before
     /// ([`Converter::body`] says where that is).
@@ -133,10 +160,12 @@ impl Converter {
         if recipe.copy_audio {
             a.extend(["-c:a", "copy"]);
         } else {
-            a.extend(["-c:a", "aac", "-ac", "2", "-ar", "48000"])
-                .extend(["-b:a", &format!("{AUDIO_KBPS}k")]);
+            let (codec, bitrate, rate) = recipe.container.sound();
+            a.extend(["-c:a", codec, "-ac", "2", "-ar", rate])
+                .extend(bitrate.iter().copied());
         }
-        a.extend(["-f", recipe.container.format(), "pipe:1"]);
+        a.extend(recipe.container.format().iter().copied())
+            .push("pipe:1");
         Ok(a.0)
     }
 
@@ -308,6 +337,57 @@ mod tests {
         // With the sound from the same place.
         let start = |s: &[&str]| s[s.len() - 1].parse::<f64>().unwrap();
         assert!((start(video) - start(sound)).abs() < 0.1, "{said}");
+    }
+
+    #[test]
+    fn every_form_has_its_codecs() {
+        for (name, container, codecs) in [
+            ("remux-ac3", Container::MpegTsAc3, ["h264", "ac3"]),
+            ("remux-mp4", Container::FragmentedMp4, ["h264", "aac"]),
+        ] {
+            let recipe = Recipe {
+                container,
+                copy_video: true,
+                copy_audio: false,
+                from: Duration::from_secs(8),
+            };
+            let Some((said, ..)) = convert(name, &recipe, "codec_name") else {
+                return;
+            };
+            assert!(codecs.iter().all(|c| said.contains(c)), "{said}");
+        }
+    }
+
+    #[test]
+    fn music_without_a_picture() {
+        let Some((bin, _)) = real_ffmpeg() else {
+            return;
+        };
+        let song = temp_dir("remux-music").join("song.flac");
+        let made = ffmpeg::command(&bin)
+            .args(["-v", "error", "-f", "lavfi", "-i", "sine=d=3:r=48000"])
+            .arg(&song)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let converter = Converter::new(bin, Encoder::X264, song);
+        let convert = |container| {
+            let recipe = Recipe {
+                container,
+                copy_video: false,
+                copy_audio: false,
+                from: Duration::from_secs(1),
+            };
+            let mut out = Vec::new();
+            let (body, _) = converter.body(&recipe).unwrap();
+            body.open(0).unwrap().read_to_end(&mut out).unwrap();
+            out
+        };
+        // Two seconds of stereo.
+        assert_eq!(convert(Container::L16).len(), 2 * 44_100 * 4);
+        assert!(convert(Container::Wav).starts_with(b"RIFF"));
+        let mp3 = convert(Container::Mp3);
+        assert!(mp3.starts_with(b"ID3") || mp3.starts_with(&[0xff]));
     }
 
     #[test]
