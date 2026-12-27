@@ -110,8 +110,8 @@ class Downmix(private val channels: Int, mask: Int) {
     }
 }
 
-/** A file's first audio track as 16-bit PCM, mono or stereo. */
-class AudioDecoder(context: Context, uri: Uri) : AutoCloseable {
+/** A file's first audio track as 16-bit PCM, mono or stereo, from [startUs] on. */
+class AudioDecoder(context: Context, uri: Uri, startUs: Long) : AutoCloseable {
     class Chunk(val pcm: ShortArray, val ptsUs: Long)
 
     private val extractor = MediaExtractor()
@@ -135,6 +135,7 @@ class AudioDecoder(context: Context, uri: Uri) : AutoCloseable {
         try {
             extractor.open(context, uri)
             val format = extractor.selectFirst("audio/") ?: throw CodedException("unplayable", "the file has no sound")
+            if (startUs > 0) extractor.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
             durationUs = format.getLong(MediaFormat.KEY_DURATION, 0)
             setOutput(format)
             codec = MediaCodec.createDecoderByType(format.getString(MediaFormat.KEY_MIME)!!).apply {

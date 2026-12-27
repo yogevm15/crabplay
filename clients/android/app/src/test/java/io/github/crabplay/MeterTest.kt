@@ -7,7 +7,7 @@ class MeterTest {
     private val meter = Meter()
 
     private fun next(ms: Long, sent: Long, bytes: Long, dropped: Long, lost: Long = 0) =
-        meter.next(longArrayOf(ms, sent, bytes, dropped, lost), now = ms)
+        meter.next(longArrayOf(ms, sent, bytes, dropped, lost, 0), now = ms)
 
     @Test
     fun `shows the last second and not the average`() {
@@ -44,5 +44,33 @@ class MeterTest {
         next(10_000, 600, 0, 0)
         assertEquals(Health.RECONNECTING, next(11_000, 600, 0, 60, lost = 1).first)
         assertEquals(1f, meter.quality)
+    }
+
+    @Test
+    fun `knows how far the receiver came before the connection was lost`() {
+        assertEquals(0L, meter.seenMs)
+        next(10_000, 300, 0, 0)
+        next(11_000, 330, 0, 0)
+        assertEquals(11_000L, meter.seenMs)
+        next(12_000, 330, 0, 30)
+        next(13_000, 330, 0, 60, lost = 1)
+        assertEquals(11_000L, meter.seenMs)
+        next(14_000, 360, 0, 60)
+        assertEquals(14_000L, meter.seenMs)
+        // It shows what was sent some seconds ago.
+        meter.next(longArrayOf(15_000, 390, 0, 60, 0, 4_000), now = 15_000)
+        assertEquals(11_000L, meter.seenMs)
+    }
+
+    @Test
+    fun `a renderer starts some seconds later than the others`() {
+        fun health(protocol: Protocol?, ms: Long, lost: Long = 0, behind: Long = 0) =
+            Meter(protocol).next(longArrayOf(ms, 60, 0, 0, lost, behind), now = ms).first
+        assertEquals(Health.STARTING, health(Protocol.DLNA, 2_000))
+        assertEquals(Health.RECONNECTING, health(Protocol.DLNA, 3_000, lost = 1))
+        // It has said how far it is behind, or never will.
+        assertEquals(Health.SMOOTH, health(Protocol.DLNA, 4_000, behind = 3_000))
+        assertEquals(Health.SMOOTH, health(Protocol.DLNA, 16_000))
+        assertEquals(Health.SMOOTH, health(Protocol.AIRPLAY, 2_000))
     }
 }

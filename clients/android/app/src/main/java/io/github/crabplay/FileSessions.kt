@@ -104,6 +104,8 @@ private val MediaFormat.mime get() = getString(MediaFormat.KEY_MIME).orEmpty()
 abstract class FileSession(context: Context, job: Job, options: Options) : Session(context, job, options) {
 
     protected val uri = job.media.uri!!
+    /** Where to go on. */
+    protected val startUs = job.media.startMs * 1000
 
     protected fun setTitle(title: String?) {
         job = job.copy(media = job.media.copy(title = title))
@@ -117,29 +119,22 @@ abstract class FileSession(context: Context, job: Job, options: Options) : Sessi
         val file = context.contentResolver.openFileDescriptor(uri, "r") ?: throw FileNotFoundException("$uri")
         val title = job.media.title ?: context.getString(if (contents.videoMime.isEmpty()) R.string.music else R.string.a_video)
         return Native.filePlay(
-            stream, job.receiver.id, file.detachFd(), title, contents, startMs = 0, only = !job.receiver.can(Kind.VIDEO),
-        ) { numbers -> follow(Playback(numbers)) { Native.fileSeek(stream, it) } }
+            stream, job.receiver.id, file.detachFd(), title, contents, job.media.startMs, only = !job.receiver.can(Kind.VIDEO),
+        ) { numbers -> follow(Playback(numbers)) }
     }
 
     private var playsThere = false
-    /** Where the receiver has still to go: the file broke off there the last time. */
-    private var startMs = job.media.startMs
 
-    /** Says how the file goes there; [seek] takes the receiver to another place. */
-    fun follow(playback: Playback, seek: (Long) -> Unit) {
-        if (!playsThere && playback.isPaused == null) {
-            return report(Phase.Connecting(asks = playback.state == Playback.State.ASKS))
-        }
-        val now = Phase.Remote(playback)
+    /** Says how the file goes there. */
+    fun follow(playback: Playback) {
         if (!playsThere) {
+            if (playback.isPaused == null) {
+                return report(Phase.Connecting(asks = playback.state == Playback.State.ASKS))
+            }
             playsThere = true
             remember()
         }
-        report(if (startMs > 0) now.seek(startMs) else now)
-        if (startMs > 0 && playback.isPaused != null && playback.seekable) {
-            seek(startMs)
-            startMs = 0
-        }
+        report(Phase.Remote(playback))
     }
 
     protected fun timeline(firstUs: Long) = Timeline(firstUs) { Native.streamStarted(stream) }
@@ -167,10 +162,10 @@ abstract class FileSession(context: Context, job: Job, options: Options) : Sessi
         }
     }
 
-    /** Waits until all [threads] played to their end or the session is over. */
-    protected fun playToEnd(threads: List<Thread>, encoder: Encoder, durationUs: Long) {
+    /** Waits until all [threads] played from [fromUs] to their end or the session is over. */
+    protected fun playToEnd(threads: List<Thread>, encoder: Encoder, fromUs: Long, durationUs: Long) {
         try {
-            monitor(encoder, durationMs = (durationUs / 1000).takeIf { it > 0 }) { threads.none { it.isAlive } }
+            monitor(encoder, fromUs / 1000, durationMs = (durationUs / 1000).takeIf { it > 0 }) { threads.none { it.isAlive } }
         } finally {
             if (threads.any { it.isAlive }) end()
             threads.forEach { it.join() }
@@ -195,21 +190,24 @@ class VideoSession(context: Context, job: Job, options: Options) : FileSession(c
             format.removeKey(MediaFormat.KEY_FRAME_RATE)
             val decoder = MediaCodecList(MediaCodecList.REGULAR_CODECS).findDecoderForFormat(format)
                 ?: throw CodedException("unplayable", "no decoder for ${format.getString(MediaFormat.KEY_MIME)}")
-            val audio = if (options.sound) openAudio() else null
+            if (startUs > 0) extractor.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+            // From that keyframe on.
+            val audio = if (options.sound) openAudio(if (startUs > 0) extractor.sampleTime else 0) else null
             try {
                 val (width, height) = options.resolution
                 val picture = connect(width, height, fps, audio?.rate ?: 0, audio?.channels ?: 0)
                 // The file's rate is an average: a phone's video varies around it. The receiver's is a limit.
                 val maxFps = if (picture.fps < fps) picture.fps else MAX_FPS
                 Encoder(this, picture, maxFps).use { encoder ->
-                    val timeline = timeline(minOf(extractor.sampleTime, audio?.firstPtsUs ?: Long.MAX_VALUE))
+                    val firstUs = minOf(extractor.sampleTime, audio?.firstPtsUs ?: Long.MAX_VALUE)
+                    val timeline = timeline(firstUs)
                     val threads = listOfNotNull(
                         startThread("video") {
                             playVideo(extractor, format, decoder, encoder.surface, picture, timeline)
                         },
                         audio?.let { startThread("audio") { playAudio(it, timeline) } },
                     )
-                    playToEnd(threads, encoder, format.getLong(MediaFormat.KEY_DURATION, 0))
+                    playToEnd(threads, encoder, firstUs, format.getLong(MediaFormat.KEY_DURATION, 0))
                 }
             } finally {
                 audio?.close()
@@ -225,8 +223,8 @@ class VideoSession(context: Context, job: Job, options: Options) : FileSession(c
         return options.sound && (options.lines == Options().lines || lines <= options.lines)
     }
 
-    private fun openAudio(): AudioDecoder? = try {
-        AudioDecoder(context, uri)
+    private fun openAudio(startUs: Long): AudioDecoder? = try {
+        AudioDecoder(context, uri, startUs)
     } catch (e: Exception) {
         Log.i(TAG, "playing the video without sound", e)
         null
@@ -293,7 +291,7 @@ class AudioSession(context: Context, job: Job, options: Options) : FileSession(c
     override fun play() {
         setTitle(tagged() ?: titleOf(context, uri))
         if (playThere(contents())) return
-        AudioDecoder(context, uri).use { audio ->
+        AudioDecoder(context, uri, startUs).use { audio ->
             val picture = connect(CARD_WIDTH, CARD_HEIGHT, 30, audio.rate, audio.channels)
             Encoder(this, picture).use { encoder ->
                 val timeline = timeline(audio.firstPtsUs)
@@ -302,15 +300,15 @@ class AudioSession(context: Context, job: Job, options: Options) : FileSession(c
                     while (sound.isAlive && !isOver) {
                         val canvas = encoder.surface.lockHardwareCanvas()
                         try {
-                            val elapsedNs = System.nanoTime() - timeline.timeNs(audio.firstPtsUs)
-                            draw(canvas, elapsedNs / 1e9f, audio.durationUs / 1e6f)
+                            val playedNs = System.nanoTime() - timeline.timeNs(audio.firstPtsUs)
+                            draw(canvas, audio.firstPtsUs / 1e6f + maxOf(playedNs, 0) / 1e9f, audio.durationUs / 1e6f)
                         } finally {
                             encoder.surface.unlockCanvasAndPost(canvas)
                         }
                         sleepUntil(System.nanoTime() + REPEAT_MS * 1_000_000)
                     }
                 }
-                playToEnd(listOf(sound, card), encoder, audio.durationUs)
+                playToEnd(listOf(sound, card), encoder, audio.firstPtsUs, audio.durationUs)
             }
         }
     }
@@ -352,8 +350,8 @@ class AudioSession(context: Context, job: Job, options: Options) : FileSession(c
     }
 
     /** [duration] 0: unknown. */
-    private fun draw(canvas: Canvas, elapsed: Float, duration: Float) {
-        val at = elapsed.coerceIn(0f, if (duration > 0) duration else Float.MAX_VALUE)
+    private fun draw(canvas: Canvas, position: Float, duration: Float) {
+        val at = if (duration > 0) minOf(position, duration) else position
         canvas.drawColor(context.getColor(R.color.card))
         // The receiver may want another size than the one this is laid out for.
         val scale = minOf(canvas.width / CARD_WIDTH.toFloat(), canvas.height / CARD_HEIGHT.toFloat())

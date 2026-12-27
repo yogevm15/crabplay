@@ -6,7 +6,6 @@ import android.content.Context
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.net.Uri
-import android.os.SystemClock
 import androidx.test.core.app.ApplicationProvider
 import java.util.concurrent.TimeUnit
 import org.junit.After
@@ -128,34 +127,31 @@ class StreamServiceTest {
 
     @Test
     fun `a film goes on where it broke off`() {
-        fun endAt(ms: Long, seekable: Boolean = true): Long {
+        fun endIn(phase: Phase): Long {
             Controller.begin(session)
-            shown(Phase.Remote(Playback(Playback.State.PAUSED, ms, 180_000, seekable)))
+            shown(phase)
             Controller.ended(session, Session.End.ByReceiver)
             return (Controller.state.value as State.Over).job.media.startMs
         }
-        assertEquals(0L, endAt(50_000, seekable = false))
-        assertEquals(0L, endAt(5_000))
-        assertEquals(50_000L, endAt(50_000))
+        fun there(ms: Long, seekable: Boolean = true) =
+            Phase.Remote(Playback(Playback.State.PAUSED, ms, 180_000, seekable))
+        fun picture(ms: Long, durationMs: Long? = 180_000) = Phase.Playing(startedAt = 0, durationMs = durationMs, seenMs = ms)
+        assertEquals(50_000L, endIn(there(50_000)))
+        assertEquals(50_000L, endIn(picture(50_000)))
+        val fromTheBeginning = listOf(
+            there(50_000, seekable = false), there(5_000), there(175_000),
+            picture(5_000), picture(175_000), picture(50_000, durationMs = null),
+        )
+        for (phase in fromTheBeginning) assertEquals("$phase", 0L, endIn(phase))
 
         val media = Media(Kind.VIDEO, Uri.EMPTY, startMs = 50_000)
         val again = object : FileSession(context, Job(media, session.job.receiver), Options()) {
             override fun play() {}
         }
         Controller.begin(again)
-        val sought = mutableListOf<Long>()
-        fun now() = ((Controller.state.value as State.Running).phase as Phase.Remote).positionMs(SystemClock.elapsedRealtime())
-        again.follow(Playback(Playback.State.LOADING), sought::add)
+        again.follow(Playback(Playback.State.LOADING))
         assertEquals(State.Running(again.job), Controller.state.value)
-        for ((ms, seekable) in listOf(0L to false, 1_000L to true, 2_000L to true)) {
-            again.follow(Playback(Playback.State.PLAYING, ms, 180_000, seekable), sought::add)
-            assertEquals(50_000, now())
-        }
-        again.follow(Playback(Playback.State.PAUSED, 51_000, 180_000, seekable = true), sought::add)
-        assertEquals(51_000, now())
-        assertEquals(listOf(50_000L), sought)
         // It broke off once more, before it had begun.
-        Controller.begin(again)
         Controller.ended(again, Session.End.Failed(Failure("unreachable", "")))
         assertEquals(50_000L, (Controller.state.value as State.Over).job.media.startMs)
     }

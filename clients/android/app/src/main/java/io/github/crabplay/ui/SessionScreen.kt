@@ -74,7 +74,6 @@ import io.github.crabplay.Job
 import io.github.crabplay.Kind
 import io.github.crabplay.Media
 import io.github.crabplay.Phase
-import io.github.crabplay.Protocol
 import io.github.crabplay.R
 import io.github.crabplay.Rates
 import io.github.crabplay.State
@@ -134,20 +133,17 @@ private fun Connecting(job: Job, asks: Boolean, actions: AppActions) {
 @Composable
 private fun Playing(job: Job, phase: Phase.Playing, actions: AppActions) {
     val elapsed = elapsedSeconds(phase.startedAt)
-    // One that speaks DLNA puts some seconds of the picture aside first. It has said by then how far it is behind, or
-    // never will.
-    val starts = elapsed < 15 && phase.behindMs == 0L && job.receiver.method(Kind.SCREEN) == Protocol.DLNA
     var showDetails by rememberSaveable { mutableStateOf(false) }
     SessionLayout(
         LocalResources.current.playing(job.media),
         picture = {
             val progress = phase.durationMs?.let { (elapsed / (it / 1000f)).coerceIn(0f, 1f) } ?: 1f
-            Ring(job.media.kind, progress.takeUnless { phase.health.isLost || starts })
+            Ring(job.media.kind, progress.takeUnless { phase.health.waits })
         },
         text = {
             Note(job.receiver.icon, job.receiver.name, maxLines = 1)
             Clock(elapsed, phase.durationMs)
-            HealthLine(phase.health, starts)
+            HealthLine(phase.health)
             // Nobody notices with a film.
             if (job.media.kind == Kind.SCREEN && phase.behindMs > 0) {
                 val seconds = (phase.behindMs / 1000f).roundToInt().coerceAtLeast(1)
@@ -363,13 +359,13 @@ private fun elapsedSeconds(startedAt: Long): Long {
 }
 
 @Composable
-private fun HealthLine(health: Health, starts: Boolean) {
-    val (icon, label) = when {
-        health == Health.RECONNECTING -> R.drawable.ic_sync to R.string.health_reconnecting
-        health == Health.ASKS -> R.drawable.ic_tv to R.string.allow_there
-        starts -> R.drawable.ic_delay to R.string.health_starts
-        health == Health.SLOW -> R.drawable.ic_slow to R.string.health_slow
-        else -> R.drawable.ic_smooth to R.string.health_smooth
+private fun HealthLine(health: Health) {
+    val (icon, label) = when (health) {
+        Health.RECONNECTING -> R.drawable.ic_sync to R.string.health_reconnecting
+        Health.ASKS -> R.drawable.ic_tv to R.string.allow_there
+        Health.STARTING -> R.drawable.ic_delay to R.string.health_starts
+        Health.SLOW -> R.drawable.ic_slow to R.string.health_slow
+        Health.SMOOTH -> R.drawable.ic_smooth to R.string.health_smooth
     }
     val words = stringResource(label)
     AnimatedContent(

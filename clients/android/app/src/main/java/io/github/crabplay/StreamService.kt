@@ -180,7 +180,7 @@ class StreamService : Service() {
                 val text = when (phase.health) {
                     Health.RECONNECTING -> lost
                     Health.ASKS -> asks
-                    Health.SMOOTH, Health.SLOW -> receiver
+                    Health.SMOOTH, Health.SLOW, Health.STARTING -> receiver
                 }
                 Notice(what, text, phase.startedAt)
             }

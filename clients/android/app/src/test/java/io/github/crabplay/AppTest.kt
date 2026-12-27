@@ -325,22 +325,10 @@ class AppTest {
 
     @Test
     fun `a TV that shows the picture later is not said to be running smoothly before`() {
-        fun sharing(seconds: Int, health: Health = Health.SMOOTH, behindMs: Long = 0): State {
-            val renderer = Receiver("dlna:1", "Old TV", mapOf(Kind.SCREEN to listOf(Protocol.DLNA)))
-            val startedAt = SystemClock.elapsedRealtime() - seconds * 1000
-            return State.Running(Job(Media(Kind.SCREEN), renderer), Phase.Playing(startedAt, health, behindMs = behindMs))
-        }
-        state = sharing(2)
+        state = State.Running(SCREEN, Phase.Playing(startedAt = 0, Health.STARTING))
         show()
         rule.onNodeWithText("Starting on the TV…").assertIsDisplayed()
         rule.onAllNodesWithText("Running smoothly").assertCountEquals(0)
-        state = sharing(3, Health.RECONNECTING)
-        rule.onNodeWithText("Connection lost. Reconnecting…").assertIsDisplayed()
-        // It has said how far it is behind, or never will.
-        for (later in listOf(sharing(4, behindMs = 3_000), sharing(16))) {
-            state = later
-            rule.onNodeWithText("Running smoothly").assertIsDisplayed()
-        }
     }
 
     @Test

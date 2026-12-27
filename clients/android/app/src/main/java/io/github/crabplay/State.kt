@@ -14,7 +14,7 @@ data class Media(
     val uri: Uri? = null,
     /** Null for the screen and files without a real name. */
     val title: String? = null,
-    /** Where a file broke off the last time and goes on now, if the receiver can do that. */
+    /** Where a file broke off the last time and goes on now. */
     val startMs: Long = 0,
 ) : Parcelable
 
@@ -37,7 +37,10 @@ sealed interface Phase {
     data class Pairing(val again: Boolean = false) : Phase
     /** A picture that is made here. */
     data class Playing(
-        /** On the clock of `SystemClock.elapsedRealtime()`. */
+        /**
+         * On the clock of `SystemClock.elapsedRealtime()`; for a file that goes on, as if it had started at its
+         * beginning.
+         */
         val startedAt: Long,
         val health: Health = Health.SMOOTH,
         val rates: Rates = Rates(),
@@ -47,6 +50,8 @@ sealed interface Phase {
         val silent: Boolean = false,
         /** How much later than usual the picture is there; 0: not known, or it is not. */
         val behindMs: Long = 0,
+        /** How far the receiver showed the file, which goes on while the connection is lost. */
+        val seenMs: Long = 0,
     ) : Phase
 
     /** The receiver plays the file by itself. What the user wants of it shows at once. */
@@ -95,11 +100,15 @@ data class Wish(val paused: Boolean? = null, val fromMs: Long = 0, val toMs: Lon
 }
 
 enum class Health {
-    SMOOTH, SLOW, RECONNECTING,
+    SMOOTH, SLOW,
+    /** The receiver does not show the picture yet. */
+    STARTING,
+    RECONNECTING,
     /** The connection was lost, and the TV asks its viewer whether to allow a new one. */
     ASKS;
 
-    val isLost get() = this == RECONNECTING || this == ASKS
+    /** The receiver shows nothing new now. */
+    val waits get() = this != SMOOTH && this != SLOW
 }
 
 /** What reached the receiver during the last second, and what did not. */
