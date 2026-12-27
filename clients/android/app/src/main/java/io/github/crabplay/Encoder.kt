@@ -11,7 +11,9 @@ import java.nio.ByteBuffer
 /**
  * A hardware H.264 encoder fed through its input [surface]; a thread sends
  * its output to the session's stream. The pictures' timestamps are on the
- * clock of [System.nanoTime].
+ * clock of [System.nanoTime]. Whoever draws has to go on while the picture
+ * is still, every [Session.REPEAT_MS]: a receiver that joins (again) needs a
+ * new picture, and the core notices through them that one is gone.
  *
  * [fps] is what to expect, for the bitrate; more than [maxFps] are dropped.
  */
@@ -43,8 +45,6 @@ class Encoder(
             setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
             setInteger(MediaFormat.KEY_PRIORITY, 0)
             if (Build.VERSION.SDK_INT >= 30) setInteger(MediaFormat.KEY_LATENCY, 1)
-            // Repeats a still picture a few times, which sharpens it; not a keepalive.
-            setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 3_000_000L / fps)
         }
         surface = try {
             codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)

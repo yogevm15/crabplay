@@ -17,6 +17,7 @@ import android.media.projection.MediaProjectionManager
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import android.view.Surface
 import androidx.core.util.component1
 import androidx.core.util.component2
 
@@ -56,17 +57,30 @@ class ScreenSession(
         val (width, height) = options.resolution
         connect(width, height, options.fps, if (sound) AUDIO_RATE else 0, 2)
         Encoder(this, width, height, options.fps).use { encoder ->
-            // The system fits the screen into the picture, however the phone is turned.
-            val display = projection.createVirtualDisplay(
-                "crabplay", width, height, context.resources.displayMetrics.densityDpi,
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, encoder.surface, null, null,
-            )
+            val video = startThread("screen") { capture(projection, encoder.surface) }
             val audio = if (sound) startThread("screen-audio") { captureAudio(projection) } else null
             try {
                 monitor(encoder, silent = options.sound && !sound)
             } finally {
                 end()
                 audio?.join()
+                video.join()
+            }
+        }
+    }
+
+    /** The screen only gives a picture when something on it changes; the canvas goes on with the last one. */
+    private fun capture(projection: MediaProjection, output: Surface) {
+        val (width, height) = options.resolution
+        VideoCanvas(output, width, height, width, height).use { canvas ->
+            // The system fits the screen into the picture, however the phone is turned.
+            val display = projection.createVirtualDisplay(
+                "crabplay", width, height, context.resources.displayMetrics.densityDpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, canvas.input, null, null,
+            )
+            try {
+                while (!isOver) canvas.drawNext(REPEAT_MS)
+            } finally {
                 display?.release()
             }
         }
