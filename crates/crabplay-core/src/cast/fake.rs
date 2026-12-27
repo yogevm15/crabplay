@@ -1,7 +1,8 @@
 //! A Google Cast receiver for the tests: the control connection, launching
 //! apps, and a Default Media Receiver that fetches what it is told to play as
-//! a player does. The mirroring app is in [`fake_mirror`]. Whatever a real receiver would hold against the sender ends
-//! up in a list that has to be empty when it is dropped.
+//! a player does. The mirroring app is in [`fake_mirror`]. Whatever a real
+//! receiver would hold against the sender ends up in a list that has to be
+//! empty when it is dropped.
 
 use std::collections::HashSet;
 use std::io::{Read, Write};

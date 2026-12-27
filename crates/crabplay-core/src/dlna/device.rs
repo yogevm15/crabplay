@@ -74,7 +74,14 @@ impl Device {
         let name = target.label();
         let gone = || Error::not_found(format!("{name} is not there any more"));
         let known = target.receiver.as_ref().and_then(|r| r.dlna.as_ref());
-        let known = known.ok_or_else(gone)?;
+        let known = known.ok_or_else(|| {
+            // Its description may be at any port and path.
+            Error::not_found(format!(
+                "no DLNA receiver answered at {} (an address with a port is not asked for one)",
+                target.addr.ip()
+            ))
+            .with_code(UNREACHABLE)
+        })?;
         let url = Url::parse(&known.location).ok_or_else(gone)?;
         // The port changes with every start: something else may use it now.
         let renderer = description::fetch(&url, stop)?
