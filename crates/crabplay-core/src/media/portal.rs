@@ -40,6 +40,7 @@ use crate::media::pacer::FramePacer;
 use crate::media::packet::{Buffer, Kind, Packet, PacketSource, Pool};
 use crate::opts::ScreenTarget;
 use crate::util::ratio::Ratio;
+use crate::util::runtime::runtime;
 use crate::util::stop::Stop;
 
 /// How long to wait for the first frame after the portal answered.
@@ -313,24 +314,6 @@ impl Drop for PortalCapture {
                 .block_on(async { tokio::time::timeout(Duration::from_secs(2), s.close()).await });
         }
     }
-}
-
-/// The process's runtime for the portal's D-Bus calls. One for the whole
-/// process, never shut down: ashpd keeps a process-wide D-Bus connection
-/// whose tasks live on the runtime that first used it, so a runtime per
-/// capture left the second share waiting forever on a dead connection.
-fn runtime() -> Result<&'static tokio::runtime::Runtime> {
-    static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
-    if let Some(rt) = RUNTIME.get() {
-        return Ok(rt);
-    }
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .thread_name("airplay-portal")
-        .enable_all()
-        .build()
-        .map_err(|e| Error::io("portal: tokio runtime", e))?;
-    Ok(RUNTIME.get_or_init(|| rt))
 }
 
 /// `$CRABPLAY_CONFIG_DIR` (or the platform's)/screencast-restore-token.

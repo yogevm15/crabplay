@@ -33,6 +33,8 @@ pub use events::{EndInfo, Event, Paired, Picture, PinRequest, Started, Stats};
 pub use media::item::{AudioTrack, Contents, Item, VideoTrack};
 pub use net::direct::{DirectGroup, DirectLink, DirectPeer};
 pub use net::discover::DeviceInfo as Device;
+#[cfg(all(target_os = "linux", feature = "portal"))]
+pub use net::network_manager::{Search, WifiDirect};
 pub use net::receiver::{Kind, Need};
 pub use session::Remote;
 pub use storage::Storage;

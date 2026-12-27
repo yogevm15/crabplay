@@ -57,7 +57,7 @@ fn main() -> crabplay_core::Result<()> {
 |---|---|---|
 | `ffmpeg` | yes | Files, URLs and screen capture through ffmpeg (found beside the program, via `$CRABPLAY_FFMPEG`, or on `PATH`). |
 | `h264` | yes | The built-in H.264 encoder for raw frames. |
-| `portal` | no | Wayland screen capture (xdg-desktop-portal + PipeWire; links libpipewire). |
+| `portal` | no | Linux: Wayland screen capture (xdg-desktop-portal + PipeWire; links libpipewire), and Miracast receivers that are not on the network (Wi-Fi Direct through NetworkManager). |
 | `fairplay` | no | FairPlay SAP for legacy-profile receivers (Apple TV 3rd gen, UxPlay); the `crabplay-fairplay` crate is LGPL-3.0-or-later. |
 
 Pairings and settings live in `crabplay`'s config directory
