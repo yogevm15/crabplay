@@ -328,7 +328,7 @@ impl DirectLink for Link {
 }
 
 fn failed(e: zbus::Error) -> Error {
-    Error::protocol(format!("NetworkManager: {e}"))
+    Error::protocol(format!("NetworkManager: {e}")).with_code("direct-failed")
 }
 
 fn not_joined() -> Error {
@@ -416,6 +416,8 @@ mod tests {
         plain: bool,
         /// The receiver declines.
         declines: bool,
+        /// The user may not connect to anything.
+        forbids: bool,
         /// How often it was asked for the state of the connection.
         looks: u32,
         searches: u32,
@@ -458,6 +460,7 @@ mod tests {
                     ("WfdIEs", wfd.into()),
                 ]))
             }
+            (ROOT, "AddAndActivateConnection2") if state.forbids => return None,
             (ROOT, "AddAndActivateConnection2") => {
                 let body = call.body();
                 let (settings, device, peer, options): (
@@ -588,14 +591,17 @@ mod tests {
 
     #[test]
     fn says_when_it_does_not_work() {
-        let declines = State {
-            declines: true,
-            ..State::default()
-        };
-        let link = computer(declines).0.unwrap().link();
-        let e = link.open(MAC, 7236, &|| false).unwrap_err();
-        assert_eq!(e.code(), Some("direct-failed"), "{e}");
-        link.close();
+        for (declines, forbids) in [(true, false), (false, true)] {
+            let state = State {
+                declines,
+                forbids,
+                ..State::default()
+            };
+            let link = computer(state).0.unwrap().link();
+            let e = link.open(MAC, 7236, &|| false).unwrap_err();
+            assert_eq!(e.code(), Some("direct-failed"), "{e}");
+            link.close();
+        }
 
         // One that is not there, until the user gives up.
         let link = computer(State::default()).0.unwrap().link();
