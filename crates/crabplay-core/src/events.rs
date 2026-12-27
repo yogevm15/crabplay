@@ -13,7 +13,9 @@ use crate::types::{Playback, Protocol};
 pub enum Event {
     /// A receiver changed state.
     Receiver(ReceiverEvent),
-    /// Every receiver that could be connected is; the input opens next.
+    /// Every receiver that could be connected is; the input opens next. Comes
+    /// once more when a receiver does not take the picture with that protocol,
+    /// but does with another.
     Connected(ConnectedEvent),
     /// The input is open and the receivers started.
     Started(Started),

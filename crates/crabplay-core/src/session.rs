@@ -78,7 +78,7 @@ mod ways;
 pub use files::{play_item, Remote};
 pub use screen::screen;
 
-use rejoin::Rejoin;
+use rejoin::{Rejoin, Rejoining};
 use ways::{Contact, How};
 
 /// Largest default output (an input larger than this is scaled down).
@@ -638,7 +638,7 @@ fn connect_all<T: Send>(
 
 /// A receiver once it is connected.
 enum Opened<'a> {
-    Mirrored(Protocol, Box<dyn Sink>),
+    Mirrored(Protocol, Box<Rejoining>),
     Playing(files::Loaded<'a>),
 }
 
@@ -956,7 +956,7 @@ fn play_with(
         }
         // The sink reconnects when its receiver drops out.
         _ => rejoin::wrap(t, connect(t, &wish), rejoin, &wish)
-            .map(|sink| Opened::Mirrored(t.protocol, sink)),
+            .map(|sink| Opened::Mirrored(t.protocol, Box::new(sink))),
     };
     let (mut receivers, mut sinks) = (Vec::new(), Vec::new());
     for opened in connect_all(&contacts, &open, ctx)? {
@@ -981,17 +981,21 @@ fn play_with(
         }
     }
     let caps: Vec<&Capabilities> = sinks.iter().map(|s| s.capabilities()).collect();
-    let picture = match program_picture(&d, &caps) {
-        Ok(picture) => picture,
-        Err(e) => {
-            stop_all(sinks);
-            return Err(e);
-        }
-    };
-    ctx.events.emit(Event::Connected(ConnectedEvent {
+    let picture = program_picture(&d, &caps);
+    let connected = ConnectedEvent {
         receivers,
-        picture: Some(picture),
-    }));
+        picture: picture.as_ref().ok().copied(),
+    };
+    if let ([contact], [receiver], [sink]) = (&*contacts, &*connected.receivers, &mut *sinks) {
+        sink.or_else(contact.after(receiver.protocol), connected.clone());
+    }
+    let sinks = sinks.into_iter().map(|sink| sink as Box<dyn Sink>);
+    let sinks: Vec<_> = sinks.collect();
+    if let Err(e) = picture {
+        stop_all(sinks);
+        return Err(e);
+    }
+    ctx.events.emit(Event::Connected(connected));
     if stop.requested() {
         stop_all(sinks);
         return Ok(());
@@ -1777,5 +1781,90 @@ mod tests {
         // And one that takes sound is enough for sound.
         assert_eq!(audio_plan(&[&simple, &tv]).unwrap().sample_rate, 48_000);
         assert_eq!(audio_plan(&[&simple]), None);
+    }
+
+    /// A TV that lets AirPlay connect, but not send, and has Google Cast.
+    #[cfg(feature = "h264")]
+    #[test]
+    fn another_protocol_gets_the_picture_where_one_does_not() {
+        use crate::cast::fake::FakeCast;
+        use crate::events::Events;
+        use crate::net::receiver::Receiver;
+        use crate::session::contract::Screen;
+        use crate::types::{EncodedFrame, KeyframeNeed, SinkStatus, VideoInfo, VideoProgress};
+        use std::sync::Mutex;
+
+        struct Refusing(Capabilities);
+        impl Sink for Refusing {
+            fn name(&self) -> &str {
+                "TV"
+            }
+            fn capabilities(&self) -> &Capabilities {
+                &self.0
+            }
+            fn set_clock(&mut self, _: crate::media::clock::SessionClock) {}
+            fn start(&mut self, _: &VideoInfo, _: Option<&AudioInfo>) -> Result<()> {
+                Err(Error::protocol("SETUP: RTSP/1.0 400 Bad Request"))
+            }
+            fn push(&mut self, _: &EncodedFrame) -> Result<SinkStatus> {
+                panic!("it did not start");
+            }
+            fn keyframe_need(&self) -> KeyframeNeed {
+                KeyframeNeed::None
+            }
+            fn video_progress(&self) -> VideoProgress {
+                VideoProgress::default()
+            }
+            fn stop(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let cast = Arc::new(FakeCast::tv());
+        let mut airplay = crate::net::device::tests::lan_devices().remove(0);
+        let service = airplay.airplay.as_mut().unwrap();
+        (service.txt.features, service.txt.flags) = (Some(1 << 7), None);
+        let tv = Receiver {
+            airplay: Some(airplay),
+            ..cast.receiver()
+        };
+        let storage = crate::storage::Storage::memory();
+        // AirPlay is not even tried the next time.
+        for expected in [&[Protocol::AirPlay, Protocol::Cast][..], &[Protocol::Cast]] {
+            let connected = Arc::<Mutex<Vec<Protocol>>>::default();
+            let mut ctx = Ctx::new(storage.clone());
+            let heard = connected.clone();
+            ctx.events = Events::to(move |e| match e {
+                Event::Connected(c) => heard.lock().unwrap().push(c.receivers[0].protocol),
+                Event::Receiver(r) => assert_ne!(r.state, ReceiverState::Failed, "{r:?}"),
+                _ => {}
+            });
+            let opts = PlayOptions {
+                to: vec![Wanted::Device(Box::new(tv.clone()))],
+                size: Some(FALLBACK_SIZE),
+                ..crate::Options::new().play_options(InputSpec::TestPattern)
+            };
+            let mut rejoin = Rejoin::system(Duration::ZERO, &ctx);
+            let there = cast.clone();
+            rejoin.connect = Arc::new(move |t, wish, _| match t.protocol {
+                Protocol::Cast => there.connect(wish),
+                _ => Ok(Box::new(Refusing(receiver(&[])))),
+            });
+            let stop = ctx.stop.clone();
+            let session = std::thread::spawn(move || {
+                let connect = |t: &Target, wish: &Wish| (rejoin.connect)(t, wish, &ctx);
+                let no_player = |_: &Target| Err(Error::unsupported("no files"));
+                play_with(opts, Frames::none(), &connect, &no_player, &ctx, &rejoin)
+            });
+            let since = Instant::now();
+            while cast.pictures().is_empty() {
+                assert!(!session.is_finished(), "{:?}", session.join());
+                assert!(since.elapsed() < Duration::from_secs(20), "no picture");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            stop.request();
+            session.join().unwrap().unwrap();
+            assert_eq!(*connected.lock().unwrap(), expected);
+        }
     }
 }

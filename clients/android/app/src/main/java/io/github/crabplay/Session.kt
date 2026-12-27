@@ -172,7 +172,8 @@ abstract class Session(
         encoder: Encoder, fromMs: Long = 0, waitedMs: () -> Long = { 0 }, durationMs: Long? = null, silent: Boolean = false,
         done: () -> Boolean = { false },
     ) {
-        val meter = Meter(Native.streamProtocol(stream)?.let(Protocol::of))
+        // Another protocol may turn out to work until it has started.
+        val meter by lazy { Meter(Native.streamProtocol(stream)?.let(Protocol::of)) }
         var startedAt = 0L
         while (!done() && !over.await(500, TimeUnit.MILLISECONDS)) {
             val stats = Native.streamStats(stream) ?: return

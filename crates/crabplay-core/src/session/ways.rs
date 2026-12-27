@@ -7,6 +7,7 @@
 //! one [`Way`] after the other until one works, and only fails, with an error
 //! that the user sees, when none does.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -124,16 +125,16 @@ fn ways(receiver: &Receiver, kind: Kind, paired: bool, chosen: Option<Protocol>)
     ways
 }
 
-/// How long a way that was blocked is tried last.
+/// How long a way that failed for good is tried last.
 const REMEMBERED: Duration = Duration::from_secs(24 * 3600);
 
-/// The key in the [`Memory`] for the ways that were blocked and when, in
-/// seconds since 1970: `cast plays,dlna plays 1798329600`.
-fn blocked_key(kind: Kind) -> &'static str {
+/// The key in the [`Memory`] for the ways that failed, each with when that was,
+/// in seconds since 1970: `cast plays 1798329600,dlna plays 1798329600`.
+fn failed_key(kind: Kind) -> &'static str {
     match kind {
-        Kind::Screen => "blocked.screen",
-        Kind::Video => "blocked.video",
-        Kind::Audio => "blocked.audio",
+        Kind::Screen => "failed.screen",
+        Kind::Video => "failed.video",
+        Kind::Audio => "failed.audio",
     }
 }
 
@@ -144,7 +145,7 @@ fn since_1970() -> Duration {
 }
 
 /// A receiver to connect, and every way to do that.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Contact {
     place: Place,
     kind: Kind,
@@ -165,12 +166,12 @@ impl Contact {
                 let info = DeviceInfo::new((**receiver).clone(), pairings.as_ref(), &memory);
                 let paired = info.paired() == Some(true);
                 let mut ways = ways(receiver, kind, paired, info.chosen());
-                let blocked = blocked(&memory, receiver, kind);
+                let failed = failed(&memory, receiver, kind);
                 ways.sort_by_key(|way| {
                     // Seconds late, the screen is only for when nothing else
                     // works right now.
                     let late = kind == Kind::Screen && way.protocol == Protocol::Dlna;
-                    (late, blocked.contains(&way.to_string()))
+                    (late, failed.contains_key(&way.to_string()))
                 });
                 ways
             }
@@ -190,6 +191,17 @@ impl Contact {
     /// Leaves out the other ways.
     pub fn only(&mut self, how: How) {
         self.ways.retain(|way| way.how == how);
+    }
+
+    /// The ways that are left after the picture was sent with `protocol`, for
+    /// when that turns out not to work.
+    pub fn after(&self, protocol: Protocol) -> Contact {
+        let how = How::Mirrors;
+        let tried = self.ways.iter().position(|w| *w == Way { protocol, how });
+        Contact {
+            ways: self.ways[tried.map_or(0, |at| at + 1)..].to_vec(),
+            ..self.clone()
+        }
     }
 
     /// Runs `open` with one way after the other until it succeeds. If none
@@ -246,7 +258,7 @@ impl Contact {
             }
             let e = match result {
                 Ok(opened) => {
-                    self.remember(&blocked, &ctx.storage);
+                    self.put_last(&blocked, &ctx.storage);
                     return Ok(opened);
                 }
                 Err(e) => e,
@@ -268,34 +280,38 @@ impl Contact {
         Err(first.unwrap_or_else(|| Error::unsupported(format!("{name} cannot play this"))))
     }
 
-    /// Has the next sessions try the `blocked` ways last. A receiver that did
-    /// not answer may do so the next time, and another file may do better, but
-    /// this will be there again, and takes its time.
-    fn remember(&self, blocked: &[Way], storage: &Storage) {
+    /// Has the next sessions try these ways last. Only for what will be there
+    /// again: a receiver that did not answer may do so the next time, and
+    /// another file may do better.
+    pub fn put_last(&self, ways: &[Way], storage: &Storage) {
         let (Place::Asked(receiver) | Place::Found(receiver)) = &self.place else {
             return;
         };
-        if blocked.is_empty() {
+        if ways.is_empty() {
             return;
         }
-        let ways: Vec<_> = blocked.iter().map(Way::to_string).collect();
-        let value = format!("{} {}", ways.join(","), since_1970().as_secs());
-        let key = blocked_key(self.kind);
+        let mut all = failed(&Memory::load(storage), receiver, self.kind);
+        let now = since_1970().as_secs();
+        all.extend(ways.iter().map(|way| (way.to_string(), now)));
+        let all: Vec<_> = all.iter().map(|(way, at)| format!("{way} {at}")).collect();
+        let (key, value) = (failed_key(self.kind), all.join(","));
         if let Err(e) = Memory::set(storage, &receiver.ids(), key, Some(&value)) {
             debug!("{}: {e}", self.label());
         }
     }
 }
 
-/// The ways that were blocked lately.
-fn blocked(memory: &Memory, receiver: &Receiver, kind: Kind) -> Vec<String> {
-    let lately = || {
-        let value = memory.get(&receiver.ids(), blocked_key(kind))?;
-        let (ways, at) = value.rsplit_once(' ')?;
-        let age = since_1970().checked_sub(Duration::from_secs(at.parse().ok()?))?;
-        (age < REMEMBERED).then(|| ways.split(',').map(str::to_owned).collect())
+/// The ways that failed lately, and when.
+fn failed(memory: &Memory, receiver: &Receiver, kind: Kind) -> BTreeMap<String, u64> {
+    let value = memory.get(&receiver.ids(), failed_key(kind));
+    let lately = |entry: &str| {
+        let (way, at) = entry.rsplit_once(' ')?;
+        let at = at.parse().ok()?;
+        let age = since_1970().checked_sub(Duration::from_secs(at))?;
+        (age < REMEMBERED).then(|| (way.to_owned(), at))
     };
-    lately().unwrap_or_default()
+    let entries = value.unwrap_or_default().split(',');
+    entries.filter_map(lately).collect()
 }
 
 /// Whether the receiver may take it in another way after `e`. Not when
@@ -303,7 +319,7 @@ fn blocked(memory: &Memory, receiver: &Receiver, kind: Kind) -> Vec<String> {
 /// AirPlay and a PIN than seconds late without), or somebody said no at the
 /// receiver. And not when it is this computer that cannot go on. A receiver
 /// that answers 403 or 404 only does not do it this way.
-fn another_may_work(e: &Error) -> bool {
+pub fn another_may_work(e: &Error) -> bool {
     let decided = matches!(
         e.code(),
         Some("stopped" | "refused" | "pairing-required" | "pairing-rejected" | "pin-missing")
@@ -522,12 +538,12 @@ mod tests {
         let ids = tv().ids();
         for (hours, first) in [(1, "dlna mirrors"), (25, "cast plays")] {
             let at = since_1970().as_secs() - hours * 3600;
-            let value = format!("airplay mirrors,cast mirrors {at}");
-            let key = blocked_key(Kind::Screen);
+            let value = format!("airplay mirrors {at},cast mirrors {at}");
+            let key = failed_key(Kind::Screen);
             Memory::set(&ctx.storage, &ids, key, Some(&value)).unwrap();
             assert_eq!(order(Kind::Screen), usual);
-            let key = blocked_key(Kind::Video);
-            let value = format!("cast plays,dlna plays,{value}");
+            let key = failed_key(Kind::Video);
+            let value = format!("cast plays {at},dlna plays {at},{value}");
             Memory::set(&ctx.storage, &ids, key, Some(&value)).unwrap();
             assert_eq!(order(Kind::Video)[0], first);
         }
