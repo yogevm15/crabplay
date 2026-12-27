@@ -149,6 +149,8 @@ pub struct VideoTrack {
     pub width: u32,
     /// Height in pixels.
     pub height: u32,
+    /// It has to be turned to be shown, as what a phone records upright.
+    pub rotated: bool,
 }
 
 /// The sound in a file.

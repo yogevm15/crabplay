@@ -281,9 +281,10 @@ fn filter(encoder: Encoder, still: Duration) -> String {
             format!("tpad=stop_mode=clone:stop_duration={seconds:.3},")
         }
     };
+    let factor = ffmpeg::scale_factor(MAX_WIDTH, MAX_HEIGHT);
+    let scale = ffmpeg::scale_by(&format!("min(1,{factor})"));
     format!(
-        "scale='min({MAX_WIDTH},iw)':'min({MAX_HEIGHT},ih)':force_original_aspect_ratio=decrease:\
-         force_divisible_by=2,fps='min(source_fps,{MAX_FPS})',{still}{}",
+        "{scale},fps='min(source_fps,{MAX_FPS})',{still}{}",
         ffmpeg::format_filter(encoder)
     )
 }

@@ -648,14 +648,24 @@ fn layout_name(channels: u8) -> String {
     }
 }
 
+/// How much larger a picture becomes that is scaled to fit into `w`x`h`.
+pub fn scale_factor(w: u32, h: u32) -> String {
+    format!("min({w}/(iw*sar),{h}/ih)")
+}
+
+/// The filter that scales a picture by `factor`, and gives it square pixels
+/// (`sar` is the width of one by its height): receivers take them to be so.
+pub fn scale_by(factor: &str) -> String {
+    let even = |size| format!("'2*round({size}*{factor}/2)'");
+    format!("scale={}:{},setsar=1", even("iw*sar"), even("ih"))
+}
+
 /// The `-vf` chain: letterbox into the target size, fixed fps. `fps` is
 /// `None` when the input already runs at the plan's rate: the fps filter
 /// holds one frame back to decide, which costs a frame of latency.
 fn video_filter(w: u32, h: u32, fps: Option<Ratio>, encoder: Encoder) -> String {
-    let mut f = format!(
-        "scale={w}:{h}:force_original_aspect_ratio=decrease,\
-         pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1"
-    );
+    let scale = scale_by(&scale_factor(w, h));
+    let mut f = format!("{scale},pad={w}:{h}:(ow-iw)/2:(oh-ih)/2");
     if let Some(fps) = fps {
         f.push_str(&format!(",fps={fps}"));
     }
@@ -1171,8 +1181,10 @@ pub(crate) mod tests {
             joined(&inv),
             "-hide_banner -nostdin -nostats -loglevel warning \
              -re -readrate_initial_burst 0.001 -flags low_delay -i movie file.mkv \
-             -map 0:v:0 -c:v libx264 -vf scale=1280:720:force_original_aspect_ratio=decrease,\
-             pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p \
+             -map 0:v:0 -c:v libx264 -vf \
+             scale='2*round(iw*sar*min(1280/(iw*sar),720/ih)/2)':\
+             '2*round(ih*min(1280/(iw*sar),720/ih)/2)',setsar=1,\
+             pad=1280:720:(ow-iw)/2:(oh-ih)/2,fps=30,format=yuv420p \
              -bf 0 -g 30 -b:v 3000k -maxrate 3000k -bufsize 200k \
              -preset veryfast -tune zerolatency -keyint_min 30 -sc_threshold 0 -profile:v high \
              -map 0:a:0? -ar:a:0 44100 -ac:a:0 2 -c:a:0 pcm_s16le -filter:a:0 aresample=44100,\

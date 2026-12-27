@@ -251,7 +251,9 @@ fn forms(contents: &Contents, convertible: bool, refused: bool) -> Vec<Form> {
         // Keyframes can only be found quickly in these.
         let indexed = matches!(&*contents.mime, "video/x-matroska" | "video/mp4");
         let video = contents.video.as_ref();
-        let h264 = video.is_some_and(|v| v.codec == "h264" && plays_video(v) != Plays::None);
+        // The copy would not say that it has to be turned.
+        let copies = |v: &VideoTrack| v.codec == "h264" && !v.rotated;
+        let h264 = video.is_some_and(|v| copies(v) && plays_video(v) != Plays::None);
         if forms.is_empty() && indexed && h264 && !refused {
             forms.push(Form::Hls { copy_video: true });
         }
@@ -685,6 +687,9 @@ mod tests {
             let contents = contents(mime, video, audio);
             assert_eq!(forms(&contents, true, refused), expected, "{contents:?}");
         }
+        let mut upright = contents(mp4, h264, "ac3");
+        upright.video.as_mut().unwrap().rotated = true;
+        assert_eq!(forms(&upright, true, false), [encoded]);
         // Without a converter there is no choice.
         let contents = contents(mp4, later, "aac");
         assert_eq!(forms(&contents, false, true), [AsItIs]);

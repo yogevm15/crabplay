@@ -129,8 +129,8 @@ struct InputInfo {
 /// What to ask `ffprobe` for.
 #[cfg(feature = "ffmpeg")]
 const PROBED: &str = "stream=codec_type,codec_name,profile,level,pix_fmt,width,height,\
-     avg_frame_rate,sample_rate,channels:stream_disposition=attached_pic:\
-     format=format_name,duration";
+     sample_aspect_ratio,avg_frame_rate,sample_rate,channels:stream_disposition=attached_pic:\
+     stream_side_data=rotation:format=format_name,duration";
 
 /// Parses `ffprobe -of compact` output (`stream|codec_type=video|width=...`
 /// and `format|duration=...` lines).
@@ -154,12 +154,20 @@ fn parse_ffprobe(text: &str) -> InputInfo {
                 if info.has_video != Some(true) {
                     // Cover art and the like are "video" with no frame rate.
                     info.has_video = Some(true);
-                    info.width = Some(number("width")).filter(|&w| w > 0);
+                    // As wide as with square pixels.
+                    let pixels = get("sample_aspect_ratio")
+                        .and_then(|r| r.replace(':', "/").parse::<Ratio>().ok())
+                        .filter(|r| r.den > 0 && r.num > 0);
+                    let width = f64::from(number("width")) * pixels.map_or(1.0, Ratio::as_f64);
+                    info.width = Some(width.round() as u32).filter(|&w| w > 0);
                     info.height = Some(number("height")).filter(|&h| h > 0);
                     info.fps = get("avg_frame_rate")
                         .and_then(|r| r.parse::<Ratio>().ok())
                         .filter(|r| r.den > 0 && r.num > 0 && r.as_f64() <= 240.0);
                 }
+                // Its key begins with the kind of side data that has it.
+                let turned =
+                    |&(key, v): &(&str, &str)| key.ends_with(":rotation") && v.parse() != Ok(0.0);
                 if get("disposition:attached_pic") != Some("1") {
                     contents.video.get_or_insert_with(|| VideoTrack {
                         codec: text("codec_name"),
@@ -168,6 +176,7 @@ fn parse_ffprobe(text: &str) -> InputInfo {
                         pixel_format: text("pix_fmt"),
                         width: number("width"),
                         height: number("height"),
+                        rotated: kv.iter().any(turned),
                     });
                 }
             }
@@ -1600,6 +1609,27 @@ mod tests {
         assert_eq!(song.contents.video, None);
         assert_eq!(song.contents.mime, "audio/mpeg");
         assert_eq!(song.contents.duration, None);
+    }
+
+    #[cfg(feature = "ffmpeg")]
+    #[test]
+    fn how_a_film_is_shown() {
+        // A DVD in 16:9, and what a phone recorded.
+        for (said, width, rotated) in [
+            ("width=720|height=576|sample_aspect_ratio=64:45", 1024, false),
+            ("width=720|height=576|sample_aspect_ratio=N/A", 720, false),
+            (
+                "width=720|height=576|sample_aspect_ratio=1:1|side_datum/display_matrix:rotation=-90",
+                720,
+                true,
+            ),
+            ("width=720|height=576|side_datum/display_matrix:rotation=0", 720, false),
+        ] {
+            let film = parse_ffprobe(&format!("stream|codec_type=video|{said}\n"));
+            assert_eq!((film.width, film.height), (Some(width), Some(576)));
+            let video = film.contents.video.unwrap();
+            assert_eq!((video.width, video.rotated), (720, rotated), "{said}");
+        }
     }
 
     #[test]

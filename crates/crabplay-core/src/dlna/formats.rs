@@ -302,13 +302,15 @@ fn extension(container: Container) -> &'static str {
 #[cfg(feature = "ffmpeg")]
 pub fn recipe(contents: &Contents, container: Container, from: Duration) -> Recipe {
     // Players from before 4K show no more than full HD, and ffmpeg cannot take
-    // B-frames out of an AVI file.
+    // B-frames out of an AVI file. The copy would not say that it has to be
+    // turned.
     let copy_video = contents.video.as_ref().is_some_and(|v| {
         v.codec == "h264"
             && eight_bit(&v.pixel_format)
             && v.level <= 42
             && v.width <= 1920
             && v.height <= 1088
+            && !v.rotated
             && contents.mime != "video/x-msvideo"
     });
     let copy_audio = contents.audio.as_ref().is_some_and(|a| match container {
@@ -775,6 +777,9 @@ mod tests {
         let mut tall = contents(MKV, "h264", "aac");
         tall.video.as_mut().unwrap().height = 1920;
         assert!(!recipe(&tall, Container::MpegTs, Duration::ZERO).copy_video);
+        let mut upright = contents(MKV, "h264", "aac");
+        upright.video.as_mut().unwrap().rotated = true;
+        assert!(!recipe(&upright, Container::MpegTs, Duration::ZERO).copy_video);
     }
 
     #[test]

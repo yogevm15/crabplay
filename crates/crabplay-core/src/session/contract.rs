@@ -409,6 +409,7 @@ pub fn film() -> Item {
                 pixel_format: "yuv420p".into(),
                 width: 1920,
                 height: 1080,
+                rotated: false,
             }),
             audio: Some(AudioTrack {
                 codec: "aac".into(),

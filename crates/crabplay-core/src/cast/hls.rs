@@ -446,7 +446,8 @@ impl<R: Read> Cutter<R> {
                     config: t.codec_private.clone(),
                 }),
                 reordered,
-            ),
+            )
+            .with_pixels(video.and_then(pixels).unwrap_or(Ratio::integer(1))),
             video: video.map(|t| t.number),
             sound: sound.map(|t| (t.number, rate(t))),
             next_sound: sound.map_or(0, |t| ticks(start, rate(t))),
@@ -588,6 +589,16 @@ fn silence() -> Result<Vec<u8>> {
         }
     }
     Ok(frame)
+}
+
+/// The width of a pixel by its height, unless they are square: what remains of
+/// the shape of the picture when its size in pixels is taken out.
+fn pixels(track: &Track) -> Option<Ratio> {
+    let shape = |width: Option<u32>, height: Option<u32>| Some((width?.into(), height?.into()));
+    let (width, height): (u64, u64) = shape(track.pixel_width, track.pixel_height)?;
+    let (shown_width, shown_height): (u64, u64) = shape(track.display_width, track.display_height)?;
+    let pixels = Ratio::reduced(shown_width * height, shown_height * width)?;
+    (pixels.num > 0 && pixels.den > 0).then_some(pixels)
 }
 
 fn video_info(track: &Track) -> VideoInfo {
@@ -856,6 +867,26 @@ mod tests {
         assert!(nothing.is_empty());
         is_continuous(&[], &sound);
         assert!(sound.len().abs_diff(20 * 48_000 / 1024) <= 2);
+    }
+
+    /// A TV recording in 16:9, whether its video is encoded or not.
+    #[test]
+    fn a_film_keeps_its_shape() {
+        let film = "-f lavfi -i testsrc2=s=720x576:r=25:d=4,setsar=64/45 -g 50 -c:v";
+        for (name, codec, expected) in [
+            ("hls-pal.mpg", "mpeg2video", "1024,576,1:1"),
+            ("hls-pal.mkv", "libx264", "720,576,64:45"),
+        ] {
+            let Some(file) = File::make(name, &format!("{film} {codec}")) else {
+                return;
+            };
+            let served = file.serve(codec == "libx264", 4.0);
+            let mut data = fetch(&served.init, "GET", None).1;
+            data.extend(fetch(&served.segments[0], "GET", None).1);
+            let show = "-show_entries stream=width,height,sample_aspect_ratio -of csv=p=0";
+            let said = String::from_utf8(oracle::read_back("ffprobe", &data, show)).unwrap();
+            assert_eq!(said.trim(), expected, "{name}");
+        }
     }
 
     /// Players wait for sound or video that is missing somewhere, even where
