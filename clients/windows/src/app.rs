@@ -202,8 +202,8 @@ impl App {
     }
 
     fn retry(&mut self, cx: &ComponentContext<Self>) {
-        if let Some((what, to)) = self.state.failed() {
-            self.start(what, to, cx);
+        if let Some((what, to, from)) = self.state.failed() {
+            self.start(what, to, from, cx);
         }
     }
 
@@ -237,7 +237,8 @@ impl App {
         });
     }
 
-    fn start(&mut self, what: What, to: Receiver, cx: &ComponentContext<Self>) {
+    /// Sends `what` to `to`, a file from there on.
+    fn start(&mut self, what: What, to: Receiver, from: Duration, cx: &ComponentContext<Self>) {
         if self.running.is_some() {
             return;
         }
@@ -245,7 +246,7 @@ impl App {
             self.state.refuse(what, to);
             return;
         }
-        let (job, options, sound) = self.state.begin(what, to);
+        let (job, options, sound) = self.state.begin(what, to, from);
         self.state.settings.save();
         self.lister = None;
         let (over, ended) = mpsc::channel();
@@ -414,13 +415,13 @@ impl Component for App {
             Message::Picked(what, to) => {
                 self.picking = false;
                 if let Some(what) = what {
-                    self.start(what, to, cx);
+                    self.start(what, to, Duration::ZERO, cx);
                 }
             }
             Message::Dropped(files) => {
                 let to = state.ready().cloned();
                 if let (Some(file), Some(to)) = (files.into_iter().next(), to) {
-                    self.start(What::file(file), to, cx);
+                    self.start(What::file(file), to, Duration::ZERO, cx);
                 }
             }
             // It may come late.
@@ -438,7 +439,7 @@ impl Component for App {
                     .as_ref()
                     .map(|t| What::Screen(t.source.clone(), t.title.clone()));
                 if let (Some(what), Some(to)) = (what, state.ready().cloned()) {
-                    self.start(what, to, cx);
+                    self.start(what, to, Duration::ZERO, cx);
                 }
             }
 
@@ -478,7 +479,7 @@ impl Component for App {
             }
             Message::Retry => self.retry(cx),
             Message::TryAutomatic => {
-                if let Some((_, to)) = state.failed() {
+                if let Some((_, to, _)) = state.failed() {
                     self.choose_method(to.id(), None, cx);
                     self.retry(cx);
                 }

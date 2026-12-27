@@ -225,13 +225,6 @@ impl Receiver {
         }
     }
 
-    /// Whether a picture of `kind` is shown seconds late, and only after a
-    /// while.
-    pub fn is_behind(&self, kind: Kind) -> bool {
-        let best = self.ways_for(kind).first().copied();
-        self.chosen_for(kind).or(best) == Some(Protocol::Dlna)
-    }
-
     /// What to know before choosing it, in one line.
     pub fn about(&self) -> Option<String> {
         let note = self.note.as_ref().map(Note::text);
@@ -336,40 +329,28 @@ mod tests {
     #[test]
     fn what_depends_on_the_way() {
         use Protocol::{AirPlay, Cast, Dlna, Miracast};
-        // Whether the firewall matters, and whether the picture comes late:
-        // for the screen, and for videos.
-        for (screen, video, method, calls_back, behind) in [
-            (&[AirPlay][..], &[AirPlay][..], None, [false; 2], [false; 2]),
-            (&[Cast], &[Cast], None, [false, true], [false; 2]),
-            (&[Miracast], &[Miracast], None, [true; 2], [false; 2]),
-            (&[Dlna], &[Dlna], None, [true; 2], [true; 2]),
+        // Whether the firewall matters: for the screen, and for videos.
+        for (screen, video, method, calls_back) in [
+            (&[AirPlay][..], &[AirPlay][..], None, [false; 2]),
+            (&[Cast], &[Cast], None, [false, true]),
+            (&[Miracast], &[Miracast], None, [true; 2]),
+            (&[Dlna], &[Dlna], None, [true; 2]),
             // It may come to the second one.
-            (&[AirPlay, Dlna], &[Dlna], None, [true; 2], [false, true]),
+            (&[AirPlay, Dlna], &[Dlna], None, [true; 2]),
             (
                 &[AirPlay, Dlna],
                 &[Dlna, AirPlay],
                 Some(AirPlay),
                 [false; 2],
-                [false; 2],
             ),
-            (&[AirPlay, Dlna], &[Dlna], Some(Dlna), [true; 2], [true; 2]),
+            (&[AirPlay, Dlna], &[Dlna], Some(Dlna), [true; 2]),
             // One that cannot do it does not count.
-            (
-                &[AirPlay],
-                &[Dlna],
-                Some(Dlna),
-                [false, true],
-                [false, true],
-            ),
-            (&[], &[], None, [false; 2], [false; 2]),
+            (&[AirPlay], &[Dlna], Some(Dlna), [false, true]),
+            (&[], &[], None, [false; 2]),
         ] {
             let tv = with([screen, video, video], method);
-            let kinds = [Kind::Screen, Kind::Video];
-            let is = (
-                kinds.map(|k| tv.calls_back(k)),
-                kinds.map(|k| tv.is_behind(k)),
-            );
-            assert_eq!(is, (calls_back, behind), "{screen:?} {video:?} {method:?}");
+            let is = [Kind::Screen, Kind::Video].map(|k| tv.calls_back(k));
+            assert_eq!(is, calls_back, "{screen:?} {video:?} {method:?}");
         }
     }
 

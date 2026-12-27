@@ -219,6 +219,9 @@ if ($States) {
     Test-Did "play or pause"
     [System.Windows.Forms.SendKeys]::SendWait("{RIGHT}{LEFT}")
     Test-Did "skip true, release, skip false, release"
+    Press "Back 10 seconds"
+    Press "Forward 10 seconds"
+    Test-Did "skip false, skip true"
     # A key that is held down only moves the slider until it is released.
     $rightKey = 0x27
     foreach ($i in 1..4) { [Win.Input]::keybd_event($rightKey, 0, 1, 0); Start-Sleep -Milliseconds 50 }

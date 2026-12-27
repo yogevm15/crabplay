@@ -14,8 +14,6 @@ pub const SETTINGS: &str = "\u{E713}";
 pub const STOP: &str = "\u{EE95}";
 pub const PLAY: &str = "\u{E768}";
 pub const PAUSE: &str = "\u{E769}";
-pub const BACK: &str = "\u{ED3C}";
-pub const FORWARD: &str = "\u{ED3D}";
 pub const MORE: &str = "\u{E712}";
 pub const NEARBY: &str = "\u{EC15}";
 pub const LEAVE: &str = "\u{E8A7}";
@@ -102,6 +100,28 @@ pub fn column(spacing: f64, children: impl IntoViews) -> StackPanel {
 
 pub fn row(spacing: f64, children: impl IntoViews) -> StackPanel {
     column(spacing, children).orientation(Orientation::Horizontal)
+}
+
+/// An arrow above a 10, in the style of the font: that has an icon for 10
+/// seconds back, but forward only one for 30.
+pub fn ten_seconds(forward: bool) -> PathIcon {
+    const SIZE: f64 = 20.0;
+    const BACK: &str = "M3 3 A0.5 0.5 0 0 1 4 3 V7 A0.5 0.5 0 0 1 3 7 Z \
+        M3.5 6.5 H7.5 A0.5 0.5 0 0 1 7.5 7.5 H3.5 A0.5 0.5 0 0 1 3.5 6.5 Z \
+        M3.09 6.72 A8.4 8.4 0 0 1 16.91 6.72 A0.5 0.5 0 0 1 16.09 7.28 \
+        A7.4 7.4 0 0 0 3.91 7.28 Z";
+    const FORWARD: &str = "M16 3 A0.5 0.5 0 0 1 17 3 V7 A0.5 0.5 0 0 1 16 7 Z \
+        M12.5 6.5 H16.5 A0.5 0.5 0 0 1 16.5 7.5 H12.5 A0.5 0.5 0 0 1 12.5 6.5 Z \
+        M3.91 7.28 A0.5 0.5 0 0 1 3.09 6.72 A8.4 8.4 0 0 1 16.91 6.72 L16.09 7.28 \
+        A7.4 7.4 0 0 0 3.91 7.28 Z";
+    const TEN: &str = "M7.4 10.1 A0.5 0.5 0 0 1 8 10.9 L6 12.4 A0.5 0.5 0 0 1 5.4 11.6 Z \
+        M7.2 10.5 A0.5 0.5 0 0 1 8.2 10.5 V16.5 A0.5 0.5 0 0 1 7.2 16.5 Z \
+        M10.2 12.5 A2.2 2.5 0 0 1 14.6 12.5 V14.5 A2.2 2.5 0 0 1 10.2 14.5 Z \
+        M11.2 12.5 V14.5 A1.2 1.5 0 0 0 13.6 14.5 V12.5 A1.2 1.5 0 0 0 11.2 12.5 Z";
+    let arrow = if forward { FORWARD } else { BACK };
+    // F1: where parts overlap, they add up.
+    let data = format!("F1 {arrow} {TEN}");
+    PathIcon::new().data(data).width(SIZE).height(SIZE)
 }
 
 /// A button with an icon and a label.

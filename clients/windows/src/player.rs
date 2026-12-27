@@ -5,9 +5,8 @@ use std::time::Duration;
 
 use crabplay_core::{PlayState, Playback, Remote};
 
-/// How far the buttons and the arrow keys go, as in Windows' own player.
-pub const BACK: Duration = Duration::from_secs(10);
-pub const FORWARD: Duration = Duration::from_secs(30);
+/// How far the buttons and the arrow keys go.
+pub const SKIP: Duration = Duration::from_secs(10);
 
 pub struct Player {
     /// What the receiver said last.
@@ -50,6 +49,11 @@ impl Player {
     /// must not pull the slider back until then.
     pub fn update(&mut self, now: Playback) {
         const NEAR: Duration = Duration::from_secs(2);
+        if now.state == PlayState::Taken {
+            // The rest is about something else.
+            self.now.state = now.state;
+            return;
+        }
         self.now = now;
         self.wish
             .take_if(|w| w.sent && now.position.abs_diff(w.to) <= NEAR);
@@ -96,6 +100,12 @@ impl Player {
     pub fn position(&self) -> Duration {
         let position = self.wish.as_ref().map_or(self.now.position, |w| w.to);
         position.min(self.length().unwrap_or(Duration::MAX))
+    }
+
+    /// Where another session can go on, if one can.
+    pub fn place(&self) -> Option<Duration> {
+        let there = self.seekable() && self.now.state != PlayState::Ended;
+        there.then(|| self.position())
     }
 
     pub fn length(&self) -> Option<Duration> {
@@ -151,8 +161,8 @@ impl Player {
         };
         let from = self.position();
         self.drag(match forward {
-            true => (from + FORWARD).min(end),
-            false => from.saturating_sub(BACK),
+            true => (from + SKIP).min(end),
+            false => from.saturating_sub(SKIP),
         });
     }
 }
@@ -234,9 +244,9 @@ mod tests {
         p.release(&remote);
         p.update(at(16));
         p.skip(true);
-        assert_eq!(p.position(), secs(75));
+        assert_eq!(p.position(), secs(35));
         assert!(!sent(&p));
-        p.skip(true);
+        (0..7).for_each(|_| p.skip(true));
         assert_eq!(p.position(), secs(100));
         p.skip(false);
         assert_eq!(p.position(), secs(90));

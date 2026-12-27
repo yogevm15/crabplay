@@ -13,7 +13,7 @@ use crate::text::{decimal, t, with};
 pub fn view(session: &Session, state: &State, links: &Links, send: &Send) -> View {
     let center = |t: TextBlock| t.text_alignment(TextAlignment::Center);
     let loading = session.playing().is_some_and(Player::loading);
-    let waiting = session.phase != Phase::Playing || loading;
+    let waiting = session.phase != Phase::Playing || loading || session.is_starting();
     let mut parts: Vec<View> = vec![
         picture(&session.what, waiting),
         center(heading(session.headline(), 20.0))
@@ -32,9 +32,10 @@ pub fn view(session: &Session, state: &State, links: &Links, send: &Send) -> Vie
     } else {
         // Everything has its place from the start, also what comes later:
         // nothing may move while it plays.
-        let clock = text(session.rates.clock(), 28.0).opacity(match session.rates.elapsed_ms {
-            0 => 0.0,
-            _ => 1.0,
+        let clock = session.clock();
+        let clock = text(clock.as_deref().unwrap_or("0:00"), 28.0).opacity(match clock {
+            Some(_) => 1.0,
+            None => 0.0,
         });
         parts.push(center(clock).margin(above(12.0)).into());
         parts.push(status);
@@ -117,11 +118,11 @@ fn controls(session: &Session, player: &Player, state: &State, links: &Links, se
         .content(glyph(icon, 20.0))
         .tooltip(label);
     let skip = |forward| {
-        let (icon, label, by) = match forward {
-            true => (FORWARD, t().skip_forward, player::FORWARD),
-            false => (BACK, t().skip_back, player::BACK),
+        let label = match forward {
+            true => t().skip_forward,
+            false => t().skip_back,
         };
-        let label = with(label, &by.as_secs().to_string());
+        let label = with(label, &player::SKIP.as_secs().to_string());
         Button::new()
             .style(ButtonStyle::Subtle)
             .width(40.0)
@@ -133,7 +134,7 @@ fn controls(session: &Session, player: &Player, state: &State, links: &Links, se
                 forward,
                 held: false,
             }))
-            .content(glyph(icon, 20.0))
+            .content(ten_seconds(forward))
             .tooltip(label)
     };
     let buttons: Vec<View> = match player.seekable() {

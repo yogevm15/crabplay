@@ -103,6 +103,8 @@ mod scene {
         "method-blocked",
         "only-music",
         "ended-by-receiver",
+        "continue",
+        "continue-method",
         "settings",
     ];
 
@@ -280,7 +282,7 @@ mod scene {
         let screen = || What::Screen(ScreenSource::Display(1), "Entire screen".into());
         let tv = receiver("Living Room", None);
         let run = |s: &mut State, what: What, msgs: Vec<Msg>| {
-            s.begin(what, tv.clone());
+            s.begin(what, tv.clone(), Duration::ZERO);
             msgs.into_iter().for_each(|m| s.handle(m));
         };
         let rates = |dropped| {
@@ -294,7 +296,11 @@ mod scene {
                 fps: 60.0 - dropped as f64,
                 mbit_per_s: 8.14,
                 dropped,
-                position: None,
+                // Pictures of a screen have none.
+                position: match name {
+                    "playing" | "reconnecting" => Some(Duration::from_secs(1934)),
+                    _ => None,
+                },
             })
         };
         let failure = |reason| Failure {
@@ -354,7 +360,8 @@ mod scene {
             }
             "connecting" => run(&mut s, video(), vec![]),
             "connecting-firewall" => {
-                s.begin(video(), reached_by("Living Room", &[Protocol::Cast]));
+                let to = reached_by("Living Room", &[Protocol::Cast]);
+                s.begin(video(), to, Duration::ZERO);
                 (0..3).for_each(|_| s.tick());
             }
             "connecting-long" => {
@@ -409,7 +416,9 @@ mod scene {
                 ],
             ),
             "sharing-soon" | "sharing-behind" => {
-                s.begin(screen(), reached_by("Living Room", &[Protocol::Dlna]));
+                let to = reached_by("Living Room", &[Protocol::Dlna]);
+                s.begin(screen(), to, Duration::ZERO);
+                s.handle(Msg::Connected(Protocol::Dlna));
                 s.handle(Msg::Playing);
                 s.handle(rates(0));
                 if name == "sharing-behind" {
@@ -440,17 +449,22 @@ mod scene {
                 s.notice.as_mut().unwrap().details = true;
             }
             "refused" | "blocked" | "taken" | "not-playable" | "method-failed"
-            | "method-blocked" => {
+            | "method-blocked" | "continue" | "continue-method" => {
                 let mut to = reached_by("Living Room", &[Protocol::AirPlay, Protocol::Dlna]);
-                if name.starts_with("method") {
+                if name.contains("method") {
                     to.choose(Some(Protocol::Dlna));
                 }
                 s.show(vec![receiver("Kitchen", None), to.clone()]);
-                s.begin(video(), to);
+                s.begin(video(), to, Duration::ZERO);
+                if matches!(name, "taken" | "continue" | "continue-method") {
+                    s.handle(playback(PlayState::Playing, true));
+                }
                 s.handle(Msg::Ended(Some(failure(match name {
                     "refused" => Reason::Refused,
                     "blocked" | "method-blocked" => Reason::Blocked,
                     "taken" => Reason::Taken,
+                    "continue" => Reason::ConnectionLost,
+                    "continue-method" => Reason::NoAnswer,
                     _ => Reason::NotPlayable,
                 }))));
             }
