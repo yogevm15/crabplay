@@ -60,8 +60,9 @@ impl ErrorKind {
 
 /// What went wrong: a [`kind`](Error::kind), a message for people, a
 /// stable [`code`](Error::code) where the case is known
-/// (`pairing-required`, `no-receiver`, `fairplay-required`,
-/// `feature-disabled`, …) and the [`device`](Error::device) it is about.
+/// (`pairing-required`, `no-receiver`, `connection-lost`,
+/// `fairplay-required`, `feature-disabled`, …) and the
+/// [`device`](Error::device) it is about.
 pub struct Error {
     kind: ErrorKind,
     msg: Cow<'static, str>,

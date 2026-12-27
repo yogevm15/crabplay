@@ -1139,20 +1139,32 @@ fn stream(
         &ends,
         &stats,
     )));
+    // Without a receiver it does not matter how the capture ended.
+    if failed == ends.len() {
+        let first = ends.into_iter().find_map(|(name, e)| match e {
+            SinkEnd::Failed(e) => Some(receiver_failed(name, e)),
+            _ => None,
+        });
+        if let Some(e) = first {
+            return Err(e);
+        }
+    }
     if let Some(e) = input_error {
         return Err(e);
     }
     input_result?;
-    if failed > 0 && failed == ends.len() {
-        let msg = ends.into_iter().find_map(|(name, e)| match e {
-            SinkEnd::Failed(e) => Some(format!("{name}: {e}")),
-            _ => None,
-        });
-        return Err(Error::protocol(
-            msg.unwrap_or_else(|| "every receiver failed".into()),
-        ));
-    }
     Ok(end)
+}
+
+/// Why the session with the receiver `name` ended: `connection-lost` when it
+/// went out of reach, else the code of `e`, if it has one.
+fn receiver_failed(name: String, e: Error) -> Error {
+    let lost = e.code().is_none() && rejoin::is_loss(&e);
+    let e = e.with_device(name);
+    match lost {
+        true => e.with_code("connection-lost"),
+        false => e,
+    }
 }
 
 /// The `Started` event.

@@ -222,3 +222,74 @@ fn screen_ffmpeg(target: ScreenTarget, opts: PlayOptions, ctx: &Ctx) -> Result<(
         _ => e,
     })
 }
+
+#[cfg(all(test, feature = "ffmpeg"))]
+mod tests {
+    use super::*;
+    use crate::airplay::fake_mirror::{Behaviour, FakeMirror};
+    use crate::airplay::sink::connect_with;
+    use crate::media::capture::tests::still;
+    use crate::net::rtsp::RtspClient;
+
+    /// Nothing moves in the shared window, then the receiver is switched
+    /// off.
+    #[test]
+    fn a_still_window_is_shown_until_the_receiver_is_gone() {
+        let Some((source, video, keyframe)) = still(600) else {
+            return;
+        };
+        let fake = FakeMirror::start(Behaviour::default());
+        let opts = PlayOptions {
+            size: Some(video.size),
+            fps: Some(video.fps),
+            raw_video: Some(video),
+            no_audio: true,
+            encoder: Encoder::X264,
+            ..crate::Options::new()
+                .to(fake.addr.to_string())
+                .play_options(InputSpec::Frames)
+        };
+        let ctx = Ctx::new(crate::storage::Storage::memory());
+        let mut rejoin = Rejoin::system(Duration::from_millis(500), &ctx);
+        rejoin.connect = Arc::new(|_, _| Err(Error::timeout("no answer")));
+        let (addr, secret) = (fake.addr, fake.secret.clone());
+        let session = std::thread::spawn(move || {
+            let connect = move |_: &Target, m: &MirrorOptions| -> Result<Box<dyn Sink>> {
+                Ok(Box::new(connect_with("fake".into(), m, |_| {
+                    let socket = std::net::TcpStream::connect(addr)?;
+                    Ok((RtspClient::new(socket), addr, secret.clone(), true))
+                })?))
+            };
+            let frames = Frames {
+                source: Box::new(source),
+                keyframe,
+            };
+            play_with(opts, frames, &connect, &ctx, &rejoin)
+        });
+        let t0 = Instant::now();
+        while fake.rec().video.len() < 10 {
+            assert!(!session.is_finished(), "{:?}", session.join());
+            assert!(t0.elapsed() < Duration::from_secs(30), "nothing is shown");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        fake.vanish();
+        let e = session.join().unwrap().unwrap_err();
+        assert_eq!(
+            (e.code(), e.device()),
+            (Some("connection-lost"), Some("fake")),
+            "{e}"
+        );
+        assert!(rejoin::is_loss(&e));
+    }
+
+    #[test]
+    fn a_receiver_that_refuses_is_not_lost() {
+        let failed = |e| receiver_failed("TV".into(), e);
+        assert_eq!(failed(Error::protocol("no")).code(), None);
+        let e = failed(Error::closed("no").with_code("fairplay-required"));
+        assert_eq!(
+            (e.code(), e.device()),
+            (Some("fairplay-required"), Some("TV"))
+        );
+    }
+}
