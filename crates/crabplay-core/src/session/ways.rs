@@ -231,13 +231,14 @@ fn worked(memory: &Memory, receiver: &Receiver, kind: Kind) -> Option<String> {
 /// Whether the receiver may take it in another way after `e`. Not when
 /// somebody has a say in it: a PIN is wanted (the picture is better with
 /// AirPlay and a PIN than seconds late without), or somebody said no at the
-/// receiver. And not when it is this computer that cannot go on.
+/// receiver. And not when it is this computer that cannot go on. A receiver
+/// that answers 403 or 404 only does not do it this way.
 fn another_may_work(e: &Error) -> bool {
-    let decided = matches!(e.code(), Some("stopped" | "refused"));
-    let ours = matches!(
-        e.kind(),
-        ErrorKind::Auth | ErrorKind::NotFound | ErrorKind::Process | ErrorKind::Usage
+    let decided = matches!(
+        e.code(),
+        Some("stopped" | "refused" | "pairing-required" | "pairing-rejected" | "pin-missing")
     );
+    let ours = matches!(e.kind(), ErrorKind::Process | ErrorKind::Usage);
     !decided && !ours
 }
 
@@ -245,6 +246,7 @@ fn another_may_work(e: &Error) -> bool {
 mod tests {
     use super::*;
     use crate::net::device::tests::lan_devices;
+    use crate::net::http::{Response, Version};
     use crate::net::receiver::tests::{cast, dlna};
     use std::cell::RefCell;
 
@@ -338,9 +340,20 @@ mod tests {
         assert_eq!(tried, ["airplay mirrors", "cast mirrors", "dlna mirrors"]);
         assert_eq!(e.unwrap().message(), "airplay mirrors");
 
+        // The receiver does not let everybody in, or does not know a request.
+        for (status, kind) in [(403, ErrorKind::Auth), (404, ErrorKind::NotFound)] {
+            let answer = Response::new(Version::Http11, status, "");
+            let e = answer.error_for_status("SETUP").unwrap_err();
+            assert_eq!(e.kind(), kind);
+            let (tried, got) = connect(&screen, &ctx, |_| Err(e.clone_lossy()));
+            assert_eq!(tried, ["airplay mirrors", "cast mirrors", "dlna mirrors"]);
+            assert_eq!(got.unwrap().kind(), kind);
+        }
+
         // Somebody has to decide: the user types a PIN, or was refused.
         for e in [
             Error::auth("a PIN").with_code("pairing-required"),
+            Error::auth("not that one").with_code("pairing-rejected"),
             Error::closed("no").with_code("refused"),
             Error::process("no ffmpeg"),
         ] {
