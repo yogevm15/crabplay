@@ -64,7 +64,8 @@ class AppTest {
     private val actions = object : AppActions {
         override fun select(receiver: Receiver) { home = home.copy(selected = receiver) }
         override fun choose(receiver: Receiver, method: Protocol?) { done += receiver.id to method }
-        override fun setAddress(address: String?) { done += address }
+        override fun addAddress(address: String) { done += address }
+        override fun removeAddress(address: String) { done += "remove $address" }
         override fun start(job: Job) { done += job }
         override fun startAutomatically(job: Job) { done += "automatic" to job }
         override fun setMedia(media: Media?) { home = home.copy(media = media) }
@@ -99,7 +100,7 @@ class AppTest {
     }
 
     private fun show() = rule.setContent {
-        CrabPlayTheme { App(state, home, options, address = null, soundBlocked = false, explained = emptySet(), actions) }
+        CrabPlayTheme { App(state, home, options, soundBlocked = false, explained = emptySet(), actions) }
     }
 
     private fun click(text: String) = rule.onNodeWithText(text).performClick()
@@ -164,6 +165,25 @@ class AppTest {
         rule.onNode(hasSetTextAction()).performTextInput(".1.34")
         click("Add")
         assertEquals(listOf("192.168.1.34"), done)
+    }
+
+    @Test
+    fun `a receiver that was added can be removed, also when it does not answer`() {
+        val projector = Receiver("192.168.1.34", "Projector", added = true, missing = true)
+        home = Home(listOf(TV, projector), selected = projector)
+        show()
+        rule.onNodeWithContentDescription("Options for Projector").performClick()
+        rule.onAllNodesWithText("Automatic (recommended)").assertCountEquals(0)
+        click("Remove")
+        // Not one that the search has found.
+        val ways = Kind.entries.associateWith { listOf(Protocol.AIRPLAY, Protocol.DLNA) }
+        home = Home(listOf(TV.copy(protocols = ways), projector.copy(protocols = ways, missing = false)))
+        rule.onNodeWithContentDescription("How to connect to Projector").performClick()
+        rule.onNodeWithText("Automatic (recommended)").assertExists()
+        click("Remove")
+        rule.onNodeWithContentDescription("How to connect to Living Room").performClick()
+        rule.onAllNodesWithText("Remove").assertCountEquals(0)
+        assertEquals(List(2) { "remove 192.168.1.34" }, done)
     }
 
     @Test

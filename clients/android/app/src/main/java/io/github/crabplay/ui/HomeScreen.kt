@@ -70,7 +70,7 @@ import io.github.crabplay.note
 
 /** Where to, then what. */
 @Composable
-fun HomeScreen(home: Home, address: String?, openSettings: () -> Unit, actions: AppActions) {
+fun HomeScreen(home: Home, openSettings: () -> Unit, actions: AppActions) {
     val width = LocalWindowInfo.current.containerDpSize.width
     val low = isLow()
     val beside = home.receivers.isNotEmpty() && (width >= 840.dp || low && width >= 600.dp)
@@ -85,7 +85,7 @@ fun HomeScreen(home: Home, address: String?, openSettings: () -> Unit, actions: 
     ) { insets ->
         if (beside) {
             Row(Modifier.fillMaxSize()) {
-                Receivers(home, address, { actions.select(it) }, picking = null, insets, actions, Modifier.weight(1f))
+                Receivers(home, { actions.select(it) }, picking = null, insets, actions, Modifier.weight(1f))
                 // Level with the list's first item.
                 val top = with(LocalDensity.current) { MaterialTheme.typography.titleSmall.lineHeight.toDp() } + 16.dp
                 Box(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(insets).padding(top = top)) {
@@ -93,14 +93,14 @@ fun HomeScreen(home: Home, address: String?, openSettings: () -> Unit, actions: 
                 }
             }
         } else {
-            Receivers(home, address, { actions.select(it) }, picking = null, insets, actions)
+            Receivers(home, { actions.select(it) }, picking = null, insets, actions)
         }
     }
 }
 
 /** Where should [media] play? A tap on a receiver starts it. */
 @Composable
-fun PickerScreen(media: Media, home: Home, address: String?, actions: AppActions) {
+fun PickerScreen(media: Media, home: Home, actions: AppActions) {
     val what = media.title ?: stringResource(
         when (media.kind) {
             Kind.SCREEN -> R.string.your_screen
@@ -114,7 +114,7 @@ fun PickerScreen(media: Media, home: Home, address: String?, actions: AppActions
     ) { insets ->
         // The likely one first.
         val sorted = home.copy(receivers = home.receivers.sortedByDescending { it.matches(home.lastUsed) })
-        Receivers(sorted, address, { actions.start(Job(media, it)) }, media.kind, insets, actions)
+        Receivers(sorted, { actions.start(Job(media, it)) }, media.kind, insets, actions)
     }
 }
 
@@ -124,12 +124,12 @@ fun PickerScreen(media: Media, home: Home, address: String?, actions: AppActions
 /** [picking]: a tap does not select, it starts something of this kind. */
 @Composable
 private fun Receivers(
-    home: Home, address: String?, pick: (Receiver) -> Unit, picking: Kind?,
+    home: Home, pick: (Receiver) -> Unit, picking: Kind?,
     insets: PaddingValues, actions: AppActions, modifier: Modifier = Modifier,
 ) {
     var askAddress by rememberSaveable { mutableStateOf(false) }
     var showTips by rememberSaveable { mutableStateOf(false) }
-    /** The [Receiver.id] of the one to choose the way to connect for. */
+    /** The [Receiver.id] of the one whose sheet is open. */
     var configured by rememberSaveable { mutableStateOf<String?>(null) }
     val receivers = home.receivers
     val list = rememberLazyListState()
@@ -174,7 +174,7 @@ private fun Receivers(
         }
     }
     receivers.find { it.id == configured }?.let { receiver ->
-        MethodSheet(receiver, { actions.choose(receiver, it) }, { configured = null })
+        ReceiverSheet(receiver, actions) { configured = null }
     }
     if (showTips) {
         Sheet(stringResource(R.string.not_listed), { showTips = false }) {
@@ -184,10 +184,9 @@ private fun Receivers(
     }
     if (askAddress) {
         AddressDialog(
-            address,
-            onDone = {
+            onAdd = {
                 askAddress = false
-                actions.setAddress(it)
+                actions.addAddress(it)
             },
             onDismiss = { askAddress = false },
         )
@@ -244,20 +243,19 @@ private fun ReceiverItem(
     index: Int, count: Int, modifier: Modifier,
 ) {
     val shapes = ListItemDefaults.segmentedShapes(index, count)
-    // The choice is only kept for one that answers.
-    val hasChoice = receiver.methods.size > 1 && !receiver.missing
+    val hasSheet = receiver.hasChoice || receiver.added
     // The button is higher than the text.
-    val padding = PaddingValues(horizontal = 16.dp, vertical = if (hasChoice) 12.dp else 16.dp)
+    val padding = PaddingValues(horizontal = 16.dp, vertical = if (hasSheet) 12.dp else 16.dp)
     val icon = @Composable { Icon(painterResource(receiver.icon), null) }
     val name = @Composable { Text(receiver.name, maxLines = 2, overflow = TextOverflow.Ellipsis) }
     val note = LocalResources.current.note(receiver, picking)
         ?: stringResource(R.string.last_used).takeIf { picking != null && receiver.matches(home.lastUsed) }
     val line: (@Composable () -> Unit)? = note?.let { { Text(it) } }
     val selected = receiver == home.selected && picking == null
-    val more: (@Composable () -> Unit)? = if (!hasChoice) null else {
+    val more: (@Composable () -> Unit)? = if (!hasSheet) null else {
         {
             IconButton(configure, Modifier.offset(x = 12.dp)) {
-                Icon(painterResource(R.drawable.ic_more), stringResource(R.string.how_to_connect, receiver.name))
+                Icon(painterResource(R.drawable.ic_more), receiver.sheetTitle)
             }
         }
     }
@@ -282,12 +280,18 @@ private fun ReceiverItem(
     }
 }
 
-/** How to connect to a [receiver] that knows several ways. */
+/** Whether there are several ways to connect. The choice is only kept for a receiver that answers. */
+private val Receiver.hasChoice get() = methods.size > 1 && !missing
+
+private val Receiver.sheetTitle
+    @Composable get() = stringResource(if (hasChoice) R.string.how_to_connect else R.string.options_for, name)
+
+/** How to connect to a [receiver] that knows several ways, and to remove one that the user added. */
 @Composable
-private fun MethodSheet(receiver: Receiver, choose: (Protocol?) -> Unit, onClose: () -> Unit) {
+private fun ReceiverSheet(receiver: Receiver, actions: AppActions, onClose: () -> Unit) {
     val chosen = receiver.chosen?.takeIf { it in receiver.methods }
-    Sheet(stringResource(R.string.how_to_connect, receiver.name), onClose) {
-        Column(Modifier.padding(top = 8.dp).selectableGroup(), Arrangement.spacedBy(ListItemDefaults.SegmentedGap)) {
+    Sheet(receiver.sheetTitle, onClose) {
+        if (receiver.hasChoice) Column(Modifier.padding(top = 8.dp).selectableGroup(), Arrangement.spacedBy(ListItemDefaults.SegmentedGap)) {
             val methods = listOf(null) + receiver.methods
             methods.forEachIndexed { i, method ->
                 val text = when (method) {
@@ -302,9 +306,15 @@ private fun MethodSheet(receiver: Receiver, choose: (Protocol?) -> Unit, onClose
                 RadioItem(
                     method == chosen, method?.title ?: stringResource(R.string.automatic), stringResource(text), i, methods.size,
                 ) {
-                    choose(method)
+                    actions.choose(receiver, method)
                     onClose()
                 }
+            }
+        }
+        if (receiver.added) {
+            QuietButton(R.drawable.ic_close, R.string.remove, Modifier.padding(top = 8.dp)) {
+                actions.removeAddress(receiver.id)
+                onClose()
             }
         }
     }

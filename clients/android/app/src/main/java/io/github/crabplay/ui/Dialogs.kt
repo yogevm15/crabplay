@@ -99,15 +99,15 @@ private val OnlyDots = InputTransformation {
     if (',' in typed) replace(0, length, typed.replace(',', '.'))
 }
 
-/** For networks where searching does not work. [onDone] gets null to forget the [address]. */
+/** For networks where searching does not work. */
 @Composable
-fun AddressDialog(address: String?, onDone: (String?) -> Unit, onDismiss: () -> Unit) {
-    val field = rememberTextFieldState(address.orEmpty())
+fun AddressDialog(onAdd: (String) -> Unit, onDismiss: () -> Unit) {
+    val field = rememberTextFieldState()
     var refused by rememberSaveable { mutableStateOf<String?>(null) }
     val text = field.text.trim().toString()
     val wrong = text == refused
     val focus = remember { FocusRequester() }
-    val send = { if (isAddress(text)) onDone(text) else refused = text }
+    val send = { if (isAddress(text)) onAdd(text) else refused = text }
     LaunchedEffect(Unit) { focus.requestFocus() }
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -132,10 +132,7 @@ fun AddressDialog(address: String?, onDone: (String?) -> Unit, onDismiss: () -> 
             }
         },
         confirmButton = { TextButton(send) { Text(stringResource(R.string.add)) } },
-        dismissButton = {
-            if (address != null) TextButton({ onDone(null) }) { Text(stringResource(R.string.remove)) }
-            TextButton(onDismiss) { Text(stringResource(R.string.cancel)) }
-        },
+        dismissButton = { TextButton(onDismiss) { Text(stringResource(R.string.cancel)) } },
     )
 }
 

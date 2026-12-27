@@ -38,6 +38,8 @@ data class Receiver(
     val chosen: Protocol? = null,
     /** What may have been saved for it before [id] was known, or by an older version. */
     val otherIds: List<String> = emptyList(),
+    /** The search has not found it: [id] is the address that the user gave. */
+    val added: Boolean = false,
     /** The user gave its address, but nothing answers there now. */
     val missing: Boolean = false,
 ) : Parcelable {

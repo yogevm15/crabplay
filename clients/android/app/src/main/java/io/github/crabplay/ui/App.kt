@@ -28,8 +28,9 @@ interface AppActions {
     fun select(receiver: Receiver)
     /** Always connects to it by [method], or (null) by what suits best. */
     fun choose(receiver: Receiver, method: Protocol?)
-    /** null: forget it. */
-    fun setAddress(address: String?)
+    /** Lists the receiver there as well, for networks where searching does not work. */
+    fun addAddress(address: String)
+    fun removeAddress(address: String)
     /** Asks for the file or the screen if [job] lacks it. */
     fun start(job: Job)
     /** The same, but with what suits best from now on instead of the method that the user chose. */
@@ -68,7 +69,6 @@ fun App(
     state: State,
     home: Home,
     options: Options,
-    address: String?,
     soundBlocked: Boolean,
     explained: Set<String>,
     actions: AppActions,
@@ -85,7 +85,6 @@ fun App(
 
     // An entry is made once; what it shows changes.
     val shownHome by rememberUpdatedState(home)
-    val shownAddress by rememberUpdatedState(address)
     val shownOptions by rememberUpdatedState(options)
     val blocked by rememberUpdatedState(soundBlocked)
 
@@ -161,8 +160,8 @@ fun App(
         ) { screen ->
             NavEntry(screen) {
                 when (screen) {
-                    Screen.HOME -> HomeScreen(shownHome, shownAddress, { settings = true }, prepared)
-                    Screen.PICKER -> picked?.let { PickerScreen(it, shownHome, shownAddress, prepared) }
+                    Screen.HOME -> HomeScreen(shownHome, { settings = true }, prepared)
+                    Screen.PICKER -> picked?.let { PickerScreen(it, shownHome, prepared) }
                     Screen.SETTINGS ->
                         SettingsScreen(shownOptions, blocked, { settings = false }, { licences = true }, actions)
                     Screen.LICENCES -> LicencesScreen { licences = false }
