@@ -2,7 +2,6 @@
 //! keeps the [model](crate::model) that the window draws.
 
 use std::cell::{OnceCell, RefCell};
-use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc;
@@ -335,7 +334,7 @@ impl App {
     /// The receiver that the search found at an address the user added.
     fn found_at(&self, address: &str) -> Option<Receiver> {
         let devices = self.devices.borrow();
-        let mut there = devices.iter().filter(|d| is_at(d, address));
+        let mut there = devices.iter().filter(|d| d.is_at(address));
         there.find_map(Receiver::found)
     }
 
@@ -343,17 +342,17 @@ impl App {
     fn forget_found_addresses(&self) {
         let added = self.settings.borrow().added.clone();
         for Added { address, .. } in added {
-            let Some(Receiver { name, .. }) = self.found_at(&address) else {
+            let Some(found) = self.found_at(&address) else {
                 continue;
             };
             let mut home = self.home.borrow_mut();
             if home.chosen.as_ref() == Some(&address) {
-                home.chosen = Some(name.clone());
+                home.chosen = Some(found.id().to_owned());
             }
             self.remember(|s| {
                 s.added.retain(|a| a.address != address);
                 if s.receiver.as_ref() == Some(&address) {
-                    s.receiver = Some(name);
+                    s.receiver = Some(found.id().to_owned());
                 }
             });
         }
@@ -550,10 +549,10 @@ impl App {
 
     fn options(&self, media: &Media, receiver: &Receiver, settings: &Settings) -> Options {
         let devices = self.devices.borrow();
-        let mut options = match devices.iter().find(|d| d.name == receiver.id()) {
+        let mut options = match devices.iter().find(|d| d.is(receiver.id())) {
             Some(device) => Options::new().to_device(device),
             // An address, or it just went away.
-            None => Options::new().to(receiver.id()),
+            None => Options::new().to(receiver.address.as_ref().unwrap_or(&receiver.name)),
         };
         if !settings.hardware_encoding {
             options = options.encoder(Encoder::X264);
@@ -702,15 +701,6 @@ impl App {
             self.application.quit();
         }
     }
-}
-
-/// Whether an address the user typed is this device's.
-fn is_at(device: &Device, address: &str) -> bool {
-    let port = device.airplay.as_ref().map(|a| a.endpoint.port);
-    device.addresses.iter().any(|ip| {
-        address == ip.to_string()
-            || port.is_some_and(|port| address == SocketAddr::from((*ip, port)).to_string())
-    })
 }
 
 fn job(media: &Media, settings: &Settings) -> Job {

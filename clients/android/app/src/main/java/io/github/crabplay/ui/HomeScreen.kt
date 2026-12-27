@@ -106,7 +106,7 @@ fun PickerScreen(media: Media, home: Home, address: String?, actions: AppActions
         navigation = { BarButton(R.drawable.ic_close, R.string.cancel) { actions.setMedia(null) } },
     ) { insets ->
         // The likely one first.
-        val sorted = home.copy(receivers = home.receivers.sortedByDescending { it.id == home.lastUsed })
+        val sorted = home.copy(receivers = home.receivers.sortedByDescending { it.matches(home.lastUsed) })
         Receivers(sorted, address, { actions.start(Job(media, it)) }, picking = true, insets, actions)
     }
 }
@@ -141,7 +141,7 @@ private fun Receivers(
         if (receivers.isNotEmpty()) {
             itemsIndexed(receivers, key = { _, r -> r.id }) { i, receiver ->
                 ReceiverItem(
-                    receiver, (receiver == home.selected).takeUnless { picking }, picking && receiver.id == home.lastUsed,
+                    receiver, (receiver == home.selected).takeUnless { picking }, picking && receiver.matches(home.lastUsed),
                     { pick(receiver) }, i, receivers.size, Modifier.animateItem(),
                 )
             }

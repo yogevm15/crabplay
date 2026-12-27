@@ -6,5 +6,6 @@ pub mod dns;
 pub mod http;
 pub mod iface;
 pub mod mdns;
+pub mod receiver;
 pub mod rtsp;
 pub mod target;

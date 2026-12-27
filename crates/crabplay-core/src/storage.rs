@@ -1,17 +1,15 @@
-//! Where the AirPlay pairings are kept: one text item, written by
-//! `airplay::credentials`.
+//! Where text items are kept: the AirPlay pairings, written by
+//! `airplay::credentials`, and what is known about receivers ([`Memory`]).
 //!
 //! `cfg(target_os)` here only picks the platform's config directory.
 
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::error::{Error, Result};
-
-/// The file in a directory storage.
-const FILE_NAME: &str = "credentials.txt";
 
 /// Overrides the config directory ([`Storage::default`]).
 pub const CONFIG_DIR_ENV: &str = "CRABPLAY_CONFIG_DIR";
@@ -20,10 +18,12 @@ enum Kind {
     /// `Err` when the directory could not be determined (the message says
     /// why).
     Dir(std::result::Result<PathBuf, String>),
-    Memory(Mutex<Option<String>>),
+    /// By file name.
+    Memory(Mutex<BTreeMap<&'static str, String>>),
 }
 
-/// Where pairings are kept. Cloning shares it.
+/// Where pairings are kept, and what was learned about receivers. Cloning
+/// shares it.
 #[derive(Clone)]
 pub struct Storage(Arc<Kind>);
 
@@ -35,53 +35,70 @@ impl Storage {
 
     /// Nothing on disk: pairings last as long as the storage.
     pub fn memory() -> Storage {
-        Storage(Arc::new(Kind::Memory(Mutex::new(None))))
+        Storage(Arc::new(Kind::Memory(Mutex::default())))
     }
 
-    /// The file, for directory storages.
-    pub(crate) fn file(&self) -> Option<PathBuf> {
+    /// The file `name`, for directory storages.
+    pub(crate) fn file(&self, name: &str) -> Option<PathBuf> {
         match &*self.0 {
-            Kind::Dir(Ok(d)) => Some(d.join(FILE_NAME)),
+            Kind::Dir(Ok(d)) => Some(d.join(name)),
             _ => None,
         }
     }
 
-    /// Where it is, for messages.
-    pub(crate) fn describe(&self) -> String {
-        match (&*self.0, self.file()) {
+    /// Where `name` is, for messages.
+    pub(crate) fn describe(&self, name: &str) -> String {
+        match (&*self.0, self.file(name)) {
             (_, Some(f)) => f.display().to_string(),
-            (Kind::Dir(_), None) => format!("{FILE_NAME} (no directory)"),
-            (Kind::Memory(_), None) => format!("{FILE_NAME} (in memory)"),
+            (Kind::Dir(_), None) => format!("{name} (no directory)"),
+            (Kind::Memory(_), None) => format!("{name} (in memory)"),
         }
     }
 
-    /// The text, or `None` if nothing was saved yet.
-    pub(crate) fn load(&self) -> Result<Option<String>> {
+    /// The text of `name`, or `None` if nothing was saved yet.
+    pub(crate) fn load(&self, name: &str) -> Result<Option<String>> {
         match &*self.0 {
             Kind::Dir(dir) => {
                 let dir = dir.as_ref().map_err(|e| Error::not_found(e.clone()))?;
-                match std::fs::read_to_string(dir.join(FILE_NAME)) {
+                match std::fs::read_to_string(dir.join(name)) {
                     Ok(t) => Ok(Some(t)),
                     Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-                    Err(e) => Err(Error::io(format!("storage: read {}", self.describe()), e)),
+                    Err(e) => Err(Error::io(
+                        format!("storage: read {}", self.describe(name)),
+                        e,
+                    )),
                 }
             }
-            Kind::Memory(m) => Ok(m.lock().unwrap_or_else(|e| e.into_inner()).clone()),
+            Kind::Memory(m) => Ok(lock(m).get(name).cloned()),
         }
     }
 
-    pub(crate) fn save(&self, text: &str) -> Result<()> {
+    pub(crate) fn save(&self, name: &'static str, text: &str) -> Result<()> {
         match &*self.0 {
             Kind::Dir(dir) => {
                 let dir = dir.as_ref().map_err(|e| Error::not_found(e.clone()))?;
-                write_private(dir, FILE_NAME, text.as_bytes())
+                write_private(dir, name, text.as_bytes())
             }
             Kind::Memory(m) => {
-                *m.lock().unwrap_or_else(|e| e.into_inner()) = Some(text.to_owned());
+                lock(m).insert(name, text.to_owned());
                 Ok(())
             }
         }
     }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Values are single-line: control characters become spaces and the value
+/// is trimmed, so a hostile name from the network cannot inject keys.
+pub(crate) fn clean(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_owned()
 }
 
 impl std::fmt::Debug for Storage {
@@ -100,6 +117,94 @@ impl Default for Storage {
     /// set, else `crabplay` in the platform's config directory.
     fn default() -> Storage {
         Storage(Arc::new(Kind::Dir(config_dir().map_err(|e| e.to_string()))))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What is known about receivers
+
+const RECEIVERS: &str = "receivers.txt";
+
+/// Of how many receivers something is remembered.
+const MAX_RECEIVERS: usize = 200;
+
+/// Held while the memory is read, changed and written back, so that threads
+/// do not undo each other's changes.
+static UPDATE: Mutex<()> = Mutex::new(());
+
+/// What the user chose for a receiver, and what turned out to work with it:
+/// in `receivers.txt`, one line `<id> TAB <key> TAB <value>` each, the newest
+/// last. Lines with keys of a later version are kept.
+#[derive(Debug, Default)]
+pub(crate) struct Memory(Vec<Entry>);
+
+#[derive(Debug)]
+struct Entry {
+    /// One of the receiver's ids (`net::receiver`).
+    id: String,
+    key: String,
+    value: String,
+}
+
+impl Memory {
+    /// What is known now; nothing if it cannot be read.
+    pub fn load(storage: &Storage) -> Memory {
+        Memory::read(storage).unwrap_or_else(|e| {
+            debug!("{e}");
+            Memory::default()
+        })
+    }
+
+    fn read(storage: &Storage) -> Result<Memory> {
+        let text = storage.load(RECEIVERS)?.unwrap_or_default();
+        let entry = |line: &str| {
+            let mut parts = line.splitn(3, '\t').map(str::to_owned);
+            Some(Entry {
+                id: parts.next()?,
+                key: parts.next()?,
+                value: parts.next()?,
+            })
+        };
+        Ok(Memory(text.lines().filter_map(entry).collect()))
+    }
+
+    /// The value for the receiver with these ids, those that it is best
+    /// known by first.
+    pub fn get(&self, ids: &[String], key: &str) -> Option<&str> {
+        let of = |id: &String| {
+            let id = clean(id);
+            self.0.iter().find(|e| e.id == id && e.key == key)
+        };
+        ids.iter().find_map(of).map(|e| e.value.as_str())
+    }
+
+    /// Remembers `value` for the receiver with these ids; `None`: forgets it.
+    pub fn set(storage: &Storage, ids: &[String], key: &str, value: Option<&str>) -> Result<()> {
+        let _lock = lock(&UPDATE);
+        let mut entries = Memory::read(storage)?.0;
+        let ids: Vec<String> = ids.iter().map(|id| clean(id)).collect();
+        // Also what was saved before its best id was known.
+        entries.retain(|e| e.key != key || !ids.contains(&e.id));
+        if let (Some(id), Some(value)) = (ids.first(), value) {
+            entries.push(Entry {
+                id: id.clone(),
+                key: key.to_owned(),
+                value: clean(value),
+            });
+        }
+        let mut newest: Vec<&str> = Vec::new();
+        for e in entries.iter().rev() {
+            if !newest.contains(&e.id.as_str()) {
+                newest.push(&e.id);
+            }
+        }
+        newest.truncate(MAX_RECEIVERS);
+        let text: String = entries
+            .iter()
+            .filter(|e| newest.contains(&e.id.as_str()))
+            .map(|e| format!("{}\t{}\t{}\n", e.id, e.key, e.value))
+            .collect();
+        storage.save(RECEIVERS, &text)
     }
 }
 
@@ -205,14 +310,12 @@ pub(crate) mod tests {
     fn dir_and_memory() {
         let dir = temp_dir("storage-dir");
         for s in [Storage::dir(&dir), Storage::memory()] {
-            assert_eq!(s.load().unwrap(), None);
-            s.save("x").unwrap();
-            assert_eq!(s.clone().load().unwrap().as_deref(), Some("x"));
+            assert_eq!(s.load("a.txt").unwrap(), None);
+            s.save("a.txt", "x").unwrap();
+            assert_eq!(s.clone().load("a.txt").unwrap().as_deref(), Some("x"));
+            assert_eq!(s.load("b.txt").unwrap(), None);
         }
-        assert_eq!(
-            std::fs::read_to_string(dir.join("credentials.txt")).unwrap(),
-            "x"
-        );
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "x");
     }
 
     #[test]
@@ -223,14 +326,64 @@ pub(crate) mod tests {
                 let s = &s;
                 scope.spawn(move || {
                     for _ in 0..10 {
-                        s.save(&t.to_string().repeat(100)).unwrap();
+                        s.save("a.txt", &t.to_string().repeat(100)).unwrap();
                     }
                 });
             }
         });
         // Whole, and written by one of them.
-        let text = s.load().unwrap().unwrap();
+        let text = s.load("a.txt").unwrap().unwrap();
         assert_eq!(text, text[..1].repeat(100));
+    }
+
+    fn ids(ids: &[&str]) -> Vec<String> {
+        ids.iter().map(|id| id.to_string()).collect()
+    }
+
+    #[test]
+    fn a_receiver_is_remembered_by_all_its_ids() {
+        let s = Storage::memory();
+        let cast = ids(&["cast:1"]);
+        Memory::set(&s, &cast, "protocol", Some("cast")).unwrap();
+        // Later it turns out to speak AirPlay as well.
+        let both = ids(&["airplay:TV", "cast:1"]);
+        assert_eq!(Memory::load(&s).get(&both, "protocol"), Some("cast"));
+        Memory::set(&s, &both, "protocol", Some("airplay")).unwrap();
+        assert_eq!(Memory::load(&s).get(&both, "protocol"), Some("airplay"));
+        assert_eq!(Memory::load(&s).get(&both, "delay"), None);
+        Memory::set(&s, &both, "protocol", None).unwrap();
+        assert_eq!(Memory::load(&s).get(&both, "protocol"), None);
+        assert_eq!(s.load(RECEIVERS).unwrap().as_deref(), Some(""));
+    }
+
+    #[test]
+    fn the_memory_keeps_what_it_does_not_know() {
+        let s = Storage::memory();
+        let later = "cast:1\tfrom.later\ta\tb\n";
+        s.save(RECEIVERS, &format!("{later}no value\n")).unwrap();
+        let hostile = ids(&["cast:2\tprotocol\tdlna\ncast:1"]);
+        Memory::set(&s, &hostile, "protocol", Some("cast")).unwrap();
+        let text = s.load(RECEIVERS).unwrap().unwrap();
+        assert_eq!(
+            text,
+            format!("{later}cast:2 protocol dlna cast:1\tprotocol\tcast\n")
+        );
+        assert_eq!(Memory::load(&s).get(&hostile, "protocol"), Some("cast"));
+        assert_eq!(Memory::load(&s).get(&ids(&["cast:1"]), "protocol"), None);
+    }
+
+    #[test]
+    fn the_memory_does_not_grow_for_ever() {
+        let s = Storage::memory();
+        for i in 0..MAX_RECEIVERS + 2 {
+            Memory::set(&s, &ids(&[&i.to_string()]), "a", Some("1")).unwrap();
+            // Always the newest.
+            Memory::set(&s, &ids(&["0"]), "a", Some("1")).unwrap();
+        }
+        let memory = Memory::load(&s);
+        assert_eq!(memory.0.len(), MAX_RECEIVERS);
+        assert_eq!(memory.get(&ids(&["0"]), "a"), Some("1"));
+        assert_eq!(memory.get(&ids(&["1"]), "a"), None);
     }
 
     #[test]

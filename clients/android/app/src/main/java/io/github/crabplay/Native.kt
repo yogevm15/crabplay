@@ -5,17 +5,23 @@ import androidx.annotation.Keep
 import java.nio.ByteBuffer
 import kotlinx.parcelize.Parcelize
 
-/** A receiver on the network. [id] stays the same as long as its name does. */
+/** A receiver on the network. */
 @Keep
 @Parcelize
 data class Receiver(
+    /** Stays the same as long as its name does, unless a better one becomes known. */
     val id: String,
     val name: String,
     /** The TV will show a PIN: it is not paired yet. */
     val needsPin: Boolean = false,
     /** It asks for a password, which the core cannot give. */
     val needsPassword: Boolean = false,
-) : Parcelable
+    /** What may have been saved for it before [id] was known, or by an older version. */
+    val otherIds: List<String> = emptyList(),
+) : Parcelable {
+    /** Whether [saved] is, or once was, its [id]. */
+    fun matches(saved: String?) = saved == id || saved in otherIds
+}
 
 /** A failure the app has words for: [code] says which, the message is technical. */
 @Keep

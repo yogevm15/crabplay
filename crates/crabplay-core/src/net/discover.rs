@@ -6,23 +6,25 @@ use std::time::Duration;
 use super::device::{self, Device};
 use super::iface;
 use super::mdns::{self, BrowseOptions, Cache};
+use super::receiver::{Found, Kind, Need, Receiver};
 use crate::airplay::credentials::Store;
-use crate::airplay::txt::format_features;
 use crate::error::{Error, Result};
-use crate::util::hex;
+use crate::storage::Memory;
+use crate::types::Protocol;
 
-/// Browses for `timeout` and returns the merged devices.
-pub fn discover(timeout: Duration) -> Result<Vec<Device>> {
+/// Browses for `timeout`.
+pub fn discover(timeout: Duration) -> Result<Found> {
     let cache = browse(timeout, |_| None)?;
-    Ok(device::devices(&cache))
+    Ok(Found {
+        airplay: device::devices(&cache),
+        ..Found::default()
+    })
 }
 
 /// Finds a receiver by name, or a part of it (see [`device::select`]).
 /// Stops early once one has exactly that name.
 pub fn resolve(query: &str, timeout: Duration) -> Result<Device> {
-    let q = query.to_lowercase();
-    let exact = |d: &Device| d.names().iter().any(|n| n.to_lowercase() == q);
-    let cache = browse(timeout, |cache| enough(cache, exact))?;
+    let cache = browse(timeout, |cache| enough(cache, |d| d.is(query)))?;
     device::select(&device::devices(&cache), query).cloned()
 }
 
@@ -83,8 +85,11 @@ pub(crate) fn stored_pairings(storage: &crate::storage::Storage) -> Option<Store
         .flatten()
 }
 
-/// A discovered receiver as programs see it: its name, addresses, and
-/// the services it offers.
+/// The key in the [`Memory`] for the protocol that the user chose.
+pub(crate) const CHOSEN: &str = "protocol";
+
+/// A discovered receiver as programs see it. The services that one TV
+/// offers are one device.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DeviceInfo {
@@ -94,118 +99,97 @@ pub struct DeviceInfo {
     pub addresses: Vec<IpAddr>,
     /// Its reported model identifier.
     pub model: Option<String>,
-    /// The `_airplay._tcp` service.
-    pub airplay: Option<AirPlayService>,
-    /// The `_raop._tcp` service (AirPlay audio; older receivers).
-    pub raop: Option<AirPlayService>,
     /// What [`Options::to_device`](crate::Options::to_device) connects to.
-    pub(crate) device: Device,
-}
-
-/// Where a service is reached.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct Endpoint {
-    /// The mDNS instance name.
-    pub instance: String,
-    /// The mDNS host name.
-    pub host: String,
-    /// The service port.
-    pub port: u16,
-    /// The IP address it is reached at (with [`port`](Self::port)).
-    pub address: String,
-}
-
-/// An AirPlay (or RAOP) service and what its TXT record says.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct AirPlayService {
-    /// Where it is reached.
-    pub endpoint: Endpoint,
-    /// The model, from the TXT record.
-    pub model: Option<String>,
-    /// The AirPlay source version.
-    pub srcvers: Option<String>,
-    /// The OS version.
-    pub osvers: Option<String>,
-    /// The device id (a MAC address).
-    pub deviceid: Option<String>,
-    /// The feature bits, as advertised (`0xLOW,0xHIGH`).
-    pub features: Option<String>,
-    /// The status flags, as advertised (hex).
-    pub flags: Option<String>,
-    /// The receiver's public key (hex).
-    pub pk: Option<String>,
-    /// Supports screen mirroring (video).
-    pub mirroring: bool,
-    /// Needs a password (not supported).
-    pub password: bool,
-    /// Shows a PIN to pair.
-    pub pin: bool,
-    /// Whether the storage has a pairing for it (when known).
-    pub paired: Option<bool>,
+    pub(crate) receiver: Receiver,
+    paired: Option<bool>,
+    chosen: Option<Protocol>,
 }
 
 impl DeviceInfo {
-    /// From a merged device; `store`, if given, marks paired receivers.
-    pub(crate) fn new(d: &Device, store: Option<&Store>) -> DeviceInfo {
-        let airplay = |ap: &Option<device::AirPlayEndpoint>| {
-            ap.as_ref().map(|ap| {
-                let t = &ap.txt;
-                AirPlayService {
-                    endpoint: Endpoint::new(&ap.endpoint),
-                    model: t.model.clone(),
-                    srcvers: t.srcvers.clone(),
-                    osvers: t.osvers.clone(),
-                    deviceid: t.deviceid.clone(),
-                    features: t.features.map(format_features),
-                    flags: t.flags.map(|f| format!("{f:#x}")),
-                    pk: t.pk.as_deref().map(hex::encode),
-                    mirroring: t.supports_mirroring(),
-                    password: t.password_required(),
-                    pin: t.pin_required(),
-                    paired: store.map(|s| s.find(&d.query()).is_some()),
-                }
-            })
-        };
+    /// `store`, if given, says whether it is paired.
+    pub(crate) fn new(receiver: Receiver, store: Option<&Store>, memory: &Memory) -> DeviceInfo {
+        let airplay = receiver.airplay.as_ref();
+        let paired = airplay
+            .zip(store)
+            .map(|(d, store)| store.find(&d.query()).is_some());
+        let chosen = memory.get(&receiver.ids(), CHOSEN);
         DeviceInfo {
-            name: d.name.clone(),
-            addresses: d.addrs(),
-            model: d.model().map(str::to_owned),
-            airplay: airplay(&d.airplay),
-            raop: airplay(&d.raop),
-            device: d.clone(),
+            name: receiver.name().to_owned(),
+            addresses: receiver.addrs(),
+            model: receiver.model().map(str::to_owned),
+            paired,
+            chosen: chosen.and_then(Protocol::from_name),
+            receiver,
         }
     }
 
-    /// Whether it mirrors (takes video).
-    pub fn plays_video(&self) -> bool {
-        self.airplay.as_ref().is_some_and(|a| a.mirroring)
+    /// What a program calls it by, and can save to find it again:
+    /// [`is`](Self::is) says whether it does. No two devices have the same.
+    pub fn id(&self) -> String {
+        self.ids().swap_remove(0)
     }
 
-    /// Whether the storage has a pairing for it, if known.
+    /// Every id it answers to, [`id`](Self::id) first: one for each of its
+    /// protocols, then those that the apps saved before there were several.
+    pub fn ids(&self) -> Vec<String> {
+        let mut ids = self.receiver.ids();
+        ids.extend(self.receiver.old_ids());
+        ids
+    }
+
+    /// Whether `saved` is one of its [`ids`](Self::ids).
+    pub fn is(&self, saved: &str) -> bool {
+        self.ids().iter().any(|id| id == saved)
+    }
+
+    /// Whether `address`, as a user types it (`192.168.1.20` or
+    /// `192.168.1.20:7000`), is where it can be reached.
+    pub fn is_at(&self, address: &str) -> bool {
+        self.receiver.is_at(address)
+    }
+
+    /// Whether it was found with `protocol`, also if nothing can be sent to
+    /// it that way: many speakers have AirPlay, but do not mirror.
+    pub fn has(&self, protocol: Protocol) -> bool {
+        let r = &self.receiver;
+        match protocol {
+            // Not only `_raop._tcp`, the sound of old ones.
+            Protocol::AirPlay => r.airplay.as_ref().is_some_and(|d| d.airplay.is_some()),
+            Protocol::Cast => r.cast.is_some(),
+            Protocol::Miracast => r.miracast.is_some(),
+            Protocol::Dlna => r.dlna.is_some(),
+        }
+    }
+
+    /// The protocols that `kind` can be sent with, the best first. Empty: it
+    /// cannot do that.
+    pub fn protocols(&self, kind: Kind) -> Vec<Protocol> {
+        self.receiver.protocols(kind, self.paired == Some(true))
+    }
+
+    /// What it asks for before `kind` can be sent.
+    pub fn needs(&self, kind: Kind) -> Option<Need> {
+        let protocols = self.protocols(kind);
+        let chosen = self.chosen.filter(|p| protocols.contains(p));
+        let protocol = chosen.or(protocols.first().copied())?;
+        self.receiver.needs(protocol, self.paired == Some(true))
+    }
+
+    /// The protocol the user [chose](crate::choose_protocol) for it.
+    pub fn chosen(&self) -> Option<Protocol> {
+        self.chosen
+    }
+
+    /// Whether the storage has an AirPlay pairing for it, if known.
     pub fn paired(&self) -> Option<bool> {
-        self.airplay
-            .as_ref()
-            .or(self.raop.as_ref())
-            .and_then(|a| a.paired)
-    }
-}
-
-impl Endpoint {
-    fn new(ep: &device::Endpoint) -> Endpoint {
-        Endpoint {
-            instance: ep.instance.clone(),
-            host: ep.host.clone(),
-            port: ep.port,
-            address: ep.addr().to_string(),
-        }
+        self.paired
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::net::receiver::merge;
 
     /// Only a complete AirPlay record ends a browse at once.
     #[test]
@@ -250,28 +234,49 @@ mod tests {
         assert_eq!(enough(&cache, is_tv), Some(Duration::ZERO));
     }
 
+    fn lan_infos() -> Vec<DeviceInfo> {
+        let found = Found {
+            airplay: device::tests::lan_devices(),
+            ..Found::default()
+        };
+        let info = |r| DeviceInfo::new(r, None, &Memory::default());
+        merge(found).into_iter().map(info).collect()
+    }
+
     #[test]
     fn lan_capture_info() {
-        let devices = crate::net::device::tests::lan_devices();
-        let infos: Vec<DeviceInfo> = devices.iter().map(|d| DeviceInfo::new(d, None)).collect();
+        let infos = lan_infos();
         assert_eq!(infos.len(), 13);
         let tv = infos.iter().find(|d| d.name == "Livingroom (2)").unwrap();
         assert_eq!(tv.model.as_deref(), Some("AppleTV6,2"));
         assert_eq!(tv.addresses[0].to_string(), "192.168.1.34");
-        assert!(tv.plays_video());
-        assert_eq!(tv.paired(), None);
-        let ap = tv.airplay.as_ref().unwrap();
-        assert_eq!(ap.endpoint.port, 7000);
-        assert_eq!(ap.deviceid.as_deref(), Some("AA:BB:CC:00:00:0A"));
-        assert_eq!(ap.features.as_deref(), Some("0x4A7FDFD5,0x3C177FDE"));
-        assert_eq!(ap.flags.as_deref(), Some("0x644"));
-        assert_eq!(ap.pk.as_ref().map(String::len), Some(64));
-        assert!(tv
-            .raop
-            .as_ref()
-            .unwrap()
-            .endpoint
-            .instance
-            .ends_with("@Livingroom"));
+        assert_eq!(tv.id(), "airplay:Livingroom (2)");
+        assert_eq!(tv.protocols(Kind::Video), [Protocol::AirPlay]);
+        assert_eq!(tv.needs(Kind::Video), Some(Need::Pin));
+        assert_eq!((tv.paired(), tv.chosen()), (None, None));
+        assert!(tv.is_at("192.168.1.34:7000") && !tv.is_at("192.168.1.35"));
+        // A speaker.
+        let sonos = infos.iter().find(|d| d.name == "Kitchen").unwrap();
+        assert!(sonos.has(Protocol::AirPlay) && !sonos.has(Protocol::Cast));
+        assert_eq!(sonos.protocols(Kind::Audio), []);
+        assert_eq!(sonos.needs(Kind::Audio), None);
+    }
+
+    /// What the apps saved for the receiver used last before it had an id
+    /// for each protocol.
+    #[test]
+    fn receivers_saved_by_older_versions_are_found_again() {
+        let infos = lan_infos();
+        for (i, d) in infos.iter().enumerate() {
+            let service = d.receiver.airplay.as_ref().unwrap();
+            let service = service.airplay.as_ref().unwrap();
+            let gnome = d.name.clone();
+            let android = service.endpoint.instance.clone();
+            let windows = service.txt.deviceid.clone().unwrap();
+            for saved in [gnome, android, windows, d.id()] {
+                let found = infos.iter().position(|other| other.is(&saved));
+                assert_eq!(found, Some(i), "{saved}");
+            }
+        }
     }
 }

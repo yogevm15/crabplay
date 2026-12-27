@@ -5,29 +5,44 @@ use std::time::Duration;
 
 use super::Options;
 use crate::error::{Error, Result};
-use crate::net::device::{Device, Known};
-use crate::net::discover::{self, DeviceInfo};
-use crate::storage::Storage;
+use crate::net::discover::{self, DeviceInfo, CHOSEN};
+use crate::net::receiver::{merge, Around, Found, Receiver};
+use crate::storage::{Memory, Storage};
+use crate::types::Protocol;
 
-/// The receivers on the local network, after browsing for `timeout`
-/// (the AirPlay and RAOP records of one TV are one
-/// [`Device`](DeviceInfo)). `paired` comes from the default storage.
+/// The receivers on the local network, by name, after browsing for
+/// `timeout`. What is known about them comes from the default storage.
 pub fn discover(timeout: Duration) -> Result<Vec<DeviceInfo>> {
     discover_with(&Options::new(), timeout)
 }
 
-/// [`discover`] with the storage of `options` for `paired`.
+/// [`discover`] with the storage of `options`.
 pub fn discover_with(options: &Options, timeout: Duration) -> Result<Vec<DeviceInfo>> {
-    let devices = discover::discover(timeout)?;
-    Ok(infos(&devices, &options.ctx().storage))
+    let found = discover::discover(timeout)?;
+    Ok(infos(merge(found), &options.ctx().storage))
 }
 
-fn infos(devices: &[Device], storage: &Storage) -> Vec<DeviceInfo> {
+fn infos(receivers: Vec<Receiver>, storage: &Storage) -> Vec<DeviceInfo> {
     let store = discover::stored_pairings(storage);
-    devices
-        .iter()
-        .map(|d| DeviceInfo::new(d, store.as_ref()))
+    let memory = Memory::load(storage);
+    receivers
+        .into_iter()
+        .map(|r| DeviceInfo::new(r, store.as_ref(), &memory))
         .collect()
+}
+
+/// Always uses `protocol` for `device`, or again what suits best (`None`).
+/// The choice is kept in the storage of `options`, for all programs that
+/// share it. [`Device::chosen`](DeviceInfo::chosen) says it from the next
+/// discovery on.
+pub fn choose_protocol(
+    device: &DeviceInfo,
+    protocol: Option<Protocol>,
+    options: &Options,
+) -> Result<()> {
+    let ids = device.receiver.ids();
+    let name = protocol.map(Protocol::as_str);
+    Memory::set(&options.ctx().storage, &ids, CHOSEN, name)
 }
 
 /// How long one browse round of [`Discovery`] lasts, and the pause after it.
@@ -79,8 +94,8 @@ impl Shared {
     }
 
     /// Browses until stopped.
-    fn run(&self, storage: &Storage, pause: Duration, browse: impl Fn() -> Result<Vec<Device>>) {
-        let mut known = Known::default();
+    fn run(&self, storage: &Storage, pause: Duration, browse: impl Fn() -> Result<Found>) {
+        let mut around = Around::default();
         loop {
             let paused = |s: &mut State| s.mode == Mode::Paused;
             let state = self.changed.wait_while(self.lock(), paused);
@@ -89,8 +104,8 @@ impl Shared {
             }
             match browse() {
                 Ok(found) => {
-                    known.round(found);
-                    let devices = infos(&known.devices(), storage);
+                    around.round(found);
+                    let devices = infos(around.receivers(), storage);
                     self.lock().devices = devices;
                 }
                 // Nothing was heard because nothing was asked: not a round.
@@ -112,7 +127,7 @@ impl Discovery {
     fn spawn(
         storage: Storage,
         pause: Duration,
-        browse: impl Fn() -> Result<Vec<Device>> + Send + 'static,
+        browse: impl Fn() -> Result<Found> + Send + 'static,
     ) -> Result<Discovery> {
         let shared = Arc::new(Shared::default());
         let s = shared.clone();
@@ -158,7 +173,7 @@ mod tests {
     #[test]
     fn pauses_between_rounds_and_keeps_the_devices() {
         let (asked_tx, asked) = mpsc::channel();
-        let (answer, answers) = mpsc::channel::<Result<Vec<Device>>>();
+        let (answer, answers) = mpsc::channel::<Result<Found>>();
         let d = Discovery::spawn(Storage::memory(), Duration::ZERO, move || {
             let _ = asked_tx.send(());
             answers
@@ -168,15 +183,19 @@ mod tests {
         .unwrap();
         let wait = Duration::from_secs(20);
         let devices = crate::net::device::tests::lan_devices();
+        let found = || Found {
+            airplay: devices.clone(),
+            ..Found::default()
+        };
 
         asked.recv_timeout(wait).unwrap();
-        answer.send(Ok(devices.clone())).unwrap();
+        answer.send(Ok(found())).unwrap();
         asked.recv_timeout(wait).unwrap();
         assert_eq!(d.devices().len(), devices.len());
 
         // The round under way still ends, no other one starts.
         d.pause();
-        answer.send(Ok(Vec::new())).unwrap();
+        answer.send(Ok(Found::default())).unwrap();
         assert!(asked.recv_timeout(Duration::from_millis(50)).is_err());
         assert_eq!(d.devices().len(), devices.len());
 
@@ -196,5 +215,24 @@ mod tests {
             asked.recv_timeout(wait),
             Err(mpsc::RecvTimeoutError::Disconnected)
         );
+    }
+
+    #[test]
+    fn the_chosen_protocol_is_remembered() {
+        let found = || {
+            merge(Found {
+                airplay: crate::net::device::tests::lan_devices(),
+                ..Found::default()
+            })
+        };
+        let storage = Storage::memory();
+        let options = Options::new().storage(storage.clone());
+        let chosen = |i: usize| infos(found(), &storage)[i].chosen();
+        assert_eq!(chosen(3), None);
+        let device = &infos(found(), &storage)[3];
+        choose_protocol(device, Some(Protocol::AirPlay), &options).unwrap();
+        assert_eq!((chosen(3), chosen(4)), (Some(Protocol::AirPlay), None));
+        choose_protocol(device, None, &options).unwrap();
+        assert_eq!(chosen(3), None);
     }
 }

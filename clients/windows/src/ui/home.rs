@@ -109,7 +109,7 @@ fn receivers(state: &State, send: &Send) -> View {
         let note = r.note.as_ref().map(Note::text);
         let spoken = [Some(r.name.as_str()), note].into_iter().flatten();
         keyed(
-            r.id.as_str(),
+            r.id(),
             GridViewItem::new()
                 .automation_name(spoken.collect::<Vec<_>>().join(", "))
                 .is_enabled(r.usable())
@@ -140,7 +140,7 @@ fn receiver(r: &Receiver, look: Look, width: f64, send: &Send) -> View {
         parts.push(line(quiet(note.text(), 12.0, look)).grid_column(2).into());
     }
     if r.note == Some(Note::Added) {
-        let id = r.id.clone();
+        let id = r.id().to_owned();
         parts.push(
             Button::new()
                 .grid_column(3)

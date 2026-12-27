@@ -8,6 +8,7 @@ use std::time::Duration;
 use crate::error::{Error, Result};
 use crate::net::device::Device;
 use crate::net::discover;
+use crate::net::receiver::Receiver;
 use crate::types::Protocol;
 
 /// The AirPlay control port when only an address is given.
@@ -20,17 +21,17 @@ pub const UNREACHABLE: &str = "unreachable";
 /// A receiver as the program names it.
 #[derive(Debug, Clone)]
 pub enum Wanted {
-    /// A name, a part of one, or an address.
+    /// A name, a part of one, an id, or an address.
     Name(String),
     /// One that discovery found.
-    Device(Box<Device>),
+    Device(Box<Receiver>),
 }
 
 impl fmt::Display for Wanted {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Wanted::Name(name) => name,
-            Wanted::Device(d) => &d.name,
+            Wanted::Device(r) => r.name(),
         })
     }
 }
@@ -85,9 +86,12 @@ pub fn parse_addr(s: &str) -> Option<SocketAddr> {
 /// device that discovery already knows all about (see [`reach`]).
 pub fn resolve(wanted: &Wanted) -> Result<Target> {
     let name = match wanted {
-        Wanted::Device(d) => {
-            let known = Target::of((**d).clone())?;
-            return Ok(if d.is_complete() {
+        Wanted::Device(r) => {
+            let device = r.airplay.as_ref().ok_or_else(|| {
+                Error::unsupported(format!("{} does not speak AirPlay", r.name()))
+            })?;
+            let known = Target::of(device.clone())?;
+            return Ok(if device.is_complete() {
                 known
             } else {
                 look_up(&known)
@@ -151,7 +155,10 @@ mod tests {
     fn a_moved_receiver_is_looked_up_once() {
         let device = crate::net::device::tests::lan_devices().remove(0);
         // At first it is taken where discovery found it.
-        let wanted = Wanted::Device(Box::new(device.clone()));
+        let wanted = Wanted::Device(Box::new(Receiver {
+            airplay: Some(device.clone()),
+            ..Receiver::default()
+        }));
         let found = resolve(&wanted).unwrap();
         assert_eq!(found.addr.ip(), device.addrs()[0]);
         assert_eq!(found.label(), wanted.to_string());

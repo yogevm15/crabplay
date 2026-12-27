@@ -10,14 +10,13 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
-pub use discovery::{discover, discover_with, Discovery};
+pub use discovery::{choose_protocol, discover, discover_with, Discovery};
 pub use options::{Input, Options, PixelFormat};
 pub use session::{ReceiverInfo, Session, SessionState, Stopper};
 pub use stream::{AudioWriter, ConfigFormat, Frame, FrameBuffer, Stream, Written, H264};
 
 use crate::error::{Error, Result};
 use crate::events::{Event, Paired, PinRequest, Unpaired};
-use crate::net::discover::DeviceInfo;
 use crate::net::target::{parse_addr, Wanted};
 use crate::opts::{InputSpec, PlayOptions, ScreenTarget};
 use crate::session::Frames;
@@ -62,46 +61,6 @@ fn pair_wanted(
         on_event(&Event::Paired(paired.clone()));
     }
     Ok(paired)
-}
-
-/// The largest picture and frame rate an AirPlay receiver takes when
-/// mirrored ([`display_limits`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct DisplayLimits {
-    /// The largest picture it decodes, in pixels: what an explicit
-    /// [`Options::size`] may use.
-    pub width: u32,
-    /// See [`width`](Self::width).
-    pub height: u32,
-    /// The highest frame rate.
-    pub fps: u32,
-}
-
-/// Asks an AirPlay receiver for its [`DisplayLimits`] (a plain
-/// `GET /info`, no pairing needed); `Ok(None)` when it does not say
-/// (Apple TVs report their display only within a session). Blocks for up
-/// to a few seconds.
-pub fn display_limits(device: &DeviceInfo) -> Result<Option<DisplayLimits>> {
-    use crate::airplay::{info, pair, policy};
-    let ep = device
-        .airplay
-        .as_ref()
-        .or(device.raop.as_ref())
-        .map(|a| &a.endpoint)
-        .ok_or_else(|| Error::unsupported(format!("{} does not speak AirPlay", device.name)))?;
-    let ip: std::net::IpAddr = ep
-        .address
-        .parse()
-        .map_err(|_| Error::malformed(format!("{}: bad address {:?}", device.name, ep.address)))?;
-    let info = info::get_info(&mut pair::open((ip, ep.port).into())?)?;
-    let canvas = policy::canvas(&info.raw, info.features);
-    Ok(canvas.from_display.then(|| DisplayLimits {
-        width: canvas.max_width,
-        height: canvas.max_height,
-        // As the mirroring session takes it.
-        fps: canvas.max_fps.unwrap_or(60),
-    }))
 }
 
 /// The name of the receiver at `address` (`ip` or `ip:port`), for one that
@@ -478,40 +437,12 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
-    fn device_at(fake: &FakeMirror) -> DeviceInfo {
-        let mut dev = crate::net::device::tests::lan_devices()
-            .into_iter()
-            .find(|d| d.airplay.is_some())
-            .unwrap();
-        let ep = &mut dev.airplay.as_mut().unwrap().endpoint;
-        ep.port = fake.addr.port();
-        ep.addrs = vec![fake.addr.ip()];
-        DeviceInfo::new(&dev, None)
-    }
-
-    #[test]
-    fn display_limits_from_info() {
-        // The fake's display: 1280x720, decoder up to 3840x2160, 60 fps.
-        let fake = FakeMirror::start(Behaviour {
-            display_before_session: true,
-            ..Behaviour::default()
-        });
-        let limits = display_limits(&device_at(&fake)).unwrap().unwrap();
-        assert_eq!((limits.width, limits.height, limits.fps), (3840, 2160, 60));
-    }
-
     #[test]
     fn the_name_of_the_receiver_at_an_address() {
         let fake = FakeMirror::start(Behaviour::default());
         let name = receiver_name(&fake.addr.to_string()).unwrap();
         assert_eq!(name.as_deref(), Some("Fake TV"));
         assert!(receiver_name("Living Room").is_err());
-    }
-
-    #[test]
-    fn display_limits_unknown_before_a_session() {
-        let fake = FakeMirror::start(Behaviour::default());
-        assert_eq!(display_limits(&device_at(&fake)).unwrap(), None);
     }
 
     /// A receiver that accepts connections and never answers.

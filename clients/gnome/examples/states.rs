@@ -541,6 +541,7 @@ fn shots() -> Vec<Shot> {
 
 fn receiver(name: &str, needs_pin: bool) -> Receiver {
     Receiver {
+        ids: vec![name.into()],
         name: name.into(),
         needs_pin,
         address: None,

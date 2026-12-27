@@ -1,5 +1,5 @@
-//! The device model: one entry per physical receiver, merged from its
-//! AirPlay and RAOP advertisements, plus finding a receiver by name.
+//! The AirPlay side of a receiver, merged from its AirPlay and RAOP
+//! advertisements, plus finding one by name.
 
 use std::net::IpAddr;
 
@@ -8,6 +8,7 @@ use super::mdns::{Cache, Instance};
 use crate::airplay::credentials::Query;
 use crate::airplay::txt::{split_raop_name, AirPlayTxt, Source};
 use crate::error::{Error, Result};
+use crate::types::Protocol;
 
 pub const AIRPLAY_SERVICE: &str = "_airplay._tcp.local";
 pub const RAOP_SERVICE: &str = "_raop._tcp.local";
@@ -70,7 +71,7 @@ pub struct AirPlayEndpoint {
     pub txt: AirPlayTxt,
 }
 
-/// One physical receiver.
+/// One AirPlay receiver.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Device {
     /// Display name: the AirPlay instance name, else the RAOP name.
@@ -105,6 +106,23 @@ impl Device {
         self.airplay
             .as_ref()
             .is_some_and(|a| a.txt.features.is_some())
+    }
+
+    /// What programs remember it by. The name of its service: no two on a
+    /// network have the same, while two programs on one computer share its
+    /// device id.
+    pub fn id(&self) -> Option<String> {
+        let service = self.service()?;
+        Some(format!(
+            "{}:{}",
+            Protocol::AirPlay.as_str(),
+            service.endpoint.instance
+        ))
+    }
+
+    /// Whether `query` is one of its names or its id.
+    pub fn is(&self, query: &str) -> bool {
+        self.has_name(query) || self.id().as_deref() == Some(query)
     }
 
     /// What to look for in the stored pairings.
@@ -208,7 +226,7 @@ fn push_unique<'a>(out: &mut Vec<&'a str>, name: &'a str) {
     }
 }
 
-fn eq_name(a: &str, b: &str) -> bool {
+pub(super) fn eq_name(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
 }
 
@@ -280,8 +298,8 @@ pub fn devices(cache: &Cache) -> Vec<Device> {
     out
 }
 
-/// Rounds a service may be missing from before [`Known`] drops it.
-const MAX_MISSED: u32 = 5;
+/// Rounds a service may be missing from before it is dropped.
+pub(super) const MAX_MISSED: u32 = 5;
 
 /// The receivers found by browsing again and again. Multicast answers get
 /// lost, so a service stays until several rounds in a row lacked it.
@@ -373,7 +391,7 @@ impl Seen {
 }
 
 /// Finds the receiver for a query: an address, an exact name
-/// (case-insensitive), or a unique case-insensitive part of a name.
+/// (case-insensitive), an id, or a unique case-insensitive part of a name.
 pub fn select<'a>(devices: &'a [Device], query: &str) -> Result<&'a Device> {
     if let Ok(addr) = query.parse::<IpAddr>() {
         return devices
@@ -382,10 +400,7 @@ pub fn select<'a>(devices: &'a [Device], query: &str) -> Result<&'a Device> {
             .ok_or_else(|| Error::not_found(format!("no receiver found at {addr}")));
     }
     let q = query.to_lowercase();
-    let exact: Vec<&Device> = devices
-        .iter()
-        .filter(|d| d.names().iter().any(|n| n.to_lowercase() == q))
-        .collect();
+    let exact: Vec<&Device> = devices.iter().filter(|d| d.is(query)).collect();
     let candidates = if exact.is_empty() {
         devices
             .iter()
@@ -701,6 +716,7 @@ pub(crate) mod tests {
         assert_eq!(select(&devs, "MARTIN").unwrap().name, "Martin");
         assert_eq!(select(&devs, "bal").unwrap().name, "Balcony");
         assert_eq!(select(&devs, "armin’s").unwrap().model(), Some("Mac17,7"));
+        assert_eq!(select(&devs, "airplay:Martin").unwrap().name, "Martin");
         // RAOP names count too.
         assert_eq!(select(&devs, "Livingroom").unwrap().name, "Livingroom (2)");
         assert_eq!(

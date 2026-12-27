@@ -24,6 +24,8 @@ import io.github.crabplay.ui.App
 import io.github.crabplay.ui.AppActions
 import io.github.crabplay.ui.CrabPlayTheme
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -149,6 +151,16 @@ class AppTest {
         home = home.copy(media = film.copy(title = "Sweden"))
         rule.waitForIdle()
         assertEquals(1, done.size)
+    }
+
+    @Test
+    fun `the receiver used last is known by what older versions saved`() {
+        val bed = Receiver("airplay:Bedroom", "Bedroom", otherIds = listOf("Bedroom"))
+        home = Home(listOf(TV, bed), lastUsed = "Bedroom", media = Media(Kind.VIDEO))
+        show()
+        rule.onNodeWithText("Last used").assertIsDisplayed()
+        assertTrue(bed.matches(bed.id))
+        assertFalse(TV.matches(home.lastUsed) || bed.matches(null))
     }
 
     @Test

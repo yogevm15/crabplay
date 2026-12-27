@@ -99,8 +99,8 @@ mod tests {
         assert_eq!(info.device_id.as_deref(), Some("AA:BB:CC:00:00:0A"));
         assert_eq!(info.features, 4330070159449382869);
         assert_eq!(
-            crate::airplay::txt::format_features(info.features),
-            "0x4A7FDFD5,0x3C177FDE"
+            info.features,
+            crate::airplay::txt::parse_features("0x4A7FDFD5,0x3C177FDE").unwrap()
         );
         assert_eq!(info.pk.as_deref(), Some(&(0..32).collect::<Vec<u8>>()[..]));
         assert!(has(info.features, bit::PTP) && has(info.features, bit::MULTI_CODEC));

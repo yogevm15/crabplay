@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use crabplay_client::{Failure, Msg, Rates, Reason};
-use crabplay_core::Device;
+use crabplay_core::{Device, Kind};
 
 use crate::i18n::{gettext, gettext_with};
 use crate::settings::Added;
@@ -57,6 +57,9 @@ impl Media {
 /// One the user can choose.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Receiver {
+    /// What it is known by, on the network and in the settings: the
+    /// [`id`](Receiver::id) and what else may have been remembered.
+    pub ids: Vec<String>,
     pub name: String,
     /// It has a PIN, and is not paired yet.
     pub needs_pin: bool,
@@ -67,19 +70,26 @@ pub struct Receiver {
 impl Receiver {
     /// `None` if it takes no pictures.
     pub fn found(device: &Device) -> Option<Receiver> {
-        let airplay = device.airplay.as_ref().filter(|a| a.mirroring)?;
-        // Some announce that they show a PIN as a password.
-        let protected = airplay.pin || airplay.password;
+        if device.protocols(Kind::Video).is_empty() {
+            return None;
+        }
         Some(Receiver {
+            ids: device.ids(),
             name: device.name.clone(),
-            needs_pin: protected && airplay.paired != Some(true),
+            // Some announce that they show a PIN as a password.
+            needs_pin: device.needs(Kind::Video).is_some(),
             address: None,
         })
     }
 
-    /// What it is chosen, remembered and connected by.
+    /// What it is chosen and remembered by.
     pub fn id(&self) -> &str {
-        self.address.as_deref().unwrap_or(&self.name)
+        &self.ids[0]
+    }
+
+    /// Whether `id` is, or once was, its [`id`](Receiver::id).
+    fn is(&self, id: &str) -> bool {
+        self.ids.iter().any(|i| i == id)
     }
 }
 
@@ -88,6 +98,7 @@ pub fn receivers(found: &[Device], added: &[Added]) -> Vec<Receiver> {
     let mut list: Vec<Receiver> = found.iter().filter_map(Receiver::found).collect();
     list.sort_by_cached_key(|r| r.name.to_lowercase());
     list.extend(added.iter().map(|a| Receiver {
+        ids: vec![a.address.clone()],
         name: a.name.as_ref().unwrap_or(&a.address).clone(),
         needs_pin: false,
         address: Some(a.address.clone()),
@@ -110,7 +121,7 @@ pub struct Home {
 impl Home {
     pub fn selected(&self) -> Option<&Receiver> {
         let chosen = self.chosen.as_deref()?;
-        self.receivers.iter().find(|r| r.id() == chosen)
+        self.receivers.iter().find(|r| r.is(chosen))
     }
 
     /// Chooses for the user where that is clear: the `last` one used, or the
@@ -120,7 +131,7 @@ impl Home {
         if self.chosen.is_some() {
             return;
         }
-        let known = last.filter(|last| self.receivers.iter().any(|r| r.id() == *last));
+        let known = last.filter(|last| self.receivers.iter().any(|r| r.is(last)));
         let chosen = match self.receivers.as_slice() {
             _ if known.is_some() => known,
             // The last one gets some time to answer first.
@@ -308,6 +319,7 @@ mod tests {
 
     fn receiver(name: &str) -> Receiver {
         Receiver {
+            ids: vec![name.into()],
             name: name.into(),
             needs_pin: false,
             address: None,
@@ -361,6 +373,19 @@ mod tests {
         assert_eq!(selected(&home), None);
         home.receivers.push(receiver("Bedroom"));
         assert_eq!(selected(&home), Some("Bedroom"));
+    }
+
+    #[test]
+    fn a_receiver_is_found_by_what_it_was_remembered_by() {
+        // An older version saved the name.
+        let ids = ["airplay:Bedroom", "cast:123", "Bedroom"];
+        let mut home = home(&["Attic", "Bedroom"]);
+        home.receivers[1].ids = ids.map(str::to_owned).to_vec();
+        for last in ids {
+            home.chosen = None;
+            home.preselect(Some(last));
+            assert_eq!(selected(&home), Some("airplay:Bedroom"), "{last}");
+        }
     }
 
     #[test]

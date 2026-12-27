@@ -18,8 +18,8 @@ use std::time::Duration;
 
 use crabplay_core::events::{EndReason, ReceiverState};
 use crabplay_core::{
-    ConfigFormat, Device, Discovery, ErrorKind, Options, SessionState, Stopper, Storage, Stream,
-    H264,
+    ConfigFormat, Device, Discovery, ErrorKind, Kind, Need, Options, SessionState, Stopper,
+    Storage, Stream, H264,
 };
 use jni::objects::{
     GlobalRef, JByteBuffer, JClass, JObject, JShortArray, JString, JThrowable, JValue,
@@ -197,22 +197,38 @@ fn screens() -> Vec<Device> {
         .as_ref()
         .map(Discovery::devices)
         .unwrap_or_default();
-    found.retain(Device::plays_video);
+    found.retain(|d| !d.protocols(Kind::Video).is_empty());
     found
 }
 
-/// The name of its service, which no two receivers on a network share; a
-/// device id can be that of the computer two programs run on.
-fn id(d: &Device) -> &str {
-    d.airplay.as_ref().map_or("", |a| &a.endpoint.instance)
-}
-
-/// Whether the TV will show a PIN, and whether it wants a password.
-fn asks_for(d: &Device) -> (bool, bool) {
-    let paired = d.paired() == Some(true);
-    d.airplay
-        .as_ref()
-        .map_or((false, false), |a| (a.pin && !paired, a.password))
+/// A Kotlin `Receiver`.
+fn receiver<'local>(env: &mut JNIEnv<'local>, d: &Device) -> Result<JObject<'local>> {
+    let (id, name) = (env.new_string(d.id())?, env.new_string(&d.name)?);
+    let ids = d.ids();
+    let others = env.new_object_array(ids.len() as i32 - 1, "java/lang/String", JObject::null())?;
+    for (i, id) in ids.iter().skip(1).enumerate() {
+        let id = env.new_string(id)?;
+        env.set_object_array_element(&others, i as i32, id)?;
+    }
+    let others = env.call_static_method(
+        "java/util/Arrays",
+        "asList",
+        "([Ljava/lang/Object;)Ljava/util/List;",
+        &[JValue::Object(&others)],
+    )?;
+    let need = d.needs(Kind::Video);
+    let receiver = env.new_object(
+        "io/github/crabplay/Receiver",
+        "(Ljava/lang/String;Ljava/lang/String;ZZLjava/util/List;)V",
+        &[
+            JValue::Object(&id),
+            JValue::Object(&name),
+            (need == Some(Need::Pin)).into(),
+            (need == Some(Need::Password)).into(),
+            others.borrow(),
+        ],
+    )?;
+    Ok(receiver)
 }
 
 #[no_mangle]
@@ -222,33 +238,22 @@ pub extern "system" fn Java_io_github_crabplay_Native_receivers(
 ) -> jobjectArray {
     throwing(&mut env, std::ptr::null_mut(), |env| {
         let found = screens();
-        let class = env.find_class("io/github/crabplay/Receiver")?;
-        let array = env.new_object_array(found.len() as i32, &class, JObject::null())?;
+        let class = "io/github/crabplay/Receiver";
+        let array = env.new_object_array(found.len() as i32, class, JObject::null())?;
         for (i, d) in found.iter().enumerate() {
-            let (pin, password) = asks_for(d);
-            let (id, name) = (env.new_string(id(d))?, env.new_string(&d.name)?);
-            let receiver = env.new_object(
-                &class,
-                "(Ljava/lang/String;Ljava/lang/String;ZZ)V",
-                &[
-                    JValue::Object(&id),
-                    JValue::Object(&name),
-                    pin.into(),
-                    password.into(),
-                ],
-            )?;
-            env.set_object_array_element(&array, i as i32, &receiver)?;
-            for local in [receiver, id.into(), name.into()] {
-                env.delete_local_ref(local)?;
-            }
+            // Frees what it makes for each.
+            env.with_local_frame(16, |env| -> Result<()> {
+                let receiver = receiver(env, d)?;
+                Ok(env.set_object_array_element(&array, i as i32, receiver)?)
+            })?;
         }
         Ok(array.into_raw())
     })
 }
 
-/// The options to reach the receiver with this [`id`], or at this address.
+/// The options to reach the receiver with this id, or at this address.
 fn options_to(receiver: String) -> Options {
-    match screens().iter().find(|d| id(d) == receiver) {
+    match screens().iter().find(|d| d.is(&receiver)) {
         Some(d) => options().to_device(d),
         None => options().to(receiver),
     }

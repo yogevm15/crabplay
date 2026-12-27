@@ -78,17 +78,17 @@ class MainViewModel(app: Application, private val saved: SavedStateHandle) : And
     }.distinctUntilChanged()
 
     val home: StateFlow<Home> = combine(found, chosen, typed, media, played) { found, chosen, typed, media, played ->
-        val around = found.receivers.map { if (it.id in played) it.copy(needsPin = false) else it }
+        val around = found.receivers.map { if (played.any(it::matches)) it.copy(needsPin = false) else it }
         val receivers = around + listOfNotNull(typed?.let { Receiver(id = it, name = it) })
         val usable = receivers.filterNot { it.needsPassword }
         val lastUsed = preferences.receiver
         Home(
             receivers = receivers,
-            selected = usable.find { it.id == chosen } ?: usable.singleOrNull(),
+            selected = usable.find { it.matches(chosen) } ?: usable.singleOrNull(),
             lastUsed = lastUsed,
             late = found.late,
             media = media,
-            obvious = usable.singleOrNull()?.takeIf { it.id == lastUsed && it in around },
+            obvious = usable.singleOrNull()?.takeIf { it.matches(lastUsed) && it in around },
         )
         // Turning the phone does not start the search anew.
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), Home())

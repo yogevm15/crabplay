@@ -1,0 +1,709 @@
+//! One row for each physical receiver, whatever protocols it was found
+//! with, and which of them suits what.
+
+use std::collections::BTreeMap;
+use std::net::{IpAddr, SocketAddr};
+
+use super::device::{eq_name, Device, Endpoint, Known, MAX_MISSED};
+use crate::airplay::txt::AirPlayTxt;
+use crate::types::Protocol;
+
+/// What is sent to a receiver; the best protocol depends on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Kind {
+    /// The screen, or whatever a program draws: a short delay counts.
+    Screen,
+    /// A video file: at its best when the receiver plays it by itself.
+    Video,
+    /// A sound file.
+    Audio,
+}
+
+/// What a receiver asks for before it can be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Need {
+    /// The PIN that it shows when a session starts, once.
+    Pin,
+    /// A password, which cannot be given yet. Some receivers announce their
+    /// PIN this way.
+    Password,
+}
+
+/// A Google Cast receiver (`_googlecast._tcp`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cast {
+    pub endpoint: Endpoint,
+    /// Stays the same when it is renamed.
+    pub id: String,
+    pub name: String,
+    pub model: Option<String>,
+    /// It has a screen.
+    pub video: bool,
+    /// Several speakers that play together. It has the address of one.
+    pub group: bool,
+}
+
+/// A UPnP media renderer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dlna {
+    /// The URL of its description, with another port after every start.
+    pub location: String,
+    pub addr: IpAddr,
+    /// Its unique device name, which stays the same.
+    pub udn: String,
+    pub name: String,
+    pub model: Option<String>,
+    pub video: bool,
+    pub audio: bool,
+}
+
+/// A Miracast receiver.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Miracast {
+    pub name: String,
+    /// Its Wi-Fi Direct address, if it was found that way.
+    pub mac: Option<[u8; 6]>,
+    /// Where it is on the network, if it can be reached there
+    /// (`_display._tcp`).
+    pub endpoint: Option<Endpoint>,
+}
+
+/// What [`merge`] and [`Kept`] have to know of a receiver's service.
+pub trait Service: Clone {
+    /// Stays the same as long as possible.
+    fn id(&self) -> String;
+    fn name(&self) -> &str;
+    /// None before a Wi-Fi Direct connection.
+    fn addrs(&self) -> &[IpAddr];
+    fn mac(&self) -> Option<[u8; 6]> {
+        None
+    }
+}
+
+impl Service for Cast {
+    fn id(&self) -> String {
+        self.id.clone()
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn addrs(&self) -> &[IpAddr] {
+        &self.endpoint.addrs
+    }
+}
+
+impl Service for Dlna {
+    fn id(&self) -> String {
+        self.udn.clone()
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn addrs(&self) -> &[IpAddr] {
+        std::slice::from_ref(&self.addr)
+    }
+}
+
+impl Service for Miracast {
+    fn id(&self) -> String {
+        match self.mac {
+            Some(mac) => mac.map(|b| format!("{b:02x}")).join(":"),
+            None => self.name.clone(),
+        }
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn addrs(&self) -> &[IpAddr] {
+        self.endpoint.as_ref().map_or(&[], |e| &e.addrs)
+    }
+
+    fn mac(&self) -> Option<[u8; 6]> {
+        self.mac
+    }
+}
+
+/// The services of one protocol, which stay through a few lost answers.
+#[derive(Debug)]
+struct Kept<T>(BTreeMap<String, (T, u32)>);
+
+impl<T> Default for Kept<T> {
+    fn default() -> Kept<T> {
+        Kept(BTreeMap::new())
+    }
+}
+
+impl<T: Service> Kept<T> {
+    fn round(&mut self, found: Vec<T>) {
+        for (_, missed) in self.0.values_mut() {
+            *missed += 1;
+        }
+        self.0.extend(found.into_iter().map(|s| (s.id(), (s, 0))));
+        self.0.retain(|_, (_, missed)| *missed < MAX_MISSED);
+    }
+
+    fn services(&self) -> Vec<T> {
+        self.0.values().map(|(s, _)| s.clone()).collect()
+    }
+}
+
+/// What was found, by protocol.
+#[derive(Debug, Default)]
+pub struct Found {
+    pub airplay: Vec<Device>,
+    pub cast: Vec<Cast>,
+    pub dlna: Vec<Dlna>,
+    pub miracast: Vec<Miracast>,
+}
+
+/// What browsing again and again has found.
+#[derive(Debug, Default)]
+pub struct Around {
+    airplay: Known,
+    cast: Kept<Cast>,
+    dlna: Kept<Dlna>,
+    miracast: Kept<Miracast>,
+}
+
+impl Around {
+    /// Takes the result of one browse round.
+    pub fn round(&mut self, found: Found) {
+        self.airplay.round(found.airplay);
+        self.cast.round(found.cast);
+        self.dlna.round(found.dlna);
+        self.miracast.round(found.miracast);
+    }
+
+    /// Every receiver, by name.
+    pub fn receivers(&self) -> Vec<Receiver> {
+        merge(Found {
+            airplay: self.airplay.devices(),
+            cast: self.cast.services(),
+            dlna: self.dlna.services(),
+            miracast: self.miracast.services(),
+        })
+    }
+}
+
+/// One physical receiver: at least one of its services is there.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Receiver {
+    pub airplay: Option<Device>,
+    pub cast: Option<Cast>,
+    pub dlna: Option<Dlna>,
+    pub miracast: Option<Miracast>,
+}
+
+impl Receiver {
+    /// Its names, starting with the one that its owner most likely gave it:
+    /// TVs announce their model to some protocols.
+    fn names(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = self.airplay.iter().flat_map(Device::names).collect();
+        names.extend(self.cast.iter().map(Service::name));
+        names.extend(self.dlna.iter().map(Service::name));
+        names.extend(self.miracast.iter().map(Service::name));
+        names
+    }
+
+    /// The name to show.
+    pub fn name(&self) -> &str {
+        self.names().first().copied().unwrap_or_default()
+    }
+
+    pub fn model(&self) -> Option<&str> {
+        let cast = || self.cast.as_ref()?.model.as_deref();
+        let dlna = || self.dlna.as_ref()?.model.as_deref();
+        self.airplay
+            .as_ref()
+            .and_then(Device::model)
+            .or_else(cast)
+            .or_else(dlna)
+    }
+
+    /// Its addresses, IPv4 first.
+    pub fn addrs(&self) -> Vec<IpAddr> {
+        let mut all: Vec<IpAddr> = self.airplay.iter().flat_map(Device::addrs).collect();
+        all.extend(self.cast.iter().flat_map(Service::addrs));
+        all.extend(self.dlna.iter().flat_map(Service::addrs));
+        all.extend(self.miracast.iter().flat_map(Service::addrs));
+        let mut out: Vec<IpAddr> = Vec::new();
+        for addr in all {
+            if !out.contains(&addr) {
+                out.push(addr);
+            }
+        }
+        out.sort_by_key(IpAddr::is_ipv6);
+        out
+    }
+
+    /// Whether `address`, with a port or without, is one of its own.
+    pub fn is_at(&self, address: &str) -> bool {
+        if let Ok(ip) = address.parse() {
+            return self.addrs().contains(&ip);
+        }
+        let airplay = self.airplay.iter().filter_map(Device::service);
+        let miracast = self.miracast.iter().filter_map(|m| m.endpoint.as_ref());
+        let mut ports = airplay
+            .map(|a| a.endpoint.port)
+            .chain(self.cast.iter().map(|c| c.endpoint.port))
+            .chain(miracast.map(|e| e.port));
+        address
+            .parse::<SocketAddr>()
+            .is_ok_and(|a| self.addrs().contains(&a.ip()) && ports.any(|port| port == a.port()))
+    }
+
+    /// What it is remembered by: any of these finds it again, also after it
+    /// was found with another protocol or no longer is with one.
+    pub fn ids(&self) -> Vec<String> {
+        fn id(protocol: Protocol, service: &Option<impl Service>) -> Option<String> {
+            let service = service.as_ref()?;
+            Some(format!("{}:{}", protocol.as_str(), service.id()))
+        }
+        let airplay = self.airplay.as_ref().and_then(Device::id);
+        let others = [
+            id(Protocol::Cast, &self.cast),
+            id(Protocol::Dlna, &self.dlna),
+            id(Protocol::Miracast, &self.miracast),
+        ];
+        airplay
+            .into_iter()
+            .chain(others.into_iter().flatten())
+            .collect()
+    }
+
+    /// What the apps remembered it by when they only knew AirPlay: its name
+    /// there or, on Windows, its device id.
+    pub fn old_ids(&self) -> Vec<String> {
+        let service = self.airplay.as_ref().and_then(|d| d.airplay.as_ref());
+        service
+            .into_iter()
+            .flat_map(|s| [Some(s.endpoint.instance.clone()), s.txt.deviceid.clone()])
+            .flatten()
+            .collect()
+    }
+
+    fn mac(&self) -> Option<[u8; 6]> {
+        let service = self.airplay.as_ref()?.airplay.as_ref()?;
+        parse_mac(service.txt.deviceid.as_deref()?)
+    }
+
+    /// Its AirPlay record, if it mirrors: that carries files as well.
+    fn mirroring(&self) -> Option<&AirPlayTxt> {
+        let txt = &self.airplay.as_ref()?.airplay.as_ref()?.txt;
+        txt.supports_mirroring().then_some(txt)
+    }
+
+    /// The protocols for `kind`, the best first; empty: it cannot do that.
+    /// `paired`: with AirPlay.
+    pub fn protocols(&self, kind: Kind, paired: bool) -> Vec<Protocol> {
+        let need = self.needs(Protocol::AirPlay, paired);
+        let mut order = match kind {
+            // AirPlay mirrors best, but no PIN is better than a PIN. A
+            // renderer is several seconds behind.
+            Kind::Screen if need.is_none() => [
+                Protocol::AirPlay,
+                Protocol::Cast,
+                Protocol::Miracast,
+                Protocol::Dlna,
+            ],
+            Kind::Screen => [
+                Protocol::Cast,
+                Protocol::AirPlay,
+                Protocol::Miracast,
+                Protocol::Dlna,
+            ],
+            // Some receivers play the file itself, for the others it is
+            // mirrored.
+            Kind::Video | Kind::Audio => [
+                Protocol::Cast,
+                Protocol::Dlna,
+                Protocol::AirPlay,
+                Protocol::Miracast,
+            ],
+        };
+        // There is no way to give a password, but it may be a PIN after all.
+        order.sort_by_key(|p| *p == Protocol::AirPlay && need == Some(Need::Password));
+        order
+            .into_iter()
+            .filter(|p| match p {
+                Protocol::AirPlay => self.mirroring().is_some(),
+                Protocol::Cast => self
+                    .cast
+                    .as_ref()
+                    .is_some_and(|c| c.video || kind == Kind::Audio),
+                Protocol::Miracast => self.miracast.is_some(),
+                Protocol::Dlna => self.dlna.as_ref().is_some_and(|d| match kind {
+                    Kind::Audio => d.audio,
+                    Kind::Screen | Kind::Video => d.video,
+                }),
+            })
+            .collect()
+    }
+
+    /// What it asks for with `protocol`. A PIN is only needed until it is
+    /// `paired`.
+    pub fn needs(&self, protocol: Protocol, paired: bool) -> Option<Need> {
+        match self.mirroring()? {
+            _ if paired || protocol != Protocol::AirPlay => None,
+            txt if txt.pin_required() => Some(Need::Pin),
+            txt => txt.password_required().then_some(Need::Password),
+        }
+    }
+}
+
+/// `AA:BB:CC:DD:EE:FF`.
+fn parse_mac(s: &str) -> Option<[u8; 6]> {
+    let bytes: Option<Vec<u8>> = s
+        .split(':')
+        .map(|part| u8::from_str_radix(part, 16).ok())
+        .collect();
+    bytes?.try_into().ok()
+}
+
+/// Puts the services of each physical receiver together, by name.
+pub fn merge(found: Found) -> Vec<Receiver> {
+    let airplay = |d| Receiver {
+        airplay: Some(d),
+        ..Receiver::default()
+    };
+    let mut rows: Vec<Receiver> = found.airplay.into_iter().map(airplay).collect();
+    let (groups, cast) = found.cast.into_iter().partition(|c| c.group);
+    add(&mut rows, cast, |r| &mut r.cast);
+    add(&mut rows, found.dlna, |r| &mut r.dlna);
+    add(&mut rows, found.miracast, |r| &mut r.miracast);
+    // Last: none of the others is the group, only one of its speakers.
+    rows.extend(groups.into_iter().map(|g| Receiver {
+        cast: Some(g),
+        ..Receiver::default()
+    }));
+    rows.sort_by_cached_key(|r| (r.name().to_lowercase(), r.ids()));
+    rows
+}
+
+/// Adds the services of one protocol to the rows they belong to. A row takes
+/// one; what is left gets a row of its own.
+fn add<T: Service>(
+    rows: &mut Vec<Receiver>,
+    found: Vec<T>,
+    slot: fn(&mut Receiver) -> &mut Option<T>,
+) {
+    let places: Vec<Option<usize>> = (0..found.len())
+        .map(|i| {
+            let (before, rest) = found.split_at(i);
+            place(rows, &rest[0], before.iter().chain(&rest[1..]))
+        })
+        .collect();
+    for (service, place) in found.into_iter().zip(places) {
+        match place.map(|i| slot(&mut rows[i])).filter(|s| s.is_none()) {
+            Some(free) => *free = Some(service),
+            None => {
+                let mut row = Receiver::default();
+                *slot(&mut row) = Some(service);
+                rows.push(row);
+            }
+        }
+    }
+}
+
+/// The row that `service` belongs to; `others` were found with the same
+/// protocol. In doubt none: two rows for one TV are a small nuisance, but
+/// the wrong row would send the screen to the neighbour's.
+fn place<'a, T: Service + 'a>(
+    rows: &[Receiver],
+    service: &T,
+    mut others: impl Iterator<Item = &'a T>,
+) -> Option<usize> {
+    let named = |r: &Receiver| r.names().iter().any(|n| eq_name(n, service.name()));
+    if service.addrs().is_empty() {
+        let mac = service.mac().map(plain);
+        let by_mac = |r: &Receiver| mac.is_some() && r.mac().map(plain) == mac;
+        let twin = others.any(|o| eq_name(o.name(), service.name()));
+        return only(rows, by_mac).or_else(|| only(rows, named).filter(|_| !twin));
+    }
+    let shares = |addrs: &[IpAddr]| addrs.iter().any(|a| service.addrs().contains(a));
+    let there = |r: &Receiver| shares(&r.addrs());
+    // The name does not matter then: a TV can have one for each protocol.
+    // But several programs on one computer share its address, too.
+    let alone = !others.any(|o| shares(o.addrs()));
+    only(rows, there)
+        .filter(|_| alone)
+        .or_else(|| only(rows, |r| there(r) && named(r)))
+}
+
+/// The only row for which `is` holds.
+fn only(rows: &[Receiver], is: impl Fn(&Receiver) -> bool) -> Option<usize> {
+    let mut all = (0..rows.len()).filter(|&i| is(&rows[i]));
+    all.next().filter(|_| all.next().is_none())
+}
+
+/// A MAC address without the bit that says it was made up: the Wi-Fi Direct
+/// address of a device often differs from its real one in nothing else.
+fn plain(mut mac: [u8; 6]) -> [u8; 6] {
+    mac[0] &= !2;
+    mac
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::device::tests::lan_devices;
+
+    /// "Livingroom (2)" of the captured network, `AA:BB:CC:00:00:0A`.
+    const TV: &str = "192.168.1.34";
+
+    fn endpoint(ip: &str, port: u16) -> Endpoint {
+        Endpoint {
+            instance: format!("{ip}-{port}"),
+            host: "host.local".into(),
+            port,
+            addrs: vec![ip.parse().unwrap()],
+        }
+    }
+
+    fn cast(name: &str, ip: &str) -> Cast {
+        Cast {
+            endpoint: endpoint(ip, 8009),
+            id: format!("id of {name}"),
+            name: name.into(),
+            model: None,
+            video: true,
+            group: false,
+        }
+    }
+
+    fn dlna(name: &str, ip: &str) -> Dlna {
+        Dlna {
+            location: format!("http://{ip}:9197/dmr"),
+            addr: ip.parse().unwrap(),
+            udn: format!("uuid:{name}"),
+            name: name.into(),
+            model: None,
+            video: true,
+            audio: true,
+        }
+    }
+
+    fn direct(name: &str, mac: &str) -> Miracast {
+        Miracast {
+            name: name.into(),
+            mac: parse_mac(mac),
+            endpoint: None,
+        }
+    }
+
+    /// A Miracast receiver on the network.
+    fn display(name: &str, ip: &str) -> Miracast {
+        Miracast {
+            name: name.into(),
+            mac: None,
+            endpoint: Some(endpoint(ip, 7250)),
+        }
+    }
+
+    /// The captured network, and these.
+    fn lan(cast: Vec<Cast>, dlna: Vec<Dlna>, miracast: Vec<Miracast>) -> Vec<Receiver> {
+        merge(Found {
+            airplay: lan_devices(),
+            cast,
+            dlna,
+            miracast,
+        })
+    }
+
+    /// The name of each row and the initials of its protocols.
+    fn rows(all: &[Receiver]) -> Vec<(&str, String)> {
+        let initials = |r: &Receiver| {
+            let has = [
+                r.airplay.is_some().then_some('A'),
+                r.cast.is_some().then_some('C'),
+                r.dlna.is_some().then_some('D'),
+                r.miracast.is_some().then_some('M'),
+            ];
+            has.into_iter().flatten().collect()
+        };
+        all.iter().map(|r| (r.name(), initials(r))).collect()
+    }
+
+    #[test]
+    fn a_tv_with_everything_is_one_row() {
+        let everything = [
+            display("[TV] Model X", TV),
+            // It has the name that the TV has with DLNA.
+            direct("[TV] Model X", "10:20:30:40:50:60"),
+            // By its MAC address, but for the bit of made-up ones.
+            direct("DIRECT-xy", "A8:BB:CC:00:00:0A"),
+        ];
+        for miracast in everything {
+            let all = lan(
+                vec![cast("Living TV", TV)],
+                vec![dlna("[TV] Model X", TV)],
+                vec![miracast],
+            );
+            assert_eq!(all.len(), 13);
+            assert!(rows(&all).contains(&("Livingroom (2)", "ACDM".into())));
+        }
+    }
+
+    #[test]
+    fn what_only_looks_alike_stays_apart() {
+        let mut everywhere = cast("Everywhere", "10.0.0.5");
+        everywhere.group = true;
+        let all = merge(Found {
+            airplay: Vec::new(),
+            cast: vec![everywhere, cast("Kitchen", "10.0.0.5")],
+            dlna: vec![dlna("Kitchen speaker", "10.0.0.5"), dlna("TV", "10.0.0.6")],
+            miracast: vec![
+                // Two TVs of a kind: which one is the one with DLNA?
+                direct("TV", "10:00:00:00:00:01"),
+                direct("TV", "10:00:00:00:00:02"),
+            ],
+        });
+        let expected = [
+            ("Everywhere", "C"),
+            ("Kitchen", "CD"),
+            ("TV", "D"),
+            ("TV", "M"),
+            ("TV", "M"),
+        ];
+        assert_eq!(rows(&all), expected.map(|(n, p)| (n, p.to_owned())));
+    }
+
+    #[test]
+    fn the_name_decides_between_programs_on_one_computer() {
+        let players = |names: [&str; 2]| names.map(|n| dlna(n, TV)).to_vec();
+        let all = lan(vec![], players(["Kodi", "livingroom"]), vec![]);
+        assert!(rows(&all).contains(&("Livingroom (2)", "AD".into())));
+        assert!(rows(&all).contains(&("Kodi", "D".into())));
+        let all = lan(vec![], players(["Kodi", "VLC"]), vec![]);
+        assert!(rows(&all).contains(&("Livingroom (2)", "A".into())));
+        assert_eq!(all.len(), 15);
+    }
+
+    fn tv(all: &[Receiver]) -> &Receiver {
+        all.iter().find(|r| r.name() == "Livingroom (2)").unwrap()
+    }
+
+    #[test]
+    fn the_best_protocol_depends_on_the_job() {
+        use Protocol::{AirPlay, Cast as GoogleCast, Dlna as Renderer, Miracast as Display};
+        let mut all = lan(
+            vec![cast("T", TV)],
+            vec![dlna("T", TV)],
+            vec![display("T", TV)],
+        );
+        // It wants a PIN (flags 0x644).
+        assert_eq!(
+            tv(&all).protocols(Kind::Screen, false),
+            [GoogleCast, AirPlay, Display, Renderer]
+        );
+        assert_eq!(
+            tv(&all).protocols(Kind::Screen, true),
+            [AirPlay, GoogleCast, Display, Renderer]
+        );
+        assert_eq!(
+            tv(&all).protocols(Kind::Video, true),
+            [GoogleCast, Renderer, AirPlay, Display]
+        );
+
+        // A password is worse than a PIN.
+        let tv = all.iter_mut().find(|r| r.is_at(TV)).unwrap();
+        let service = tv.airplay.as_mut().unwrap().airplay.as_mut().unwrap();
+        service.txt.flags = Some(0x80);
+        assert_eq!(
+            tv.protocols(Kind::Screen, false),
+            [GoogleCast, Display, Renderer, AirPlay]
+        );
+
+        let mut speaker = cast("Speaker", "10.0.0.5");
+        speaker.video = false;
+        let mut radio = dlna("Radio", "10.0.0.5");
+        radio.video = false;
+        let all = merge(Found {
+            cast: vec![speaker],
+            dlna: vec![radio],
+            ..Found::default()
+        });
+        assert_eq!(all[0].protocols(Kind::Screen, false), []);
+        assert_eq!(all[0].protocols(Kind::Video, false), []);
+        assert_eq!(all[0].protocols(Kind::Audio, false), [GoogleCast, Renderer]);
+    }
+
+    #[test]
+    fn what_airplay_asks_for() {
+        let need = |flags, paired| {
+            let mut airplay = lan_devices().remove(0);
+            airplay.airplay.as_mut().unwrap().txt = AirPlayTxt {
+                features: Some(1 << 7),
+                flags: Some(flags),
+                ..AirPlayTxt::default()
+            };
+            let receiver = Receiver {
+                airplay: Some(airplay),
+                ..Receiver::default()
+            };
+            assert_eq!(receiver.needs(Protocol::Cast, paired), None);
+            receiver.needs(Protocol::AirPlay, paired)
+        };
+        let (pin, password) = (0x200, 0x80);
+        assert_eq!(need(0, false), None);
+        assert_eq!(need(pin, false), Some(Need::Pin));
+        assert_eq!(need(pin, true), None);
+        assert_eq!(need(password, false), Some(Need::Password));
+        assert_eq!(need(password, true), None);
+        assert_eq!(need(pin | password, false), Some(Need::Pin));
+    }
+
+    #[test]
+    fn an_id_finds_a_receiver_after_another_protocol_was_found() {
+        let chosen = merge(Found {
+            cast: vec![cast("T", TV)],
+            ..Found::default()
+        })[0]
+            .ids();
+        assert_eq!(chosen, ["cast:id of T"]);
+        let after = lan(vec![cast("T", TV)], vec![dlna("T", TV)], vec![]);
+        assert_eq!(
+            tv(&after).ids(),
+            ["airplay:Livingroom (2)", "cast:id of T", "dlna:uuid:T"]
+        );
+        let miracast = [display("T", TV), direct("T", "0a:00:00:00:00:01")];
+        assert_eq!(miracast.map(|m| m.id()), ["T", "0a:00:00:00:00:01"]);
+    }
+
+    #[test]
+    fn addresses_with_and_without_a_port() {
+        let all = lan(vec![cast("T", TV)], vec![], vec![]);
+        let tv = tv(&all);
+        assert_eq!(tv.addrs()[0], TV.parse::<IpAddr>().unwrap());
+        for own in [TV, "192.168.1.34:7000", "192.168.1.34:8009"] {
+            assert!(tv.is_at(own), "{own}");
+        }
+        for other in ["192.168.1.35", "192.168.1.34:80", "192.168.1.35:7000", "TV"] {
+            assert!(!tv.is_at(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn lost_answers_do_not_remove_a_receiver() {
+        let mut around = Around::default();
+        around.round(Found {
+            dlna: vec![dlna("T", TV)],
+            miracast: vec![display("T", TV)],
+            ..Found::default()
+        });
+        for _ in 0..MAX_MISSED {
+            assert_eq!(rows(&around.receivers()), [("T", "DM".into())]);
+            around.round(Found {
+                miracast: vec![display("T", TV)],
+                ..Found::default()
+            });
+        }
+        assert_eq!(rows(&around.receivers()), [("T", "M".into())]);
+    }
+}

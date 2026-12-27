@@ -37,7 +37,8 @@ pub struct Added {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
-    /// The receiver used last: its name, or its address if it was added.
+    /// The [id](crate::model::Receiver::id) of the receiver used last. It
+    /// used to be the name.
     pub receiver: Option<String>,
     pub added: Vec<Added>,
     /// One of [`SIZES`]; `None` leaves it to the input and the receiver.

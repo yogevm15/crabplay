@@ -24,12 +24,35 @@ pub enum VideoCodec {
 
 /// A way to talk to a receiver; many speak several.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[expect(dead_code, reason = "only AirPlay receivers are looked for so far")]
 pub enum Protocol {
+    /// Apple's.
     AirPlay,
+    /// Google Cast, of Chromecasts and Android TVs.
     Cast,
+    /// Of the Wi-Fi Alliance: for the screen, with or without a network.
     Miracast,
+    /// UPnP media renderers.
     Dlna,
+}
+
+impl Protocol {
+    /// Its short name, in ids and files: it never changes.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Protocol::AirPlay => "airplay",
+            Protocol::Cast => "cast",
+            Protocol::Miracast => "miracast",
+            Protocol::Dlna => "dlna",
+        }
+    }
+
+    /// The one with this [short name](Self::as_str).
+    pub(crate) fn from_name(name: &str) -> Option<Protocol> {
+        use Protocol::*;
+        [AirPlay, Cast, Miracast, Dlna]
+            .into_iter()
+            .find(|p| p.as_str() == name)
+    }
 }
 
 impl fmt::Display for Protocol {

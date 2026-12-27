@@ -2,8 +2,8 @@
 //! (an Ed25519 key pair plus a pairing identifier, generated once) and the
 //! receivers we paired with (their identifier and long-term public key).
 //!
-//! The store is a small line-based text item, `credentials` in the
-//! session's [`Storage`] (`credentials.txt` in a directory):
+//! The store is a small line-based text item, `credentials.txt` in the
+//! session's [`Storage`]:
 //!
 //! ```text
 //! # crabplay AirPlay credentials: private, do not share
@@ -42,7 +42,7 @@ use std::sync::{Mutex, MutexGuard};
 use crate::airplay::options::ReceiverKey;
 use crate::crypto::ring::{random_array, Ed25519KeyPair, ED25519_PUBLIC_KEY_LEN};
 use crate::error::{Error, Result};
-use crate::storage::Storage;
+use crate::storage::{clean, Storage};
 use crate::util::hex;
 
 /// Our long-term controller identity.
@@ -201,6 +201,9 @@ fn update_lock() -> MutexGuard<'static, ()> {
     UPDATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Its name in the storage.
+const FILE: &str = "credentials.txt";
+
 const HEADER: &str = "# crabplay AirPlay credentials: private, do not share\n";
 
 impl Store {
@@ -224,7 +227,7 @@ impl Store {
 
     /// Loads the store from `storage` without creating one.
     pub fn load(storage: &Storage) -> Result<Option<Store>> {
-        match storage.load()? {
+        match storage.load(FILE)? {
             Some(text) => Ok(Some(Store::parse(storage, &text)?)),
             None => Ok(None),
         }
@@ -232,12 +235,12 @@ impl Store {
 
     /// Where the store is, for messages: the file of a directory storage.
     pub fn location(&self) -> String {
-        self.storage.describe()
+        self.storage.describe(FILE)
     }
 
     /// The file of a directory storage.
     pub fn file(&self) -> Option<std::path::PathBuf> {
-        self.storage.file()
+        self.storage.file(FILE)
     }
 
     /// Applies `change` to what is stored now (which may be newer than
@@ -309,7 +312,10 @@ impl Store {
     /// Parses the file format (see the module docs).
     pub fn parse(storage: &Storage, text: &str) -> Result<Store> {
         let err = |line: usize, msg: &str| {
-            Error::malformed(format!("credentials: {}:{line}: {msg}", storage.describe()))
+            Error::malformed(format!(
+                "credentials: {}:{line}: {msg}",
+                storage.describe(FILE)
+            ))
         };
         let mut identity: Option<Identity> = None;
         let mut receivers = Vec::new();
@@ -426,18 +432,8 @@ impl Store {
     }
 
     pub fn save(&self) -> Result<()> {
-        self.storage.save(&self.to_text())
+        self.storage.save(FILE, &self.to_text())
     }
-}
-
-/// Values are single-line: control characters become spaces and the value
-/// is trimmed, so a hostile mDNS name cannot inject keys.
-fn clean(s: &str) -> String {
-    s.chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect::<String>()
-        .trim()
-        .to_owned()
 }
 
 struct Block {
@@ -735,7 +731,7 @@ pub(crate) mod tests {
 
         // A new identity took over: a pairing made with the old one is dead.
         storage
-            .save(&Store::open(&Storage::memory()).unwrap().to_text())
+            .save(FILE, &Store::open(&Storage::memory()).unwrap().to_text())
             .unwrap();
         assert!(a.update(|s| s.upsert(receiver(3))).is_err());
         assert!(Store::open(&storage).unwrap().receivers.is_empty());

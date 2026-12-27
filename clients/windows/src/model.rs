@@ -7,7 +7,7 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use crabplay_client::{Failure, Job, Msg, Rates, Reason};
-use crabplay_core::{Device, Options, ScreenSource, Shareable};
+use crabplay_core::{Device, Kind, Need, Options, ScreenSource, Shareable};
 
 use crate::settings::{Added, Settings};
 use crate::text::{t, with};
@@ -100,12 +100,12 @@ pub enum Ffmpeg {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Receiver {
-    /// Tells it from others of the same name, now and in the next run.
-    pub id: String,
+    /// The [`id`](Receiver::id), and what else it may have been remembered by.
+    ids: Vec<String>,
     pub name: String,
     /// What to know before choosing it.
     pub note: Option<Note>,
-    /// `None`: `id` is the address.
+    /// `None`: the id is the address.
     device: Option<Box<Device>>,
 }
 
@@ -138,7 +138,7 @@ impl Receiver {
     /// One that is known by its address, or a made-up one.
     pub fn new(id: &str, name: &str, note: Option<Note>) -> Receiver {
         Receiver {
-            id: id.to_owned(),
+            ids: vec![id.to_owned()],
             name: name.to_owned(),
             note,
             device: None,
@@ -147,13 +147,28 @@ impl Receiver {
 
     /// `None` when it takes no pictures.
     fn found(device: Device) -> Option<Receiver> {
-        let airplay = device.airplay.as_ref().filter(|a| a.mirroring)?;
+        if device.protocols(Kind::Video).is_empty() {
+            return None;
+        }
         Some(Receiver {
-            id: airplay.deviceid.as_ref().unwrap_or(&device.name).clone(),
+            ids: device.ids(),
             name: device.name.clone(),
-            note: note(airplay.pin, airplay.password, airplay.paired == Some(true)),
+            note: device.needs(Kind::Video).map(|need| match need {
+                Need::Pin => Note::NeedsPin,
+                Need::Password => Note::NeedsPassword,
+            }),
             device: Some(Box::new(device)),
         })
+    }
+
+    /// Tells it from others of the same name, now and in the next run.
+    pub fn id(&self) -> &str {
+        &self.ids[0]
+    }
+
+    /// Whether `id` is, or once was, its [`id`](Receiver::id).
+    fn is(&self, id: &str) -> bool {
+        self.ids.iter().any(|i| i == id)
     }
 
     /// Whether something can be sent to it now.
@@ -170,16 +185,8 @@ impl Receiver {
     fn options(&self) -> Options {
         match &self.device {
             Some(device) => Options::new().to_device(device),
-            None => Options::new().to(&self.id),
+            None => Options::new().to(self.id()),
         }
-    }
-}
-
-fn note(pin: bool, password: bool, paired: bool) -> Option<Note> {
-    match () {
-        () if paired => None,
-        () if pin => Some(Note::NeedsPin),
-        () => password.then_some(Note::NeedsPassword),
     }
 }
 
@@ -614,7 +621,7 @@ impl State {
             let known = self.found.iter().find(|r| r.has(&a.address));
             if let Some(found) = known {
                 // Chosen by its address before discovery found it.
-                if self.chosen.as_ref().is_some_and(|c| c.id == a.address) {
+                if self.chosen.as_ref().is_some_and(|c| c.is(&a.address)) {
                     self.chosen = Some(found.clone());
                 }
             } else {
@@ -623,7 +630,7 @@ impl State {
             }
         }
         if let Some(chosen) = &mut self.chosen {
-            if let Some(there) = list.iter().find(|r| r.id == chosen.id) {
+            if let Some(there) = list.iter().find(|r| r.is(chosen.id())) {
                 *chosen = there.clone();
             } else {
                 chosen.note = Some(Note::Away);
@@ -642,7 +649,7 @@ impl State {
         }
         list.sort_by_cached_key(|r| {
             let useless = r.note == Some(Note::NeedsPassword);
-            (useless, r.name.to_lowercase(), r.id.clone())
+            (useless, r.name.to_lowercase(), r.ids.clone())
         });
         self.receivers = list;
         if self.chosen.is_none() {
@@ -656,7 +663,7 @@ impl State {
         let mut usable = self.receivers.iter().filter(|r| r.usable());
         let last = self.settings.receiver.as_ref();
         // One added by its address may be found by now.
-        let is_last = |r: &&Receiver| last.is_some_and(|id| r.id == *id || r.has(id));
+        let is_last = |r: &&Receiver| last.is_some_and(|id| r.is(id) || r.has(id));
         if let Some(r) = usable.clone().find(is_last) {
             return Some(r);
         }
@@ -673,7 +680,7 @@ impl State {
 
     pub fn chosen_index(&self) -> Option<usize> {
         let chosen = self.chosen.as_ref()?;
-        self.receivers.iter().position(|r| r.id == chosen.id)
+        self.receivers.iter().position(|r| r.is(chosen.id()))
     }
 
     /// The receiver to send to, if anything can be sent now.
@@ -690,7 +697,7 @@ impl State {
         let address = address(&text)?.to_owned();
         self.add(&address);
         // Discovery may have found it already.
-        let is = |r: &Receiver| r.id == address || r.has(&address);
+        let is = |r: &Receiver| r.is(&address) || r.has(&address);
         self.chosen = self.receivers.iter().find(|r| is(r)).cloned();
         Some(address)
     }
@@ -717,7 +724,7 @@ impl State {
 
     pub fn forget(&mut self, address: &str) {
         self.settings.added.retain(|a| a.address != address);
-        self.chosen = self.chosen.take().filter(|c| c.id != address);
+        self.chosen = self.chosen.take().filter(|c| !c.is(address));
         self.list();
     }
 
@@ -773,7 +780,7 @@ impl State {
         self.open(Page::Home);
         self.notice = None;
         self.chosen = Some(to.clone());
-        self.settings.receiver = Some(to.id.clone());
+        self.settings.receiver = Some(to.id().to_owned());
         let s = &self.settings;
 
         let mut options = to.options();
@@ -887,7 +894,7 @@ mod tests {
 
     fn state(names: &[&str], last: Option<&str>) -> State {
         let settings = Settings {
-            receiver: last.map(|n| receiver(n).id),
+            receiver: last.map(|n| receiver(n).id().to_owned()),
             ..Settings::default()
         };
         let mut s = State::new(settings, Ffmpeg::Ready);
@@ -951,14 +958,32 @@ mod tests {
         let mut s = State::new(Settings::default(), Ffmpeg::Ready);
         s.show(vec![twin("b"), twin("a")]);
         s.choose(1);
-        assert_eq!(s.ready().unwrap().id, "b");
+        assert_eq!(s.ready().unwrap().id(), "b");
         s.show(vec![twin("a"), twin("b")]);
-        assert_eq!(
-            (s.ready().unwrap().id.as_str(), s.chosen_index()),
-            ("b", Some(1))
-        );
+        assert_eq!((s.ready().unwrap().id(), s.chosen_index()), ("b", Some(1)));
         s.show(vec![twin("a")]);
         assert!(s.ready().is_none());
+    }
+
+    #[test]
+    fn a_receiver_is_found_by_what_it_was_remembered_by() {
+        // An older version saved the device id.
+        let ids = ["airplay:Bedroom", "cast:123", "AA:BB:CC:00:00:0A"];
+        for last in ids {
+            let mut bedroom = receiver("Bedroom");
+            bedroom.ids = ids.map(str::to_owned).to_vec();
+            let settings = Settings {
+                receiver: Some(last.to_owned()),
+                ..Settings::default()
+            };
+            let mut s = State::new(settings, Ffmpeg::Ready);
+            s.show(vec![receiver("Attic"), bedroom]);
+            assert_eq!(chosen(&s), Some("Bedroom"), "{last}");
+            // It is chosen as well when that id is no longer the best one.
+            s.receivers[1].ids.insert(0, "airplay:New".into());
+            s.show(s.receivers.clone());
+            assert_eq!(s.chosen.as_ref().unwrap().id(), "airplay:New");
+        }
     }
 
     #[test]
@@ -1009,15 +1034,6 @@ mod tests {
             assert!(address(bad).is_none(), "{bad}");
         }
         assert_eq!(ip("192.168.1.20:7000"), ip("192.168.1.20"));
-    }
-
-    #[test]
-    fn notes() {
-        assert_eq!(note(true, false, false), Some(Note::NeedsPin));
-        assert_eq!(note(true, false, true), None);
-        assert_eq!(note(false, false, false), None);
-        assert_eq!(note(false, true, false), Some(Note::NeedsPassword));
-        assert_eq!(note(true, true, false), Some(Note::NeedsPin));
     }
 
     #[test]

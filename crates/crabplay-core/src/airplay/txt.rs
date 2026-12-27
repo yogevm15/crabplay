@@ -132,11 +132,6 @@ pub fn parse_features(s: &str) -> Result<u64> {
     }
 }
 
-/// Formats features back as `0xLO,0xHI` (upper-case hex, as receivers do).
-pub fn format_features(f: u64) -> String {
-    format!("0x{:X},0x{:X}", f & 0xffff_ffff, f >> 32)
-}
-
 fn parse_hex_u32(s: &str) -> Option<u32> {
     let digits = s
         .strip_prefix("0x")
@@ -190,7 +185,6 @@ mod tests {
         for bad in ["", "0x", "77", "0x123456789", "0x1,", "0x1,0x2,0x3", "0xZZ"] {
             assert!(parse_features(bad).is_err(), "{bad:?}");
         }
-        assert_eq!(format_features(0x1E_5A7F_FFF7), "0x5A7FFFF7,0x1E");
     }
 
     #[test]

@@ -225,8 +225,8 @@ impl Options {
 
     /// A receiver (repeatable: several receivers play on one timeline): a
     /// name from [`discover`](crate::discover) or a unique part of one
-    /// (`"Living Room"`, `"living"`), or an address (`"192.168.1.20"`,
-    /// `"192.168.1.20:7000"`).
+    /// (`"Living Room"`, `"living"`), an [id](DeviceInfo::id), or an address
+    /// (`"192.168.1.20"`, `"192.168.1.20:7000"`).
     pub fn to(mut self, target: impl Into<String>) -> Self {
         self.to.push(Wanted::Name(target.into()));
         self
@@ -237,7 +237,7 @@ impl Options {
     /// does not answer there.
     pub fn to_device(mut self, device: &DeviceInfo) -> Self {
         self.to
-            .push(Wanted::Device(Box::new(device.device.clone())));
+            .push(Wanted::Device(Box::new(device.receiver.clone())));
         self
     }
 
@@ -348,7 +348,7 @@ impl Options {
         self
     }
 
-    /// Where pairings are kept (default: [`Storage::default`]).
+    /// Where pairings and choices are kept (default: [`Storage::default`]).
     pub fn storage(mut self, storage: Storage) -> Self {
         self.storage = Some(storage);
         self

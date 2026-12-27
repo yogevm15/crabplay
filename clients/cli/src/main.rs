@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use crabplay_client::RateMeter;
 use crabplay_core::events::ReceiverState;
-use crabplay_core::{Device, Event, Options, Session, Stopper};
+use crabplay_core::{Device, Event, Kind, Need, Options, Protocol, Session, Stopper};
 
 const USAGE: &str = "\
 Usage: crabplay <command> [options]
@@ -217,12 +217,10 @@ fn discover(timeout: Duration) -> crabplay_core::Result<()> {
         if let Some(model) = &d.model {
             notes.push(model.clone());
         }
-        if let Some(a) = &d.airplay {
-            if a.paired == Some(true) {
-                notes.push("paired".into());
-            } else if a.pin {
-                notes.push("needs pairing".into());
-            }
+        if d.paired() == Some(true) {
+            notes.push("paired".into());
+        } else if d.needs(Kind::Video) == Some(Need::Pin) {
+            notes.push("needs pairing".into());
         }
         if let Some(ip) = d.addresses.first() {
             notes.push(ip.to_string());
@@ -235,7 +233,7 @@ fn discover(timeout: Duration) -> crabplay_core::Result<()> {
 fn airplay_devices(timeout: Duration) -> crabplay_core::Result<Vec<Device>> {
     let mut devices: Vec<Device> = crabplay_core::discover(timeout)?
         .into_iter()
-        .filter(|d| d.airplay.is_some())
+        .filter(|d| d.has(Protocol::AirPlay))
         .collect();
     devices.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(devices)
