@@ -529,11 +529,16 @@ impl Director {
         let mut paused = false;
         let mut cut_off: Option<Instant> = None;
         let mut behind: Option<Duration> = None;
+        // It was just seen to play: the clock counted on a moment ago, and is
+        // not as right again until it does the next time.
+        let mut fresh = true;
         loop {
             // The sooner it is clear that it stands still, the better.
             let hung = self.stream.longest_wait() >= HUNG;
             let pause = governor::POLL / if hung { 2 } else { 1 };
-            self.device.control.wait(pause)?;
+            if !std::mem::take(&mut fresh) {
+                self.device.control.wait(pause)?;
+            }
             let look = match self.device.control.look() {
                 Err(e) if last_answer.elapsed() < LOST => {
                     debug!("{}: {e}", self.device.name);
@@ -589,7 +594,7 @@ impl Director {
                     debug!("{look:?} of {length:?}");
                     self.play_again(form)?;
                     self.stream.set_paused(false);
-                    (away, paused, cut_off) = (0, false, None);
+                    (away, paused, cut_off, fresh) = (0, false, None, true);
                     last_answer = Instant::now();
                     governor.reloaded(last_answer);
                 }
@@ -598,6 +603,7 @@ impl Director {
             if let Some(delay) = governor.delay() {
                 self.stream.set_patience(delay);
                 if behind.is_none_or(|b| b.abs_diff(delay) >= Duration::from_secs(1)) {
+                    debug!("{}: is {delay:?} behind", self.device.name);
                     behind = Some(delay);
                     self.events.emit(Event::Behind(Behind {
                         name: self.device.name.clone(),
@@ -660,6 +666,9 @@ mod tests {
     /// A session whose source goes on by itself.
     struct Session {
         fake: Arc<FakeRenderer>,
+        begun: Instant,
+        /// How far the renderer was said to be behind, and when.
+        behind: Arc<Mutex<Vec<(Instant, Duration)>>>,
         stop: Stop,
         source: JoinHandle<Result<SinkStatus>>,
     }
@@ -667,7 +676,14 @@ mod tests {
     impl Session {
         fn start(habits: Habits, storage: &Storage) -> Session {
             let fake = Arc::new(FakeRenderer::start(habits));
-            let ctx = Ctx::new(storage.clone());
+            let mut ctx = Ctx::new(storage.clone());
+            let behind = Arc::<Mutex<Vec<_>>>::default();
+            let said = behind.clone();
+            ctx.events = Events::to(move |e| match e {
+                Event::Behind(b) => lock(&said).push((Instant::now(), b.by)),
+                e => panic!("{e:?}"),
+            });
+            let begun = Instant::now();
             let mut sink = connect(&target(&fake), &wish(false), &ctx).unwrap();
             let stop = Stop::new();
             let stopped = stop.clone();
@@ -687,7 +703,13 @@ mod tests {
                 sink.stop()?;
                 status
             });
-            Session { fake, stop, source }
+            Session {
+                fake,
+                begun,
+                behind,
+                stop,
+                source,
+            }
         }
 
         /// Waits until the renderer has got `count` commands to load.
@@ -780,6 +802,29 @@ mod tests {
         assert_eq!(e.code(), Some("taken"));
         // The user wants it now.
         Screen::connect(&fake, &wish(false)).unwrap();
+    }
+
+    /// The apps wait for it: it means that there is something to see.
+    #[test]
+    fn says_soon_how_far_it_is_behind() {
+        let habits = Habits {
+            live: Some(Memory {
+                start: secs(2),
+                again: secs(2),
+            }),
+            ..Habits::default()
+        };
+        let session = Session::start(habits, &Storage::memory());
+        std::thread::sleep(secs(12));
+        let (begun, behind) = (session.begun, lock(&session.behind).clone());
+        session.end().unwrap();
+        // Once, although it is known better by now.
+        let [(at, by)] = behind[..] else {
+            panic!("{behind:?}");
+        };
+        assert!(at - begun < Duration::from_millis(4500), "{:?}", at - begun);
+        let wrong = by.abs_diff(secs(2));
+        assert!(wrong < Duration::from_millis(500), "{by:?}");
     }
 
     /// One like Kodi: after a hole in the network it would wait for a long

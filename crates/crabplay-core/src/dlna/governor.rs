@@ -108,9 +108,12 @@ pub struct Governor {
     recent: VecDeque<Duration>,
     /// Since when it counts.
     since: Instant,
+    /// How far it is behind, as far as is known.
+    delay: Option<Duration>,
     /// The clock of the renderer, and since when it shows that.
     clock: Option<(Duration, Instant)>,
-    /// The clock has moved since the stream was offered: it can be relied on.
+    /// The clock has moved since the stream was offered, from zero: it can be
+    /// relied on.
     runs: bool,
     /// Since when it is further behind than normal.
     grown: Option<Instant>,
@@ -130,6 +133,7 @@ impl Governor {
             trimmed: false,
             recent: VecDeque::new(),
             since: now,
+            delay: None,
             clock: None,
             runs: false,
             grown: None,
@@ -143,10 +147,10 @@ impl Governor {
         self.known
     }
 
-    /// How far it is behind, once that is known.
+    /// How far it is behind, once it plays. The first answers may be wrong by
+    /// what its clock leaves out and by what it takes to settle.
     pub fn delay(&self) -> Option<Duration> {
-        let enough = self.recent.len() == QUESTIONS;
-        self.recent.iter().min().copied().filter(|_| enough)
+        self.delay
     }
 
     /// Whether another interruption is allowed; counts it if so.
@@ -179,8 +183,8 @@ impl Governor {
         hung: bool,
     ) -> Action {
         let last = *self.clock.get_or_insert((clock, now));
+        self.runs |= !clock.is_zero();
         if last.0 != clock {
-            self.runs = true;
             self.clock = Some((clock, now));
         } else if self.stands(now - last.1, hung) {
             if self.before.take().is_some() {
@@ -188,16 +192,26 @@ impl Governor {
             }
             return self.reload(now);
         }
-        if !self.runs || now.saturating_duration_since(self.since) < SETTLES {
+        if !self.runs {
             return Action::Nothing;
         }
-        self.recent.push_back(length.saturating_sub(clock));
+        let behind = length.saturating_sub(clock);
+        let settled = now.saturating_duration_since(self.since) >= SETTLES;
+        if settled {
+            self.recent.push_back(behind);
+        }
         if self.recent.len() > QUESTIONS {
             self.recent.pop_front();
         }
-        match self.delay() {
-            Some(delay) => self.judge(now, delay),
-            None => Action::Nothing,
+        match self.recent.iter().min() {
+            Some(&delay) if self.recent.len() == QUESTIONS => {
+                self.delay = Some(delay);
+                self.judge(now, delay)
+            }
+            _ => {
+                self.delay = Some(self.delay.map_or(behind, |delay| delay.min(behind)));
+                Action::Nothing
+            }
         }
     }
 
@@ -456,6 +470,24 @@ mod tests {
             let normal = outcome.known.delay.unwrap();
             assert!(normal.abs_diff(millis(start)) < millis(300), "{normal:?}");
         }
+    }
+
+    /// Its clock counts whole seconds, and was seen to do so when it began.
+    #[test]
+    fn the_first_estimate_is_a_good_one() {
+        let begun = Instant::now();
+        let mut governor = Governor::new(Known::default(), begun);
+        for n in 0..20 {
+            let shows = millis(1100) + POLL * n;
+            let clock = Duration::from_secs(shows.as_secs());
+            governor.update(begun + POLL * n, clock, shows + millis(2000), false);
+            let delay = governor.delay().unwrap();
+            assert!(delay.abs_diff(millis(2000)) <= millis(200), "{delay:?}");
+        }
+        // It has not begun to count.
+        let mut governor = Governor::new(Known::default(), begun);
+        governor.update(begun, Duration::ZERO, millis(3000), false);
+        assert_eq!(governor.delay(), None);
     }
 
     /// Some want back what was taken from them.
