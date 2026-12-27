@@ -294,10 +294,11 @@ pub struct StreamInfo {
 }
 
 /// What a receiver does with the file it plays.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum PlayState {
     /// It loads the file, or waits for more of it.
+    #[default]
     Buffering,
     /// It plays.
     Playing,
@@ -311,7 +312,7 @@ pub enum PlayState {
 
 /// How a file plays that the receiver plays by itself. It is the receiver
 /// that says so, whoever paused it or moved it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Playback {
     /// What the receiver does.
