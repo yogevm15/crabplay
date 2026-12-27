@@ -102,6 +102,11 @@ pub struct FramePayload {
     pub pps: Option<Vec<u8>>,
 }
 
+/// An SEI message (AVCC) of nothing but padding.
+pub const PADDING: [u8; 16] = [
+    0, 0, 0, 12, 6, 3, 8, 255, 255, 255, 255, 255, 255, 255, 255, 0x80,
+];
+
 /// Converts an AVCC access unit (`length_size`-byte lengths) to the
 /// payload of a frame packet.
 pub fn frame_payload(au: &[u8], length_size: usize) -> Result<FramePayload> {
@@ -172,6 +177,15 @@ impl VideoCipher {
         match self {
             VideoCipher::ChaCha { .. } => CHACHA_TAG_LEN,
             VideoCipher::AesCtr(_) => 0,
+        }
+    }
+
+    /// A picture without changes takes a few bytes only. UxPlay decrypts it
+    /// wrong if that is less than an AES block, and everything after it, too;
+    /// so such a picture gets [`PADDING`].
+    pub fn pad(&self, payload: &mut Vec<u8>) {
+        if matches!(self, VideoCipher::AesCtr(_)) && payload.len() < PADDING.len() {
+            payload.splice(..0, PADDING);
         }
     }
 
@@ -316,6 +330,19 @@ mod tests {
             heartbeat().to_vec(),
             get("sent heartbeat (accepted by the Apple TV)")
         );
+    }
+
+    #[test]
+    fn no_aes_ctr_payload_is_shorter_than_a_block() {
+        let still = vec![0, 0, 0, 4, 0x41, 0x9a, 0x02, 0x04];
+        let mut padded = still.clone();
+        VideoCipher::aes_ctr(&[1; 16], &[2; 16]).pad(&mut padded);
+        assert_eq!(padded, [&PADDING[..], &still].concat());
+        let mut same = still.clone();
+        VideoCipher::chacha(&[1; 32]).pad(&mut same);
+        assert_eq!(same, still);
+        let padding = frame_payload(&PADDING, 4).unwrap();
+        assert_eq!(padding.data, PADDING, "one whole NAL unit");
     }
 
     #[test]

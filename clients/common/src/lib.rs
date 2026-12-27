@@ -10,9 +10,7 @@ use std::sync::{mpsc, Arc, OnceLock};
 use std::time::Duration;
 
 use crabplay_core::events::ReceiverState;
-use crabplay_core::{
-    pair_with, ErrorKind, Event, Options, PinRequest, ScreenSource, Session, Stopper,
-};
+use crabplay_core::{pair_with, Event, Options, PinRequest, ScreenSource, Session, Stopper};
 
 pub use failure::{Failure, Reason};
 pub use stats::{RateMeter, Rates};
@@ -63,6 +61,8 @@ pub enum Msg {
     /// The receiver of this name shows a PIN. Answer on the sender; dropping
     /// it gives up. Comes again, with a new PIN, when the answer was wrong.
     Pin(String, mpsc::Sender<String>),
+    /// The PIN was right; the job goes on.
+    Paired,
     /// The receiver plays it now (again, after [`Msg::Reconnecting`]).
     Playing,
     /// The connection was lost and is being restored.
@@ -116,6 +116,7 @@ pub fn start(
                     events(Msg::NoSound);
                 }
             }
+            Event::Paired(_) => events(Msg::Paired),
             Event::Receiver(r) if r.state == ReceiverState::Lost => {
                 events(Msg::Reconnecting);
             }
@@ -133,12 +134,7 @@ pub fn start(
             let options = options.clone();
             match job.clone() {
                 Job::Video(p) => crabplay_core::play(crabplay_core::Input::path(p), options),
-                Job::Audio(p) => {
-                    crabplay_core::play_audio(&p, options).map_err(|e| match e.kind() {
-                        ErrorKind::NotFound if !p.is_file() => e.with_code("input-not-found"),
-                        _ => e,
-                    })
-                }
+                Job::Audio(p) => crabplay_core::play_audio(p, options),
                 Job::Screen(s) => crabplay_core::screen(s, options),
             }
         };
@@ -275,7 +271,7 @@ mod tests {
             let state = |n: u8| body.windows(3).any(|w| w == [6, 1, n]);
             let body = if path != "/pair-setup" {
                 vec![]
-            } else if body.windows(2).any(|w| w == [0x13, 1]) {
+            } else if state(1) && body.windows(2).any(|w| w == [0x13, 1]) {
                 started = true;
                 vec![6, 1, 2, 7, 1, 2]
             } else if state(1) {

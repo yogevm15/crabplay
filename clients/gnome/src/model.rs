@@ -150,9 +150,8 @@ pub struct Session {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Phase {
     Connecting,
-    /// The receiver wants a PIN, or checks it. `slow`: nothing has come of it
-    /// for a while. The receiver makes the user wait after a wrong one, or it
-    /// was right, and the desktop asks what to share.
+    /// The receiver wants a PIN, or checks it. `slow`: it has done so for a
+    /// while; a receiver makes the user wait after a wrong one.
     Pairing {
         slow: bool,
     },
@@ -208,7 +207,6 @@ impl Session {
         let wait = || gettext("After a wrong PIN, your TV may make you wait a minute.");
         match (&self.phase, &self.media) {
             (Phase::Connecting, Media::Screen) => choose(),
-            (Phase::Pairing { slow: true }, Media::Screen) => format!("{}\n{}", choose(), wait()),
             (Phase::Pairing { slow: true }, _) => wait(),
             _ if self.silent => gettext("This computer’s sound could not be captured."),
             _ => String::new(),
@@ -220,6 +218,7 @@ impl Session {
         match msg {
             _ if self.phase == Phase::Stopping => {}
             Msg::Pin(..) => self.phase = Phase::Pairing { slow: false },
+            Msg::Paired => self.phase = Phase::Connecting,
             Msg::Playing => {
                 self.phase = Phase::Playing;
                 self.played = true;
@@ -427,6 +426,8 @@ mod tests {
     fn a_right_pin_leaves_the_user_to_the_desktops_dialog() {
         let mut s = session();
         s.phase = Phase::Pairing { slow: true };
+        assert!(s.note().contains("wrong PIN"));
+        s.update(&Msg::Paired);
         assert!(s.note().contains("choose what to share"));
         // A file needs no such choice.
         s.media = Media::Video("/films/a.mkv".into());

@@ -316,11 +316,16 @@ pub fn connect_within(target: &Target, store: &Store, io: Duration) -> Result<Co
     }
 }
 
-/// Checks cheaply that a session with `target` can start: it answers, and
-/// it is paired if discovery says it has to be.
+/// Checks as cheaply as it can that a session with `target` can start: it
+/// answers, and it is paired if it has to be. What discovery does not know,
+/// the receiver is asked: whether it still accepts a stored pairing, and
+/// whether one at an address needs any.
 #[cfg(any(test, all(target_os = "linux", feature = "portal")))]
-pub fn check(target: &Target, store: &Store) -> Result<()> {
-    if target.pairing(store).is_none() && pin_required(target) {
+pub fn check(target: &Target, store: &mut Store) -> Result<()> {
+    if target.pairing(store).is_some() || target.txt().is_none() {
+        return crate::airplay::legacy_pair::connect(target, store).map(drop);
+    }
+    if pin_required(target) {
         return Err(pin_pairing_required(target));
     }
     open(target.addr).map(drop)
@@ -617,15 +622,19 @@ mod tests {
             device,
         };
         // It takes only PIN pairing and there is none yet.
-        let e = check(&tv, &store).unwrap_err();
+        let e = check(&tv, &mut store).unwrap_err();
         assert_eq!(e.code(), Some("pairing-required"));
         pair_with(&tv, &mut store, &Stop::new(), None, || Ok("1234".into())).unwrap();
-        check(&tv, &store).unwrap();
+        check(&tv, &mut store).unwrap();
+        // It forgot this device.
+        fake.state.lock().unwrap().pairings.clear();
+        let e = check(&tv, &mut store).unwrap_err();
+        assert_eq!(e.code(), Some("pairing-required"));
         // It is off.
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = closed.local_addr().unwrap();
         drop(closed);
-        assert!(check(&Target { addr, device: None }, &store).is_err());
+        assert!(check(&Target { addr, device: None }, &mut store).is_err());
     }
 
     #[test]

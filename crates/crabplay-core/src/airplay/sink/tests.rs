@@ -1,6 +1,7 @@
 use super::*;
 use crate::airplay::audio::alac_verbatim;
 use crate::airplay::fake_mirror::{Behaviour, Display, FakeMirror, CLOCK_ID};
+use crate::airplay::mirror::PADDING;
 use crate::airplay::policy::Leads;
 use crate::codec::bplist::Plist;
 use crate::net::rtsp::RtspClient;
@@ -737,8 +738,9 @@ fn legacy_profile_media() {
     let r = fake.rec();
     assert_eq!(r.event_replies, 1, "plaintext event channel");
     let frames: Vec<_> = r.video.iter().filter(|p| p.kind == 0).collect();
-    assert_eq!(frames[0].payload, nal(&[0x65, 0x88, 0]));
-    assert_eq!(frames[19].payload, nal(&[0x41, 0x9a, 19]));
+    let padded = |n: &[u8]| [&PADDING[..], &nal(n)].concat();
+    assert_eq!(frames[0].payload, padded(&[0x65, 0x88, 0]));
+    assert_eq!(frames[19].payload, padded(&[0x41, 0x9a, 19]));
     assert_eq!(frames[0].timeline, 0);
     let first = (0..20u64)
         .find(|&src| alac_verbatim(&pcm(src), 2).unwrap() == r.audio[0].2)
@@ -789,8 +791,9 @@ fn legacy_without_fairplay() {
     let r = fake.rec();
     assert!(r.setup_bodies.iter().all(|b| b.get("ekey").is_none()));
     let frames: Vec<_> = r.video.iter().filter(|p| p.kind == 0).collect();
-    assert_eq!(frames[0].payload, nal(&[0x65, 0x88, 0]));
-    assert_eq!(frames[9].payload, nal(&[0x41, 0x9a, 9]));
+    let padded = |n: &[u8]| [&PADDING[..], &nal(n)].concat();
+    assert_eq!(frames[0].payload, padded(&[0x65, 0x88, 0]));
+    assert_eq!(frames[9].payload, padded(&[0x41, 0x9a, 9]));
     assert!((0..20u64).any(|src| alac_verbatim(&pcm(src), 2).unwrap() == r.audio[0].2));
 }
 

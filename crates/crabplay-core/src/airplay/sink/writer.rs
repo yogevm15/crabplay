@@ -207,22 +207,28 @@ pub(super) fn run(
                 write(&mut sock, &p)
             }
             Next::Item(Item::Frame {
-                payload, ts, idr, ..
-            }) => cipher
-                .frame_packet(payload, ts, idr, timeline.timeline_id())
-                .and_then(|p| {
-                    write(&mut sock, &p)?;
-                    heartbeat.get_or_insert_with(|| Instant::now() + HEARTBEAT_INTERVAL);
-                    let mut q = shared.queue();
-                    q.writing = None;
-                    q.sent += 1;
-                    q.bytes_sent += p.len() as u64;
-                    if q.sent == 1 {
-                        debug!("airplay: first video frame sent ({} bytes)", p.len());
-                        shared.first_frame_sent.store(true, Ordering::Release);
-                    }
-                    Ok(())
-                }),
+                mut payload,
+                ts,
+                idr,
+                ..
+            }) => {
+                cipher.pad(&mut payload);
+                cipher
+                    .frame_packet(payload, ts, idr, timeline.timeline_id())
+                    .and_then(|p| {
+                        write(&mut sock, &p)?;
+                        heartbeat.get_or_insert_with(|| Instant::now() + HEARTBEAT_INTERVAL);
+                        let mut q = shared.queue();
+                        q.writing = None;
+                        q.sent += 1;
+                        q.bytes_sent += p.len() as u64;
+                        if q.sent == 1 {
+                            debug!("airplay: first video frame sent ({} bytes)", p.len());
+                            shared.first_frame_sent.store(true, Ordering::Release);
+                        }
+                        Ok(())
+                    })
+            }
         };
         if let Err(e) = written {
             // The receiver closing the connection fails the write too;

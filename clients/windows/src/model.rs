@@ -854,6 +854,7 @@ impl State {
                     answer,
                 });
             }
+            Msg::Paired => session.answered = false,
             Msg::NoSound => {}
         }
     }

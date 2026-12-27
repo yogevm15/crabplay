@@ -48,12 +48,12 @@ fn capture_fps(fps: Ratio) -> u32 {
 #[cfg(all(target_os = "linux", feature = "portal"))]
 fn check_receivers(to: &[pair::Wanted], ctx: &Ctx) -> Result<()> {
     use crate::airplay::credentials::Store;
-    let store = Store::open(&ctx.storage)?;
-    let check = |to: &pair::Wanted| {
-        let r = pair::resolve(to).and_then(|t| pair::reach(&t, |t| pair::check(t, &store)));
+    let mut store = Store::open(&ctx.storage)?;
+    let mut check = |to: &pair::Wanted| {
+        let r = pair::resolve(to).and_then(|t| pair::reach(&t, |t| pair::check(t, &mut store)));
         (to.to_string(), r)
     };
-    keep_working("reachable", to.iter().map(check).collect()).map(drop)
+    keep_working("reachable", to.iter().map(&mut check).collect()).map(drop)
 }
 
 /// The portal engine: frames from the desktop's ScreenCast portal over
