@@ -1,6 +1,8 @@
 //! UPnP media renderers, which most TVs and network speakers are, by the name
 //! that people know: DLNA. A renderer gets a URL and fetches the file itself.
 
+#[cfg(feature = "ffmpeg")]
+mod ac3;
 mod control;
 mod description;
 mod device;

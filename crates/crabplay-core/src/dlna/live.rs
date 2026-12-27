@@ -469,7 +469,7 @@ impl Body for Live {
     }
 
     fn open(&self, _from: u64) -> Result<Box<dyn Read + Send>> {
-        let (sound, fps) = (self.form.sound, self.video.fps);
+        let (sound, fps) = (self.form.sound.is_some(), self.video.fps);
         let muxer = match self.form.mp4 {
             true => Muxer::Mp4 {
                 count: 0,
@@ -640,7 +640,7 @@ impl Muxer {
 
 #[cfg(test)]
 mod tests {
-    use super::super::formats::live_forms;
+    use super::super::formats::{live_forms, Formats};
     use super::*;
     use crate::session::contract::video;
 
@@ -656,8 +656,12 @@ mod tests {
         stream.push(Kind::Sound, pts, [0xff; 20].into());
     }
 
+    fn forms(sound: bool) -> Vec<LiveForm> {
+        live_forms(&Formats::default(), sound, false)
+    }
+
     fn open(stream: &Arc<Stream>, sound: bool) -> Box<dyn Read + Send> {
-        let form = live_forms(sound)[0];
+        let form = forms(sound)[0];
         let offer = stream.offer(form, &video(), Arc::default()).unwrap();
         offer.open(0).unwrap()
     }
@@ -759,7 +763,7 @@ mod tests {
     #[test]
     fn only_the_newest_offer_can_be_fetched() {
         let stream = Arc::new(Stream::new());
-        let form = live_forms(true)[0];
+        let form = forms(true)[0];
         let offer = || stream.offer(form, &video(), Arc::default()).unwrap();
         let (old, new) = (offer(), offer());
         assert!(old.open(0).is_err());
@@ -769,7 +773,7 @@ mod tests {
     #[test]
     fn fragmented_mp4() {
         let stream = Arc::new(Stream::new());
-        let form = *live_forms(true).last().unwrap();
+        let form = *forms(true).last().unwrap();
         assert!(form.mp4);
         let offer = stream.offer(form, &video(), Arc::default()).unwrap();
         let mut reader = offer.open(0).unwrap();

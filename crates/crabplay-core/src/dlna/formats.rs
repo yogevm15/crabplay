@@ -24,8 +24,9 @@ struct Format {
     info: String,
 }
 
-/// How profiles call AAC sound.
+/// How profiles call the sound.
 const AAC: &str = "_AAC_MULT5";
+const AC3: &str = "_AC3";
 
 /// A stream in packets of 192 bytes, unless the profile ends in `_ISO`.
 const TS_WITH_TIMES: &str = "video/vnd.dlna.mpeg-tts";
@@ -382,7 +383,7 @@ impl Offer {
                 let features = match container {
                     Container::L16 => format!("DLNA.ORG_PN=LPCM;{converted}"),
                     Container::MpegTs => features(converted, length, formats.profile(AAC)),
-                    Container::MpegTsAc3 => features(converted, length, formats.profile("_AC3")),
+                    Container::MpegTsAc3 => features(converted, length, formats.profile(AC3)),
                     _ => features(converted, length, None),
                 };
                 Description {
@@ -401,27 +402,39 @@ impl Offer {
 pub struct LiveForm {
     /// Fragmented MP4 instead of a transport stream.
     pub mp4: bool,
-    /// It has a sound track.
-    pub sound: bool,
+    /// `None`: it has no sound track.
+    pub sound: Option<LiveSound>,
     pub length: Length,
 }
 
-/// The ways to offer the screen, the best first. Without a sound track the
-/// picture is less behind, but some TVs want one: they get silence.
-pub fn live_forms(sound: bool) -> Vec<LiveForm> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveSound {
+    Aac,
+    /// In a transport stream only.
+    Ac3,
+}
+
+/// The ways to offer the screen, the best first; `ac3`: that can be made here.
+/// Without a sound track the picture is less behind, but some TVs want one:
+/// they get silence.
+pub fn live_forms(formats: &Formats, sound: bool, ac3: bool) -> Vec<LiveForm> {
     let ts = |sound, length| LiveForm {
         mp4: false,
         sound,
         length,
     };
-    let mut forms = vec![ts(sound, Length::Chunked)];
-    if !sound {
-        forms.push(ts(true, Length::Chunked));
-    }
-    forms.extend([ts(true, Length::Open), ts(true, Length::Huge)]);
+    let aac = Some(LiveSound::Aac);
+    let with_ac3 = ac3.then_some(ts(Some(LiveSound::Ac3), Length::Chunked));
+    // One that knows only that may show the picture and be silent otherwise.
+    let ac3_first = formats.profile(AC3).is_some() && formats.profile(AAC).is_none();
+    let mute = (!sound).then_some(ts(None, Length::Chunked));
+    let mut forms: Vec<LiveForm> = mute.into_iter().collect();
+    forms.extend(with_ac3.filter(|_| ac3_first));
+    forms.extend([Length::Chunked, Length::Open, Length::Huge].map(|length| ts(aac, length)));
+    forms.extend(with_ac3.filter(|_| !ac3_first));
     forms.push(LiveForm {
         mp4: true,
-        sound: true,
+        sound: aac,
         length: Length::Chunked,
     });
     forms
@@ -437,8 +450,12 @@ impl LiveForm {
 
     /// For the [`Memory`](crate::storage::Memory): `ts mute chunked`.
     pub fn id(self) -> String {
-        let mute = if self.sound { "" } else { " mute" };
-        format!("{}{mute} {}", self.extension(), self.length.id())
+        let sound = match self.sound {
+            None => " mute",
+            Some(LiveSound::Aac) => "",
+            Some(LiveSound::Ac3) => " ac3",
+        };
+        format!("{}{sound} {}", self.extension(), self.length.id())
     }
 
     pub fn describe(self, formats: &Formats) -> Description {
@@ -688,18 +705,23 @@ mod tests {
 
     #[test]
     fn forms_of_the_screen() {
-        let ids = |sound| -> Vec<String> {
-            let forms = live_forms(sound).into_iter();
+        let ids = |formats: &Formats, sound, ac3| -> Vec<String> {
+            let forms = live_forms(formats, sound, ac3).into_iter();
             forms.map(LiveForm::id).collect()
         };
+        let any = Formats::default();
         let loud = ["ts chunked", "ts open", "ts huge", "mp4 chunked"];
-        assert_eq!(ids(true), loud);
-        assert_eq!(ids(false), [&["ts mute chunked"], &loud[..]].concat());
+        assert_eq!(ids(&any, true, false), loud);
+        let mute = [&["ts mute chunked"], &loud[..]].concat();
+        assert_eq!(ids(&any, false, false), mute);
+        assert_eq!(ids(&any, true, true)[3], "ts ac3 chunked");
+        let old = "http-get:*:video/mpeg:DLNA.ORG_PN=AVC_TS_MP_HD_AC3_ISO";
+        assert_eq!(ids(&Formats::parse(old), true, true)[0], "ts ac3 chunked");
 
         let formats = Formats::parse(
             "http-get:*:video/mpeg:DLNA.ORG_PN=AVC_TS_MP_HD_AAC_MULT5_ISO,http-get:*:video/x-m4v:*",
         );
-        let described: Vec<Description> = live_forms(true)
+        let described: Vec<Description> = live_forms(&formats, true, false)
             .iter()
             .map(|form| form.describe(&formats))
             .collect();

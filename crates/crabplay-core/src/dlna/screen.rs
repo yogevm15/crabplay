@@ -16,6 +16,8 @@ use super::formats::{live_forms, Didl, LiveForm};
 use super::governor::{self, Action, Governor, Known};
 use super::live::{Kind, Stream, HUNG, SAMPLE_RATE, SOUND_FRAME, STUCK};
 use super::player::headers;
+#[cfg(feature = "ffmpeg")]
+use super::{ac3, formats::LiveSound};
 use crate::ctx::Ctx;
 use crate::error::{Error, ErrorKind, Result};
 use crate::events::{Behind, Event, Events};
@@ -23,7 +25,7 @@ use crate::media::aac;
 use crate::media::clock::{SessionClock, SinkClock, Tolerance};
 use crate::media::pcm::Pcm;
 use crate::net::iface;
-use crate::net::serve::{MediaServer, Resource, Shelf};
+use crate::net::serve::{Body, MediaServer, Resource, Shelf};
 use crate::net::target::Target;
 use crate::types::{
     AudioInfo, Capabilities, EncodedFrame, KeyframeNeed, Profile, Sink, SinkStatus, TrackKind,
@@ -280,7 +282,7 @@ impl Sound {
 }
 
 /// A frame of silence, which fits between any others.
-fn silence() -> Result<Vec<u8>> {
+pub fn silence() -> Result<Vec<u8>> {
     let mut encoder = aac::Encoder::new(SAMPLE_RATE)?;
     let mut last = None;
     for n in 1..4 {
@@ -410,6 +412,14 @@ struct Director {
     end: Arc<Mutex<Option<Result<()>>>>,
 }
 
+/// Only ffmpeg makes AC-3.
+fn makes_ac3() -> bool {
+    #[cfg(feature = "ffmpeg")]
+    return ac3::is_available();
+    #[cfg(not(feature = "ffmpeg"))]
+    false
+}
+
 /// Why a renderer no longer plays the stream.
 enum Over {
     /// Somebody stopped it there, or started something else.
@@ -434,7 +444,7 @@ impl Director {
     /// somebody ends that there.
     fn direct(&mut self) -> Result<()> {
         let key = if self.loud { FORM } else { MUTE_FORM };
-        let mut forms = live_forms(self.loud);
+        let mut forms = live_forms(&self.device.formats, self.loud, makes_ac3());
         if let Some(known) = self.device.recall(key) {
             forms.sort_by_key(|form| form.id() != known);
         }
@@ -471,11 +481,13 @@ impl Director {
             .set("Cache-Control", "no-store")
             .set("realTimeInfo.dlna.org", "DLNA.ORG_TLAG=*");
         let fetched = Arc::default();
-        let body = self.stream.offer(form, &self.video, Arc::clone(&fetched))?;
-        let resource = Resource {
-            body: Arc::new(body),
-            headers,
+        let stream = self.stream.offer(form, &self.video, Arc::clone(&fetched))?;
+        let body: Arc<dyn Body> = match form.sound {
+            #[cfg(feature = "ffmpeg")]
+            Some(LiveSound::Ac3) => Arc::new(ac3::WithAc3::new(stream)?),
+            _ => Arc::new(stream),
         };
+        let resource = Resource { body, headers };
         let url = self.shelf.add(resource, what.extension)?;
         debug!("{}: offers {what:?} at {url}", self.device.name);
         let didl = Didl {
