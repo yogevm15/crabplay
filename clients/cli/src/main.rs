@@ -1,5 +1,5 @@
-//! `crabplay`: play video and audio files to an AirPlay
-//! receiver from the command line. A thin front end on `crabplay-core`.
+//! `crabplay`: play video and audio files to a receiver from the command
+//! line. A thin front end on `crabplay-core`.
 
 mod signals;
 
@@ -10,13 +10,15 @@ use std::time::{Duration, Instant};
 
 use crabplay_client::RateMeter;
 use crabplay_core::events::ReceiverState;
-use crabplay_core::{Device, Event, Kind, Need, Options, Protocol, Session, Stopper};
+use crabplay_core::{
+    Device, Event, Kind, Need, Options, PlayState, Playback, Protocol, Session, Stopper,
+};
 
 const USAGE: &str = "\
 Usage: crabplay <command> [options]
 
 Commands:
-  discover                 List the AirPlay receivers on the network
+  discover                 List the receivers on the network
   pair <receiver>          Pair with a receiver that shows a PIN
   unpair <receiver>        Forget the pairing with a receiver
   video <file|url>         Play a video (anything ffmpeg plays)
@@ -208,15 +210,23 @@ fn run(args: Args) -> crabplay_core::Result<()> {
 }
 
 fn discover(timeout: Duration) -> crabplay_core::Result<()> {
-    let devices = airplay_devices(timeout)?;
+    let devices = receivers(timeout)?;
     if devices.is_empty() {
-        println!("No AirPlay receivers found");
+        println!("No receivers found");
     }
     for d in devices {
         let mut notes = Vec::new();
         if let Some(model) = &d.model {
             notes.push(model.clone());
         }
+        let protocols = [
+            Protocol::AirPlay,
+            Protocol::Cast,
+            Protocol::Miracast,
+            Protocol::Dlna,
+        ];
+        let spoken = protocols.into_iter().filter(|p| d.has(*p));
+        notes.extend(spoken.map(|p| p.to_string()));
         if d.paired() == Some(true) {
             notes.push("paired".into());
         } else if d.needs(Kind::Video) == Some(Need::Pin) {
@@ -230,11 +240,8 @@ fn discover(timeout: Duration) -> crabplay_core::Result<()> {
     Ok(())
 }
 
-fn airplay_devices(timeout: Duration) -> crabplay_core::Result<Vec<Device>> {
-    let mut devices: Vec<Device> = crabplay_core::discover(timeout)?
-        .into_iter()
-        .filter(|d| d.has(Protocol::AirPlay))
-        .collect();
+fn receivers(timeout: Duration) -> crabplay_core::Result<Vec<Device>> {
+    let mut devices = crabplay_core::discover(timeout)?;
     devices.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(devices)
 }
@@ -245,13 +252,13 @@ fn session_options(args: &Args) -> crabplay_core::Result<Options> {
     let mut options = match &args.to {
         Some(to) => Options::new().to(to.clone()),
         None => {
-            let devices = airplay_devices(args.timeout)?;
+            let devices = receivers(args.timeout)?;
             match devices.as_slice() {
                 [d] => {
                     eprintln!("Sending to {}", d.name);
                     Options::new().to_device(d)
                 }
-                [] => return Err(crabplay_core::Error::usage("no AirPlay receiver found")),
+                [] => return Err(crabplay_core::Error::usage("no receiver found")),
                 _ => {
                     let names: Vec<&str> = devices.iter().map(|d| d.name.as_str()).collect();
                     return Err(crabplay_core::Error::usage(format!(
@@ -284,12 +291,38 @@ fn session_options(args: &Args) -> crabplay_core::Result<Options> {
                 let line = meter.next(s).to_string();
                 status(lost.as_deref().unwrap_or(&line));
             }
+            Event::Playback(p) => {
+                let line = playback(p);
+                status(lost.as_deref().unwrap_or(&line));
+            }
+            Event::Receiver(r) if r.state == ReceiverState::Asks => {
+                status(&format!("Allow this on {}", r.name));
+            }
             Event::Receiver(r) => {
                 lost = (r.state == ReceiverState::Lost)
                     .then(|| format!("Reconnecting to {}…", r.name));
             }
             _ => {}
         }))
+}
+
+/// `1:02:03 of 1:45:00, paused`.
+fn playback(p: &Playback) -> String {
+    let clock = |t: Duration| {
+        let (hours, minutes, seconds) =
+            (t.as_secs() / 3600, t.as_secs() / 60 % 60, t.as_secs() % 60);
+        match hours {
+            0 => format!("{minutes}:{seconds:02}"),
+            _ => format!("{hours}:{minutes:02}:{seconds:02}"),
+        }
+    };
+    let length = p.duration.map(|d| format!(" of {}", clock(d)));
+    let state = match p.state {
+        PlayState::Paused => ", paused",
+        PlayState::Buffering => ", loading",
+        _ => "",
+    };
+    format!("{}{}{state}", clock(p.position), length.unwrap_or_default())
 }
 
 /// Replaces the status line.

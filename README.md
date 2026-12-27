@@ -1,8 +1,9 @@
 # crabplay
 
 Mirrors your screen, videos and music to AirPlay receivers (Apple TV, LG,
-Samsung and Sonos TVs, UxPlay) from Linux, Windows and Android. Written in
-Rust.
+Samsung and Sonos TVs, UxPlay) from Linux, Windows and Android. On Linux and
+Windows, videos and music also play on Google Cast receivers: Chromecasts,
+Android TVs, speakers and groups of them. Written in Rust.
 
 | Path | What |
 |---|---|
@@ -38,6 +39,10 @@ cargo build --release -p crabplay-cli
 ./target/release/crabplay video movie.mp4 --to "Living Room"
 ./target/release/crabplay audio album.flac --to "Living Room"
 ```
+
+A Google Cast receiver plays the file by itself and fetches it from this
+computer, so a firewall has to let it in. What it does not play is converted
+meanwhile.
 
 The apps' READMEs say how to build them.
 
@@ -81,6 +86,15 @@ network that drops to 6 for ten seconds. Run it before and after a change:
 ```sh
 SECS=60 MBIT=40 DIP=6 DIP_FROM=10 DIP_TO=20 LOG=1 \
   cargo test --release -p crabplay-core --features portal soak -- --ignored --nocapture
+```
+
+Google Cast receivers play files with the code of Chrome, so desktop Chrome
+shows whether it takes what they get. This prints a URL for it that works for
+SECS seconds (HLS, that is a converted file, opens in Chrome 142 or newer):
+
+```sh
+FILE=film.mkv SECS=60 cargo test -p crabplay-core play_a_file_for_a_browser \
+  -- --ignored --nocapture
 ```
 
 To try a real session without a TV, run [UxPlay](https://github.com/FDH2/UxPlay).
