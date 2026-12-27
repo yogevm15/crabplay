@@ -11,7 +11,7 @@
 //!   a new address); one given as an address is retried at that address;
 //! - the connection uses the session's options (pair-verify with the
 //!   stored credentials, FairPlay, SETUP);
-//! - the new sink must take the running stream ([`compatible`]: codec,
+//! - the new sink must take the running stream ([`compatible`]: profile,
 //!   size, frame rate); otherwise it stays dropped;
 //! - it gets the session's clock and the running stream's
 //!   [`VideoInfo`]/[`AudioInfo`], so it joins the shared timeline, and
@@ -40,8 +40,8 @@ use crate::error::{Error, ErrorKind, Result};
 use crate::events::{Events, ReceiverState};
 use crate::media::clock::SessionClock;
 use crate::types::{
-    AudioInfo, Capabilities, EncodedFrame, KeyframeNeed, Sink, SinkStatus, TrackKind, VideoInfo,
-    VideoProgress,
+    AudioInfo, Capabilities, EncodedFrame, KeyframeNeed, Mode, Sink, SinkStatus, TrackKind,
+    VideoInfo, VideoProgress,
 };
 
 /// Looks a receiver up again.
@@ -141,10 +141,10 @@ pub(super) fn is_loss(e: &Error) -> bool {
 /// that takes as much as at the `first` connection is fine: H.264 a program
 /// encoded itself may be larger than what receivers ask for.
 fn compatible(caps: &Capabilities, first: &Capabilities, video: &VideoInfo) -> Result<()> {
-    if !caps.video_codecs.contains(&video.codec) {
+    if caps.profile < first.profile {
         return Err(Error::unsupported(format!(
-            "it no longer takes {:?} (it offers {:?})",
-            video.codec, caps.video_codecs
+            "it now takes only H.264 {:?}",
+            caps.profile
         )));
     }
     let smaller = caps.max_width < first.max_width || caps.max_height < first.max_height;
@@ -159,6 +159,15 @@ fn compatible(caps: &Capabilities, first: &Capabilities, video: &VideoInfo) -> R
         return Err(Error::unsupported(format!(
             "the stream has {} fps, it now takes at most {}",
             video.fps, caps.max_fps
+        )));
+    }
+    let running = |m: &Mode| {
+        (m.width, m.height) == (video.width, video.height) && (f64::from(m.fps) - fps).abs() <= 0.01
+    };
+    if !caps.modes.is_empty() && caps.modes != first.modes && !caps.modes.iter().any(running) {
+        return Err(Error::unsupported(format!(
+            "it no longer takes {}x{} at {} fps",
+            video.width, video.height, video.fps
         )));
     }
     Ok(())
@@ -551,7 +560,7 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::VideoCodec;
+    use crate::types::{Profile, VideoCodec};
     use crate::util::ratio::Ratio;
 
     #[test]
@@ -583,8 +592,9 @@ mod tests {
             max_width: 1280,
             max_height: 720,
             max_fps: Ratio::integer(30),
-            video_codecs: vec![VideoCodec::H264],
-            audio_formats: Vec::new(),
+            modes: Vec::new(),
+            profile: Profile::High,
+            audio_rate: None,
             max_bitrate_kbps: None,
             min_latency_ms: None,
         };
@@ -624,11 +634,30 @@ mod tests {
         };
         assert!(compatible(&tv, &tv, &portrait).is_ok());
         assert!(compatible(&caps, &tv, &portrait).is_err());
-        let no_h264 = Capabilities {
-            video_codecs: Vec::new(),
+        let simple = Capabilities {
+            profile: Profile::ConstrainedBaseline,
             ..caps.clone()
         };
-        assert!(compatible(&no_h264, &no_h264, &video).is_err());
+        assert!(compatible(&simple, &caps, &video).is_err());
+        assert!(compatible(&simple, &simple, &video).is_ok());
+        // Receivers with fixed modes.
+        let fixed = |fps: &[u32]| Capabilities {
+            modes: fps
+                .iter()
+                .map(|&fps| Mode {
+                    width: 1280,
+                    height: 720,
+                    fps,
+                })
+                .collect(),
+            ..tv.clone()
+        };
+        let running = VideoInfo {
+            fps: Ratio::integer(30),
+            ..video
+        };
+        assert!(compatible(&fixed(&[60, 30]), &fixed(&[30]), &running).is_ok());
+        assert!(compatible(&fixed(&[60]), &fixed(&[60, 30]), &running).is_err());
     }
 
     use crate::airplay::fake_mirror::{Behaviour, FakeMirror};

@@ -47,8 +47,8 @@ use crate::error::{Error, Result};
 use crate::media::clock::{SessionClock, SinkClock, Tolerance};
 use crate::media::h264::{self, AvcConfig};
 use crate::types::{
-    AudioCodec, AudioFormat, AudioInfo, Capabilities, EncodedFrame, KeyframeNeed, Sink, SinkStatus,
-    TrackKind, VideoCodec, VideoInfo, VideoProgress, VIDEO_CLOCK_RATE,
+    AudioInfo, Capabilities, EncodedFrame, KeyframeNeed, Profile, Sink, SinkStatus, TrackKind,
+    VideoCodec, VideoInfo, VideoProgress, VIDEO_CLOCK_RATE,
 };
 use crate::util::ratio::Ratio;
 use crate::util::thread::join_until;
@@ -394,15 +394,7 @@ impl<S: ControlStream> MirrorSink<S> {
         let c = session.canvas;
         // The receiver's maxFPS (a 120 Hz TV may say 120); 60 if unknown.
         let fps = c.max_fps.unwrap_or(60).clamp(1, MAX_FPS);
-        let audio_formats = if opts.audio && session.audio.ports.is_some() {
-            vec![AudioFormat {
-                codec: AudioCodec::Alac,
-                sample_rate: SAMPLE_RATE,
-                channels: 2,
-            }]
-        } else {
-            Vec::new()
-        };
+        let audio_rate = (opts.audio && session.audio.ports.is_some()).then_some(SAMPLE_RATE);
         // An explicit resolution may go up to the decoder's maximum (a
         // stream larger than the canvas was accepted; whether it is
         // shown at full resolution is not verified).
@@ -415,13 +407,14 @@ impl<S: ControlStream> MirrorSink<S> {
             max_width,
             max_height,
             max_fps: Ratio::integer(fps),
-            video_codecs: vec![VideoCodec::H264],
-            audio_formats,
+            modes: Vec::new(),
+            profile: Profile::High,
+            audio_rate,
             max_bitrate_kbps: Some(MAX_BITRATE_KBPS),
             min_latency_ms: Some(session.leads.video_ms),
         };
         info!(
-            "airplay: {name}: session ready ({}, {}x{}@{fps}{}, audio {:?})",
+            "airplay: {name}: session ready ({}, {}x{}@{fps}{}, {})",
             match session.timeline {
                 Timeline::Ptp(_) => "PTP",
                 Timeline::Ntp => "NTP",
@@ -433,7 +426,10 @@ impl<S: ControlStream> MirrorSink<S> {
             } else {
                 String::new()
             },
-            caps.audio_formats.first().map(|f| f.codec)
+            match audio_rate {
+                Some(_) => "ALAC audio",
+                None => "no audio",
+            }
         );
         MirrorSink {
             name,
@@ -465,15 +461,6 @@ impl<S: ControlStream> MirrorSink<S> {
         let (Some(info), Some(ports)) = (audio, self.session.audio.ports) else {
             return Ok(None);
         };
-        if info.codec != AudioCodec::PcmS16le
-            || info.sample_rate != SAMPLE_RATE
-            || !(1..=2).contains(&info.channels)
-        {
-            return Err(Error::unsupported(format!(
-                "airplay: audio must be 44.1 kHz mono or stereo s16le PCM (got {:?} at {} Hz, {} channels)",
-                info.codec, info.sample_rate, info.channels
-            )));
-        }
         let ip = self.session.peer.ip();
         let cipher = match (&self.session.audio.key, &self.session.fairplay) {
             (Some(k), _) => AudioCipher::chacha(k),
@@ -510,7 +497,7 @@ impl<S: ControlStream> MirrorSink<S> {
             rtcp_loop(&shared, &nacks, &pk, ip)
         })?);
         Ok(Some(AudioState::new(
-            info.channels,
+            info,
             self.session.leads,
             packetizer,
             tx,

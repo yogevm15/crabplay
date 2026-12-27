@@ -6,7 +6,7 @@ use crate::airplay::sink::connect_with;
 use crate::airplay::timing::ntp_clock;
 use crate::media::portal::{fake::Desktop, PortalSource};
 use crate::net::rtsp::RtspClient;
-use crate::opts::RawVideoSpec;
+use crate::opts::{RawAudioSpec, RawVideoSpec};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 

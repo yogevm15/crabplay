@@ -26,7 +26,6 @@ use std::sync::Mutex;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::airplay::audio::ALAC_FRAME_SAMPLES;
 use crate::error::{Error, Result};
 #[cfg(feature = "ffmpeg")]
 use crate::log::Level;
@@ -40,8 +39,8 @@ use crate::opts::{RawAudioSpec, RawVideoSpec};
 #[cfg(feature = "ffmpeg")]
 use crate::types::EncodePlan;
 use crate::types::{
-    AudioCodec, AudioFormat, AudioInfo, Capabilities, EncodedFrame, StreamInfo, TrackKind,
-    VideoCodec, VideoInfo, VIDEO_CLOCK_RATE,
+    AudioInfo, EncodedFrame, StreamInfo, TrackKind, VideoCodec, VideoInfo, PCM_FRAME,
+    VIDEO_CLOCK_RATE,
 };
 
 /// How often blocking waits look at the stop flag.
@@ -256,35 +255,6 @@ impl Input for FfmpegInput {
 // ---------------------------------------------------------------------------
 // The program's own H.264 and PCM
 
-/// Whether every receiver takes the program's PCM as it is (AirPlay
-/// receivers: 44.1 kHz stereo s16le, which `crate::Stream` resamples
-/// to); `Err` says who does not.
-pub fn pcm_accepted(
-    a: &RawAudioSpec,
-    sinks: &[(&str, &Capabilities)],
-) -> std::result::Result<(), String> {
-    let fmt = AudioFormat {
-        codec: AudioCodec::Alac,
-        sample_rate: a.sample_rate,
-        channels: a.channels,
-    };
-    let refusing: Vec<&str> = sinks
-        .iter()
-        .filter(|(_, c)| !c.accepts_audio(&fmt))
-        .map(|(n, _)| *n)
-        .collect();
-    if refusing.is_empty() {
-        Ok(())
-    } else {
-        Err(format!(
-            "{} cannot take the program's {} Hz {} ch audio; sending video only",
-            refusing.join(", "),
-            a.sample_rate,
-            a.channels
-        ))
-    }
-}
-
 /// At most one keyframe request per [`KEYFRAME_REQUEST_INTERVAL`], as a
 /// flag the encoder takes.
 #[derive(Default)]
@@ -313,7 +283,7 @@ impl KeyframeRequests {
 /// Options for [`EncodedInput`].
 pub struct EncodedOptions {
     pub video: RawVideoSpec,
-    /// The program's PCM, if the receivers take it ([`pcm_accepted`]).
+    /// The program's PCM, if a receiver takes sound.
     pub audio: Option<RawAudioSpec>,
     /// Set when the program should make its next picture a keyframe.
     pub keyframe: Arc<AtomicBool>,
@@ -331,7 +301,7 @@ pub struct EncodedInput {
     stop: Stop,
 }
 
-/// The program's PCM cut into the sink's frames, on a timeline of its own
+/// The program's PCM cut into the session's frames, on a timeline of its own
 /// that follows the packets' timestamps.
 pub(crate) struct PcmTrack {
     spec: RawAudioSpec,
@@ -358,11 +328,8 @@ impl PcmTrack {
 
     pub fn info(&self) -> AudioInfo {
         AudioInfo {
-            codec: AudioCodec::PcmS16le,
             sample_rate: self.spec.sample_rate,
             channels: self.spec.channels,
-            frame_samples: ALAC_FRAME_SAMPLES,
-            config: Vec::new(),
         }
     }
 
@@ -393,7 +360,7 @@ impl PcmTrack {
             self.pcm_pts = Some(expected);
         }
         self.pcm.extend_from_slice(&p.payload);
-        let samples = ALAC_FRAME_SAMPLES as usize;
+        let samples = PCM_FRAME as usize;
         let whole = self.pcm.len() / (samples * bpf) * samples * bpf;
         let mut pts = self.pcm_pts.unwrap_or(expected);
         for chunk in self.pcm[..whole].chunks_exact(samples * bpf) {

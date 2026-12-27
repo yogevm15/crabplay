@@ -21,6 +21,8 @@
 //!    stop request, or when every receiver has ended the session. Every
 //!    sink's `stop()` runs and the input finishes (ffmpeg is reaped).
 
+#[cfg(any(feature = "ffmpeg", feature = "h264"))]
+use std::cmp::Reverse;
 use std::ffi::OsString;
 use std::path::Path;
 #[cfg(feature = "ffmpeg")]
@@ -44,14 +46,14 @@ use crate::media::fanout::{Fanout, FanoutConfig, SinkEnd, SinkStats};
 use crate::media::ffmpeg::{self, Source};
 #[cfg(feature = "ffmpeg")]
 use crate::media::input::FfmpegInput;
-use crate::media::input::{self, EncodedInput, EncodedOptions, Input};
+use crate::media::input::{EncodedInput, EncodedOptions, Input};
 #[cfg(feature = "ffmpeg")]
 use crate::media::live::{self, LiveEncoder, LiveInput, LiveOptions};
 use crate::media::packet::{Nothing, PacketSource};
-use crate::opts::{InputSpec, PlayOptions, RawAudioSpec, Size};
-use crate::types::{AudioCodec, Capabilities, Encoder, Sink, StreamInfo, TrackKind, VideoCodec};
+use crate::opts::{InputSpec, PlayOptions, Size};
+use crate::types::{AudioInfo, Capabilities, Encoder, Sink, StreamInfo, TrackKind, VideoCodec};
 #[cfg(any(feature = "ffmpeg", feature = "h264"))]
-use crate::types::{AudioPlan, EncodePlan, VideoPlan};
+use crate::types::{EncodePlan, Mode, Profile, VideoPlan};
 use crate::util::ratio::Ratio;
 
 mod rejoin;
@@ -309,41 +311,28 @@ fn desired(opts: &PlayOptions, input: &InputInfo, latency_ms: u32) -> Desired {
     }
 }
 
-/// The audio every receiver takes: AirPlay receivers take ALAC, which the
-/// sink makes from 352-sample PCM frames (ffmpeg's ALAC encoder only
-/// makes 4096-sample frames).
-#[cfg(any(feature = "ffmpeg", feature = "h264"))]
-fn audio_plan(caps: &[&Capabilities]) -> Option<AudioPlan> {
-    let first = caps.first()?;
-    let f = first
-        .audio_formats
-        .iter()
-        .find(|f| caps.iter().all(|c| c.accepts_audio(f)))?;
-    (f.codec == AudioCodec::Alac).then_some(AudioPlan {
-        codec: AudioCodec::PcmS16le,
-        sample_rate: f.sample_rate,
-        channels: f.channels,
-        frame_samples: crate::airplay::audio::ALAC_FRAME_SAMPLES,
-        bitrate_kbps: None,
+/// The sound for `caps`: at the rate of the first receiver that takes any;
+/// the sinks of the others resample it.
+fn audio_plan(caps: &[&Capabilities]) -> Option<AudioInfo> {
+    let rate = caps.iter().find_map(|c| c.audio_rate);
+    if rate.is_none() {
+        warn!("no receiver takes sound; video only");
+    }
+    Some(AudioInfo {
+        sample_rate: rate?,
+        channels: 2,
     })
 }
 
 /// "PCM 44100 Hz 2 ch".
-fn audio_label(codec: AudioCodec, sample_rate: u32, channels: u8) -> String {
-    let name = match codec {
-        AudioCodec::PcmS16le => "PCM",
-        AudioCodec::Alac => "ALAC",
-    };
-    format!("{name} {sample_rate} Hz {channels} ch")
+fn audio_label(a: &AudioInfo) -> String {
+    format!("PCM {} Hz {} ch", a.sample_rate, a.channels)
 }
 
-/// The encode plan: `d` clamped by every sink's capabilities.
+/// The picture to encode: the wanted one within what every receiver takes.
+/// In a receiver's fixed mode it gets bars where its shape differs.
 #[cfg(any(feature = "ffmpeg", feature = "h264"))]
-fn plan(d: &Desired, encoder: Encoder, caps: &[&Capabilities], audio: bool) -> Result<EncodePlan> {
-    if caps.is_empty() {
-        return Err(Error::usage("no receivers"));
-    }
-    check_h264(caps)?;
+fn picture(d: &Desired, caps: &[&Capabilities]) -> Result<(Size, Ratio)> {
     let max_w = caps.iter().map(|c| c.max_width).min().unwrap_or(0);
     let max_h = caps.iter().map(|c| c.max_height).min().unwrap_or(0);
     if max_w < 2 || max_h < 2 {
@@ -355,24 +344,58 @@ fn plan(d: &Desired, encoder: Encoder, caps: &[&Capabilities], audio: bool) -> R
         .map(|c| c.max_fps)
         .filter(|f| f.num > 0 && f.den > 0)
         .fold(d.fps, ratio_min);
+    let Some(fixed) = caps.iter().find(|c| !c.modes.is_empty()) else {
+        return Ok((size, fps));
+    };
+    let taken = |m: &&Mode| {
+        m.width <= max_w
+            && m.height <= max_h
+            && caps
+                .iter()
+                .all(|c| c.modes.is_empty() || c.modes.contains(m))
+    };
+    // Detail comes before motion, and nothing is larger than it has to be.
+    let area = |s: Size| u64::from(s.width) * u64::from(s.height);
+    let value = |m: &&Mode| {
+        let whole = Size {
+            width: m.width,
+            height: m.height,
+        };
+        let shown = fit(size.width, size.height, m.width, m.height);
+        let motion = m.fps.min(fps.ceil());
+        (area(shown), motion, Reverse(area(whole)), Reverse(m.fps))
+    };
+    let mode = fixed.modes.iter().filter(taken).max_by_key(value);
+    let mode = mode.ok_or_else(|| Error::unsupported("the receivers share no picture format"))?;
+    let size = Size {
+        width: mode.width,
+        height: mode.height,
+    };
+    Ok((size, Ratio::integer(mode.fps)))
+}
+
+/// The encode plan: `d` clamped by every sink's capabilities.
+#[cfg(any(feature = "ffmpeg", feature = "h264"))]
+fn plan(
+    d: &Desired,
+    encoder: Encoder,
+    caps: &[&Capabilities],
+    audio: Option<AudioInfo>,
+) -> Result<EncodePlan> {
+    if caps.is_empty() {
+        return Err(Error::usage("no receivers"));
+    }
+    let (size, fps) = picture(d, caps)?;
+    let profile = caps.iter().map(|c| c.profile).min();
     let bitrate = caps
         .iter()
         .filter_map(|c| c.max_bitrate_kbps.filter(|&b| b > 0))
         .fold(d.bitrate_kbps, u32::min);
-    let audio = match audio {
-        true => {
-            let plan = audio_plan(caps);
-            if plan.is_none() {
-                warn!("no audio format every receiver takes; video only");
-            }
-            plan
-        }
-        false => None,
-    };
     Ok(EncodePlan {
         video: VideoPlan {
             codec: VideoCodec::H264,
             encoder,
+            profile: profile.unwrap_or(Profile::High),
             width: size.width,
             height: size.height,
             fps,
@@ -383,19 +406,6 @@ fn plan(d: &Desired, encoder: Encoder, caps: &[&Capabilities], audio: bool) -> R
         audio,
         latency_ms: latency(d, caps),
     })
-}
-
-fn check_h264(caps: &[&Capabilities]) -> Result<()> {
-    match caps
-        .iter()
-        .find(|c| !c.video_codecs.contains(&VideoCodec::H264))
-    {
-        Some(c) => Err(Error::unsupported(format!(
-            "a receiver does not take H.264 (it offers {:?})",
-            c.video_codecs
-        ))),
-        None => Ok(()),
-    }
 }
 
 /// The playout delay shared by all sinks: the desired one, raised to every
@@ -796,23 +806,6 @@ fn play_with(
     Ok(())
 }
 
-/// The program's PCM, when every receiver takes it as it is (else a
-/// warning, and video only).
-fn program_audio(
-    raw: Option<&RawAudioSpec>,
-    audio: bool,
-    sinks: &[(&str, &Capabilities)],
-) -> Option<RawAudioSpec> {
-    let a = raw.filter(|_| audio)?;
-    match input::pcm_accepted(a, sinks) {
-        Ok(()) => Some(a.clone()),
-        Err(why) => {
-            warn!("{why}");
-            None
-        }
-    }
-}
-
 /// Opens the input of `route`; returns it with the session's playout
 /// delay.
 #[allow(clippy::too_many_arguments)]
@@ -829,11 +822,10 @@ fn open_input(
 ) -> Result<(Box<dyn Input>, u32, events::Route)> {
     let stop = &ctx.stop;
     let caps: Vec<&Capabilities> = sinks.iter().map(|s| s.capabilities()).collect();
-    let named: Vec<(&str, &Capabilities)> =
-        sinks.iter().map(|s| (s.name(), s.capabilities())).collect();
+    let sound = if audio { audio_plan(&caps) } else { None };
+    let program_sound = || opts.raw_audio.clone().filter(|_| sound.is_some());
     match route {
         Route::Encoded => {
-            check_h264(&caps)?;
             let video = opts
                 .raw_video
                 .clone()
@@ -842,7 +834,7 @@ fn open_input(
                 frames.source,
                 EncodedOptions {
                     video,
-                    audio: program_audio(opts.raw_audio.as_ref(), audio, &named),
+                    audio: program_sound(),
                     keyframe: frames.keyframe,
                 },
                 stop.clone(),
@@ -853,7 +845,7 @@ fn open_input(
         Route::Builtin => Err(Error::feature("h264", "the built-in H.264 encoder")),
         #[cfg(feature = "h264")]
         Route::Builtin => {
-            let plan = plan(d, Encoder::Builtin, &caps, false)?;
+            let plan = plan(d, Encoder::Builtin, &caps, None)?;
             info!(
                 "plan: {}x{}@{} {} kbit/s, gop {}, latency {} ms (built-in encoder)",
                 plan.video.width,
@@ -873,13 +865,7 @@ fn open_input(
                 gop: plan.video.gop,
             };
             let i = if opts.input == InputSpec::TestPattern {
-                // The pattern's beep, in the PCM AirPlay takes.
-                let beep = RawAudioSpec {
-                    sample_rate: 44_100,
-                    channels: 2,
-                };
-                let audio = program_audio(Some(&beep), audio, &named).is_some();
-                BuiltinInput::test_pattern(out, beep.sample_rate, audio, stop.clone())?
+                BuiltinInput::test_pattern(out, 44_100, sound.is_some(), stop.clone())?
             } else {
                 let video_in = opts
                     .raw_video
@@ -890,7 +876,7 @@ fn open_input(
                     BuiltinOptions {
                         video_in,
                         video_out: out,
-                        audio: program_audio(opts.raw_audio.as_ref(), audio, &named),
+                        audio: program_sound(),
                         threads: opts.threads.min(u32::MAX as usize) as u32,
                     },
                     stop.clone(),
@@ -905,7 +891,7 @@ fn open_input(
         }
         #[cfg(feature = "ffmpeg")]
         Route::Ffmpeg => {
-            let mut plan = plan(d, opts.encoder, &caps, audio)?;
+            let mut plan = plan(d, opts.encoder, &caps, sound.clone())?;
             info!(
                 "plan: {}x{}@{} {} kbit/s, gop {}, audio {}, latency {} ms",
                 plan.video.width,
@@ -915,7 +901,7 @@ fn open_input(
                 plan.video.gop,
                 plan.audio
                     .as_ref()
-                    .map(|a| audio_label(a.codec, a.sample_rate, a.channels))
+                    .map(audio_label)
                     .unwrap_or_else(|| "none".into()),
                 plan.latency_ms
             );
@@ -926,7 +912,7 @@ fn open_input(
                     probe: probe.clone(),
                     video_in: video_in.clone(),
                     video_out: plan.video,
-                    audio: program_audio(opts.raw_audio.as_ref(), audio, &named),
+                    audio: program_sound(),
                 };
                 let encoder = match LiveEncoder::start(live, stop.clone()) {
                     Ok(encoder) => encoder,
@@ -1005,10 +991,7 @@ fn stream(
         v.fps,
         info.audio
             .iter()
-            .map(|a| format!(
-                ", audio {}",
-                audio_label(a.codec, a.sample_rate, a.channels)
-            ))
+            .map(|a| format!(", audio {}", audio_label(a)))
             .collect::<String>()
     );
     // On failure the sinks are dropped, which stops them.
@@ -1182,11 +1165,7 @@ fn started_event(route: events::Route, info: &StreamInfo, latency_ms: u32) -> St
             fps: v.fps.as_f64(),
         },
         audio: info.audio.as_ref().map(|a| AudioStarted {
-            codec: match a.codec {
-                AudioCodec::Alac => "alac",
-                AudioCodec::PcmS16le => "pcm-s16le",
-            }
-            .to_owned(),
+            codec: "pcm-s16le".to_owned(),
             sample_rate: a.sample_rate,
             channels: a.channels,
         }),
@@ -1257,4 +1236,113 @@ fn end_event(
         })
         .collect();
     EndInfo { reason, receivers }
+}
+
+#[cfg(all(test, any(feature = "ffmpeg", feature = "h264")))]
+mod tests {
+    use super::*;
+
+    /// A receiver that takes anything up to 1920x1080 at 60 fps, or only
+    /// `modes`.
+    fn receiver(modes: &[(u32, u32, u32)]) -> Capabilities {
+        Capabilities {
+            max_width: 1920,
+            max_height: 1080,
+            max_fps: Ratio::integer(60),
+            modes: modes
+                .iter()
+                .map(|&(width, height, fps)| Mode { width, height, fps })
+                .collect(),
+            profile: Profile::High,
+            audio_rate: Some(48_000),
+            max_bitrate_kbps: None,
+            min_latency_ms: None,
+        }
+    }
+
+    fn wanted(width: u32, height: u32, fps: Ratio) -> Desired {
+        Desired {
+            size: Size { width, height },
+            fps,
+            bitrate_kbps: 8000,
+            latency_ms: 100,
+        }
+    }
+
+    #[test]
+    fn a_picture_keeps_its_shape_within_the_maximum() {
+        let tv = receiver(&[]);
+        let ntsc = Ratio::new(30_000, 1001);
+        for (want, got) in [((3840, 2160), (1920, 1080)), ((1080, 2400), (486, 1080))] {
+            let (size, fps) = picture(&wanted(want.0, want.1, ntsc), &[&tv]).unwrap();
+            assert_eq!(((size.width, size.height), fps), (got, ntsc));
+        }
+    }
+
+    #[test]
+    fn fixed_modes_favour_detail_then_motion() {
+        const MODES: [(u32, u32, u32); 6] = [
+            (640, 480, 60),
+            (1280, 720, 30),
+            (1280, 720, 60),
+            (1024, 768, 60),
+            (1920, 1080, 30),
+            (1920, 1080, 60),
+        ];
+        let choose = |modes: &[_], (w, h, fps), others: &[&Capabilities]| {
+            let fixed = receiver(modes);
+            let caps = [&[&fixed], others].concat();
+            let (size, fps) = picture(&wanted(w, h, Ratio::integer(fps)), &caps).ok()?;
+            Some((size.width, size.height, fps.ceil()))
+        };
+        for (want, mode) in [
+            ((1920, 1080, 60), (1920, 1080, 60)),
+            // Film: nothing slower than wanted, nothing faster than needed.
+            ((1920, 1080, 24), (1920, 1080, 30)),
+            ((1280, 720, 60), (1280, 720, 60)),
+            ((800, 600, 60), (1024, 768, 60)),
+            // A phone: as high as it gets, between bars.
+            ((1080, 2400, 30), (1920, 1080, 30)),
+        ] {
+            assert_eq!(choose(&MODES, want, &[]), Some(mode), "{want:?}");
+        }
+        assert_eq!(
+            choose(&MODES[..5], (1920, 1080, 60), &[]),
+            Some((1920, 1080, 30))
+        );
+        // Several receivers: what all of them take.
+        let small = Capabilities {
+            max_width: 1280,
+            max_height: 720,
+            max_fps: Ratio::integer(30),
+            ..receiver(&[])
+        };
+        let want = (1920, 1080, 60);
+        assert_eq!(choose(&MODES, want, &[&small]), Some((1280, 720, 30)));
+        let other = receiver(&MODES[..2]);
+        assert_eq!(choose(&MODES, want, &[&other]), Some((1280, 720, 30)));
+        assert_eq!(choose(&MODES[2..], want, &[&other]), None);
+    }
+
+    #[test]
+    fn the_simplest_decoder_sets_the_profile() {
+        let (tv, simple) = (
+            receiver(&[]),
+            Capabilities {
+                profile: Profile::ConstrainedBaseline,
+                audio_rate: None,
+                ..receiver(&[])
+            },
+        );
+        let d = wanted(1280, 720, Ratio::integer(30));
+        let profile = |caps: &[&Capabilities]| {
+            let plan = plan(&d, Encoder::Auto, caps, None).unwrap();
+            plan.video.profile
+        };
+        assert_eq!(profile(&[&tv]), Profile::High);
+        assert_eq!(profile(&[&tv, &simple]), Profile::ConstrainedBaseline);
+        // And one that takes sound is enough for sound.
+        assert_eq!(audio_plan(&[&simple, &tv]).unwrap().sample_rate, 48_000);
+        assert_eq!(audio_plan(&[&simple]), None);
+    }
 }

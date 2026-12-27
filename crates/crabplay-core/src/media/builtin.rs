@@ -55,8 +55,7 @@ pub struct BuiltinOptions {
     /// What the program sends.
     pub video_in: RawVideoSpec,
     pub video_out: VideoOut,
-    /// The program's PCM, if the receivers take it
-    /// (`input::pcm_accepted`).
+    /// The program's PCM, if a receiver takes sound.
     pub audio: Option<RawAudioSpec>,
     /// Encoder threads (0: automatic).
     pub threads: u32,
@@ -674,7 +673,7 @@ impl PacketSource for TestPattern {
 pub(crate) mod tests {
     use super::*;
     use crate::media::packet::Nothing;
-    use crate::types::{AudioCodec, TrackKind};
+    use crate::types::TrackKind;
 
     fn never() -> crate::util::stop::Stop {
         crate::util::stop::Stop::new()
@@ -782,7 +781,7 @@ pub(crate) mod tests {
         let info = input.info().clone();
         assert_eq!((info.video.width, info.video.height), (64, 38));
         assert_eq!(info.video.fps, Ratio::integer(30));
-        assert_eq!(info.audio.unwrap().codec, AudioCodec::PcmS16le);
+        assert_eq!(info.audio.unwrap().sample_rate, 48_000);
         let mut frames = Vec::new();
         while let Some(f) = input.next_frame().unwrap() {
             frames.push(f);

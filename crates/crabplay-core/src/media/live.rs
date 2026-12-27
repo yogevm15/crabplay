@@ -242,7 +242,7 @@ fn arguments(engine: &Engine, input: &RawVideoSpec, out: &VideoPlan, kbps: u32) 
         }
         Engine::X264(p) => {
             add(&["-c:v", "libx264", "-preset", PRESETS[*p]]);
-            add(&["-tune", "zerolatency", "-profile:v", "high"]);
+            add(&["-tune", "zerolatency"]);
             add(&["-sc_threshold", "0", "-forced-idr", "1"]);
         }
         Engine::Hardware(e) => {
@@ -253,6 +253,12 @@ fn arguments(engine: &Engine, input: &RawVideoSpec, out: &VideoPlan, kbps: u32) 
             add(ffmpeg::hardware_options(*e));
         }
     }
+    let encoder = match engine {
+        Engine::Vaapi { .. } => Encoder::Vaapi,
+        Engine::Hardware(e) => *e,
+        Engine::X264(_) => Encoder::X264,
+    };
+    add(ffmpeg::profile_options(encoder, out.profile));
     add(&["-bf", "0", "-g", &gop]);
     add(&["-b:v", &rate, "-maxrate", &rate, "-bufsize", &buffer]);
     // Frame 0 only warms the encoder up; the stream starts with frame 1.
@@ -1207,6 +1213,7 @@ mod tests {
     use crate::media::ffmpeg::tests::real_ffmpeg;
     use crate::media::packet::Packet;
     use crate::opts::Size;
+    use crate::types::Profile;
 
     fn probe(encoders: &[&str]) -> ffmpeg::Probe {
         ffmpeg::Probe {
@@ -1400,9 +1407,9 @@ mod tests {
         }
     }
 
-    fn open(ffmpeg: PathBuf, probe: ffmpeg::Probe, encoder: Encoder, end: u64) -> LiveInput {
+    fn options(ffmpeg: PathBuf, probe: ffmpeg::Probe, encoder: Encoder) -> LiveOptions {
         let fps = Ratio::integer(30);
-        let opts = LiveOptions {
+        LiveOptions {
             ffmpeg,
             probe,
             video_in: RawVideoSpec {
@@ -1413,6 +1420,7 @@ mod tests {
             video_out: VideoPlan {
                 codec: VideoCodec::H264,
                 encoder,
+                profile: Profile::High,
                 width: SIZE.width,
                 height: SIZE.height,
                 fps,
@@ -1423,7 +1431,11 @@ mod tests {
                 sample_rate: 44_100,
                 channels: 2,
             }),
-        };
+        }
+    }
+
+    fn open(ffmpeg: PathBuf, probe: ffmpeg::Probe, encoder: Encoder, end: u64) -> LiveInput {
+        let opts = options(ffmpeg, probe, encoder);
         let screen = Screen {
             epoch: Instant::now(),
             frames: 0,
@@ -1459,6 +1471,23 @@ mod tests {
         (video, audio)
     }
 
+    /// The profile and the constraints in the decoder configuration.
+    #[test]
+    fn a_simple_decoder_gets_constrained_baseline() {
+        let Some((bin, probe)) = real_ffmpeg() else {
+            return;
+        };
+        for (profile, bytes) in [
+            (Profile::High, [100, 0]),
+            (Profile::ConstrainedBaseline, [66, 0xc0]),
+        ] {
+            let mut opts = options(bin.clone(), probe.clone(), Encoder::X264);
+            opts.video_out.profile = profile;
+            let encoder = LiveEncoder::start(opts, Stop::new()).unwrap();
+            assert_eq!(encoder.video.avcc[1..3], bytes);
+        }
+    }
+
     /// What `media::capture` fits and converts goes through as it is.
     #[test]
     fn captured_frames_keep_their_colors() {
@@ -1474,6 +1503,7 @@ mod tests {
         let out = VideoPlan {
             codec: VideoCodec::H264,
             encoder: Encoder::X264,
+            profile: Profile::High,
             width: SIZE.width,
             height: SIZE.height,
             fps: input.fps,

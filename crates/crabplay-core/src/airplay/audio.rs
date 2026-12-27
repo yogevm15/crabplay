@@ -66,38 +66,26 @@ impl Bits {
     }
 }
 
-/// Wraps interleaved s16le PCM as one verbatim (uncompressed) ALAC frame
-///. `channels` is 1 or 2; a short input is padded with silence to
-/// [`ALAC_FRAME_SAMPLES`].
-pub fn alac_verbatim(pcm_s16le: &[u8], channels: u8) -> Result<Vec<u8>> {
-    let ch = channels as usize;
-    if !(1..=2).contains(&ch) {
-        return Err(Error::unsupported(format!(
-            "alac: {channels} channels (only mono and stereo)"
-        )));
-    }
-    let frame_bytes = ALAC_FRAME_SAMPLES as usize * ch * 2;
-    if pcm_s16le.len() > frame_bytes || !pcm_s16le.len().is_multiple_of(2 * ch) {
+/// Wraps interleaved stereo PCM as one verbatim (uncompressed) ALAC frame.
+/// A short input is padded with silence to [`ALAC_FRAME_SAMPLES`].
+pub fn alac_verbatim(pcm: &[i16]) -> Result<Vec<u8>> {
+    let samples = ALAC_FRAME_SAMPLES as usize * 2;
+    if pcm.len() > samples || !pcm.len().is_multiple_of(2) {
         return Err(Error::malformed(format!(
-            "alac: {} bytes of PCM is not at most one {}-sample frame",
-            pcm_s16le.len(),
-            ALAC_FRAME_SAMPLES
+            "alac: {} stereo samples are not at most one {ALAC_FRAME_SAMPLES}-sample frame",
+            pcm.len()
         )));
     }
-    let mut b = Bits::with_capacity(frame_bytes + 8);
-    b.put(if ch == 2 { 1 } else { 0 }, 3); // element tag: CPE / SCE
+    let mut b = Bits::with_capacity(samples * 2 + 8);
+    b.put(1, 3); // element tag: a channel pair
     b.put(0, 4); // element instance
     b.put(0, 12); // unused
     b.put(1, 1); // has size
     b.put(0, 2); // no shifted bytes
     b.put(1, 1); // not compressed
     b.put(ALAC_FRAME_SAMPLES, 32);
-    for i in 0..ALAC_FRAME_SAMPLES as usize * ch {
-        let s = match pcm_s16le.get(2 * i..2 * i + 2) {
-            Some(s) => u16::from_le_bytes([s[0], s[1]]),
-            None => 0,
-        };
-        b.put(s as u32, 16);
+    for i in 0..samples {
+        b.put(pcm.get(i).map_or(0, |&s| s as u32), 16);
     }
     b.put(7, 3); // end tag
     Ok(b.finish())
@@ -435,19 +423,25 @@ mod tests {
     #[test]
     fn alac_verbatim_vector() {
         let b = block("ALAC verbatim frame");
-        let frame = alac_verbatim(&b.hex("pcm_s16le"), 2).unwrap();
+        let pcm: Vec<i16> = b
+            .hex("pcm_s16le")
+            .as_chunks()
+            .0
+            .iter()
+            .map(|&s| i16::from_le_bytes(s))
+            .collect();
+        let frame = alac_verbatim(&pcm).unwrap();
         assert_eq!(frame.len(), 1416);
         assert_eq!(frame, b.hex("alac"));
         // A short last frame is padded with silence.
-        let short = alac_verbatim(&b.hex("pcm_s16le")[..400], 2).unwrap();
+        let short = alac_verbatim(&pcm[..200]).unwrap();
         assert_eq!(short.len(), 1416);
         assert_eq!(short[..300], frame[..300]);
-        assert!(alac_verbatim(&[0; 1409], 2).is_err());
-        assert!(alac_verbatim(&[0; 1412], 2).is_err());
-        assert!(alac_verbatim(&[0; 4], 3).is_err());
+        assert!(alac_verbatim(&[0; 703]).is_err());
+        assert!(alac_verbatim(&[0; 706]).is_err());
         assert_eq!(
-            alac_verbatim(&[], 1).unwrap().len(),
-            (23 + 32 + 352 * 16 + 3usize).div_ceil(8)
+            alac_verbatim(&[]).unwrap().len(),
+            (23 + 32 + 704 * 16 + 3usize).div_ceil(8)
         );
     }
 

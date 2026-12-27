@@ -15,7 +15,8 @@ use crate::airplay::policy::Leads;
 use crate::airplay::timing::{fp_to_ns, ntp_clock, Timeline, NTP_EPOCH_OFFSET_FP};
 use crate::error::Result;
 use crate::media::clock::SinkClock;
-use crate::types::{EncodedFrame, SinkStatus};
+use crate::media::pcm::Pcm;
+use crate::types::{AudioInfo, EncodedFrame, SinkStatus};
 use crate::util::time::ticks_to_duration;
 
 const SYNC_INTERVAL: Duration = Duration::from_secs(1);
@@ -85,8 +86,16 @@ struct Last {
     capture: Instant,
 }
 
+/// Takes the session's sound.
 pub(super) struct AudioState {
-    channels: u8,
+    /// The session's sample rate.
+    rate: u32,
+    pcm: Pcm,
+    rtp: RtpTimeline,
+}
+
+/// ALAC frames on the timeline the receiver plays.
+struct RtpTimeline {
     packetizer: Arc<Mutex<Packetizer>>,
     out: SyncSender<Packet>,
     lead: Duration,
@@ -109,13 +118,48 @@ pub(super) struct AudioState {
 
 impl AudioState {
     pub fn new(
-        channels: u8,
+        info: &AudioInfo,
         leads: Leads,
         packetizer: Arc<Mutex<Packetizer>>,
         out: SyncSender<Packet>,
     ) -> AudioState {
         AudioState {
-            channels,
+            rate: info.sample_rate,
+            pcm: Pcm::new(info, SAMPLE_RATE, ALAC_FRAME_SAMPLES),
+            rtp: RtpTimeline::new(leads, packetizer, out),
+        }
+    }
+
+    /// Queues the packets of the ALAC frames that `frame` completes. Never
+    /// blocks.
+    pub fn push(
+        &mut self,
+        frame: &EncodedFrame,
+        clock: &SinkClock,
+        timeline: &Timeline,
+    ) -> Result<SinkStatus> {
+        let now = Instant::now();
+        let captured = clock.instant(frame.pts, self.rate, now);
+        let start = ticks_to_duration(frame.pts, self.rate);
+        let mut status = Ok(SinkStatus::Accepted);
+        self.pcm.push(frame.pts, &frame.data, |pts, pcm| {
+            // An ALAC frame may have begun in the PCM before this.
+            let capture = captured + ticks_to_duration(pts, SAMPLE_RATE) - start;
+            if status.is_ok() {
+                status = self.rtp.push(pts, pcm, capture, now, timeline);
+            }
+        });
+        status
+    }
+}
+
+impl RtpTimeline {
+    fn new(
+        leads: Leads,
+        packetizer: Arc<Mutex<Packetizer>>,
+        out: SyncSender<Packet>,
+    ) -> RtpTimeline {
+        RtpTimeline {
             packetizer,
             out,
             lead: Duration::from_millis(leads.audio_ms as u64),
@@ -160,16 +204,16 @@ impl AudioState {
         }
     }
 
-    /// Queues a frame's packets, with a sync packet before the first one
-    /// and then every second. Never blocks.
-    pub fn push(
+    /// Queues the packets of one frame, captured at `capture`, with a sync
+    /// packet before the first one and then every second.
+    fn push(
         &mut self,
-        frame: &EncodedFrame,
-        clock: &SinkClock,
+        pts: u64,
+        pcm: &[i16],
+        capture: Instant,
+        now: Instant,
         timeline: &Timeline,
     ) -> Result<SinkStatus> {
-        let now = Instant::now();
-        let capture = clock.instant(frame.pts, SAMPLE_RATE, now);
         match self.last {
             None => {
                 // Leave a margin for sending, but not the whole of a 5 ms lead.
@@ -189,15 +233,15 @@ impl AudioState {
                     }
                     return Ok(SinkStatus::AudioPreroll);
                 }
-                self.offset = ALAC_FRAME_SAMPLES.wrapping_sub(frame.pts as u32);
+                self.offset = ALAC_FRAME_SAMPLES.wrapping_sub(pts as u32);
                 self.generation = timeline.generation();
             }
-            Some(last) if frame.pts < last.pts => {
+            Some(last) if pts < last.pts => {
                 // A new segment: continue after the last frame.
                 self.offset = (last.pts as u32)
                     .wrapping_add(self.offset)
                     .wrapping_add(ALAC_FRAME_SAMPLES)
-                    .wrapping_sub(frame.pts as u32);
+                    .wrapping_sub(pts as u32);
                 self.remap();
             }
             Some(last) => {
@@ -207,7 +251,7 @@ impl AudioState {
                 // RTP timestamps. The receiver keeps its first mapping;
                 // without the gap every later packet would be late by the
                 // accumulated stalls.
-                let predicted = last.capture + ticks_to_duration(frame.pts - last.pts, SAMPLE_RATE);
+                let predicted = last.capture + ticks_to_duration(pts - last.pts, SAMPLE_RATE);
                 if capture > predicted + CLOCK_SHIFT_TOLERANCE {
                     let gap = ((capture - predicted).as_secs_f64() * SAMPLE_RATE as f64).round();
                     debug!("airplay: audio clock moved {gap} samples ahead; RTP gap");
@@ -227,10 +271,7 @@ impl AudioState {
                     if self.crept >= frame_secs {
                         self.crept -= frame_secs;
                         self.offset = self.offset.wrapping_sub(ALAC_FRAME_SAMPLES);
-                        self.last = Some(Last {
-                            pts: frame.pts,
-                            capture,
-                        });
+                        self.last = Some(Last { pts, capture });
                         return Ok(SinkStatus::Accepted);
                     }
                 }
@@ -241,18 +282,15 @@ impl AudioState {
             self.generation = generation;
             self.remap();
         }
-        self.last = Some(Last {
-            pts: frame.pts,
-            capture,
-        });
-        let rtp = (frame.pts as u32).wrapping_add(self.offset);
+        self.last = Some(Last { pts, capture });
+        let rtp = (pts as u32).wrapping_add(self.offset);
         if self
             .last_sync
             .is_none_or(|t| now.duration_since(t) >= SYNC_INTERVAL)
         {
             self.send_sync(timeline, rtp, capture);
         }
-        let payload = alac_verbatim(&frame.data, self.channels)?;
+        let payload = alac_verbatim(pcm)?;
         let packets = lock_pk(&self.packetizer).frame(rtp, &payload)?;
         let until = now + self.lead.max(MIN_WAIT);
         for data in packets {
@@ -273,9 +311,18 @@ mod tests {
     use std::sync::mpsc::sync_channel;
 
     fn state(out: SyncSender<Packet>, lead_ms: u32) -> AudioState {
+        state_at(44_100, out, lead_ms)
+    }
+
+    /// For stereo at `sample_rate`.
+    fn state_at(sample_rate: u32, out: SyncSender<Packet>, lead_ms: u32) -> AudioState {
         let packetizer = Packetizer::new(AudioCipher::Clear, Redundancy::Resend);
+        let info = AudioInfo {
+            sample_rate,
+            channels: 2,
+        };
         AudioState::new(
-            2,
+            &info,
             Leads::new(Some(lead_ms), true, false),
             Arc::new(Mutex::new(packetizer)),
             out,
@@ -404,6 +451,57 @@ mod tests {
         // And the delay did go back.
         let delay = lines.last().unwrap().0 - (piece * 19_999).as_secs_f64();
         assert!(delay < 0.03, "{delay}");
+    }
+
+    /// Sound at another rate goes on without gaps, except where some of it
+    /// is missing or the source stalled: those stay as long as they were.
+    #[test]
+    fn resampled_sound_keeps_its_time() {
+        let (out, packets) = sync_channel(QUEUE);
+        let mut a = state_at(48_000, out, 750);
+        let media = Arc::new(MediaClock::new());
+        let view = SessionClock::new(media.clone());
+        let clock = SinkClock::shared(view.clone());
+        let t0 = Instant::now();
+        let mut rtps = Vec::new();
+        for i in (0..300).chain(400..700) {
+            let f = frame(i);
+            // The source stalls for a second before frame 600. By the time
+            // that is known, this sink still has the 50 before it to push.
+            let stall = Duration::from_secs(u64::from(i >= 550));
+            media.schedule(
+                f.pts,
+                48_000,
+                t0 + ticks_to_duration(f.pts, 48_000) + stall,
+                Tolerance::DEFAULT,
+            );
+            let captured =
+                Duration::from_secs(u64::from(i >= 600)) + ticks_to_duration(f.pts, 48_000);
+            view.pin(f.pts, 48_000, t0 + captured);
+            a.push(&f, &clock, &Timeline::Ntp).unwrap();
+            let sound = packets.try_iter().find_map(|p| match p {
+                Packet::Audio { data, .. } => Some(data),
+                Packet::Sync(_) => None,
+            });
+            packets.try_iter().for_each(drop);
+            if let Some(p) = sound {
+                rtps.push((i, u32::from_be_bytes(p[4..8].try_into().unwrap())));
+            }
+        }
+        let gaps: Vec<(u64, u32)> = rtps
+            .windows(2)
+            .map(|w| (w[1].0, w[1].1 - w[0].1 - 352))
+            .filter(|(_, gap)| *gap != 0)
+            .collect();
+        // 100 frames, and what the ALAC frame before them lacked; then the
+        // second.
+        let [(missing, samples), (stalled, second)] = gaps[..] else {
+            panic!("{gaps:?}");
+        };
+        assert!((400..403).contains(&missing), "{gaps:?}");
+        assert!((32_340..32_340 + 352 + 32).contains(&samples), "{gaps:?}");
+        assert!((600..603).contains(&stalled), "{gaps:?}");
+        assert!(second.abs_diff(44_100) <= 1, "{gaps:?}");
     }
 
     /// The receiver changed to another clock: it needs a new mapping.

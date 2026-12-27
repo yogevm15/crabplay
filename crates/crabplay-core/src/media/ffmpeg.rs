@@ -17,7 +17,9 @@ use std::time::Duration;
 
 use crate::error::{Error, Result};
 use crate::log::Level;
-use crate::types::{AudioCodec, AudioPlan, EncodePlan, Encoder, TrackKind, VideoCodec, VideoPlan};
+use crate::types::{
+    AudioInfo, EncodePlan, Encoder, Profile, TrackKind, VideoCodec, VideoPlan, PCM_FRAME,
+};
 use crate::util::ratio::Ratio;
 
 /// Environment variable naming the ffmpeg binary.
@@ -281,7 +283,7 @@ fn trial(ffmpeg: &Path, probe: &Probe, plan: &EncodePlan, encoder: Encoder) -> R
 /// What makes a hardware encoder fast and keep no frame back.
 pub fn hardware_options(encoder: Encoder) -> &'static [&'static str] {
     match encoder {
-        Encoder::VideoToolbox => &["-realtime", "1", "-prio_speed", "1", "-profile:v", "high"],
+        Encoder::VideoToolbox => &["-realtime", "1", "-prio_speed", "1"],
         Encoder::Nvenc => &[
             "-preset",
             "p1",
@@ -329,6 +331,21 @@ pub fn hardware_options(encoder: Encoder) -> &'static [&'static str] {
     }
 }
 
+/// What keeps `encoder` within `profile`.
+pub fn profile_options(encoder: Encoder, profile: Profile) -> &'static [&'static str] {
+    match (profile, encoder) {
+        (Profile::High, Encoder::X264 | Encoder::VideoToolbox) => &["-profile:v", "high"],
+        // What they make by themselves is no more than that.
+        (Profile::High, _) => &[],
+        (Profile::ConstrainedBaseline, Encoder::Vaapi | Encoder::Amf) => {
+            &["-profile:v", "constrained_baseline"]
+        }
+        // It makes Baseline by itself and has no option for the profile.
+        (Profile::ConstrainedBaseline, Encoder::MediaFoundation) => &[],
+        (Profile::ConstrainedBaseline, _) => &["-profile:v", "baseline"],
+    }
+}
+
 /// Where ffmpeg reads from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
@@ -350,14 +367,12 @@ pub enum Source {
     TestPattern { clock: bool },
 }
 
-pub use crate::media::source::TrackSpec;
-
 /// A built command line and how its Matroska tracks map to our tracks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Invocation {
     pub args: Vec<OsString>,
     /// `tracks[i]` describes Matroska track number `i + 1`.
-    pub tracks: Vec<TrackSpec>,
+    pub tracks: Vec<TrackKind>,
     /// The encoder chosen for `Auto`.
     pub encoder: Encoder,
 }
@@ -579,15 +594,8 @@ fn push_video(
         .push(format!("{bufsize}k"));
     match encoder {
         Encoder::X264 => {
-            a.extend([
-                "-preset",
-                "veryfast",
-                "-tune",
-                "zerolatency",
-                "-profile:v",
-                "high",
-            ])
-            .extend(["-keyint_min", &gop, "-sc_threshold", "0"]);
+            a.extend(["-preset", "veryfast", "-tune", "zerolatency"])
+                .extend(["-keyint_min", &gop, "-sc_threshold", "0"]);
         }
         Encoder::Vaapi => {
             a.extend(["-rc_mode", "CBR"]);
@@ -597,23 +605,14 @@ fn push_video(
             a.extend(hardware_options(encoder));
         }
     }
+    a.extend(profile_options(encoder, v.profile));
     Ok(())
 }
 
-/// The audio output: s16le PCM cut into the plan's frames (the AirPlay
-/// sink wraps each as an ALAC frame; ffmpeg's own ALAC encoder only makes
-/// 4096-sample frames).
-fn push_audio(a: &mut ArgList, p: &AudioPlan, map: &str) -> Result<()> {
-    if p.codec != AudioCodec::PcmS16le {
-        return Err(Error::unsupported(format!(
-            "ffmpeg audio output is PCM, not {:?}",
-            p.codec
-        )));
-    }
-    if p.sample_rate == 0 || p.channels == 0 || p.frame_samples == 0 {
-        return Err(Error::usage(
-            "audio plan needs sample rate, channels and frame size",
-        ));
+/// The audio output: s16le PCM cut into the session's frames.
+fn push_audio(a: &mut ArgList, p: &AudioInfo, map: &str) -> Result<()> {
+    if p.sample_rate == 0 || p.channels == 0 {
+        return Err(Error::usage("audio plan needs sample rate and channels"));
     }
     // PCM has no frame size of its own; cut fixed-size packets. Resample
     // first: `-ar`/`-ac` conversions run after this filter.
@@ -623,10 +622,9 @@ fn push_audio(a: &mut ArgList, p: &AudioPlan, map: &str) -> Result<()> {
         .extend(["-c:a:0", "pcm_s16le", "-filter:a:0"])
         .push(format!(
             "aresample={rate},aformat=sample_fmts=s16:sample_rates={rate}:channel_layouts={layout},\
-             asetnsamples=n={n}:p=0",
+             asetnsamples=n={PCM_FRAME}:p=0",
             rate = p.sample_rate,
             layout = layout_name(p.channels),
-            n = p.frame_samples
         ));
     Ok(())
 }
@@ -653,17 +651,11 @@ pub fn build(
     }
     let maps = push_inputs(&mut a, source, plan, probe)?;
     push_video(&mut a, plan, encoder, &maps)?;
-    let mut tracks = vec![TrackSpec {
-        kind: TrackKind::Video,
-        frame_samples: 0,
-    }];
+    let mut tracks = vec![TrackKind::Video];
     match (&plan.audio, &maps.audio) {
         (Some(ap), Some(map)) => {
             push_audio(&mut a, ap, map)?;
-            tracks.push(TrackSpec {
-                kind: TrackKind::Audio,
-                frame_samples: ap.frame_samples,
-            });
+            tracks.push(TrackKind::Audio);
         }
         (Some(_), None) => warn!("input has no audio; encoding video only"),
         (None, _) => {}
@@ -898,18 +890,16 @@ pub(crate) mod tests {
             video: VideoPlan {
                 codec: VideoCodec::H264,
                 encoder: Encoder::Auto,
+                profile: Profile::High,
                 width: 1280,
                 height: 720,
                 fps: Ratio::integer(30),
                 bitrate_kbps: 3000,
                 gop: 30,
             },
-            audio: Some(AudioPlan {
-                codec: AudioCodec::PcmS16le,
+            audio: Some(AudioInfo {
                 sample_rate: 44_100,
                 channels: 2,
-                frame_samples: 352,
-                bitrate_kbps: None,
             }),
             latency_ms: 200,
         }
@@ -1056,10 +1046,7 @@ pub(crate) mod tests {
             looped: false,
         };
         let inv = build(&src, &plan(), &probe(), "warning").unwrap();
-        assert_eq!(
-            inv.tracks.iter().map(|t| t.kind).collect::<Vec<_>>(),
-            [TrackKind::Video, TrackKind::Audio]
-        );
+        assert_eq!(inv.tracks, [TrackKind::Video, TrackKind::Audio]);
         assert_eq!(inv.encoder, Encoder::X264);
         assert_eq!(
             joined(&inv),
@@ -1068,7 +1055,7 @@ pub(crate) mod tests {
              -map 0:v:0 -c:v libx264 -vf scale=1280:720:force_original_aspect_ratio=decrease,\
              pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p \
              -bf 0 -g 30 -b:v 3000k -maxrate 3000k -bufsize 200k \
-             -preset veryfast -tune zerolatency -profile:v high -keyint_min 30 -sc_threshold 0 \
+             -preset veryfast -tune zerolatency -keyint_min 30 -sc_threshold 0 -profile:v high \
              -map 0:a:0? -ar:a:0 44100 -ac:a:0 2 -c:a:0 pcm_s16le -filter:a:0 aresample=44100,\
              aformat=sample_fmts=s16:sample_rates=44100:channel_layouts=stereo,asetnsamples=n=352:p=0 \
              -max_interleave_delta 1 -muxdelay 0 -muxpreload 0 -f matroska -live 1 \
@@ -1167,11 +1154,7 @@ pub(crate) mod tests {
     fn audio_plan_errors() {
         let src = Source::TestPattern { clock: false };
         let mut p = plan();
-        p.audio.as_mut().unwrap().codec = AudioCodec::Alac;
-        let err = build(&src, &p, &probe(), "warning").unwrap_err();
-        assert!(err.to_string().contains("PCM"), "{err}");
-        let mut p = plan();
-        p.audio.as_mut().unwrap().frame_samples = 0;
+        p.audio.as_mut().unwrap().sample_rate = 0;
         assert!(build(&src, &p, &probe(), "warning").is_err());
     }
 

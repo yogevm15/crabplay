@@ -24,6 +24,7 @@ pub mod mkv;
 pub mod nut;
 pub mod pacer;
 pub mod packet;
+pub mod pcm;
 #[cfg(all(target_os = "linux", feature = "portal"))]
 pub mod portal;
 #[cfg(feature = "ffmpeg")]

@@ -21,12 +21,23 @@ pub enum VideoCodec {
     H264,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum AudioCodec {
-    /// Apple Lossless.
-    Alac,
-    /// Signed 16-bit little-endian interleaved PCM.
-    PcmS16le,
+/// The H.264 profiles that receivers are told apart by, the lesser first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Profile {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no receiver so far is limited to it")
+    )]
+    ConstrainedBaseline,
+    High,
+}
+
+/// A picture format of a receiver that takes only some.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mode {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
 }
 
 /// One encoded access unit as it leaves the demuxer.
@@ -40,7 +51,7 @@ pub struct EncodedFrame {
     /// Video: IDR frame. Audio: always `true`.
     pub keyframe: bool,
     /// Video: AVCC (4-byte big-endian length-prefixed NAL units, no start
-    /// codes, no in-band SPS/PPS required). Audio: one raw codec frame.
+    /// codes, no in-band SPS/PPS required). Audio: [`PCM_FRAME`] samples.
     pub data: Arc<[u8]>,
 }
 
@@ -54,25 +65,17 @@ pub struct VideoInfo {
     pub avcc: Vec<u8>,
 }
 
+/// Sound within a session: interleaved s16le PCM. Every sink encodes it for
+/// its receiver.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioInfo {
-    pub codec: AudioCodec,
     pub sample_rate: u32,
     pub channels: u8,
-    /// Samples per channel per frame (352 for AirPlay ALAC).
-    pub frame_samples: u32,
-    /// Codec configuration (the ALAC magic cookie); empty if the codec has
-    /// none.
-    pub config: Vec<u8>,
 }
 
-/// An audio format a receiver accepts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct AudioFormat {
-    pub codec: AudioCodec,
-    pub sample_rate: u32,
-    pub channels: u8,
-}
+/// Samples per channel in an audio [`EncodedFrame`]: as many as in an ALAC
+/// frame of AirPlay. `media::pcm` cuts them for other codecs.
+pub const PCM_FRAME: u32 = 352;
 
 /// What a connected receiver can take. Filled in by the sink once it is
 /// connected, before the input starts.
@@ -81,10 +84,12 @@ pub struct Capabilities {
     pub max_width: u32,
     pub max_height: u32,
     pub max_fps: Ratio,
-    /// Preferred first.
-    pub video_codecs: Vec<VideoCodec>,
-    /// Preferred first. Empty means the receiver takes no audio.
-    pub audio_formats: Vec<AudioFormat>,
+    /// The only pictures it takes; empty: any up to the maximum.
+    pub modes: Vec<Mode>,
+    /// The highest profile it decodes.
+    pub profile: Profile,
+    /// The PCM rate the sink takes without resampling; `None`: no sound.
+    pub audio_rate: Option<u32>,
     pub max_bitrate_kbps: Option<u32>,
     /// The lowest playout delay the receiver accepts, if it says.
     pub min_latency_ms: Option<u32>,
@@ -122,22 +127,13 @@ pub enum Encoder {
 pub struct VideoPlan {
     pub codec: VideoCodec,
     pub encoder: Encoder,
+    pub profile: Profile,
     pub width: u32,
     pub height: u32,
     pub fps: Ratio,
     pub bitrate_kbps: u32,
     /// Keyframe interval in frames.
     pub gop: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg(any(feature = "ffmpeg", feature = "h264"))]
-pub struct AudioPlan {
-    pub codec: AudioCodec,
-    pub sample_rate: u32,
-    pub channels: u8,
-    pub frame_samples: u32,
-    pub bitrate_kbps: Option<u32>,
 }
 
 /// What the encoder must produce. Built by `session.rs` from the
@@ -147,7 +143,7 @@ pub struct AudioPlan {
 pub struct EncodePlan {
     pub video: VideoPlan,
     /// `None`: video only.
-    pub audio: Option<AudioPlan>,
+    pub audio: Option<AudioInfo>,
     /// Target playout delay shared by all sinks.
     pub latency_ms: u32,
 }
@@ -227,13 +223,6 @@ pub trait Sink: Send {
     /// Tears the session down so the TV leaves mirroring mode. Must be safe
     /// to call more than once.
     fn stop(&mut self) -> Result<()>;
-}
-
-impl Capabilities {
-    /// Whether this receiver accepts a given audio format.
-    pub fn accepts_audio(&self, fmt: &AudioFormat) -> bool {
-        self.audio_formats.contains(fmt)
-    }
 }
 
 /// What an input yields: the video and, maybe, an audio track.

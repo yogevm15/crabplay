@@ -61,7 +61,7 @@ fn check_receivers(to: &[pair::Wanted], ctx: &Ctx) -> Result<()> {
 #[cfg(all(target_os = "linux", feature = "portal"))]
 fn screen_portal(target: ScreenTarget, opts: PlayOptions, ctx: &Ctx) -> Result<()> {
     use crate::media::portal::{self, PortalCapture, PortalSource};
-    use crate::opts::RawVideoSpec;
+    use crate::opts::{RawAudioSpec, RawVideoSpec};
     /// What the built-in encoder manages.
     const BUILTIN_SIZE: Size = Size {
         width: 1280,

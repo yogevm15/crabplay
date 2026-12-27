@@ -534,7 +534,7 @@ fn run_sink(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{AudioCodec, AudioInfo, Capabilities, VideoCodec, VideoInfo};
+    use crate::types::{AudioInfo, Capabilities, Profile, VideoCodec, VideoInfo};
     use crate::util::ratio::Ratio;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
@@ -542,7 +542,7 @@ mod tests {
     #[derive(Default)]
     struct Log {
         frames: Mutex<Vec<(TrackKind, u64, bool)>>,
-        started_audio: Mutex<Option<AudioCodec>>,
+        started_audio: Mutex<Option<AudioInfo>>,
         stopped: AtomicBool,
         clock: Mutex<Option<SessionClock>>,
         /// The clock was set before start().
@@ -573,7 +573,7 @@ mod tests {
             *self.log.clock.lock().unwrap() = Some(clock);
         }
         fn start(&mut self, _v: &VideoInfo, a: Option<&AudioInfo>) -> Result<()> {
-            *self.log.started_audio.lock().unwrap() = a.map(|a| a.codec);
+            *self.log.started_audio.lock().unwrap() = a.cloned();
             let set = self.log.clock.lock().unwrap().is_some();
             self.log.clock_before_start.store(set, Ordering::SeqCst);
             Ok(())
@@ -617,8 +617,9 @@ mod tests {
             max_width: 1920,
             max_height: 1080,
             max_fps: Ratio::integer(60),
-            video_codecs: vec![VideoCodec::H264],
-            audio_formats: vec![],
+            modes: vec![],
+            profile: Profile::High,
+            audio_rate: None,
             max_bitrate_kbps: None,
             min_latency_ms: None,
         }
@@ -645,11 +646,8 @@ mod tests {
 
     fn info() -> StreamInfo {
         let audio = AudioInfo {
-            codec: AudioCodec::PcmS16le,
             sample_rate: 48_000,
             channels: 2,
-            frame_samples: 480,
-            config: vec![],
         };
         StreamInfo {
             video: VideoInfo {
@@ -721,10 +719,7 @@ mod tests {
         assert_eq!(audio_pts(&alog), [10]);
         assert_eq!(audio_pts(&clog), [10]);
         for log in [&alog, &clog] {
-            assert_eq!(
-                *log.started_audio.lock().unwrap(),
-                Some(AudioCodec::PcmS16le)
-            );
+            assert_eq!(*log.started_audio.lock().unwrap(), info().audio);
         }
         assert!(alog.stopped.load(Ordering::SeqCst));
     }

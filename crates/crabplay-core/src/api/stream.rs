@@ -307,8 +307,6 @@ pub struct Stream {
     need_idr: bool,
     t0: Instant,
     audio_clock: Arc<AudioClock>,
-    /// The PCM given converted to 44.1 kHz stereo, when it is not.
-    convert: Option<Arc<Mutex<Resampler>>>,
     scratch: Vec<u8>,
 }
 
@@ -351,16 +349,7 @@ impl Stream {
         }
         let pipe = Arc::<Pipe>::default();
         let keyframe = Arc::new(AtomicBool::new(false));
-        // The session gets 44.1 kHz stereo whatever the program writes.
-        let convert = options
-            .audio
-            .and_then(|(rate, ch)| Resampler::new(rate, ch))
-            .map(|r| Arc::new(Mutex::new(r)));
-        let mut session_options = options.clone();
-        if session_options.audio.is_some() {
-            session_options.audio = Some((AIRPLAY_RATE, 2));
-        }
-        let mut opts = session_options.play_options(InputSpec::Frames);
+        let mut opts = options.play_options(InputSpec::Frames);
         if video.format.is_some() {
             // In process, the encoder is ours: keyframes on demand.
             opts.encoder = crate::types::Encoder::Builtin;
@@ -388,7 +377,6 @@ impl Stream {
             audio: options.audio,
             need_idr: true,
             t0,
-            convert,
             audio_clock: Arc::new(AudioClock {
                 t0,
                 origin_us: AtomicU64::new(0),
@@ -548,13 +536,7 @@ impl Stream {
         if !pcm.len().is_multiple_of(ch as usize) {
             return Err(Error::usage("PCM must hold whole sample frames"));
         }
-        push_converted(
-            &self.pipe,
-            self.open(),
-            self.convert.as_deref(),
-            pcm.to_vec(),
-            pts,
-        );
+        push_audio(&self.pipe, self.open(), pcm, pts);
         Ok(())
     }
 
@@ -568,7 +550,7 @@ impl Stream {
             return Err(Error::usage("PCM must hold whole sample frames"));
         }
         let pcm: Vec<i16> = pcm.iter().map(|&s| f32_to_i16(s)).collect();
-        push_converted(&self.pipe, self.open(), self.convert.as_deref(), pcm, pts);
+        push_audio(&self.pipe, self.open(), &pcm, pts);
         Ok(())
     }
 
@@ -579,7 +561,6 @@ impl Stream {
             pipe: self.pipe.clone(),
             clock: self.audio_clock.clone(),
             format: self.audio,
-            convert: self.convert.clone(),
             session_open: self.session().state_handle(),
         }
     }
@@ -718,96 +699,15 @@ pub(crate) fn f32_to_i16(s: f32) -> i16 {
     (if s < 0.0 { s * 32768.0 } else { s * 32767.0 }).round() as i16
 }
 
-/// AirPlay's audio format: everything a stream is given becomes this.
-pub(crate) const AIRPLAY_RATE: u32 = 44_100;
-
-/// Streaming conversion of interleaved PCM to 44.1 kHz stereo: linear
-/// interpolation between samples, mono doubled, channels past the second
-/// dropped. AirPlay receivers take only 44.1 kHz stereo (phones record at
-/// 48 kHz, games often mix mono).
-#[derive(Debug)]
-pub(crate) struct Resampler {
-    channels: usize,
-    /// Input frames per output frame.
-    step: f64,
-    /// Position of the next output frame, in input frames counted from
-    /// `prev` (index 0) when there is one.
-    pos: f64,
-    prev: Option<[f32; 2]>,
-}
-
-impl Resampler {
-    /// `None` when the input already is 44.1 kHz stereo.
-    pub(crate) fn new(rate: u32, channels: u8) -> Option<Resampler> {
-        if rate == AIRPLAY_RATE && channels == 2 {
-            return None;
-        }
-        Some(Resampler {
-            channels: usize::from(channels.max(1)),
-            step: f64::from(rate.max(1)) / f64::from(AIRPLAY_RATE),
-            pos: 0.0,
-            prev: None,
-        })
-    }
-
-    pub(crate) fn process(&mut self, pcm: &[i16]) -> Vec<i16> {
-        let mut src: Vec<[f32; 2]> = Vec::with_capacity(pcm.len() / self.channels + 1);
-        src.extend(self.prev);
-        src.extend(pcm.chunks_exact(self.channels).map(|f| {
-            let l = f32::from(f[0]);
-            let r = f.get(1).map_or(l, |&r| f32::from(r));
-            [l, r]
-        }));
-        let mut out = Vec::with_capacity((src.len() as f64 / self.step) as usize * 2 + 4);
-        while self.pos + 1.0 < src.len() as f64 {
-            let i = self.pos as usize;
-            let t = (self.pos - i as f64) as f32;
-            for (a, b) in src[i].iter().zip(src[i + 1]) {
-                let v = a + (b - a) * t;
-                out.push(v.round().clamp(-32768.0, 32767.0) as i16);
-            }
-            self.pos += self.step;
-        }
-        if let Some(&last) = src.last() {
-            self.pos -= (src.len() - 1) as f64;
-            self.prev = Some(last);
-        }
-        out
-    }
-}
-
-/// Converts (when needed) and queues PCM.
-fn push_converted(
-    pipe: &Pipe,
-    open: bool,
-    convert: Option<&Mutex<Resampler>>,
-    pcm: Vec<i16>,
-    pts: Duration,
-) {
-    match convert {
-        None => push_audio(pipe, open, pcm.iter().copied(), pcm.len(), pts),
-        Some(r) => {
-            let out = r.lock().unwrap_or_else(|e| e.into_inner()).process(&pcm);
-            push_audio(pipe, open, out.iter().copied(), out.len(), pts);
-        }
-    }
-}
-
-fn push_audio(
-    pipe: &Pipe,
-    open: bool,
-    samples: impl Iterator<Item = i16>,
-    n: usize,
-    pts: Duration,
-) {
-    if !open || n == 0 {
+fn push_audio(pipe: &Pipe, open: bool, pcm: &[i16], pts: Duration) {
+    if !open || pcm.is_empty() {
         return;
     }
-    if pipe.lock().audio_bytes + n * 2 > AUDIO_QUEUE_BYTES {
-        trace!("stream: audio queue full; dropped {n} samples");
+    if pipe.lock().audio_bytes + pcm.len() * 2 > AUDIO_QUEUE_BYTES {
+        trace!("stream: audio queue full; dropped {} samples", pcm.len());
         return;
     }
-    let pcm: Vec<u8> = samples.flat_map(i16::to_le_bytes).collect();
+    let pcm: Vec<u8> = pcm.iter().flat_map(|s| s.to_le_bytes()).collect();
     pipe.push(Kind::Audio, pts, pcm);
 }
 
@@ -819,7 +719,6 @@ pub struct AudioWriter {
     pipe: Arc<Pipe>,
     clock: Arc<AudioClock>,
     format: Option<(u32, u8)>,
-    convert: Option<Arc<Mutex<Resampler>>>,
     session_open: super::session::StateHandle,
 }
 
@@ -859,7 +758,7 @@ impl AudioWriter {
         let frames = (pcm.len() / ch as usize) as u64;
         if let Some(pts) = self.pts(frames) {
             let open = self.session_open.connected();
-            push_converted(&self.pipe, open, self.convert.as_deref(), pcm.to_vec(), pts);
+            push_audio(&self.pipe, open, pcm, pts);
         }
     }
 
@@ -870,7 +769,7 @@ impl AudioWriter {
         if let Some(pts) = self.pts(frames) {
             let open = self.session_open.connected();
             let pcm: Vec<i16> = pcm.iter().map(|&s| f32_to_i16(s)).collect();
-            push_converted(&self.pipe, open, self.convert.as_deref(), pcm, pts);
+            push_audio(&self.pipe, open, &pcm, pts);
         }
     }
 }
@@ -919,48 +818,5 @@ mod rate_tests {
         assert!(rate.accepts(s(0)).is_err());
         assert!(!rate.accepts(s(600)).unwrap());
         assert!(rate.accepts(s(601)).unwrap());
-    }
-}
-
-#[cfg(test)]
-mod resampler_tests {
-    use super::Resampler;
-
-    #[test]
-    fn airplay_format_passes_through() {
-        assert!(Resampler::new(44_100, 2).is_none());
-        assert!(Resampler::new(48_000, 2).is_some());
-        assert!(Resampler::new(44_100, 1).is_some());
-    }
-
-    #[test]
-    fn mono_48k_becomes_stereo_44k_and_keeps_levels() {
-        let mut r = Resampler::new(48_000, 1).unwrap();
-        // One second of a constant level.
-        let out = r.process(&vec![1000i16; 48_000]);
-        let frames = out.len() / 2;
-        assert!((44_090..=44_100).contains(&frames), "{frames} frames");
-        assert!(out.iter().all(|&s| s == 1000));
-    }
-
-    #[test]
-    fn chunks_give_the_same_result_as_one_buffer() {
-        let input: Vec<i16> = (0..9600).map(|i| ((i * 37) % 2000 - 1000) as i16).collect();
-        let mut whole = Resampler::new(48_000, 2).unwrap();
-        let a = whole.process(&input);
-        let mut chunked = Resampler::new(48_000, 2).unwrap();
-        let mut b = Vec::new();
-        for c in input.chunks(2 * 113) {
-            b.extend(chunked.process(c));
-        }
-        assert_eq!(a, b);
-    }
-
-    #[test]
-    fn extra_channels_are_dropped() {
-        let mut r = Resampler::new(44_100, 4).unwrap();
-        // Same rate: frames pass through, first two channels kept.
-        let out = r.process(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
-        assert_eq!(out, vec![1, 2, 5, 6]);
     }
 }

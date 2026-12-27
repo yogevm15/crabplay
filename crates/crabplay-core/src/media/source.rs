@@ -17,18 +17,8 @@ use crate::error::{Error, Result};
 use crate::media::h264;
 use crate::media::mkv::{Demuxer, Track, TrackType};
 pub use crate::types::StreamInfo;
-use crate::types::{
-    AudioCodec, AudioInfo, EncodedFrame, TrackKind, VideoCodec, VideoInfo, VIDEO_CLOCK_RATE,
-};
+use crate::types::{AudioInfo, EncodedFrame, TrackKind, VideoCodec, VideoInfo, VIDEO_CLOCK_RATE};
 use crate::util::ratio::Ratio;
-
-/// What one Matroska track carries (ffmpeg's output tracks, by plan).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TrackSpec {
-    pub kind: TrackKind,
-    /// Samples per frame the plan asked for (0 for video).
-    pub frame_samples: u32,
-}
 
 struct Mapped {
     number: u64,
@@ -54,32 +44,32 @@ pub struct MediaReader<R> {
 }
 
 impl<R: Read> MediaReader<R> {
-    /// Reads the Matroska header. `specs` describes the output tracks in
+    /// Reads the Matroska header. `kinds` are the output tracks in
     /// order (from [`crate::media::ffmpeg::Invocation`]).
-    pub fn new(input: R, specs: &[TrackSpec]) -> Result<MediaReader<R>> {
+    pub fn new(input: R, kinds: &[TrackKind]) -> Result<MediaReader<R>> {
         let demux = Demuxer::new(input)?;
-        let assigned = assign(demux.tracks(), specs)?;
+        let assigned = assign(demux.tracks(), kinds)?;
         let mut video = None;
         let mut audio = None;
         let mut tracks = Vec::new();
-        for (t, spec) in assigned {
-            match spec.kind {
+        for (t, kind) in assigned {
+            match kind {
                 TrackKind::Video => {
                     let (info, length_size) = video_info(t)?;
                     video = Some(info);
                     tracks.push(Mapped {
                         number: t.number,
-                        kind: spec.kind,
+                        kind,
                         rate: VIDEO_CLOCK_RATE,
                         codec: Codec::H264 { length_size },
                         next_pts: None,
                     });
                 }
                 TrackKind::Audio => {
-                    let info = audio_info(t, spec.frame_samples)?;
+                    let info = audio_info(t)?;
                     tracks.push(Mapped {
                         number: t.number,
-                        kind: spec.kind,
+                        kind,
                         rate: info.sample_rate,
                         codec: Codec::Pcm {
                             bytes_per_frame: 2 * info.channels as usize,
@@ -170,36 +160,36 @@ fn ns_to_ticks(ns: u64, rate: u32) -> u64 {
     ((ns as u128 * rate as u128 + 500_000_000) / 1_000_000_000) as u64
 }
 
-fn assign<'a>(tracks: &'a [Track], specs: &[TrackSpec]) -> Result<Vec<(&'a Track, TrackSpec)>> {
+fn assign<'a>(tracks: &'a [Track], kinds: &[TrackKind]) -> Result<Vec<(&'a Track, TrackKind)>> {
     // `-map 0:a:0?` drops the audio outputs when the input has none.
     let audio_less = tracks.len() == 1
         && tracks[0].track_type == TrackType::Video
-        && specs.first().is_some_and(|s| s.kind == TrackKind::Video);
-    if audio_less && specs.len() > 1 {
+        && kinds.first() == Some(&TrackKind::Video);
+    if audio_less && kinds.len() > 1 {
         warn!("input has no audio; streaming video only");
-        return Ok(vec![(&tracks[0], specs[0])]);
+        return Ok(vec![(&tracks[0], kinds[0])]);
     }
-    if tracks.len() != specs.len() {
+    if tracks.len() != kinds.len() {
         return Err(Error::protocol(format!(
             "media: ffmpeg wrote {} tracks, expected {}",
             tracks.len(),
-            specs.len()
+            kinds.len()
         )));
     }
     tracks
         .iter()
-        .zip(specs)
-        .map(|(t, s)| {
+        .zip(kinds)
+        .map(|(t, kind)| {
             let ok = matches!(
-                (t.track_type, s.kind),
+                (t.track_type, kind),
                 (TrackType::Video, TrackKind::Video) | (TrackType::Audio, TrackKind::Audio)
             );
             if ok {
-                Ok((t, *s))
+                Ok((t, *kind))
             } else {
                 Err(Error::protocol(format!(
                     "media: track {} is {:?}, expected {:?}",
-                    t.number, t.track_type, s.kind
+                    t.number, t.track_type, kind
                 )))
             }
         })
@@ -278,7 +268,7 @@ fn to_avcc4(data: Vec<u8>, length_size: usize) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn audio_info(t: &Track, frame_samples: u32) -> Result<AudioInfo> {
+fn audio_info(t: &Track) -> Result<AudioInfo> {
     if t.codec_id != "A_PCM/INT/LIT" || t.bit_depth != Some(16) {
         return Err(Error::unsupported(format!(
             "media: unsupported audio codec {}",
@@ -290,11 +280,8 @@ fn audio_info(t: &Track, frame_samples: u32) -> Result<AudioInfo> {
         return Err(Error::malformed("media: invalid audio sampling frequency"));
     }
     Ok(AudioInfo {
-        codec: AudioCodec::PcmS16le,
         sample_rate: sample_rate.round() as u32,
         channels: t.channels.unwrap_or(1).max(1),
-        frame_samples,
-        config: Vec::new(),
     })
 }
 
@@ -308,17 +295,13 @@ mod tests {
     fn unexpected_tracks_are_an_error() {
         // H.264, ALAC and Opus.
         let data = vectors::fixture("media/live.mkv");
-        let spec = |kind| TrackSpec {
-            kind,
-            frame_samples: 352,
-        };
-        let (v, a) = (spec(TrackKind::Video), spec(TrackKind::Audio));
-        for (specs, why) in [
+        let (v, a) = (TrackKind::Video, TrackKind::Audio);
+        for (kinds, why) in [
             (&[v][..], "3 tracks, expected 1"),
             (&[v, v, a], "expected Video"),
             (&[v, a, a], "unsupported audio codec A_ALAC"),
         ] {
-            let e = MediaReader::new(&data[..], specs).err().unwrap();
+            let e = MediaReader::new(&data[..], kinds).err().unwrap();
             assert!(e.to_string().contains(why), "{e}");
         }
     }
@@ -347,7 +330,7 @@ mod tests {
         let info = r.info().clone();
         assert_eq!((info.video.width, info.video.height), (320, 240));
         let pcm = info.audio.as_ref().unwrap();
-        assert_eq!((pcm.codec, pcm.frame_samples), (AudioCodec::PcmS16le, 352));
+        assert_eq!((pcm.sample_rate, pcm.channels), (48_000, 2));
         let mut counts = std::collections::HashMap::<TrackKind, Vec<u64>>::new();
         let mut keys = Vec::new();
         let mut pcm_sizes = Vec::new();
@@ -375,6 +358,22 @@ mod tests {
         let pcm = &counts[&TrackKind::Audio];
         assert!(pcm[0] < 480, "{}", pcm[0]);
         assert!(pcm.windows(2).all(|w| w[1] - w[0] == 352), "{pcm:?}");
+    }
+
+    /// The profile and the constraints in the decoder configuration.
+    #[test]
+    fn a_simple_decoder_gets_constrained_baseline() {
+        use crate::media::ffmpeg::{self, Process, Source};
+        let Some((bin, probe)) = ffmpeg::tests::real_ffmpeg() else {
+            return;
+        };
+        let mut plan = ffmpeg::tests::plan();
+        plan.video.profile = crate::types::Profile::ConstrainedBaseline;
+        let src = Source::TestPattern { clock: false };
+        let inv = ffmpeg::build(&src, &plan, &probe, "error").unwrap();
+        let mut ffmpeg = Process::spawn(&bin, &inv.args).unwrap();
+        let r = MediaReader::new(ffmpeg.take_stdout().unwrap(), &inv.tracks).unwrap();
+        assert_eq!(r.info().video.avcc[1..3], [66, 0xc0]);
     }
 
     #[test]

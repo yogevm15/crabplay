@@ -87,11 +87,8 @@ fn video_info() -> VideoInfo {
 
 fn audio_info() -> AudioInfo {
     AudioInfo {
-        codec: AudioCodec::PcmS16le,
         sample_rate: 44_100,
         channels: 2,
-        frame_samples: 352,
-        config: Vec::new(),
     }
 }
 
@@ -116,9 +113,9 @@ fn video(i: u64, sps: &[u8], pps: &[u8]) -> EncodedFrame {
     }
 }
 
-fn pcm(i: u64) -> Vec<u8> {
+fn pcm(i: u64) -> Vec<i16> {
     (0..352 * 2)
-        .flat_map(|s| ((s as i16).wrapping_mul(i as i16 + 1)).to_le_bytes())
+        .map(|s: i16| s.wrapping_mul(i as i16 + 1))
         .collect()
 }
 
@@ -127,7 +124,7 @@ fn audio(i: u64) -> EncodedFrame {
         track: TrackKind::Audio,
         pts: i * 352,
         keyframe: true,
-        data: pcm(i).into(),
+        data: pcm(i).into_iter().flat_map(i16::to_le_bytes).collect(),
     }
 }
 
@@ -251,7 +248,7 @@ fn streams_to_fake_receiver() {
     let mut sink = connect(&fake, &opts);
     let caps = sink.capabilities().clone();
     assert_eq!((caps.max_width, caps.max_height), (1280, 720));
-    assert_eq!(caps.audio_formats.len(), 1);
+    assert_eq!(caps.audio_rate, Some(44_100));
     sink.start(&video_info(), Some(&audio_info())).unwrap();
     let statuses = stream(&mut sink, 40);
     assert!(statuses.iter().all(|s| *s != SinkStatus::Finished));
@@ -350,12 +347,12 @@ fn audio_payload_is_verbatim_alac() {
     // Audio before the first video frame is dropped, so find the first
     // sent frame among the pushed ones; the rest follow in order.
     let first = (0..20u64)
-        .find(|&src| alac_verbatim(&pcm(src), 2).unwrap() == r.audio[0].2)
+        .find(|&src| alac_verbatim(&pcm(src)).unwrap() == r.audio[0].2)
         .expect("ALAC payload of a pushed frame");
     assert_eq!(r.audio[0].1, 352);
     for (k, (seq, ts, payload)) in r.audio.iter().take(5).enumerate() {
         assert_eq!(*seq as usize, k + 1);
-        assert_eq!(*payload, alac_verbatim(&pcm(first + k as u64), 2).unwrap());
+        assert_eq!(*payload, alac_verbatim(&pcm(first + k as u64)).unwrap());
         if k > 0 {
             // 352 apart, unless a push came so late (a loaded machine)
             // that the clock re-anchored: then the RTP time has a gap.
@@ -743,9 +740,9 @@ fn legacy_profile_media() {
     assert_eq!(frames[19].payload, padded(&[0x41, 0x9a, 19]));
     assert_eq!(frames[0].timeline, 0);
     let first = (0..20u64)
-        .find(|&src| alac_verbatim(&pcm(src), 2).unwrap() == r.audio[0].2)
+        .find(|&src| alac_verbatim(&pcm(src)).unwrap() == r.audio[0].2)
         .expect("CBC audio decrypts to a pushed frame");
-    assert_eq!(r.audio[1].2, alac_verbatim(&pcm(first + 1), 2).unwrap());
+    assert_eq!(r.audio[1].2, alac_verbatim(&pcm(first + 1)).unwrap());
     // The legacy SETUP #1 carries the FairPlay root fields... only when
     // FairPlay ran during setup, which the fake cannot do.
     assert!(r.setup_bodies[0].get("ekey").is_none());
@@ -794,7 +791,7 @@ fn legacy_without_fairplay() {
     let padded = |n: &[u8]| [&PADDING[..], &nal(n)].concat();
     assert_eq!(frames[0].payload, padded(&[0x65, 0x88, 0]));
     assert_eq!(frames[9].payload, padded(&[0x41, 0x9a, 9]));
-    assert!((0..20u64).any(|src| alac_verbatim(&pcm(src), 2).unwrap() == r.audio[0].2));
+    assert!((0..20u64).any(|src| alac_verbatim(&pcm(src)).unwrap() == r.audio[0].2));
 }
 
 /// A receiver offering FairPlay with the HAP profile: a build without
@@ -903,7 +900,7 @@ fn source_stall_keeps_audio_mapping() {
     let samples_ms = |n: u32| n as i32 as f64 * 1000.0 / 44_100.0;
     // The received packets by audio frame (the payload tells which).
     let index: std::collections::HashMap<Vec<u8>, usize> = (0..st.origins_ms.len())
-        .map(|a| (alac_verbatim(&pcm(a as u64), 2).unwrap(), a))
+        .map(|a| (alac_verbatim(&pcm(a as u64)).unwrap(), a))
         .collect();
     let got: Vec<(usize, u32)> = r
         .audio
