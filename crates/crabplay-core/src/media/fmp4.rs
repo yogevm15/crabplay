@@ -88,6 +88,7 @@ impl Muxer {
     }
 
     /// For video whose pixels are not square, but this wide by this high.
+    #[cfg(feature = "ffmpeg")]
     pub fn with_pixels(self, pixels: Ratio) -> Muxer {
         Muxer { pixels, ..self }
     }
