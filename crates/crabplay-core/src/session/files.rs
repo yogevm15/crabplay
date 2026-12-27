@@ -384,8 +384,13 @@ mod tests {
             let body = item.file.clone();
             let url = server.add(Resource { body, headers }, item.contents.extension())?;
             assert!(url.ends_with(".mp4"), "{url}");
-            // Nothing is left of the times before when it is looped.
-            assert_eq!(Arc::strong_count(&item.file), 2);
+            // Nothing is left of the times before when it is looped, as soon
+            // as the server is through with the last answer.
+            let until = Instant::now() + secs(10);
+            while Arc::strong_count(&item.file) > 2 {
+                assert!(Instant::now() < until, "the server keeps the file");
+                std::thread::sleep(Duration::from_millis(5));
+            }
             let mut tv = self.command(format!("load {}", at.as_secs()))?;
             if tv.refuses {
                 return Err(Error::unsupported("no player for it"));
