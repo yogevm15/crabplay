@@ -36,6 +36,7 @@ use crate::types::{
 };
 use crate::util::ratio::Ratio;
 use crate::util::thread::join_until;
+use crate::util::time::ticks_to_duration;
 
 /// About how far behind the picture is.
 const DELAY: Duration = Duration::from_secs(1);
@@ -402,6 +403,10 @@ impl Control {
         if media.state == PlayState::Playing {
             self.loaded = Instant::now();
             self.plays.get_or_insert(self.loaded);
+            let mut kept = self.film.kept();
+            let newest = ticks_to_duration(kept.newest, VIDEO_CLOCK_RATE);
+            let behind = newest.saturating_sub(media.playback().position);
+            kept.progress.shown = self.loaded.checked_sub(behind);
         }
         if let Some(rate) = status["playbackRate"].as_f64() {
             self.fast = rate > 1.0;

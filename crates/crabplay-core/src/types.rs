@@ -3,7 +3,7 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::error::Result;
 use crate::media::item::Item;
@@ -217,6 +217,8 @@ pub enum SinkStatus {
     /// The frame was dropped (congestion, or waiting for a keyframe). Not an
     /// error; the fanout keeps going.
     Dropped,
+    /// Dropped, too: the receiver is out of reach, but may come back.
+    Away,
     /// Audio discarded before the audio timeline started.
     AudioPreroll,
     /// The receiver ended the session (user stopped mirroring on the TV).
@@ -246,6 +248,10 @@ pub struct VideoProgress {
     pub bytes_sent: u64,
     /// Accepted frames that were never written.
     pub dropped: u64,
+    /// The receiver misses nothing that was captured before this: it was there
+    /// then, by its last sign of life. One that tells how far behind it is has
+    /// shown that, too. `None`: there was no sign yet.
+    pub shown: Option<Instant>,
 }
 
 /// A receiver we stream to: the AirPlay mirroring sink, the reconnecting
@@ -273,6 +279,12 @@ pub trait Sink: Send {
     /// Hands over one frame. Must not block for long: queue internally and
     /// return [`SinkStatus::Dropped`] when full.
     fn push(&mut self, frame: &EncodedFrame) -> Result<SinkStatus>;
+
+    /// How it stands without a frame. Asked again and again while the receiver
+    /// is [`Away`](SinkStatus::Away) and nothing is pushed.
+    fn poll(&mut self) -> Result<SinkStatus> {
+        Ok(SinkStatus::Accepted)
+    }
 
     /// Whether the input should make a keyframe soon, and whether the
     /// fanout can skip this sink's video until then.

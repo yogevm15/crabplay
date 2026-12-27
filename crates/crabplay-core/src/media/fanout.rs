@@ -11,6 +11,8 @@
 //! - When the sink lost a frame ([`KeyframeNeed::Required`]), queued and
 //!   new non-key video is dropped until the next keyframe.
 //! - [`SinkStatus::Finished`] or an error removes the sink; the others go on.
+//! - One whose receiver is [`Away`](SinkStatus::Away) is asked how it stands
+//!   also while nothing is queued: a file waits for it.
 //!
 //! Timing: the fanout owns the session's [`MediaClock`] and hands it to
 //! every sink ([`Sink::set_clock`]) before `start()`.
@@ -32,6 +34,9 @@ use crate::types::{
     VIDEO_CLOCK_RATE,
 };
 use crate::util::stop::Stop;
+
+/// How often a sink is asked whether its receiver is back.
+const ASK_AGAIN: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone)]
 pub struct FanoutConfig {
@@ -115,6 +120,8 @@ struct State {
     dead: bool,
     /// `start()` returned (successfully or not).
     started: bool,
+    /// The receiver is out of reach.
+    away: bool,
     /// The sink wanted or needed a keyframe when last asked (before
     /// pushing a video frame).
     sink_wants_key: bool,
@@ -130,9 +137,41 @@ struct Shared {
     cond: Condvar,
 }
 
+/// What a sink's thread does next.
+enum Next {
+    Push(Queued),
+    /// Ask whether the receiver is back.
+    Ask,
+    End,
+}
+
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn next(&self) -> Next {
+        let mut st = self.lock();
+        let mut asks = false;
+        loop {
+            if st.closed && (st.abort || st.queue.is_empty()) {
+                return Next::End;
+            }
+            if let Some(q) = st.queue.pop_front() {
+                st.bytes -= q.frame.data.len();
+                return Next::Push(q);
+            }
+            if asks {
+                return Next::Ask;
+            }
+            if st.away {
+                let waited = self.cond.wait_timeout(st, ASK_AGAIN);
+                let (guard, time) = waited.unwrap_or_else(|e| e.into_inner());
+                (st, asks) = (guard, time.timed_out());
+            } else {
+                st = self.cond.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+        }
     }
 }
 
@@ -179,6 +218,7 @@ impl Fanout {
                     abort: false,
                     dead: false,
                     started: false,
+                    away: false,
                     sink_wants_key: false,
                     progress: VideoProgress::default(),
                     stats: SinkStats::default(),
@@ -326,6 +366,27 @@ impl Fanout {
         self.sinks.iter().filter(|h| !h.shared.lock().dead).count()
     }
 
+    /// Whether every receiver is out of reach for now, of those that did not
+    /// end the session.
+    pub fn is_away(&self) -> bool {
+        let mut away = false;
+        for h in &self.sinks {
+            let st = h.shared.lock();
+            if !st.dead && !st.away {
+                return false;
+            }
+            away |= !st.dead;
+        }
+        away
+    }
+
+    /// Up to when a receiver got everything ([`VideoProgress::shown`]): the
+    /// last one that did.
+    pub fn shown(&self) -> Option<Instant> {
+        let states = self.sinks.iter().map(|h| h.shared.lock());
+        states.filter_map(|st| st.progress.shown).max()
+    }
+
     /// Frames currently queued per sink.
     #[cfg(test)]
     pub fn queued(&self) -> Vec<(String, usize)> {
@@ -395,6 +456,21 @@ impl Drop for Fanout {
     }
 }
 
+/// `status`, unless the session with the receiver is over.
+fn go_on(name: &str, status: Result<SinkStatus>) -> Result<SinkStatus, SinkEnd> {
+    match status {
+        Ok(SinkStatus::Finished) => {
+            info!("{name}: receiver ended the session");
+            Err(SinkEnd::Finished)
+        }
+        Ok(status) => Ok(status),
+        Err(e) => {
+            error!("{name}: {e}");
+            Err(SinkEnd::Failed(e))
+        }
+    }
+}
+
 fn run_sink(
     mut sink: Box<dyn Sink>,
     video: &crate::types::VideoInfo,
@@ -416,27 +492,25 @@ fn run_sink(
     let mut end = SinkEnd::Stopped;
     let mut lost_video = false;
     loop {
-        let frame = {
-            let mut st = shared.lock();
-            loop {
-                if st.closed && (st.abort || st.queue.is_empty()) {
-                    break None;
+        let queued = match shared.next() {
+            Next::Push(queued) => queued,
+            Next::Ask => match go_on(&name, sink.poll()) {
+                Ok(status) => {
+                    shared.lock().away = status == SinkStatus::Away;
+                    continue;
                 }
-                if let Some(q) = st.queue.pop_front() {
-                    st.bytes -= q.frame.data.len();
-                    break Some(q);
+                Err(how) => {
+                    end = how;
+                    break;
                 }
-                st = shared.cond.wait(st).unwrap_or_else(|e| e.into_inner());
-            }
+            },
+            Next::End => break,
         };
-        let Some(Queued {
+        let Queued {
             frame,
             at,
             enqueued,
-        }) = frame
-        else {
-            break;
-        };
+        } = queued;
         if enqueued.elapsed() > shared.max_age {
             let mut st = shared.lock();
             st.stats.dropped_stale += 1;
@@ -489,28 +563,24 @@ fn run_sink(
             clock.pin(frame.pts, rate, t);
         }
         let pushed = sink.push(&frame);
-        shared.lock().progress = sink.video_progress();
-        match pushed {
-            Ok(SinkStatus::Accepted) => shared.lock().stats.pushed += 1,
-            Ok(SinkStatus::AudioPreroll) => {
-                let mut st = shared.lock();
+        let progress = sink.video_progress();
+        let mut st = shared.lock();
+        st.progress = progress;
+        match go_on(&name, pushed) {
+            Ok(status) => {
+                st.away = status == SinkStatus::Away;
                 st.stats.pushed += 1;
-                st.stats.audio_preroll += 1;
+                match status {
+                    SinkStatus::Dropped | SinkStatus::Away => {
+                        st.stats.sink_dropped += 1;
+                        st.stats.video_dropped += u64::from(frame.track == TrackKind::Video);
+                    }
+                    SinkStatus::AudioPreroll => st.stats.audio_preroll += 1,
+                    SinkStatus::Accepted | SinkStatus::Finished => {}
+                }
             }
-            Ok(SinkStatus::Dropped) => {
-                let mut st = shared.lock();
-                st.stats.pushed += 1;
-                st.stats.sink_dropped += 1;
-                st.stats.video_dropped += u64::from(frame.track == TrackKind::Video);
-            }
-            Ok(SinkStatus::Finished) => {
-                info!("{name}: receiver ended the session");
-                end = SinkEnd::Finished;
-                break;
-            }
-            Err(e) => {
-                error!("{name}: {e}");
-                end = SinkEnd::Failed(e);
+            Err(how) => {
+                end = how;
                 break;
             }
         }
@@ -972,6 +1042,71 @@ mod tests {
         fn stop(&mut self) -> Result<()> {
             Ok(())
         }
+    }
+
+    /// A sink that stands as it is told.
+    struct Told(Capabilities, Arc<Mutex<SinkStatus>>);
+
+    impl Sink for Told {
+        fn name(&self) -> &str {
+            "told"
+        }
+        fn capabilities(&self) -> &Capabilities {
+            &self.0
+        }
+        fn set_clock(&mut self, _clock: SessionClock) {}
+        fn start(&mut self, _v: &VideoInfo, _a: Option<&AudioInfo>) -> Result<()> {
+            Ok(())
+        }
+        fn push(&mut self, _f: &EncodedFrame) -> Result<SinkStatus> {
+            self.poll()
+        }
+        fn poll(&mut self) -> Result<SinkStatus> {
+            Ok(*self.1.lock().unwrap())
+        }
+        fn keyframe_need(&self) -> KeyframeNeed {
+            KeyframeNeed::None
+        }
+        fn video_progress(&self) -> VideoProgress {
+            VideoProgress::default()
+        }
+        fn stop(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_receiver_that_is_away_is_heard_of_without_frames() {
+        let status = Arc::new(Mutex::new(SinkStatus::Away));
+        let sinks = || -> Vec<Box<dyn Sink>> { vec![Box::new(Told(caps(), status.clone()))] };
+        let start = |sinks| Fanout::new(sinks, &info(), FanoutConfig::default()).unwrap();
+        let wait = |what: &str, f: &dyn Fn() -> bool| {
+            let t0 = Instant::now();
+            while !f() {
+                assert!(t0.elapsed() < Duration::from_secs(5), "{what}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let one = start(sinks());
+        let (other, ..) = mock("stays");
+        let mut both = sinks();
+        both.push(Box::new(other));
+        let two = start(both);
+        assert!(!one.is_away());
+        one.push(&video(0, true));
+        two.push(&video(0, true));
+        wait("away", &|| one.is_away());
+        *status.lock().unwrap() = SinkStatus::Accepted;
+        wait("back", &|| !one.is_away());
+        assert_eq!(one.stats()[0].1.pushed, 1);
+        *status.lock().unwrap() = SinkStatus::Away;
+        one.push(&video(1, true));
+        two.push(&video(1, true));
+        wait("away again", &|| one.is_away());
+        assert!(!two.is_away());
+        *status.lock().unwrap() = SinkStatus::Finished;
+        wait("the end", &|| one.active() + two.active() == 1);
+        assert!(!one.is_away());
     }
 
     #[test]

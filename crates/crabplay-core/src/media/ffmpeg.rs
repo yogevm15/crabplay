@@ -429,16 +429,23 @@ impl Source {
     /// two have to be apart: when ffmpeg loops one that starts part-way, its
     /// times go back.
     pub fn afterwards(&self) -> Option<Source> {
-        let mut source = self.clone();
-        match &mut source {
+        match self {
             Source::Url { start, looped, .. } | Source::Audio { start, looped, .. }
                 if *looped && !start.is_zero() =>
             {
-                *start = Duration::ZERO;
-                Some(source)
+                Some(self.from(Duration::ZERO))
             }
             _ => None,
         }
+    }
+
+    /// The same file from this place on. What is no file goes on.
+    pub fn from(&self, at: Duration) -> Source {
+        let mut source = self.clone();
+        if let Source::Url { start, .. } | Source::Audio { start, .. } = &mut source {
+            *start = at;
+        }
+        source
     }
 }
 

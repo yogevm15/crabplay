@@ -19,7 +19,8 @@
 //!   one, which asks the input).
 //!
 //! While the receiver is away, frames are dropped for it; the other sinks
-//! are not affected (each has its own fanout thread). A receiver that
+//! are not affected (each has its own fanout thread). When all are away, the
+//! session holds a file back ([`SinkStatus::Away`]). A receiver that
 //! ended the session itself ([`SinkStatus::Finished`]: the user stopped
 //! mirroring, the receiver closed the stream) is not reconnected, and
 //! neither is a sink that failed for another reason (bad media, a protocol
@@ -282,71 +283,6 @@ impl Rejoining {
             stop,
         };
     }
-
-    /// Takes the worker's outcome, if there is one; returns whether the
-    /// receiver has ended the session. `Err` once the worker gave up.
-    fn poll(&mut self) -> Result<bool> {
-        let State::Away {
-            since,
-            outcome,
-            stop,
-        } = &self.state
-        else {
-            return Ok(false);
-        };
-        let secs = since.elapsed().as_secs_f64();
-        match outcome.try_recv() {
-            Err(TryRecvError::Empty) => Ok(false),
-            Ok(Outcome::Back(sink)) => {
-                info!("{} back after {secs:.1} s", self.name);
-                self.job
-                    .rejoin
-                    .ctx
-                    .events
-                    .receiver(&self.name, ReceiverState::Reconnected, None);
-                self.state = State::Live {
-                    sink,
-                    need_key: true,
-                };
-                Ok(false)
-            }
-            Ok(Outcome::Taken) => {
-                self.state = State::Gone;
-                Ok(true)
-            }
-            Ok(Outcome::GaveUp(e)) => {
-                info!("gave up on {} after {secs:.1} s", self.name);
-                self.state = State::Gone;
-                let e = Error::new(
-                    e.kind(),
-                    format!("gave up reconnecting after {secs:.1} s: {e}"),
-                );
-                self.job
-                    .rejoin
-                    .ctx
-                    .events
-                    .receiver(&self.name, ReceiverState::GaveUp, Some(&e));
-                Err(e)
-            }
-            Ok(Outcome::Incompatible(e)) => {
-                error!(
-                    "{} is back but cannot take the running stream ({e}); leaving it out",
-                    self.name
-                );
-                self.state = State::Gone;
-                Err(e)
-            }
-            // The session is about to end.
-            Err(TryRecvError::Disconnected) if stop.requested() => Ok(false),
-            Err(TryRecvError::Disconnected) => {
-                self.state = State::Gone;
-                Err(Error::process(format!(
-                    "{}: reconnect thread died",
-                    self.name
-                )))
-            }
-        }
-    }
 }
 
 fn add(a: VideoProgress, b: VideoProgress) -> VideoProgress {
@@ -355,6 +291,7 @@ fn add(a: VideoProgress, b: VideoProgress) -> VideoProgress {
         sent: a.sent + b.sent,
         bytes_sent: a.bytes_sent + b.bytes_sent,
         dropped: a.dropped + b.dropped,
+        shown: a.shown.max(b.shown),
     }
 }
 
@@ -418,30 +355,90 @@ impl Sink for Rejoining {
     }
 
     fn push(&mut self, frame: &EncodedFrame) -> Result<SinkStatus> {
-        if self.poll()? {
-            return Ok(SinkStatus::Finished);
-        }
-        let video = frame.track == TrackKind::Video;
-        let r = match &mut self.state {
-            State::Live { sink, need_key } => {
-                if *need_key && video && !frame.keyframe {
-                    return Ok(SinkStatus::Dropped);
-                }
-                let r = sink.push(frame);
-                if *need_key && video && matches!(r, Ok(SinkStatus::Accepted)) {
-                    *need_key = false;
-                }
-                r
-            }
-            State::Away { .. } => return Ok(SinkStatus::Dropped),
-            State::Gone => return Err(Error::closed(format!("{} is gone", self.name))),
+        let status = self.poll()?;
+        let State::Live { sink, need_key } = &mut self.state else {
+            return Ok(status);
         };
+        let video = frame.track == TrackKind::Video;
+        if *need_key && video && !frame.keyframe {
+            return Ok(SinkStatus::Dropped);
+        }
+        let r = sink.push(frame);
+        if video && matches!(r, Ok(SinkStatus::Accepted)) {
+            *need_key = false;
+        }
         match r {
             Err(e) if !self.job.rejoin.window.is_zero() && is_loss(&e) && self.media.is_some() => {
                 self.lose(e);
-                Ok(SinkStatus::Dropped)
+                Ok(SinkStatus::Away)
             }
             other => other,
+        }
+    }
+
+    /// Takes the worker's outcome, if there is one. `Err` once the worker gave
+    /// up.
+    fn poll(&mut self) -> Result<SinkStatus> {
+        let (since, outcome, stop) = match &self.state {
+            State::Live { .. } => return Ok(SinkStatus::Accepted),
+            State::Away {
+                since,
+                outcome,
+                stop,
+            } => (since, outcome, stop),
+            State::Gone => return Err(Error::closed(format!("{} is gone", self.name))),
+        };
+        let secs = since.elapsed().as_secs_f64();
+        match outcome.try_recv() {
+            Err(TryRecvError::Empty) => Ok(SinkStatus::Away),
+            Ok(Outcome::Back(sink)) => {
+                info!("{} back after {secs:.1} s", self.name);
+                self.job
+                    .rejoin
+                    .ctx
+                    .events
+                    .receiver(&self.name, ReceiverState::Reconnected, None);
+                self.state = State::Live {
+                    sink,
+                    need_key: true,
+                };
+                Ok(SinkStatus::Accepted)
+            }
+            Ok(Outcome::Taken) => {
+                self.state = State::Gone;
+                Ok(SinkStatus::Finished)
+            }
+            Ok(Outcome::GaveUp(e)) => {
+                info!("gave up on {} after {secs:.1} s", self.name);
+                self.state = State::Gone;
+                let e = Error::new(
+                    e.kind(),
+                    format!("gave up reconnecting after {secs:.1} s: {e}"),
+                );
+                self.job
+                    .rejoin
+                    .ctx
+                    .events
+                    .receiver(&self.name, ReceiverState::GaveUp, Some(&e));
+                Err(e)
+            }
+            Ok(Outcome::Incompatible(e)) => {
+                error!(
+                    "{} is back but cannot take the running stream ({e}); leaving it out",
+                    self.name
+                );
+                self.state = State::Gone;
+                Err(e)
+            }
+            // The session is about to end.
+            Err(TryRecvError::Disconnected) if stop.requested() => Ok(SinkStatus::Away),
+            Err(TryRecvError::Disconnected) => {
+                self.state = State::Gone;
+                Err(Error::process(format!(
+                    "{}: reconnect thread died",
+                    self.name
+                )))
+            }
         }
     }
 
@@ -893,7 +890,7 @@ mod tests {
         tv.state().stop_time = Duration::from_millis(2500);
         let mut sink = cast_to(&tv);
         tv.state().network.mute = true;
-        push_until(&mut *sink, |status| status == SinkStatus::Dropped);
+        push_until(&mut *sink, |status| status == SinkStatus::Away);
         tv.state().network.mute = false;
         push_until(&mut *sink, |status| status == SinkStatus::Accepted);
         assert_eq!(launches(&tv), 2);

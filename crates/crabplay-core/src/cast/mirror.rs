@@ -677,7 +677,10 @@ impl Sink for CastSink {
 
     fn video_progress(&self) -> VideoProgress {
         let link = self.shared.link();
-        link.video.progress(Instant::now(), link.round_trip)
+        VideoProgress {
+            shown: link.heard,
+            ..link.video.progress(Instant::now(), link.round_trip)
+        }
     }
 
     fn stop(&mut self) -> Result<()> {

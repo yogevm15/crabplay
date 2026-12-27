@@ -17,7 +17,7 @@ pub enum Event {
     Connected(ConnectedEvent),
     /// The input is open and the receivers started.
     Started(Started),
-    /// Once a second while frames flow.
+    /// Once a second while a picture is sent.
     Stats(Stats),
     /// How the file plays that the receiver plays by itself: on every change,
     /// and about once a second while it moves on. Comes instead of
@@ -252,7 +252,7 @@ pub struct ReceiverStats {
     pub video_dropped: u64,
 }
 
-/// Once a second while frames flow.
+/// Once a second while a picture is sent, or waits for its receiver.
 ///
 /// All counters count from the start. For the current rates, keep the last
 /// `Stats` and divide what was added since by the time between the two:
@@ -276,9 +276,9 @@ pub struct Stats {
     /// theirs and lose frames).
     pub quality_lowered: bool,
     /// How far a file was sent as a picture; `None` for anything else, and for
-    /// what has no length. It stays where it is while no receiver gets
-    /// anything, though the file goes on: another session can
-    /// [start](crate::Options::start_at) there.
+    /// what has no length. While no receiver is there, the file waits where one
+    /// last showed it, and this goes back to there: another session can
+    /// [start](crate::Options::start_at) there, too.
     pub position: Option<Duration>,
     /// Per receiver.
     pub receivers: Vec<ReceiverStats>,

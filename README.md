@@ -44,6 +44,8 @@ What to expect:
   one that changes). crabplay says so when that seems to be the reason.
 - Google Cast, Miracast and DLNA are new, and were only tried with receivers that
   are programs, such as Google's own, Kodi and gmediarender. Real TVs may differ.
+- A receiver whose connection is lost is looked for again for two minutes. A film
+  that is sent as a picture waits for it, and goes on about where it was.
 - Miracast receivers must not insist on encryption or a PIN.
 - Miracast receivers that are not on the same network need Wi-Fi Direct. The app
   looks for them when asked to: on Linux with a Wi-Fi card that can do it and

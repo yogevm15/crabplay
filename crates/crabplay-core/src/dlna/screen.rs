@@ -569,6 +569,12 @@ impl Director {
                 None => cut_off.or(Some(now)),
                 Some(_) => None,
             };
+            if let Some(length) = length {
+                // Without a clock, there is no telling how far behind it is.
+                let clock = look.position.unwrap_or(length);
+                let shown = now.checked_sub(length.saturating_sub(clock));
+                self.stream.set_shown(shown);
+            }
             let gave_up = stopped || cut_off.is_some_and(|since| now - since > ALONE);
             // If it was not the network, it may be the form.
             let early = now - begun < EARLY;

@@ -1,0 +1,263 @@
+//! A film that is sent as a picture while its receivers come and go.
+
+use std::sync::atomic::Ordering;
+use std::sync::{Mutex, MutexGuard};
+
+use super::contract::Screen;
+use super::rejoin::Backoff;
+use super::*;
+use crate::airplay::fake_mirror::FakeMirror;
+use crate::cast::fake::FakeCast;
+use crate::dlna::fake::FakeRenderer;
+use crate::events::Events;
+use crate::miracast::fake_sink::FakeSink;
+use crate::storage::{tests::temp_dir, Storage};
+use crate::util::stop::Stop;
+
+type Tv = Arc<dyn Screen + Send + Sync>;
+
+fn pair<S: Screen + Send + Sync + 'static>(tv: impl Fn() -> S) -> [Tv; 2] {
+    [Arc::new(tv()), Arc::new(tv())]
+}
+
+fn secs(n: u64) -> Duration {
+    Duration::from_secs(n)
+}
+
+/// A session that plays a film from its tenth second on.
+struct Show {
+    /// All that happened, and when.
+    events: Arc<Mutex<Vec<(Instant, Event)>>>,
+    /// Whether a receiver that was lost can be reached again.
+    back: Arc<AtomicBool>,
+    stop: Stop,
+    session: std::thread::JoinHandle<Result<()>>,
+}
+
+const START: Duration = Duration::from_secs(10);
+const LENGTH: Duration = Duration::from_secs(60);
+
+impl Show {
+    /// Each receiver that is lost comes back as the second one of its pair.
+    fn start(input: InputSpec, pairs: Vec<[Tv; 2]>) -> Show {
+        let events = Arc::<Mutex<Vec<_>>>::default();
+        let back = Arc::<AtomicBool>::default();
+        let mut ctx = Ctx::new(Storage::memory());
+        let heard = events.clone();
+        ctx.events = Events::to(move |e| heard.lock().unwrap().push((Instant::now(), e)));
+        let mut options = crate::Options::new().start_at(START);
+        for n in 0..pairs.len() {
+            options = options.to(format!("127.0.0.1:{}", 7000 + n));
+        }
+        let opts = options.play_options(input);
+        let tv = move |t: &Target, again: usize| {
+            let pair = &pairs[usize::from(t.addr.port() - 7000)];
+            pair[again].clone()
+        };
+        let mut rejoin = Rejoin::system(secs(60), &ctx);
+        rejoin.look_up = Arc::new(Target::clone);
+        rejoin.backoff = Backoff {
+            first: Duration::from_millis(100),
+            max: Duration::from_millis(100),
+        };
+        let (tv_again, there) = (tv.clone(), back.clone());
+        rejoin.connect = Arc::new(move |t, wish, _| {
+            if wish.again && !there.load(Ordering::Acquire) {
+                return Err(Error::closed("nobody there"));
+            }
+            tv_again(t, 1).connect(wish)
+        });
+        let stop = ctx.stop.clone();
+        let session = std::thread::spawn(move || {
+            play_with(
+                opts,
+                Frames::none(),
+                &|t: &Target, wish: &Wish| tv(t, 0).connect(wish),
+                &|t| ways::connect_player(t, &ctx),
+                &ctx,
+                &rejoin,
+            )
+        });
+        Show {
+            events,
+            back,
+            stop,
+            session,
+        }
+    }
+
+    fn events(&self) -> MutexGuard<'_, Vec<(Instant, Event)>> {
+        self.events.lock().unwrap()
+    }
+
+    /// Waits until `f` finds something in the events.
+    fn wait<T>(&self, what: &str, mut f: impl FnMut(&(Instant, Event)) -> Option<T>) -> T {
+        let until = Instant::now() + secs(30);
+        loop {
+            if let Some(found) = self.events().iter().find_map(&mut f) {
+                return found;
+            }
+            assert!(Instant::now() < until, "never saw {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn wait_for(&self, state: ReceiverState) -> Instant {
+        let what = format!("{state:?}");
+        self.wait(&what, |(at, e)| match e {
+            Event::Receiver(r) if r.state == state => Some(*at),
+            _ => None,
+        })
+    }
+
+    fn positions(&self) -> Vec<(Instant, Duration)> {
+        let events = self.events();
+        let positions = events.iter().filter_map(|(at, e)| match e {
+            Event::Stats(s) => Some((*at, s.position?)),
+            _ => None,
+        });
+        positions.collect()
+    }
+
+    /// Waits for the next position that is said.
+    fn position(&self) -> Duration {
+        let now = Instant::now();
+        self.wait("a position", |(at, e)| match e {
+            Event::Stats(s) if *at > now => s.position,
+            _ => None,
+        })
+    }
+
+    fn end(self) {
+        self.stop.request();
+        self.session.join().unwrap().unwrap();
+    }
+}
+
+fn film(name: &str) -> Option<std::path::PathBuf> {
+    let (bin, _) = ffmpeg::tests::real_ffmpeg()?;
+    let film = temp_dir(name).join("film.mp4");
+    let length = LENGTH.as_secs().to_string();
+    let made = ffmpeg::command(&bin)
+        .args(["-v", "error", "-f", "lavfi", "-t", &length])
+        .args(["-i", "testsrc2=s=320x180:r=25", "-f", "lavfi", "-t"])
+        .args([&length, "-i", "sine", "-c:v", "libx264"])
+        .args(["-preset", "ultrafast", "-c:a", "aac"])
+        .arg(&film)
+        .status();
+    assert!(made.unwrap().success());
+    Some(film)
+}
+
+/// The pictures come steadily, each before the time to show it. Returns for
+/// how long.
+fn steady(what: &str, tv: &Tv) -> Duration {
+    let pictures = tv.pictures();
+    let late = pictures.iter().filter(|p| p.at > p.due).count();
+    assert!(late * 20 < pictures.len(), "{what}: {late} were late");
+    let gaps = pictures
+        .windows(2)
+        .map(|p| p[1].due.checked_duration_since(p[0].due));
+    let in_order: Option<Vec<_>> = gaps.collect();
+    let gap = in_order.unwrap().into_iter().max().unwrap();
+    assert!(gap < secs(1), "{what}: {gap:?} without one");
+    pictures[pictures.len() - 1].due - pictures[0].due
+}
+
+/// Whatever the protocol, the viewer misses nothing, however long the
+/// receiver is away.
+#[test]
+fn a_film_waits_for_its_receiver() {
+    let Some(film) = film("away") else {
+        return;
+    };
+    const SONG: &str = "AirPlay, a song";
+    let receivers = [
+        ("AirPlay", pair(FakeMirror::tv)),
+        (SONG, pair(FakeMirror::tv)),
+        ("Google Cast", pair(FakeCast::tv)),
+        ("Miracast", pair(FakeSink::tv)),
+        ("DLNA", pair(|| FakeRenderer::tv(secs(1)))),
+    ];
+    std::thread::scope(|scope| {
+        for (what, pair) in receivers {
+            let input = match what {
+                SONG => InputSpec::Audio(film.clone().into()),
+                _ => InputSpec::Path(film.clone().into()),
+            };
+            scope.spawn(move || waits_for(what, input, pair));
+        }
+    });
+    std::fs::remove_dir_all(film.parent().unwrap()).unwrap();
+}
+
+fn waits_for(what: &str, input: InputSpec, [before, after]: [Tv; 2]) {
+    let show = Show::start(input, vec![[before.clone(), after.clone()]]);
+    // A receiver that speaks Miracast gives a sign of life every five seconds.
+    show.wait("the film", |(_, e)| match e {
+        Event::Stats(s) if s.position? >= START + secs(7) => Some(()),
+        _ => None,
+    });
+    steady(what, &before);
+    let gone = Instant::now();
+    before.vanish();
+    show.wait_for(ReceiverState::Lost);
+    let positions = show.positions();
+    let (_, shown) = *positions.iter().rfind(|(at, _)| *at <= gone).unwrap();
+
+    // It goes back to about there, and stays there. The session notices a
+    // moment later.
+    std::thread::sleep(secs(1));
+    let place = show.position();
+    let missed = place.saturating_sub(shown);
+    let again = shown.saturating_sub(place);
+    assert!(
+        missed < secs(2) && again < secs(7),
+        "{what}: {shown:?}, {place:?}"
+    );
+    std::thread::sleep(secs(3));
+    assert_eq!(show.position(), place, "{what}");
+
+    show.back.store(true, Ordering::Release);
+    let returned = show.wait_for(ReceiverState::Reconnected);
+    std::thread::sleep(secs(5));
+    let position = show.position() - place;
+    let time = returned.elapsed();
+    assert!(
+        position < time && position + secs(3) > time,
+        "{what}: {position:?} in {time:?}"
+    );
+    let (pictures, sound) = (steady(what, &after), after.sound());
+    for got in [pictures, sound] {
+        assert!(got + secs(3) > time, "{what}: {pictures:?}, {sound:?}");
+    }
+    show.end();
+}
+
+/// The others go on without the one that is lost.
+#[test]
+fn a_film_does_not_wait_for_some_of_its_receivers() {
+    let Some(film) = film("some-away") else {
+        return;
+    };
+    let (one, other) = (pair(FakeMirror::tv), pair(FakeMirror::tv));
+    let ([lost, later], [stays, _]) = (one.clone(), other.clone());
+    let input = InputSpec::Path(film.clone().into());
+    let show = Show::start(input, vec![one, other]);
+    show.wait("the film", |(_, e)| match e {
+        Event::Stats(s) if s.position? >= START + secs(2) => Some(()),
+        _ => None,
+    });
+    lost.vanish();
+    show.wait_for(ReceiverState::Lost);
+    show.back.store(true, Ordering::Release);
+    show.wait_for(ReceiverState::Reconnected);
+    std::thread::sleep(secs(2));
+    steady("the one that stays", &stays);
+    steady("the one that comes back", &later);
+    let positions = show.positions();
+    let ahead = |w: &[(Instant, Duration)]| w[1].1 > w[0].1;
+    assert!(positions.windows(2).all(ahead), "{positions:?}");
+    show.end();
+    std::fs::remove_dir_all(film.parent().unwrap()).unwrap();
+}

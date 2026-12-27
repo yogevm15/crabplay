@@ -17,7 +17,8 @@
 //!    (`FfmpegInput`). ffmpeg is only located when needed.
 //! 4. Push every frame through the fanout; while a receiver wants a
 //!    keyframe, ask the input for one. A receiver that drops out is
-//!    reconnected meanwhile (`rejoin`).
+//!    reconnected meanwhile (`rejoin`). While none is left, a file waits, and
+//!    then goes on where the last one was lost ([`Place`]).
 //! 5. Tear down on EOF (after one playout delay, so the tail plays), on a
 //!    stop request, or when every receiver has ended the session. Every
 //!    sink's `stop()` runs and the input finishes (ffmpeg is reaped).
@@ -63,6 +64,8 @@ use crate::types::{EncodePlan, VideoPlan};
 use crate::util::ratio::Ratio;
 use crate::util::time::ticks_to_duration;
 
+#[cfg(all(test, feature = "ffmpeg"))]
+mod away;
 #[cfg(test)]
 pub mod contract;
 mod files;
@@ -233,6 +236,8 @@ fn probe_input(ffmpeg: &Path, url: &OsString) -> InputInfo {
 /// What has to be left of a file where it starts. Less is over before anybody
 /// sees that it plays, and some receivers do not begin it.
 const LEFT: Duration = Duration::from_secs(2);
+/// How often a file that waits looks for a receiver.
+const LOOK: Duration = Duration::from_millis(20);
 
 /// Where a file of this `length` starts that is wanted from `at` on.
 fn start(at: Duration, length: Option<Duration>) -> Duration {
@@ -244,26 +249,63 @@ fn start(at: Duration, length: Option<Duration>) -> Duration {
 
 /// Follows how far a file was sent as a picture.
 struct Place {
-    start: Duration,
     length: Duration,
     looped: bool,
+    /// Where it started, or went on after it had waited, and what the
+    /// timestamps say there.
+    start: Duration,
+    begin: Duration,
     /// Pictures that receivers got, and the position then.
     seen: (u64, Duration),
+    /// No receiver is there.
+    waits: bool,
 }
 
 impl Place {
-    /// The position once the picture `played` after the start was made, and the
-    /// receivers got so many `pictures` in all.
+    fn new(start: Duration, length: Duration, looped: bool) -> Place {
+        Place {
+            length,
+            looped,
+            start,
+            begin: Duration::ZERO,
+            seen: (0, start),
+            waits: false,
+        }
+    }
+
+    /// The position of the picture with the timestamp `played`.
+    fn of(&self, played: Duration) -> Duration {
+        let at = self.start + played.saturating_sub(self.begin);
+        match self.looped {
+            true => Duration::from_nanos((at.as_nanos() % self.length.as_nanos()) as u64),
+            false => at.min(self.length),
+        }
+    }
+
+    /// The position once the picture `played` was made, and the receivers got
+    /// so many `pictures` in all.
     fn after(&mut self, played: Duration, pictures: u64) -> Duration {
-        if pictures > self.seen.0 {
-            let at = self.start + played;
-            let at = match self.looped {
-                true => Duration::from_nanos((at.as_nanos() % self.length.as_nanos()) as u64),
-                false => at.min(self.length),
-            };
-            self.seen = (pictures, at);
+        if pictures > self.seen.0 && !self.waits {
+            self.seen = (pictures, self.of(played));
         }
         self.seen.1
+    }
+
+    /// Has the file wait, now that the picture `played` is made: it goes on
+    /// from where a receiver last showed it, `missed` ago. It takes a while to
+    /// notice that one is gone.
+    fn wait(&mut self, played: Duration, missed: Option<Duration>) {
+        let shown = played.saturating_sub(missed.unwrap_or(played));
+        let end = self.length.saturating_sub(LEFT);
+        self.start = self.of(shown).min(end);
+        self.seen.1 = self.start;
+        self.waits = true;
+    }
+
+    /// It goes on; the timestamps do from `begin`.
+    fn go_on(&mut self, begin: Duration) {
+        self.begin = begin;
+        self.waits = false;
     }
 }
 
@@ -965,12 +1007,7 @@ fn play_with(
     };
     let place = input.contents.duration.map(|length| {
         let start = start(opts.start_at, Some(length));
-        Place {
-            start,
-            length,
-            looped: opts.looped,
-            seen: (0, start),
-        }
+        Place::new(start, length, opts.looped)
     });
     let opened = open_input(
         route, &opts, &d, &input, audio, &sinks, frames, &mut tools, ctx,
@@ -1240,6 +1277,10 @@ fn stream(
         if stop.requested() {
             break EndReason::Interrupted;
         }
+        if fanout.active() == 0 {
+            debug!("every receiver ended the session");
+            break EndReason::ReceiversGone;
+        }
         if ctx.events.active() && Instant::now() >= next_stats {
             next_stats = Instant::now() + STATS_INTERVAL;
             let sinks = fanout.stats();
@@ -1253,7 +1294,23 @@ fn stream(
                 &sinks,
             )));
         }
-        match input.next_frame() {
+        let next = match &mut place {
+            Some(place) if fanout.is_away() => {
+                if !place.waits {
+                    place.wait(played, fanout.shown().map(|at| at.elapsed()));
+                    info!("no receiver is left; the file waits at {:?}", place.start);
+                    next_stats = Instant::now();
+                }
+                std::thread::sleep(LOOK);
+                continue;
+            }
+            Some(place) if place.waits => input.restart(place.start).and_then(|begin| {
+                place.go_on(begin);
+                input.next_frame()
+            }),
+            _ => input.next_frame(),
+        };
+        match next {
             Ok(Some(f)) => {
                 if f.track == TrackKind::Video {
                     frames[0] += 1;
@@ -1265,10 +1322,6 @@ fn stream(
                 fanout.push(&f);
                 input.want_keyframe(fanout.keyframe_wanted());
                 input.network_wait(fanout.backlog());
-                if fanout.active() == 0 {
-                    debug!("every receiver ended the session");
-                    break EndReason::ReceiversGone;
-                }
             }
             Ok(None) if stop.requested() => break EndReason::Interrupted,
             Ok(None) => break EndReason::Eof,
@@ -1569,12 +1622,7 @@ mod tests {
     #[test]
     fn a_position_waits_for_receivers_and_starts_over_with_the_file() {
         let secs = Duration::from_secs;
-        let place = |looped| Place {
-            start: secs(50),
-            length: secs(60),
-            looped,
-            seen: (0, secs(50)),
-        };
+        let place = |looped| Place::new(secs(50), secs(60), looped);
         let mut looped = place(true);
         // Seconds played, pictures that arrived, and the position.
         for (played, pictures, expected) in [
@@ -1590,6 +1638,25 @@ mod tests {
         }
         // Lengths are not exact.
         assert_eq!(place(false).after(secs(11), 1), secs(60));
+        // It goes on where it was seen, also when that is in the last round.
+        looped.wait(secs(131), Some(secs(3)));
+        assert_eq!(
+            (looped.start, looped.after(secs(131), 95)),
+            (secs(58), secs(58))
+        );
+        looped.go_on(secs(132));
+        assert_eq!(looped.after(secs(131), 95), secs(58));
+        assert_eq!(looped.after(secs(136), 96), secs(2));
+        // It is lost again before it shows anything.
+        looped.wait(secs(133), Some(secs(200)));
+        assert_eq!(looped.start, secs(58));
+        // Something has to be left.
+        let mut film = place(false);
+        film.wait(secs(9), Some(Duration::ZERO));
+        assert_eq!(film.start, secs(58));
+        film.go_on(secs(10));
+        film.wait(secs(11), None);
+        assert_eq!(film.start, secs(58));
     }
 
     #[test]

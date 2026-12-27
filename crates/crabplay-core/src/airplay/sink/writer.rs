@@ -97,6 +97,7 @@ impl Queue {
             sent: self.sent,
             bytes_sent: self.bytes_sent,
             dropped: self.dropped,
+            shown: None,
         }
     }
 

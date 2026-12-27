@@ -329,9 +329,13 @@ fn notices_a_loss(receiver: &impl Screen) {
     let mut session = Session::start(receiver, None);
     session.play(0..=9, 1_000).unwrap();
     receiver.vanish();
+    let vanished = Instant::now();
     let pictures = NOTICED.as_secs() as u32 * FPS;
     let e = session.play(10..=pictures, 1_000).unwrap_err();
     assert!(is_loss(&e), "{e:?}");
+    // What it missed by then is known, too: a file goes back that far.
+    let shown = session.progress.shown;
+    assert!(shown.is_none_or(|at| at < vanished + frame()), "{shown:?}");
     // Nobody is there to say goodbye to.
     let _ = session.stop();
 }

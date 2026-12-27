@@ -409,6 +409,11 @@ impl Stream {
         self.lock().paused = paused;
     }
 
+    /// Notes that the renderer shows what was captured at `at`.
+    pub fn set_shown(&self, at: Option<Instant>) {
+        self.lock().progress.shown = at;
+    }
+
     pub fn progress(&self) -> VideoProgress {
         let st = self.lock();
         // What the network makes up for by itself is no reason to send less.

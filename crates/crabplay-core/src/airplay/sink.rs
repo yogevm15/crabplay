@@ -273,11 +273,8 @@ impl Shared {
         *self.last_answer.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
     }
 
-    fn silent_for(&self) -> Duration {
-        self.last_answer
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .elapsed()
+    fn last_answer(&self) -> Instant {
+        *self.last_answer.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -823,7 +820,7 @@ impl<S: ControlStream> Sink for MirrorSink<S> {
             return Err(e);
         }
         if self.media.is_some() {
-            let silent = self.shared.silent_for();
+            let silent = self.shared.last_answer().elapsed();
             if silent >= self.feedback_timeout {
                 return Err(Error::timeout(format!(
                     "airplay: no answer to /feedback for {:.0} s",
@@ -853,7 +850,10 @@ impl<S: ControlStream> Sink for MirrorSink<S> {
     }
 
     fn video_progress(&self) -> VideoProgress {
-        self.shared.queue().progress(Instant::now())
+        VideoProgress {
+            shown: Some(self.shared.last_answer()),
+            ..self.shared.queue().progress(Instant::now())
+        }
     }
 
     fn stop(&mut self) -> Result<()> {

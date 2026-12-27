@@ -325,7 +325,9 @@ impl Options {
     }
 
     /// How long a receiver whose connection was lost is reconnected
-    /// (default 120 s; zero: never).
+    /// (default 120 s; zero: never). A file that is sent as a picture waits
+    /// meanwhile, unless another receiver is still there or it has no length;
+    /// everything else goes on.
     pub fn reconnect(mut self, window: Duration) -> Self {
         self.reconnect = window;
         self

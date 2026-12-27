@@ -105,6 +105,15 @@ pub trait Input: Send {
         false
     }
 
+    /// Goes on from `at` in the file that it reads. The timestamps go on, too:
+    /// returns that of the place.
+    fn restart(&mut self, at: Duration) -> Result<Duration> {
+        Err(Error::usage(format!(
+            "{} cannot go to {at:?}",
+            self.describe()
+        )))
+    }
+
     /// For logs: `"ffmpeg (X264)"`, ...
     fn describe(&self) -> String;
 
@@ -219,15 +228,16 @@ fn stderr_level() -> (&'static str, Level) {
 #[cfg(feature = "ffmpeg")]
 pub struct FfmpegInput {
     run: Run,
-    /// What to run once that is over ([`Source::afterwards`]).
-    next: Option<(PathBuf, Invocation)>,
+    bin: PathBuf,
+    probe: ffmpeg::Probe,
+    plan: EncodePlan,
+    /// What `run` reads.
+    source: Source,
     /// The time at which `run` began, and that of the newest frame.
     begin: Duration,
     end: Duration,
     info: StreamInfo,
     encoder: crate::types::Encoder,
-    /// ffmpeg captures a device.
-    capture: bool,
     stop: Stop,
 }
 
@@ -241,20 +251,31 @@ impl FfmpegInput {
         plan: &EncodePlan,
         stop: Stop,
     ) -> Result<FfmpegInput> {
-        let build = |source: &Source| ffmpeg::build(source, plan, probe, stderr_level().0);
-        let inv = build(source)?;
-        let next = source.afterwards().map(|next| build(&next)).transpose()?;
+        let inv = ffmpeg::build(source, plan, probe, stderr_level().0)?;
         let run = Run::start(bin, &inv, &stop)?;
         Ok(FfmpegInput {
             info: run.reader.info().clone(),
             run,
-            next: next.map(|next| (bin.to_owned(), next)),
+            bin: bin.to_owned(),
+            probe: probe.clone(),
+            plan: plan.clone(),
+            source: source.clone(),
             begin: Duration::ZERO,
             end: Duration::ZERO,
             encoder: inv.encoder,
-            capture: matches!(source, Source::Args(_)),
             stop,
         })
+    }
+
+    /// Goes on with `source` where the timestamps are.
+    fn go_on(&mut self, source: Source) -> Result<()> {
+        let inv = ffmpeg::build(&source, &self.plan, &self.probe, stderr_level().0)?;
+        // The last picture has its time, too.
+        let fps = self.info.video.fps.as_f64();
+        self.begin = self.end + Duration::from_secs_f64(1.0 / fps.max(1.0));
+        self.run = Run::start(&self.bin, &inv, &self.stop)?;
+        self.source = source;
+        Ok(())
     }
 
     fn rate(&self, track: TrackKind) -> u32 {
@@ -283,14 +304,11 @@ impl Input for FfmpegInput {
                 }
                 Ok(None) if self.stop.requested() => return Ok(None),
                 Ok(None) => {
-                    let Some((bin, next)) = self.next.take() else {
+                    let Some(next) = self.source.afterwards() else {
                         return Ok(None);
                     };
                     self.run.finish(true)?;
-                    // The last picture has its time, too.
-                    let fps = self.info.video.fps.as_f64();
-                    self.begin = self.end + Duration::from_secs_f64(1.0 / fps.max(1.0));
-                    self.run = Run::start(&bin, &next, &self.stop)?;
+                    self.go_on(next)?;
                 }
                 Err(e) if self.stop.requested() => {
                     debug!("demuxer after stop request: {e}");
@@ -301,8 +319,15 @@ impl Input for FfmpegInput {
         }
     }
 
+    fn restart(&mut self, at: Duration) -> Result<Duration> {
+        self.run.finish(false)?;
+        self.go_on(self.source.from(at))?;
+        Ok(self.begin)
+    }
+
     fn runs_ahead(&self) -> bool {
-        self.capture
+        // Whatever ffmpeg captures.
+        matches!(self.source, Source::Args(_))
     }
 
     fn describe(&self) -> String {
@@ -980,7 +1005,8 @@ mod ffmpeg_tests {
     use crate::media::ffmpeg::tests::{plan, real_ffmpeg};
 
     /// Plays a film of six seconds, of which the last two are neither black
-    /// nor silent, over and over, but from its fifth second on.
+    /// nor silent, over and over, but from its fifth second on: at once, or
+    /// after a while of its beginning.
     #[test]
     fn a_looped_film_starts_part_way() {
         let Some((bin, probe)) = real_ffmpeg() else {
@@ -996,27 +1022,38 @@ mod ffmpeg_tests {
             .arg(&film)
             .status();
         assert!(made.unwrap().success());
-        let play = |name: &str| {
-            let url = dir.join(name);
-            if url != film {
-                let copied = ffmpeg::command(&bin)
-                    .args(["-v", "error", "-i"])
-                    .arg(&film)
-                    .args(["-c", "copy"])
-                    .arg(&url)
-                    .status();
-                assert!(copied.unwrap().success());
-            }
+        for name in ["film.mkv", "film.ts"] {
+            let copied = ffmpeg::command(&bin)
+                .args(["-v", "error", "-i"])
+                .arg(&film)
+                .args(["-c", "copy"])
+                .arg(dir.join(name))
+                .status();
+            assert!(copied.unwrap().success());
+        }
+        let fifth = Duration::from_secs(5);
+        let play = |name: &str, at_once: bool| {
             let source = Source::Url {
-                url: url.into(),
+                url: dir.join(name).into(),
                 realtime: true,
-                start: Duration::from_secs(5),
+                start: if at_once { fifth } else { Duration::ZERO },
                 looped: true,
                 mpeg: name.ends_with(".ts"),
             };
             let mut input =
                 FfmpegInput::start(&bin, &probe, &source, &plan(), Stop::new()).unwrap();
             let rate = input.info().audio.as_ref().unwrap().sample_rate;
+            let mut begin = Duration::ZERO;
+            if !at_once {
+                let mut last = Duration::ZERO;
+                while last < Duration::from_secs(1) {
+                    let frame = input.next_frame().unwrap().unwrap();
+                    let rate = input.rate(frame.track);
+                    last = last.max(ticks_to_duration(frame.pts, rate));
+                }
+                begin = input.restart(fifth).unwrap();
+                assert!(begin > last);
+            }
             // When there is something to see and to hear.
             let mut times = [Vec::new(), Vec::new()];
             let mut samples = 0;
@@ -1034,7 +1071,8 @@ mod ffmpeg_tests {
                         (&mut times[1], rate, something)
                     }
                 };
-                let at = ticks_to_duration(frame.pts, rate).as_secs_f64();
+                let at = ticks_to_duration(frame.pts, rate).as_secs_f64() - begin.as_secs_f64();
+                assert!(at > -0.001, "{name}: back in time");
                 if at > 6.0 {
                     break;
                 }
@@ -1046,10 +1084,12 @@ mod ffmpeg_tests {
             (times, samples as f64 / f64::from(rate))
         };
         std::thread::scope(|scope| {
-            for name in ["film.mp4", "film.mkv", "film.ts"] {
+            let films = ["film.mp4", "film.mkv", "film.ts"];
+            let ways = |name| [(name, true), (name, false)];
+            for (name, at_once) in films.into_iter().flat_map(ways) {
                 let play = &play;
                 scope.spawn(move || {
-                    let (times, seconds) = play(name);
+                    let (times, seconds) = play(name, at_once);
                     let near = |a: f64, b: f64| (a - b).abs() < 0.2;
                     assert!(near(seconds, 6.0), "{name}: {seconds} s of sound");
                     for times in times {

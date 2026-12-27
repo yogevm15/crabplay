@@ -183,6 +183,8 @@ pub struct State {
     sent: u64,
     bytes_sent: u64,
     dropped: u64,
+    /// When the receiver last said something.
+    pub heard: Option<Instant>,
 }
 
 impl Shared {
@@ -326,6 +328,7 @@ impl State {
             sent: self.sent,
             bytes_sent: self.bytes_sent,
             dropped: self.dropped,
+            shown: self.heard,
         }
     }
 }

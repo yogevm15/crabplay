@@ -575,7 +575,12 @@ fn converse(shared: &Shared, link: Link) {
     } = link;
     let mut asked = Instant::now();
     let end = loop {
-        if shared.lock().stopping {
+        let stopping = {
+            let mut st = shared.lock();
+            st.heard = Some(control.heard());
+            st.stopping
+        };
+        if stopping {
             if let Err(e) = tear_down(&mut control) {
                 debug!("miracast: teardown: {e}");
             }

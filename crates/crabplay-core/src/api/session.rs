@@ -333,7 +333,7 @@ impl Session {
             .collect()
     }
 
-    /// The latest counters (once a second while frames flow).
+    /// The latest counters (once a second while a picture is sent).
     pub fn stats(&self) -> Option<Stats> {
         self.shared.lock().stats.clone()
     }
