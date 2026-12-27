@@ -4,6 +4,7 @@
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
 
 use crabplay_client::{Failure, Job, Msg, Rates, Reason};
 use crabplay_core::{Device, Options, ScreenSource, Shareable};
@@ -56,6 +57,9 @@ pub struct State {
     /// What can be shared; `None` until that is known.
     pub tiles: Option<Vec<Tile>>,
     pub chosen_tile: Option<Tile>,
+    /// The previews of all there was since the page opened: a window that is
+    /// minimized comes back.
+    pictures: Vec<(ScreenSource, Option<Area>, Arc<[u8]>)>,
     /// Replaces the pages while there is one.
     pub session: Option<Session>,
     pub notice: Option<Notice>,
@@ -188,7 +192,23 @@ pub struct Tile {
     pub picture: Option<Arc<[u8]>>,
     /// Where a screen is on the desktop. Screens are only counted: without
     /// this, unplugging one would make another one take its place.
-    area: Option<(i32, i32, u32, u32)>,
+    area: Option<Area>,
+}
+
+/// The left and top edge, the width and the height.
+type Area = (i32, i32, u32, u32);
+
+fn area(of: &Shareable) -> Option<Area> {
+    match of {
+        Shareable::Screen {
+            x,
+            y,
+            width,
+            height,
+            ..
+        } => Some((*x, *y, *width, *height)),
+        _ => None,
+    }
 }
 
 impl Tile {
@@ -210,29 +230,17 @@ pub fn tiles(found: &[Shareable], own: &ScreenSource) -> Vec<Tile> {
     numbered
         .filter(|(s, _)| s.source() != own)
         .filter_map(|(shareable, n)| {
-            let (title, area) = match shareable {
-                Shareable::Screen {
-                    x,
-                    y,
-                    width,
-                    height,
-                    ..
-                } => {
-                    let title = if alone {
-                        t().entire_screen.to_owned()
-                    } else {
-                        with(t().screen_number, &n.to_string())
-                    };
-                    (title, Some((*x, *y, *width, *height)))
-                }
-                Shareable::Window { title, .. } => (title.clone(), None),
+            let title = match shareable {
+                Shareable::Screen { .. } if alone => t().entire_screen.to_owned(),
+                Shareable::Screen { .. } => with(t().screen_number, &n.to_string()),
+                Shareable::Window { title, .. } => title.clone(),
                 _ => return None,
             };
             Some(Tile {
                 source: shareable.source().clone(),
                 title,
                 picture: None,
-                area,
+                area: area(shareable),
             })
         })
         .collect()
@@ -300,6 +308,7 @@ pub struct Session {
     pub rates: Rates,
     health: Health,
     pub details: bool,
+    since: Instant,
     /// Seconds spent connecting.
     waiting: u32,
     /// The user has entered a PIN.
@@ -315,9 +324,16 @@ impl Session {
             rates: Rates::default(),
             health: Health::default(),
             details: false,
+            since: Instant::now(),
             waiting: 0,
             answered: false,
         }
+    }
+
+    /// Whether a click may still be the second one of a double click that
+    /// started this: the button that stops it is where the other one was.
+    pub fn just_started(&self, double_click: Duration) -> bool {
+        self.since.elapsed() < double_click
     }
 
     /// What happens, in one line.
@@ -490,6 +506,7 @@ impl State {
             ffmpeg,
             tiles: None,
             chosen_tile: None,
+            pictures: Vec::new(),
             session: None,
             notice: None,
             prompt: None,
@@ -712,16 +729,17 @@ impl State {
         self.page = page;
         self.tiles = None;
         self.chosen_tile = None;
+        self.pictures.clear();
     }
 
     /// What can be shared now. The first screen is chosen when the page
     /// opens. Never later: when the chosen window is closed, the user has to
     /// say what to show instead.
     pub fn offer(&mut self, mut tiles: Vec<Tile>) {
-        for old in self.tiles.iter().flatten() {
-            if let Some(new) = tiles.iter_mut().find(|t| t.is(old)) {
-                new.picture = old.picture.clone();
-            }
+        for tile in &mut tiles {
+            let mut pictures = self.pictures.iter();
+            let its = pictures.find(|(of, area, _)| *of == tile.source && *area == tile.area);
+            tile.picture = its.map(|(.., picture)| picture.clone());
         }
         self.chosen_tile = match (&self.tiles, &self.chosen_tile) {
             (None, _) => tiles.first().filter(|t| t.is_screen()).cloned(),
@@ -731,11 +749,13 @@ impl State {
         self.tiles = Some(tiles);
     }
 
-    pub fn picture(&mut self, of: &ScreenSource, picture: Arc<[u8]>) {
+    pub fn picture(&mut self, of: &Shareable, picture: Arc<[u8]>) {
+        let (source, area) = (of.source(), area(of));
         let mut tiles = self.tiles.iter_mut().flatten();
-        if let Some(tile) = tiles.find(|t| t.source == *of) {
-            tile.picture = Some(picture);
+        if let Some(tile) = tiles.find(|t| t.source == *source && t.area == area) {
+            tile.picture = Some(picture.clone());
         }
+        self.pictures.push((source.clone(), area, picture));
     }
 
     pub fn choose_tile(&mut self, source: &ScreenSource) {
@@ -749,7 +769,6 @@ impl State {
     /// what this returns.
     pub fn begin(&mut self, what: What, to: Receiver) -> (Job, Options, bool) {
         use crabplay_core::Encoder;
-        use std::time::Duration;
 
         self.open(Page::Home);
         self.notice = None;
@@ -1192,7 +1211,7 @@ mod tests {
         s.offer(all(&[screen(1), window(7, "Mail")]));
         assert_eq!(title(&s).as_deref(), Some("Entire screen"));
         s.choose_tile(&mail);
-        s.picture(&mail, [1, 2].into());
+        s.picture(&window(7, "Mail"), [1, 2].into());
         // Another title, but the same window.
         s.offer(all(&[screen(1), window(8, "Mail"), window(7, "Mail (3)")]));
         assert_eq!(title(&s).as_deref(), Some("Mail (3)"));
@@ -1212,6 +1231,45 @@ mod tests {
         }
         s.offer(all(&[left]));
         assert_eq!(title(&s), None);
+    }
+
+    #[test]
+    fn a_window_that_comes_back_still_has_its_picture() {
+        let has = |s: &State| -> Vec<bool> {
+            let tiles = s.tiles.iter().flatten();
+            tiles.map(|t| t.picture.is_some()).collect()
+        };
+        let mut s = State::new(Settings::default(), Ffmpeg::Ready);
+        s.open(Page::Share);
+        let mail = window(7, "Mail");
+        s.offer(all(&[screen(1), mail.clone()]));
+        s.picture(&screen(1), [1].into());
+        s.picture(&mail, [2].into());
+        // Minimized, and restored.
+        s.offer(all(&[screen(1)]));
+        s.offer(all(&[screen(1), mail.clone()]));
+        assert_eq!(has(&s), [true, true]);
+        // Another screen is the first one now: the picture is not of it.
+        let mut other = screen(1);
+        if let Shareable::Screen { width, .. } = &mut other {
+            *width = 1280;
+        }
+        s.offer(all(&[other.clone(), mail]));
+        assert_eq!(has(&s), [false, true]);
+        s.picture(&screen(1), [1].into());
+        assert_eq!(has(&s), [false, true]);
+        s.picture(&other, [3].into());
+        assert_eq!(has(&s), [true, true]);
+    }
+
+    #[test]
+    fn a_double_click_does_not_stop_what_it_started() {
+        let mut s = state(&["TV"], None);
+        let tv = s.ready().unwrap().clone();
+        s.begin(What::Video("a.mp4".into()), tv);
+        let session = s.session.unwrap();
+        assert!(session.just_started(Duration::from_secs(60)));
+        assert!(!session.just_started(Duration::ZERO));
     }
 
     #[test]

@@ -4,6 +4,8 @@
 
 #[cfg(feature = "h264")]
 pub mod builtin;
+#[cfg(feature = "ffmpeg")]
+pub mod capture;
 pub mod clock;
 #[cfg(feature = "h264")]
 pub mod convert;
@@ -14,10 +16,12 @@ pub mod h264;
 #[cfg(feature = "h264")]
 pub mod h264enc;
 pub mod input;
-#[cfg(all(target_os = "linux", feature = "portal"))]
+#[cfg(feature = "ffmpeg")]
 pub mod live;
 #[cfg(feature = "ffmpeg")]
 pub mod mkv;
+#[cfg(feature = "ffmpeg")]
+pub mod nut;
 pub mod pacer;
 pub mod packet;
 #[cfg(all(target_os = "linux", feature = "portal"))]

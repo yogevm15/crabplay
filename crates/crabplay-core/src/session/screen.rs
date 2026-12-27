@@ -4,8 +4,11 @@
 //!   desktop's ScreenCast portal and PipeWire (`media::portal`); [`play`]
 //!   encodes the frames with ffmpeg (`media::live`) or, without one, the
 //!   built-in encoder.
-//! - **ffmpeg** (elsewhere): [`play`] with ffmpeg input arguments for this
-//!   OS (`media::screencap`: x11grab, ddagrab/gfxcapture, avfoundation).
+//! - **ffmpeg** (elsewhere): ffmpeg input arguments for this OS
+//!   (`media::screencap`: x11grab, ddagrab/gfxcapture, avfoundation).
+//!   [`play`] encodes the frames as it does the portal's
+//!   (`media::capture`), or leaves everything to one ffmpeg when that
+//!   captures the sound, too.
 
 use super::*;
 #[cfg(all(target_os = "linux", feature = "portal"))]
@@ -130,7 +133,9 @@ fn screen_ffmpeg(_target: ScreenTarget, _opts: PlayOptions, _ctx: &Ctx) -> Resul
 /// The ffmpeg engine: [`play`] with this OS's capture arguments.
 #[cfg(feature = "ffmpeg")]
 fn screen_ffmpeg(target: ScreenTarget, opts: PlayOptions, ctx: &Ctx) -> Result<()> {
+    use crate::media::capture::{FfmpegCapture, PIX_FMT};
     use crate::media::screencap;
+    use crate::opts::RawVideoSpec;
     /// ffmpeg's capture devices struggle beyond this without a choice.
     const FFMPEG_FPS: Ratio = Ratio::integer(30);
 
@@ -174,19 +179,41 @@ fn screen_ffmpeg(target: ScreenTarget, opts: PlayOptions, ctx: &Ctx) -> Result<(
         warn!("screen: {n}");
     }
     info!("screen: ffmpeg {}", input.args.join(" "));
+    let size = opts.size.unwrap_or(DEFAULT_SIZE);
+    let (raw_video, frames, spec) = if input.audio {
+        let args = input.args.into_iter().map(OsString::from).collect();
+        (None, Frames::none(), InputSpec::FfmpegArgs(args))
+    } else {
+        let video = RawVideoSpec {
+            size: Size {
+                width: (size.width & !1).max(2),
+                height: (size.height & !1).max(2),
+            },
+            fps: Ratio::integer(capture_fps(fps)),
+            pix_fmt: PIX_FMT.to_owned(),
+        };
+        let bin = crate::media::ffmpeg::locate(opts.ffmpeg.as_deref())?;
+        let (keyframe, stop) = (Arc::<AtomicBool>::default(), ctx.stop.clone());
+        let source = FfmpegCapture::start(&bin, &input.args, &video, keyframe.clone(), stop)?;
+        let frames = Frames {
+            source: Box::new(source),
+            keyframe,
+        };
+        (Some(video), frames, InputSpec::Frames)
+    };
     play(
         PlayOptions {
-            size: Some(opts.size.unwrap_or(DEFAULT_SIZE)),
+            size: Some(size),
             fps: Some(fps),
-            no_audio: opts.no_audio || !input.audio,
+            no_audio: !input.audio,
             looped: false,
             realtime: Some(false),
-            raw_video: None,
+            raw_video,
             raw_audio: None,
-            input: InputSpec::FfmpegArgs(input.args.into_iter().map(OsString::from).collect()),
+            input: spec,
             ..opts
         },
-        Frames::none(),
+        frames,
         ctx,
     )
     .map_err(|e| match (e.code(), e.device()) {
@@ -194,4 +221,75 @@ fn screen_ffmpeg(target: ScreenTarget, opts: PlayOptions, ctx: &Ctx) -> Result<(
         (None, None) => e.with_code("capture-failed"),
         _ => e,
     })
+}
+
+#[cfg(all(test, feature = "ffmpeg"))]
+mod tests {
+    use super::*;
+    use crate::airplay::fake_mirror::{Behaviour, FakeMirror};
+    use crate::airplay::sink::connect_with;
+    use crate::media::capture::tests::still;
+    use crate::net::rtsp::RtspClient;
+
+    /// Nothing moves in the shared window, then the receiver is switched
+    /// off.
+    #[test]
+    fn a_still_window_is_shown_until_the_receiver_is_gone() {
+        let Some((source, video, keyframe)) = still(600) else {
+            return;
+        };
+        let fake = FakeMirror::start(Behaviour::default());
+        let opts = PlayOptions {
+            size: Some(video.size),
+            fps: Some(video.fps),
+            raw_video: Some(video),
+            no_audio: true,
+            encoder: Encoder::X264,
+            ..crate::Options::new()
+                .to(fake.addr.to_string())
+                .play_options(InputSpec::Frames)
+        };
+        let ctx = Ctx::new(crate::storage::Storage::memory());
+        let mut rejoin = Rejoin::system(Duration::from_millis(500), &ctx);
+        rejoin.connect = Arc::new(|_, _| Err(Error::timeout("no answer")));
+        let (addr, secret) = (fake.addr, fake.secret.clone());
+        let session = std::thread::spawn(move || {
+            let connect = move |_: &Target, m: &MirrorOptions| -> Result<Box<dyn Sink>> {
+                Ok(Box::new(connect_with("fake".into(), m, |_| {
+                    let socket = std::net::TcpStream::connect(addr)?;
+                    Ok((RtspClient::new(socket), addr, secret.clone(), true))
+                })?))
+            };
+            let frames = Frames {
+                source: Box::new(source),
+                keyframe,
+            };
+            play_with(opts, frames, &connect, &ctx, &rejoin)
+        });
+        let t0 = Instant::now();
+        while fake.rec().video.len() < 10 {
+            assert!(!session.is_finished(), "{:?}", session.join());
+            assert!(t0.elapsed() < Duration::from_secs(30), "nothing is shown");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        fake.vanish();
+        let e = session.join().unwrap().unwrap_err();
+        assert_eq!(
+            (e.code(), e.device()),
+            (Some("connection-lost"), Some("fake")),
+            "{e}"
+        );
+        assert!(rejoin::is_loss(&e));
+    }
+
+    #[test]
+    fn a_receiver_that_refuses_is_not_lost() {
+        let failed = |e| receiver_failed("TV".into(), e);
+        assert_eq!(failed(Error::protocol("no")).code(), None);
+        let e = failed(Error::closed("no").with_code("fairplay-required"));
+        assert_eq!(
+            (e.code(), e.device()),
+            (Some("fairplay-required"), Some("TV"))
+        );
+    }
 }

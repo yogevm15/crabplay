@@ -11,12 +11,13 @@ use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use crate::error::{Error, Result};
 use crate::log::Level;
-use crate::types::{AudioCodec, AudioPlan, EncodePlan, Encoder, TrackKind, VideoCodec};
+use crate::types::{AudioCodec, AudioPlan, EncodePlan, Encoder, TrackKind, VideoCodec, VideoPlan};
 use crate::util::ratio::Ratio;
 
 /// Environment variable naming the ffmpeg binary.
@@ -153,13 +154,20 @@ pub fn parse_version(text: &str) -> Option<(u32, u32)> {
 }
 
 /// Parses `-encoders` / `-filters` output: after the `------` line, each
-/// line is `FLAGS NAME ...`.
+/// line is `FLAGS NAME ...`. ffmpeg before 8.1 has no such line between the
+/// legend and the filters, which are the lines with a third field `A->V`.
 pub fn parse_listing(text: &str) -> BTreeSet<String> {
+    let separator = |l: &&str| l.trim_start().starts_with("---");
+    let headed = text.lines().any(|l| separator(&l));
     text.lines()
-        .skip_while(|l| !l.trim_start().starts_with("---"))
-        .skip(1)
-        .filter_map(|l| l.split_whitespace().nth(1))
-        .map(str::to_owned)
+        .skip_while(|l| headed && !separator(l))
+        .skip(usize::from(headed))
+        .filter_map(|l| {
+            let mut fields = l.split_whitespace().skip(1);
+            let name = fields.next()?;
+            let listed = headed || fields.next().is_some_and(|f| f.contains("->"));
+            listed.then(|| name.to_owned())
+        })
         .collect()
 }
 
@@ -172,6 +180,7 @@ pub fn encoder_name(encoder: Encoder, codec: VideoCodec) -> Option<&'static str>
         (VideoCodec::H264, VideoToolbox) => "h264_videotoolbox",
         (VideoCodec::H264, Nvenc) => "h264_nvenc",
         (VideoCodec::H264, Qsv) => "h264_qsv",
+        (VideoCodec::H264, Amf) => "h264_amf",
         (VideoCodec::H264, Vaapi) => "h264_vaapi",
         (VideoCodec::H264, MediaFoundation) => "h264_mf",
     })
@@ -180,11 +189,11 @@ pub fn encoder_name(encoder: Encoder, codec: VideoCodec) -> Option<&'static str>
 /// Picks a concrete encoder. `Auto` prefers the software encoder (its
 /// output is the most predictable: no B-frames, stable SPS), then the
 /// hardware encoders in a fixed order. Hardware encoders can be listed by
-/// `-encoders` without a usable device; that shows up when ffmpeg starts.
+/// `-encoders` without a usable device; [`working`] tells.
 pub fn resolve_encoder(requested: Encoder, codec: VideoCodec, probe: &Probe) -> Result<Encoder> {
     use Encoder::*;
     let candidates: &[Encoder] = match requested {
-        Auto => &[X264, VideoToolbox, Nvenc, Qsv, MediaFoundation, Vaapi],
+        Auto => &[X264, VideoToolbox, Nvenc, Qsv, Amf, MediaFoundation, Vaapi],
         _ => std::slice::from_ref(&requested),
     };
     for &e in candidates {
@@ -199,6 +208,125 @@ pub fn resolve_encoder(requested: Encoder, codec: VideoCodec, probe: &Probe) -> 
             encoder_name(e, codec).unwrap_or("?")
         ),
     }))
+}
+
+/// The hardware encoders worth a trial on this system, best first; VA-API,
+/// which has devices to choose from, is not one of them.
+pub fn hardware() -> &'static [Encoder] {
+    if cfg!(windows) {
+        // Media Foundation finds whatever encoder a driver brings.
+        &[
+            Encoder::Nvenc,
+            Encoder::Qsv,
+            Encoder::Amf,
+            Encoder::MediaFoundation,
+        ]
+    } else if Path::new("/dev/nvidiactl").exists() {
+        &[Encoder::Nvenc]
+    } else {
+        &[]
+    }
+}
+
+/// The first of `candidates` that encodes a few frames for `plan` here.
+pub fn working(
+    ffmpeg: &Path,
+    probe: &Probe,
+    plan: &EncodePlan,
+    candidates: &[Encoder],
+) -> Option<Encoder> {
+    candidates.iter().copied().find(|&encoder| {
+        let result = resolve_encoder(encoder, plan.video.codec, probe)
+            .and_then(|_| trial(ffmpeg, probe, plan, encoder));
+        match &result {
+            Ok(()) => debug!("{encoder:?} works here"),
+            Err(e) => debug!("{encoder:?} does not work here: {e}"),
+        }
+        result.is_ok()
+    })
+}
+
+fn trial(ffmpeg: &Path, probe: &Probe, plan: &EncodePlan, encoder: Encoder) -> Result<()> {
+    /// Longer than a driver takes to load.
+    const TIMEOUT: Duration = Duration::from_secs(5);
+    let video = VideoPlan {
+        encoder,
+        ..plan.video.clone()
+    };
+    let black = format!(
+        "color=black:s={}x{}:r={}",
+        video.width, video.height, video.fps
+    );
+    let black = ["-f", "lavfi", "-t", "0.1", "-i", &black];
+    let plan = EncodePlan {
+        video,
+        audio: None,
+        ..plan.clone()
+    };
+    let source = Source::Args(black.map(OsString::from).into());
+    let args = build(&source, &plan, probe, "error")?.args;
+    let mut process = Process::spawn_logging(ffmpeg, &args, Level::Debug)?;
+    let stdout = process.take_stdout();
+    let (tx, ended) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(stdout.map(|mut out| std::io::copy(&mut out, &mut std::io::sink())));
+    });
+    match ended.recv_timeout(TIMEOUT) {
+        Ok(_) => process.wait().map(drop),
+        // Dropping the process kills it.
+        Err(_) => Err(Error::timeout("it hangs")),
+    }
+}
+
+/// What makes a hardware encoder fast and keep no frame back.
+pub fn hardware_options(encoder: Encoder) -> &'static [&'static str] {
+    match encoder {
+        Encoder::VideoToolbox => &["-realtime", "1", "-prio_speed", "1", "-profile:v", "high"],
+        Encoder::Nvenc => &[
+            "-preset",
+            "p1",
+            "-tune",
+            "ull",
+            "-zerolatency",
+            "1",
+            "-rc",
+            "cbr",
+            "-delay",
+            "0",
+            "-forced-idr",
+            "1",
+        ],
+        Encoder::Qsv => &[
+            "-preset",
+            "veryfast",
+            "-look_ahead",
+            "0",
+            "-async_depth",
+            "1",
+            "-forced_idr",
+            "1",
+        ],
+        Encoder::Amf => &[
+            "-usage",
+            "ultralowlatency",
+            "-quality",
+            "speed",
+            "-rc",
+            "cbr",
+        ],
+        // Without `-hw_encoding` it takes Microsoft's software encoder.
+        Encoder::MediaFoundation => &[
+            "-hw_encoding",
+            "1",
+            "-rate_control",
+            "cbr",
+            "-scenario",
+            "display_remoting",
+            "-flags",
+            "+low_delay",
+        ],
+        Encoder::Vaapi | Encoder::X264 | Encoder::Auto | Encoder::Builtin => &[],
+    }
 }
 
 /// Where ffmpeg reads from.
@@ -411,8 +539,8 @@ fn video_filter(w: u32, h: u32, fps: Option<Ratio>, encoder: Encoder) -> String 
     }
     match encoder {
         Encoder::Vaapi => f.push_str(",format=nv12,hwupload"),
-        Encoder::Qsv | Encoder::Nvenc | Encoder::VideoToolbox => f.push_str(",format=nv12"),
-        _ => f.push_str(",format=yuv420p"),
+        Encoder::X264 => f.push_str(",format=yuv420p"),
+        _ => f.push_str(",format=nv12"),
     }
     f
 }
@@ -461,31 +589,13 @@ fn push_video(
             ])
             .extend(["-keyint_min", &gop, "-sc_threshold", "0"]);
         }
-        Encoder::VideoToolbox => {
-            a.extend(["-realtime", "1", "-prio_speed", "1"])
-                .extend(["-profile:v", "high"]);
-        }
-        Encoder::Nvenc => {
-            a.extend(["-preset", "p1", "-tune", "ull", "-zerolatency", "1"])
-                .extend(["-rc", "cbr", "-delay", "0", "-forced-idr", "1"]);
-        }
-        Encoder::Qsv => {
-            a.extend([
-                "-preset",
-                "veryfast",
-                "-look_ahead",
-                "0",
-                "-async_depth",
-                "1",
-            ]);
-        }
         Encoder::Vaapi => {
             a.extend(["-rc_mode", "CBR"]);
         }
-        Encoder::MediaFoundation => {
-            a.extend(["-rate_control", "cbr", "-scenario", "display_remoting"]);
-        }
         Encoder::Auto | Encoder::Builtin => return Err(Error::usage("encoder not resolved")),
+        _ => {
+            a.extend(hardware_options(encoder));
+        }
     }
     Ok(())
 }
@@ -607,7 +717,6 @@ impl Process {
     }
 
     /// Like [`Process::spawn_logging`], with a pipe to its stdin.
-    #[cfg(all(target_os = "linux", feature = "portal"))]
     pub fn spawn_fed(
         ffmpeg: &Path,
         args: &[OsString],
@@ -860,8 +969,16 @@ pub(crate) mod tests {
         let text = "Encoders:\n V..... = Video\n ------\n V....D libx264              libx264 H.264\n A....D alac  ALAC\n";
         let set = parse_listing(text);
         assert_eq!(set.into_iter().collect::<Vec<_>>(), ["alac", "libx264"]);
-        let filters = "Filters:\n  T.. = Timeline support\n  ------\n TS aap  AA->A  x\n .. drawtext V->V y\n";
-        assert!(parse_listing(filters).contains("drawtext"));
+        // ffmpeg 8.1, and 8.0 and older.
+        for separator in ["  ------\n", ""] {
+            let filters = format!(
+                "Filters:\n  T.. = Timeline support\n  .S. = Slice threading\n  \
+                 | = Source or sink filter\n{separator} TS aap               AA->A      x\n \
+                 T.. drawtext          V->V       y\n"
+            );
+            let set = parse_listing(&filters);
+            assert_eq!(set.into_iter().collect::<Vec<_>>(), ["aap", "drawtext"]);
+        }
     }
 
     #[test]
@@ -882,6 +999,53 @@ pub(crate) mod tests {
             resolve_encoder(Encoder::Auto, VideoCodec::H264, &hw).unwrap(),
             Encoder::VideoToolbox
         );
+    }
+
+    #[test]
+    fn real_listings() {
+        let Some((_, probe)) = real_ffmpeg() else {
+            return;
+        };
+        assert!(probe.has_filter("scale") && probe.has_filter("color"));
+        assert!(!probe.has_filter("="), "{:?}", probe.filters);
+    }
+
+    /// A graphics card's encoder is listed whether there is a card or not.
+    #[test]
+    fn only_encoders_that_work_are_taken() {
+        let Some((bin, mut probe)) = real_ffmpeg() else {
+            return;
+        };
+        let candidates = [Encoder::Amf, Encoder::X264];
+        assert_eq!(
+            working(&bin, &probe, &plan(), &candidates),
+            Some(Encoder::X264)
+        );
+        // This ffmpeg has none, so that it fails like one without a driver.
+        probe.encoders.insert("h264_mf".into());
+        let broken = [Encoder::MediaFoundation, Encoder::X264];
+        assert_eq!(working(&bin, &probe, &plan(), &broken), Some(Encoder::X264));
+        assert_eq!(working(&bin, &probe, &plan(), &broken[..1]), None);
+    }
+
+    #[test]
+    fn hardware_encoders_get_what_they_take() {
+        let mut probe = probe();
+        probe.encoders.insert("h264_amf".into());
+        probe.encoders.insert("h264_mf".into());
+        let args = |encoder| {
+            let mut plan = plan();
+            plan.video.encoder = encoder;
+            let source = Source::TestPattern { clock: false };
+            joined(&build(&source, &plan, &probe, "warning").unwrap())
+        };
+        let amf = args(Encoder::Amf);
+        assert!(
+            amf.contains("-c:v h264_amf ") && amf.contains(",format=nv12 "),
+            "{amf}"
+        );
+        assert!(amf.contains("-usage ultralowlatency "), "{amf}");
+        assert!(args(Encoder::MediaFoundation).contains("-hw_encoding 1 "));
     }
 
     #[test]

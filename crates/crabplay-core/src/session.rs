@@ -11,7 +11,8 @@
 //!    (`EncodedInput`); raw frames and the test pattern go through the
 //!    built-in encoder (`media::builtin`) when asked or when ffmpeg is
 //!    missing; the frames of a screen share go through ffmpeg live
-//!    (`media::live`); ffmpeg reads and encodes everything else
+//!    (`media::live`), unless they have sound that ffmpeg captures with
+//!    them; ffmpeg reads and encodes everything else
 //!    (`FfmpegInput`). ffmpeg is only located when needed.
 //! 4. Push every frame through the fanout; while a receiver wants a
 //!    keyframe, ask the input for one. A receiver that drops out is
@@ -44,7 +45,7 @@ use crate::media::ffmpeg::{self, Source};
 #[cfg(feature = "ffmpeg")]
 use crate::media::input::FfmpegInput;
 use crate::media::input::{self, EncodedInput, EncodedOptions, Input};
-#[cfg(all(target_os = "linux", feature = "portal"))]
+#[cfg(feature = "ffmpeg")]
 use crate::media::live::{self, LiveEncoder, LiveInput, LiveOptions};
 use crate::media::packet::{Nothing, PacketSource};
 use crate::opts::{InputSpec, PlayOptions, RawAudioSpec, Size};
@@ -596,7 +597,7 @@ enum Route {
 }
 
 /// Whether ffmpeg can encode raw frames as they come.
-#[cfg(all(target_os = "linux", feature = "portal"))]
+#[cfg(feature = "ffmpeg")]
 fn live_encoder(wanted: Encoder, tools: &mut Tools<'_>) -> Result<()> {
     let (_, probe) = tools.get()?;
     if live::available(wanted, probe) {
@@ -606,10 +607,9 @@ fn live_encoder(wanted: Encoder, tools: &mut Tools<'_>) -> Result<()> {
     }
 }
 
-/// Only screen shares through the portal bring raw frames to ffmpeg.
-#[cfg(not(all(target_os = "linux", feature = "portal")))]
+#[cfg(not(feature = "ffmpeg"))]
 fn live_encoder(_: Encoder, _: &mut Tools<'_>) -> Result<()> {
-    Err(Error::feature("portal", "raw frames through ffmpeg"))
+    Err(Error::feature("ffmpeg", "raw frames through ffmpeg"))
 }
 
 /// Whether raw frames or the test pattern go through the built-in encoder
@@ -905,7 +905,7 @@ fn open_input(
         }
         #[cfg(feature = "ffmpeg")]
         Route::Ffmpeg => {
-            let plan = plan(d, opts.encoder, &caps, audio)?;
+            let mut plan = plan(d, opts.encoder, &caps, audio)?;
             info!(
                 "plan: {}x{}@{} {} kbit/s, gop {}, audio {}, latency {} ms",
                 plan.video.width,
@@ -920,7 +920,6 @@ fn open_input(
                 plan.latency_ms
             );
             let (bin, probe) = tools.get()?;
-            #[cfg(all(target_os = "linux", feature = "portal"))]
             if let (InputSpec::Frames, Some(video_in)) = (&opts.input, &opts.raw_video) {
                 let live = LiveOptions {
                     ffmpeg: bin.to_owned(),
@@ -954,6 +953,11 @@ fn open_input(
                 };
                 let i = LiveInput::new(encoder, frames.source, frames.keyframe)?;
                 return Ok((Box::new(i), plan.latency_ms, events::Route::Ffmpeg));
+            }
+            // On Windows, "automatic" is the graphics card also for files.
+            if cfg!(windows) && plan.video.encoder == Encoder::Auto {
+                let found = ffmpeg::working(bin, probe, &plan, ffmpeg::hardware());
+                plan.video.encoder = found.unwrap_or(Encoder::Auto);
             }
             let source = ffmpeg_source(opts, input)?;
             let i = FfmpegInput::start(bin, probe, &source, &plan, stop.clone())?;
@@ -1135,20 +1139,32 @@ fn stream(
         &ends,
         &stats,
     )));
+    // Without a receiver it does not matter how the capture ended.
+    if failed == ends.len() {
+        let first = ends.into_iter().find_map(|(name, e)| match e {
+            SinkEnd::Failed(e) => Some(receiver_failed(name, e)),
+            _ => None,
+        });
+        if let Some(e) = first {
+            return Err(e);
+        }
+    }
     if let Some(e) = input_error {
         return Err(e);
     }
     input_result?;
-    if failed > 0 && failed == ends.len() {
-        let msg = ends.into_iter().find_map(|(name, e)| match e {
-            SinkEnd::Failed(e) => Some(format!("{name}: {e}")),
-            _ => None,
-        });
-        return Err(Error::protocol(
-            msg.unwrap_or_else(|| "every receiver failed".into()),
-        ));
-    }
     Ok(end)
+}
+
+/// Why the session with the receiver `name` ended: `connection-lost` when it
+/// went out of reach, else the code of `e`, if it has one.
+fn receiver_failed(name: String, e: Error) -> Error {
+    let lost = e.code().is_none() && rejoin::is_loss(&e);
+    let e = e.with_device(name);
+    match lost {
+        true => e.with_code("connection-lost"),
+        false => e,
+    }
 }
 
 /// The `Started` event.
