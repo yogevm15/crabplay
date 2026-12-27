@@ -98,6 +98,7 @@ fn browse(
 fn found(cache: &Cache) -> Found {
     Found {
         airplay: device::devices(cache),
+        cast: receiver::casts(cache),
         ..Found::default()
     }
 }

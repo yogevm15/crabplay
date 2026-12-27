@@ -1,8 +1,10 @@
 # crabplay
 
 Mirrors your screen, videos and music to AirPlay receivers (Apple TV, LG,
-Samsung and Sonos TVs, UxPlay) from Linux, Windows and Android. Written in
-Rust.
+Samsung and Sonos TVs, UxPlay) and Google Cast receivers (Chromecasts, Android
+TVs) from Linux, Windows and Android. On Linux and Windows, Cast receivers,
+speakers and groups of them too, play videos and music by themselves. Written
+in Rust.
 
 | Path | What |
 |---|---|
@@ -39,6 +41,10 @@ cargo build --release -p crabplay-cli
 ./target/release/crabplay audio album.flac --to "Living Room"
 ```
 
+A Google Cast receiver plays the file by itself and fetches it from this
+computer, so a firewall has to let it in. What it does not play is converted
+meanwhile.
+
 The apps' READMEs say how to build them.
 
 ## Screen sharing that stays smooth
@@ -68,8 +74,8 @@ cargo test --workspace
 Tests that need ffmpeg skip themselves without it.
 
 A screen share can pass every short test and still get worse over minutes. In
-its path (`media/portal.rs`, `media/live.rs`, `airplay/sink.rs`, `dlna/live.rs`
-in the core):
+its path (`media/portal.rs`, `media/live.rs`, `airplay/sink.rs`,
+`cast/mirror.rs`, `dlna/live.rs` in the core):
 
 - nothing queues frames without a limit in time: replace or drop them, encoded
   ones only up to the next keyframe;
@@ -84,8 +90,18 @@ SECS=60 MBIT=40 DIP=6 DIP_FROM=10 DIP_TO=20 LOG=1 \
   cargo test --release -p crabplay-core --features portal soak -- --ignored --nocapture
 ```
 
-`SINK=dlna` in front measures a DLNA renderer that keeps two seconds of the
-picture in its memory: after the slow time it has to come back to that.
+The receiver is an AirPlay one; `SINK=cast` and `SINK=dlna` choose the others.
+The DLNA renderer keeps two seconds of the picture in its memory: after the slow
+time it has to come back to that.
+
+Google Cast receivers play files with the code of Chrome, so desktop Chrome
+shows whether it takes what they get. This prints a URL for it that works for
+SECS seconds (HLS, that is a converted file, opens in Chrome 142 or newer):
+
+```sh
+FILE=film.mkv SECS=60 cargo test -p crabplay-core play_a_file_for_a_browser \
+  -- --ignored --nocapture
+```
 
 To try a real session without a TV, run [UxPlay](https://github.com/FDH2/UxPlay).
 It pairs differently from TVs, so changes to pairing need a TV as well. For

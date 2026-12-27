@@ -288,10 +288,16 @@ fn session_options(args: &Args, kind: Kind) -> crabplay_core::Result<Options> {
                 let line = format!("{}{behind}", meter.next(s));
                 status(lost.as_deref().unwrap_or(&line));
             }
-            Event::Playback(p) => status(&playback(p)),
             Event::Behind(b) => {
                 let secs = b.by.as_secs_f64().round().max(1.0);
                 behind = format!(", about {secs} s behind");
+            }
+            Event::Playback(p) => {
+                let line = playback(p);
+                status(lost.as_deref().unwrap_or(&line));
+            }
+            Event::Receiver(r) if r.state == ReceiverState::Asks => {
+                status(&format!("Allow this on {}", r.name));
             }
             Event::Receiver(r) => {
                 lost = (r.state == ReceiverState::Lost)

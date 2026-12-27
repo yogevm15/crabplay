@@ -5,8 +5,11 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 
 use super::device::{eq_name, Device, Endpoint, Known, MAX_MISSED};
+use super::dns::Name;
+use super::mdns::{Cache, Instance};
 use crate::airplay::txt::AirPlayTxt;
 use crate::error::{Error, Result};
+use crate::storage::clean;
 use crate::types::Protocol;
 
 /// What is sent to a receiver; the best protocol depends on it.
@@ -42,6 +45,43 @@ pub struct Cast {
     pub video: bool,
     /// Several speakers that play together. It has the address of one.
     pub group: bool,
+}
+
+pub const CAST_SERVICE: &str = "_googlecast._tcp.local";
+
+/// The bits in `ca`, what a Cast receiver can do.
+const CAST_VIDEO: u32 = 1 << 0;
+const CAST_GROUP: u32 = 1 << 5;
+
+/// The Google Cast receivers that answered.
+pub fn casts(cache: &Cache) -> Vec<Cast> {
+    let instances = Name::parse(CAST_SERVICE).map(|service| cache.instances(&service));
+    let instances = instances.unwrap_or_default();
+    instances.iter().filter_map(Cast::from_instance).collect()
+}
+
+impl Cast {
+    /// `None` while something is missing: its name is only in the TXT record,
+    /// that of the service is a number.
+    fn from_instance(instance: &Instance) -> Option<Cast> {
+        let txt = instance.txt_pairs();
+        let text = |key: &str| {
+            let (_, value) = txt.iter().find(|(k, _)| k == key)?;
+            let text = clean(&String::from_utf8_lossy(value.as_deref()?));
+            Some(text).filter(|t| !t.is_empty())
+        };
+        let can = text("ca").and_then(|ca| ca.parse::<u32>().ok());
+        // In doubt it can do everything, and says so if not.
+        let can = can.unwrap_or(CAST_VIDEO);
+        Some(Cast {
+            endpoint: Endpoint::from_instance(instance)?,
+            id: text("id")?,
+            name: text("fn")?,
+            model: text("md"),
+            video: can & CAST_VIDEO != 0,
+            group: can & CAST_GROUP != 0,
+        })
+    }
 }
 
 /// A UPnP media renderer.
@@ -162,13 +202,19 @@ impl<T> Default for Kept<T> {
     }
 }
 
+/// Rounds a Google Cast service may be missing from: two minutes. Some
+/// receivers only answer now and then while they have nothing to do.
+const CAST_MISSED: u32 = 35;
+
 impl<T: Service> Kept<T> {
-    fn round(&mut self, found: Vec<T>) {
+    /// Takes what was `found` this time. What was missing from `max_missed`
+    /// rounds is dropped.
+    fn round(&mut self, found: Vec<T>, max_missed: u32) {
         for (_, missed) in self.0.values_mut() {
             *missed += 1;
         }
         self.0.extend(found.into_iter().map(|s| (s.id(), (s, 0))));
-        self.0.retain(|_, (_, missed)| *missed < MAX_MISSED);
+        self.0.retain(|_, (_, missed)| *missed < max_missed);
     }
 
     fn services(&self) -> Vec<T> {
@@ -198,9 +244,9 @@ impl Around {
     /// Takes the result of one browse round.
     pub fn round(&mut self, found: Found) {
         self.airplay.round(found.airplay);
-        self.cast.round(found.cast);
-        self.dlna.round(found.dlna);
-        self.miracast.round(found.miracast);
+        self.cast.round(found.cast, CAST_MISSED);
+        self.dlna.round(found.dlna, MAX_MISSED);
+        self.miracast.round(found.miracast, MAX_MISSED);
     }
 
     /// Every receiver, by name.
@@ -901,18 +947,93 @@ pub(crate) mod tests {
     fn lost_answers_do_not_remove_a_receiver() {
         let mut around = Around::default();
         around.round(Found {
+            cast: vec![cast("T", TV)],
             dlna: vec![dlna("T", TV)],
             miracast: vec![display("T", TV)],
             ..Found::default()
         });
         for _ in 0..MAX_MISSED {
-            assert_eq!(rows(&around.receivers()), [("T", "DM".into())]);
+            assert_eq!(rows(&around.receivers()), [("T", "CDM".into())]);
             around.round(Found {
                 miracast: vec![display("T", TV)],
                 ..Found::default()
             });
         }
-        assert_eq!(rows(&around.receivers()), [("T", "M".into())]);
+        // Google Cast answers less often.
+        assert_eq!(rows(&around.receivers()), [("T", "CM".into())]);
+        for _ in 0..CAST_MISSED {
+            around.round(Found::default());
+        }
+        assert_eq!(rows(&around.receivers()), []);
+    }
+
+    /// The answers of a TV, a speaker that announces little, and a group on
+    /// one of its speakers.
+    #[test]
+    fn cast_receivers_say_what_they_can() {
+        use crate::net::dns::{Message, RData, Record, FLAG_QR};
+        let n = |s: &str| Name::parse(s).unwrap();
+        let mut found = Cache::new();
+        for (id, ip, port, txt) in [
+            (
+                "BRAVIA-1",
+                "10.0.0.5",
+                8009,
+                "id=1|cd=9F|rm=|ve=05|md=BRAVIA 4K|ic=/setup/icon.png|fn=Wohnküche|ca=4101|st=0|bs=FA|nf=1|rs=",
+            ),
+            ("Speaker-2", "10.0.0.6", 8009, "id=2|md=Mini|fn=Hall\n|ca=4"),
+            ("Group-3", "10.0.0.6", 32_187, "id=3|md=Google Cast Group|fn=All|ca=36"),
+            ("New-4", "10.0.0.7", 8009, "id=4|fn=New|ca=x"),
+            // No device has neither a name nor an id.
+            ("Odd-5", "10.0.0.8", 8009, "md=Odd"),
+        ] {
+            let instance = n(&format!("{id}.{CAST_SERVICE}"));
+            let host = n(&format!("{id}.local"));
+            let srv = RData::Srv {
+                priority: 0,
+                weight: 0,
+                port,
+                target: host.clone(),
+            };
+            let txt = txt.split('|').map(|t| t.as_bytes().to_vec()).collect();
+            let ip: IpAddr = ip.parse().unwrap();
+            let IpAddr::V4(a) = ip else { unreachable!() };
+            let answer = Message {
+                flags: FLAG_QR,
+                answers: vec![
+                    Record::new(n(CAST_SERVICE), 120, RData::Ptr(instance.clone())),
+                    Record::new(instance.clone(), 120, srv),
+                    Record::new(instance, 4500, RData::Txt(txt)),
+                    Record::new(host, 120, RData::A(a)),
+                ],
+                ..Message::default()
+            };
+            found.insert(ip, &answer);
+        }
+        let all = casts(&found);
+        let said: Vec<_> = all
+            .iter()
+            .map(|c| (&*c.id, &*c.name, c.model.as_deref(), c.video, c.group))
+            .collect();
+        let expected = [
+            ("1", "Wohnküche", Some("BRAVIA 4K"), true, false),
+            ("2", "Hall", Some("Mini"), false, false),
+            ("3", "All", Some("Google Cast Group"), false, true),
+            ("4", "New", None, true, false),
+        ];
+        assert_eq!(said, expected);
+
+        // The group stays apart from the speaker, and has its own port.
+        let rows = merge(Found {
+            cast: all,
+            ..Found::default()
+        });
+        assert_eq!(rows.len(), 4);
+        let group = rows.iter().find(|r| r.name() == "All").unwrap();
+        let addr = group.addr(Protocol::Cast).unwrap();
+        assert_eq!(addr.to_string(), "10.0.0.6:32187");
+        assert_eq!(group.protocols(Kind::Audio, false), [Protocol::Cast]);
+        assert_eq!(group.protocols(Kind::Video, false), []);
     }
 
     #[test]

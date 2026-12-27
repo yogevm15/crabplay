@@ -63,6 +63,9 @@ pub enum Progress {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ReceiverState {
+    /// It asks its viewer whether to allow this; it goes on when somebody
+    /// does.
+    Asks,
     /// Connected and ready to play.
     Connected,
     /// Could not resolve, connect or start, or failed mid-stream.

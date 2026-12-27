@@ -22,6 +22,7 @@ use crate::types::{Player, Protocol, Sink, Wish};
 pub fn connect(t: &Target, wish: &Wish, ctx: &Ctx) -> Result<Box<dyn Sink>> {
     match t.protocol {
         Protocol::AirPlay => crate::airplay::sink::connect_mirror(t, &wish.into(), &ctx.storage),
+        Protocol::Cast => crate::cast::connect(t, wish, ctx),
         Protocol::Dlna => crate::dlna::connect(t, wish, ctx),
         other => Err(unsupported(other)),
     }
@@ -33,6 +34,7 @@ pub fn connect_player(t: &Target, ctx: &Ctx) -> Result<Box<dyn Player>> {
         Protocol::AirPlay => Err(Error::unsupported(
             "files are only mirrored to AirPlay receivers",
         )),
+        Protocol::Cast => crate::cast::connect_player(t, ctx),
         Protocol::Dlna => crate::dlna::connect_player(t, ctx),
         other => Err(unsupported(other)),
     }
@@ -44,6 +46,7 @@ pub fn check(t: &Target, ctx: &Ctx) -> Result<()> {
     use crate::airplay::{credentials::Store, pair};
     match t.protocol {
         Protocol::AirPlay => pair::check(t, &mut Store::open(&ctx.storage)?),
+        Protocol::Cast => crate::cast::check(t, ctx),
         Protocol::Dlna => crate::dlna::check(t, ctx),
         other => Err(unsupported(other)),
     }
@@ -74,6 +77,9 @@ const AIRPLAY: Way = Way {
     protocol: Protocol::AirPlay,
     how: How::Mirrors,
 };
+
+/// Where Google Cast receivers listen, all but groups.
+const CAST_PORT: u16 = 8009;
 
 /// For the log and the [`Memory`].
 impl fmt::Display for Way {
@@ -144,6 +150,14 @@ impl Contact {
     /// about it in `storage`.
     pub fn new(place: Place, kind: Kind, storage: &Storage) -> Contact {
         let ways = match &place {
+            Place::Address(addr) if addr.port() == CAST_PORT => {
+                let protocol = Protocol::Cast;
+                let by = |how| Way { protocol, how };
+                match kind {
+                    Kind::Screen => vec![by(How::Mirrors)],
+                    Kind::Video | Kind::Audio => vec![by(How::Plays), by(How::Mirrors)],
+                }
+            }
             Place::Address(_) => vec![AIRPLAY],
             Place::Found(receiver) => {
                 let memory = Memory::load(storage);
@@ -310,6 +324,19 @@ mod tests {
         let service = quiet.airplay.as_mut().unwrap().airplay.as_mut().unwrap();
         service.txt = Default::default();
         assert_eq!(choose(&quiet, Kind::Video, None), ["airplay mirrors"]);
+    }
+
+    /// An address has a protocol, too.
+    #[test]
+    fn the_port_says_what_listens_there() {
+        let ways = |address: &str, kind| {
+            let place = Place::Address(address.parse().unwrap());
+            names(&Contact::new(place, kind, &Storage::memory()).ways)
+        };
+        let file = ["cast plays", "cast mirrors"];
+        assert_eq!(ways("10.0.0.5:8009", Kind::Video), file);
+        assert_eq!(ways("10.0.0.5:8009", Kind::Screen), ["cast mirrors"]);
+        assert_eq!(ways("10.0.0.5:7000", Kind::Video), ["airplay mirrors"]);
     }
 
     /// Connects `contact` where `outcome` says how each way ends; returns the

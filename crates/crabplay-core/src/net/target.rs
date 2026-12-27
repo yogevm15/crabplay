@@ -39,7 +39,7 @@ impl fmt::Display for Wanted {
 /// Where a receiver is, whatever is used to talk to it.
 #[derive(Debug, Clone)]
 pub enum Place {
-    /// The user gave the address of an AirPlay receiver.
+    /// The user gave the address. The port says what it speaks.
     Address(SocketAddr),
     /// It was found on the network.
     Found(Box<Receiver>),

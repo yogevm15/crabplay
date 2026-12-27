@@ -134,13 +134,14 @@ fn screen_ffmpeg(target: ScreenTarget, opts: PlayOptions, ctx: &Ctx) -> Result<(
     use crate::media::capture::{FfmpegCapture, PIX_FMT};
     use crate::media::screencap;
     use crate::opts::RawVideoSpec;
+    use std::process::{Command, Stdio};
     /// ffmpeg's capture devices struggle beyond this without a choice.
     const FFMPEG_FPS: Ratio = Ratio::integer(30);
 
     let fps = opts.fps.unwrap_or(FFMPEG_FPS);
     let var = |k: &str| std::env::var(k).ok();
     let run = |prog: &str, args: &[&str]| -> Option<String> {
-        let out = StdCommand::new(prog)
+        let out = Command::new(prog)
             .args(args)
             .stdin(Stdio::null())
             .stderr(Stdio::null())

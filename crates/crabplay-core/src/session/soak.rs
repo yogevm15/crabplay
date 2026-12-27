@@ -3,6 +3,7 @@
 use super::contract::Screen;
 use super::*;
 use crate::airplay::fake_mirror::FakeMirror;
+use crate::cast::fake::FakeCast;
 use crate::dlna::fake;
 use crate::media::portal::{fake::Desktop, PortalSource};
 use crate::opts::{RawAudioSpec, RawVideoSpec};
@@ -20,6 +21,7 @@ fn receiver() -> Arc<dyn Screen + Send + Sync> {
     match std::env::var("SINK").as_deref() {
         Err(_) | Ok("airplay") => Arc::new(FakeMirror::tv()),
         Ok("dlna") => Arc::new(fake::FakeRenderer::tv(Duration::from_secs(2))),
+        Ok("cast") => Arc::new(FakeCast::tv()),
         Ok(other) => panic!("no fake receiver for {other}"),
     }
 }

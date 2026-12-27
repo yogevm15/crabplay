@@ -17,7 +17,8 @@ pub const FRAME: usize = 480;
 pub const DELAY: u32 = 312;
 
 const CHANNELS: usize = 2;
-const BITRATE: i32 = 128_000;
+/// Bits per second.
+pub const BITRATE: i32 = 128_000;
 /// The longest that a frame can become (RFC 6716 §3.2.1).
 const MAX_PACKET: usize = 1276;
 
@@ -90,14 +91,17 @@ fn error(code: c_int) -> Error {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::media::oracle::{chord, snr};
 
-    struct Decoder(*mut sys::OpusDecoder);
+    pub struct Decoder(*mut sys::OpusDecoder);
+
+    // SAFETY: as for the encoder.
+    unsafe impl Send for Decoder {}
 
     impl Decoder {
-        fn new() -> Decoder {
+        pub fn new() -> Decoder {
             let mut code = 0;
             // SAFETY: `code` outlives the call.
             let decoder = unsafe { sys::opus_decoder_create(48_000, 2, &mut code) };
@@ -105,7 +109,8 @@ mod tests {
             Decoder(decoder)
         }
 
-        fn decode(&mut self, packet: &[u8]) -> Vec<i16> {
+        /// The [`FRAME`] stereo samples of `packet`.
+        pub fn decode(&mut self, packet: &[u8]) -> Vec<i16> {
             let mut pcm = vec![0; 5760 * 2];
             let (len, room) = (packet.len() as i32, 5760);
             // SAFETY: the decoder is valid, and the lengths are the slices'.
