@@ -136,6 +136,10 @@ impl Scroll {
         let (Some(end), Some(now)) = (self.wanted.get(), self.shown.get()) else {
             return;
         };
+        // The list is not laid out yet.
+        if now.extent_height < end {
+            return;
+        }
         let offset = end - now.viewport_height;
         if !self.done.replace(true) && offset > now.vertical_offset {
             let _ = self.view.request_scroll_to(0.0, offset, false, |_| ());
