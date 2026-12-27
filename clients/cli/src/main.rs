@@ -27,6 +27,8 @@ Commands:
 Options:
   --to <receiver>          Receiver name (or part of it) or address;
                            optional when only one receiver is found
+  --protocol <name>        Use only airplay, cast, miracast or dlna
+                           (default: what suits the receiver best)
   --fps <n>                Frame rate (the receiver may lower it)
   --size <WxH>             Largest picture sent (the receiver may lower it)
   --latency <ms>           Playout delay (0 requests the minimum; default: automatic)
@@ -90,6 +92,7 @@ enum Command {
 struct Args {
     command: Command,
     to: Option<String>,
+    protocol: Option<Protocol>,
     fps: Option<u32>,
     size: Option<(u32, u32)>,
     latency: Option<Duration>,
@@ -107,6 +110,7 @@ impl Args {
         let mut a = Args {
             command: Command::Discover,
             to: None,
+            protocol: None,
             fps: None,
             size: None,
             latency: None,
@@ -122,6 +126,12 @@ impl Args {
                 "-v" | "--verbose" => a.verbose = a.verbose.saturating_add(1),
                 "-vv" => a.verbose = a.verbose.saturating_add(2),
                 "--to" => a.to = Some(value("--to")?),
+                "--protocol" => {
+                    let name = value("--protocol")?;
+                    a.protocol = Some(Protocol::from_name(&name).ok_or_else(|| {
+                        format!("{name:?} is not airplay, cast, miracast or dlna")
+                    })?)
+                }
                 "--fps" => a.fps = Some(number(&value("--fps")?)?),
                 "--size" => a.size = Some(size(&value("--size")?)?),
                 "--latency" => {
@@ -235,10 +245,14 @@ fn discover(timeout: Duration) -> crabplay_core::Result<()> {
     Ok(())
 }
 
-/// The receivers that may take `kind`; not every AirPlay receiver says so.
-fn receivers(kind: Kind, timeout: Duration) -> crabplay_core::Result<Vec<Device>> {
-    let takes = |d: &Device| d.has(Protocol::AirPlay) || !d.protocols(kind).is_empty();
-    let devices = crabplay_core::discover(timeout)?;
+/// The receivers that may take `kind`, with the protocol that was asked for;
+/// not every AirPlay receiver says so.
+fn receivers(kind: Kind, args: &Args) -> crabplay_core::Result<Vec<Device>> {
+    let takes = |d: &Device| match args.protocol {
+        Some(protocol) => d.has(protocol),
+        None => d.has(Protocol::AirPlay) || !d.protocols(kind).is_empty(),
+    };
+    let devices = crabplay_core::discover(args.timeout)?;
     Ok(devices.into_iter().filter(takes).collect())
 }
 
@@ -248,7 +262,7 @@ fn session_options(args: &Args, kind: Kind) -> crabplay_core::Result<Options> {
     let mut options = match &args.to {
         Some(to) => Options::new().to(to.clone()),
         None => {
-            let devices = receivers(kind, args.timeout)?;
+            let devices = receivers(kind, args)?;
             match devices.as_slice() {
                 [d] => {
                     eprintln!("Sending to {}", d.name);
@@ -265,6 +279,9 @@ fn session_options(args: &Args, kind: Kind) -> crabplay_core::Result<Options> {
             }
         }
     };
+    if let Some(protocol) = args.protocol {
+        options = options.protocol(protocol);
+    }
     if let Some(fps) = args.fps {
         options = options.fps(fps);
     }
@@ -388,6 +405,21 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(args.latency, Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn a_protocol_by_its_name() {
+        let parse = |name| {
+            Args::parse(
+                ["video", "a", "--protocol", name]
+                    .map(String::from)
+                    .into_iter(),
+            )
+        };
+        let protocol = |name| parse(name).ok().flatten().and_then(|a| a.protocol);
+        assert_eq!(protocol("cast"), Some(Protocol::Cast));
+        assert_eq!(protocol("dlna"), Some(Protocol::Dlna));
+        assert!(parse("betamax").is_err());
     }
 
     #[test]

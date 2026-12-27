@@ -334,9 +334,8 @@ impl FakeCast {
 
     pub fn target(&self) -> Target {
         Target {
-            protocol: Protocol::Cast,
-            addr: self.0.addr,
             receiver: Some(Box::new(self.receiver())),
+            ..Target::at(Protocol::Cast, self.0.addr)
         }
     }
 }
@@ -567,6 +566,19 @@ impl Connection {
             (namespace::RECEIVER, _) => {
                 assert!(request > 0, "{payload}");
                 self.answer_receiver(kind, request, &payload)
+            }
+            // Real ones do put this type into the answer.
+            (namespace::DISCOVERY, "GET_DEVICE_INFO") => {
+                let tv = cast("Fake TV", "127.0.0.1");
+                let info = json!({
+                    "type": "GET_DEVICE_INFO",
+                    "requestId": request,
+                    "deviceCapabilities": 5,
+                    "deviceId": tv.id,
+                    "deviceModel": "",
+                    "friendlyName": tv.name,
+                });
+                self.send(to, namespace::DISCOVERY, &info)
             }
             (namespace::MEDIA, _) => {
                 assert!(request > 0, "{payload}");

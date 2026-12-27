@@ -9,6 +9,7 @@ pub mod iface;
 pub mod mdns;
 #[cfg(all(target_os = "linux", feature = "portal"))]
 pub mod network_manager;
+pub mod probe;
 pub mod receiver;
 pub mod rtsp;
 pub mod serve;

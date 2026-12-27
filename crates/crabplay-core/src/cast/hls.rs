@@ -664,11 +664,7 @@ mod tests {
                 ..Contents::default()
             };
             let hls = Hls::new(&converter(&self.0), &contents, copy_video).unwrap();
-            let here = Target {
-                protocol: Protocol::Cast,
-                addr: ([127, 0, 0, 1], 0).into(),
-                receiver: None,
-            };
+            let here = Target::at(Protocol::Cast, ([127, 0, 0, 1], 0).into());
             let server = MediaServer::start(&here).unwrap();
             let url = hls.serve(&server, Duration::ZERO).unwrap();
             let playlist = String::from_utf8(fetch(&url, "GET", None).1).unwrap();

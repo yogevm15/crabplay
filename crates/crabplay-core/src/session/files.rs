@@ -103,7 +103,7 @@ fn play_item_with(
         Some(_) => Kind::Video,
         None => Kind::Audio,
     };
-    let contacts = resolve_all(to, kind, ctx);
+    let contacts = resolve_all(to, kind, opts.protocol, ctx);
     if ctx.stop.requested() {
         return Ok(());
     }
@@ -512,6 +512,7 @@ mod tests {
 
     fn options() -> FileOptions {
         FileOptions {
+            protocol: None,
             reconnect: secs(20),
             looped: false,
             remote: Remote::new(),
@@ -793,7 +794,10 @@ mod tests {
             let connect = |_: &Target| Ok(Box::new(Refuses(refuse)) as _);
             let (result, _) = play_on(&options(), ctx(), &connect);
             let e = result.unwrap_err();
-            assert_eq!((e.kind(), e.code()), (ErrorKind::Unsupported, code));
+            assert_eq!(
+                (e.kind(), e.code()),
+                (ErrorKind::Unsupported, code)
+            );
         }
     }
 

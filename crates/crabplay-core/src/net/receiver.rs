@@ -74,17 +74,35 @@ impl Cast {
             let text = clean(&String::from_utf8_lossy(value.as_deref()?));
             Some(text).filter(|t| !t.is_empty())
         };
-        let can = text("ca").and_then(|ca| ca.parse::<u32>().ok());
+        let can = text("ca").and_then(|ca| ca.parse().ok());
+        let endpoint = Endpoint::from_instance(instance)?;
+        Some(Cast::new(
+            endpoint,
+            text("id")?,
+            text("fn")?,
+            text("md"),
+            can,
+        ))
+    }
+
+    /// `can`: the bits of `ca`, if it says them.
+    pub fn new(
+        endpoint: Endpoint,
+        id: String,
+        name: String,
+        model: Option<String>,
+        can: Option<u32>,
+    ) -> Cast {
         // In doubt it can do everything, and says so if not.
         let can = can.unwrap_or(CAST_VIDEO);
-        Some(Cast {
-            endpoint: Endpoint::from_instance(instance)?,
-            id: text("id")?,
-            name: text("fn")?,
-            model: text("md"),
+        Cast {
+            endpoint,
+            id,
+            name,
+            model,
             video: can & CAST_VIDEO != 0,
             group: can & CAST_GROUP != 0,
-        })
+        }
     }
 }
 

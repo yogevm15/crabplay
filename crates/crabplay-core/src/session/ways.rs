@@ -8,14 +8,13 @@
 //! that the user sees, when none does.
 
 use std::fmt;
-use std::net::SocketAddr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::ctx::Ctx;
 use crate::error::{Error, ErrorKind, Result};
 use crate::net::discover::{stored_pairings, DeviceInfo};
 use crate::net::receiver::{Kind, Receiver};
-use crate::net::target::{Place, Target};
+use crate::net::target::{protocol_at, Place, Target};
 use crate::storage::{Memory, Storage};
 use crate::types::{Player, Protocol, Sink, Wish};
 
@@ -77,19 +76,17 @@ const AIRPLAY: Way = Way {
     how: How::Mirrors,
 };
 
-/// What a receiver speaks of which only the address is known: AirPlay, unless
-/// the port is that of Google Cast (all but groups) or Miracast.
-fn protocol_at(addr: &SocketAddr) -> Protocol {
-    match addr.port() {
-        8009 => Protocol::Cast,
-        7250 => Protocol::Miracast,
-        _ => Protocol::AirPlay,
-    }
-}
-
 /// Whether receivers with `protocol` play files by themselves.
 fn plays(protocol: &Protocol) -> bool {
     matches!(protocol, Protocol::Cast | Protocol::Dlna)
+}
+
+/// The ways to send `kind` with `protocol`, whatever the receiver says about
+/// itself.
+fn ways_with(protocol: Protocol, kind: Kind) -> Vec<Way> {
+    let file = kind != Kind::Screen && plays(&protocol);
+    let hows = file.then_some(How::Plays).into_iter().chain([How::Mirrors]);
+    hows.map(|how| Way { protocol, how }).collect()
 }
 
 /// For the log and the [`Memory`].
@@ -157,17 +154,12 @@ pub struct Contact {
 
 impl Contact {
     /// The ways to send `kind` to the receiver at `place`, by what is known
-    /// about it in `storage`.
-    pub fn new(place: Place, kind: Kind, storage: &Storage) -> Contact {
-        let ways = match &place {
-            Place::Address(addr) => {
-                let protocol = protocol_at(addr);
-                let file = kind != Kind::Screen && plays(&protocol);
-                let file = file.then_some(How::Plays);
-                let hows = file.into_iter().chain([How::Mirrors]);
-                hows.map(|how| Way { protocol, how }).collect()
-            }
-            Place::Found(receiver) => {
+    /// about it in `storage`, or only those with `protocol`.
+    pub fn new(place: Place, kind: Kind, protocol: Option<Protocol>, storage: &Storage) -> Contact {
+        let ways = match (&place, protocol) {
+            (_, Some(protocol)) => ways_with(protocol, kind),
+            (Place::Address(addr), None) => ways_with(protocol_at(addr), kind),
+            (Place::Asked(receiver) | Place::Found(receiver), None) => {
                 let memory = Memory::load(storage);
                 let pairings = stored_pairings(storage);
                 let info = DeviceInfo::new((**receiver).clone(), pairings.as_ref(), &memory);
@@ -229,7 +221,7 @@ impl Contact {
 
     /// Has the next sessions begin with `way`.
     fn remember(&self, way: Way, storage: &Storage) {
-        let Place::Found(receiver) = &self.place else {
+        let (Place::Asked(receiver) | Place::Found(receiver)) = &self.place else {
             return;
         };
         let value = format!("{way} {}", since_1970().as_secs());
@@ -271,8 +263,9 @@ fn another_may_work(e: &Error) -> bool {
 mod tests {
     use super::*;
     use crate::net::device::tests::lan_devices;
+    use crate::net::discover::CHOSEN;
     use crate::net::http::{Response, Version};
-    use crate::net::receiver::tests::{cast, dlna};
+    use crate::net::receiver::tests::{cast, display, dlna};
     use std::cell::RefCell;
 
     /// A TV that speaks all but Miracast; it wants no PIN.
@@ -290,6 +283,39 @@ mod tests {
 
     fn names(ways: &[Way]) -> Vec<String> {
         ways.iter().map(Way::to_string).collect()
+    }
+
+    /// Every way to send something to a TV that speaks everything.
+    #[test]
+    fn the_order_of_the_ways() {
+        use Kind::{Audio, Screen, Video};
+        use Protocol::{AirPlay, Cast, Dlna, Miracast};
+        let screen = "airplay mirrors, cast mirrors, miracast mirrors, dlna mirrors";
+        let pin = "cast mirrors, airplay mirrors, miracast mirrors, dlna mirrors";
+        let file = "cast plays, dlna plays, airplay mirrors, miracast mirrors, \
+                    cast mirrors, dlna mirrors";
+        // By what the user chose for the TV, and what the program asks for.
+        for (kind, wants_pin, chosen, asked, expected) in [
+            (Screen, false, None, None, screen),
+            (Screen, true, None, None, pin),
+            (Video, false, None, None, file),
+            (Audio, true, None, None, file),
+            (Screen, false, Some(Miracast), None, "miracast mirrors"),
+            (Video, false, Some(Cast), None, "cast plays, cast mirrors"),
+            (Video, false, None, Some(Dlna), "dlna plays, dlna mirrors"),
+            (Video, false, None, Some(AirPlay), "airplay mirrors"),
+            (Screen, false, Some(Cast), Some(Dlna), "dlna mirrors"),
+        ] {
+            let mut tv = tv();
+            tv.miracast = Some(display("TV", "10.0.0.5"));
+            let service = tv.airplay.as_mut().unwrap().airplay.as_mut().unwrap();
+            service.txt.flags = wants_pin.then_some(0x200);
+            let storage = Storage::memory();
+            let name = chosen.map(Protocol::as_str);
+            Memory::set(&storage, &tv.ids(), CHOSEN, name).unwrap();
+            let contact = Contact::new(Place::Found(Box::new(tv)), kind, asked, &storage);
+            assert_eq!(names(&contact.ways).join(", "), expected);
+        }
     }
 
     #[test]
@@ -339,7 +365,7 @@ mod tests {
     fn the_port_says_what_listens_there() {
         let ways = |address: &str, kind| {
             let place = Place::Address(address.parse().unwrap());
-            names(&Contact::new(place, kind, &Storage::memory()).ways)
+            names(&Contact::new(place, kind, None, &Storage::memory()).ways)
         };
         let file = ["cast plays", "cast mirrors"];
         assert_eq!(ways("10.0.0.5:8009", Kind::Video), file);
@@ -367,7 +393,7 @@ mod tests {
     }
 
     fn contact(kind: Kind, ctx: &Ctx) -> Contact {
-        Contact::new(Place::Found(Box::new(tv())), kind, &ctx.storage)
+        Contact::new(Place::Found(Box::new(tv())), kind, None, &ctx.storage)
     }
 
     #[test]

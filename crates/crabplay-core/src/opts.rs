@@ -9,7 +9,7 @@ use std::time::Duration;
 use crate::error::{Error, Result};
 use crate::net::target::Wanted;
 use crate::session::Remote;
-use crate::types::Encoder;
+use crate::types::{Encoder, Protocol};
 use crate::util::ratio::Ratio;
 
 /// Where the media comes from.
@@ -71,6 +71,8 @@ pub struct RawAudioSpec {
 #[derive(Debug, Clone)]
 pub struct PlayOptions {
     pub to: Vec<Wanted>,
+    /// The only one to use; `None`: whatever works best.
+    pub protocol: Option<Protocol>,
     /// How long a lost receiver is reconnected (zero: never).
     pub reconnect: Duration,
     /// 5 to 2000; `None`: what suits the receivers.
@@ -97,6 +99,8 @@ pub struct PlayOptions {
 /// One session with a receiver that plays a file by itself.
 #[derive(Debug, Clone)]
 pub struct FileOptions {
+    /// The only one to use; `None`: whatever works best.
+    pub protocol: Option<Protocol>,
     /// How long a lost receiver is reconnected (zero: never).
     pub reconnect: Duration,
     /// Starts the file over at its end.

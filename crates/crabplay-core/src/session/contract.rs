@@ -439,11 +439,7 @@ struct Playing {
 
 impl Playing {
     fn connect(receiver: &impl Renderer, ctx: &Ctx) -> Playing {
-        let here = Target {
-            protocol: Protocol::Cast,
-            addr: ([127, 0, 0, 1], 0).into(),
-            receiver: None,
-        };
+        let here = Target::at(Protocol::Cast, ([127, 0, 0, 1], 0).into());
         Playing {
             player: receiver.connect(ctx).unwrap(),
             server: MediaServer::start(&here).unwrap(),

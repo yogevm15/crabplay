@@ -22,6 +22,8 @@ const PLATFORM: &str = "receiver-0";
 
 /// How long the receiver may take for an answer.
 const ANSWER: Duration = Duration::from_secs(5);
+/// The same for one that not every receiver may know.
+const DESCRIBE: Duration = Duration::from_millis(700);
 /// How long an app may take to start: a TV may have to wake up, or asks its
 /// viewer first.
 const LAUNCH: Duration = Duration::from_secs(60);
@@ -143,6 +145,21 @@ impl Session {
     fn ask_status(&mut self) -> Result<u64> {
         let request = json!({"type": "GET_STATUS"});
         self.send(PLATFORM, namespace::RECEIVER, request)
+    }
+
+    /// What the receiver says that it is; nothing if it does not know this
+    /// request.
+    pub fn describe(&mut self) -> Result<Value> {
+        let request = json!({"type": "GET_DEVICE_INFO"});
+        let asked = self.send(PLATFORM, namespace::DISCOVERY, request)?;
+        let until = Instant::now() + DESCRIBE;
+        while Instant::now() < until {
+            let answer = self.receive(STEP)?;
+            if let Some(answer) = answer.filter(|a| a.is(namespace::DISCOVERY, asked)) {
+                return Ok(answer.payload);
+            }
+        }
+        Ok(Value::Null)
     }
 
     /// Sends a request to the app, and returns its number.

@@ -49,7 +49,7 @@ impl Protocol {
     }
 
     /// The one with this [short name](Self::as_str).
-    pub(crate) fn from_name(name: &str) -> Option<Protocol> {
+    pub fn from_name(name: &str) -> Option<Protocol> {
         use Protocol::*;
         [AirPlay, Cast, Miracast, Dlna]
             .into_iter()

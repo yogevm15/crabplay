@@ -20,7 +20,7 @@ use crate::events::{Event, Paired, PinRequest, Progress, Step, Unpaired};
 use crate::net::device::Device;
 use crate::net::http::Conn;
 use crate::net::rtsp::RtspClient;
-use crate::net::target::{parse_addr, reach, resolve, Target, Wanted, UNREACHABLE};
+use crate::net::target::{locate, parse_addr, reach, Target, Wanted, UNREACHABLE};
 use crate::types::Protocol;
 use crate::util::stop::Stop;
 
@@ -280,7 +280,7 @@ pub fn pair_with(
 
 /// Finds the AirPlay side of a receiver.
 fn find(wanted: &Wanted) -> Result<Target> {
-    resolve(wanted)?.target(Protocol::AirPlay)
+    locate(wanted)?.target(Protocol::AirPlay)
 }
 
 /// The `pair` command body. `get_pin` is asked for the PIN the TV shows,

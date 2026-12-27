@@ -386,9 +386,10 @@ impl App {
             let app = self.clone();
             glib::spawn_future_local(async move {
                 let asked = address.clone();
-                let name = gio::spawn_blocking(move || crabplay_core::receiver_name(&asked));
+                let found =
+                    gio::spawn_blocking(move || crabplay_core::probe(&asked, &Options::new()));
                 // One that is off is asked again after it played something.
-                let Ok(Ok(Some(name))) = name.await else {
+                let Ok(Ok(Device { name, .. })) = found.await else {
                     return;
                 };
                 app.remember(|s| {

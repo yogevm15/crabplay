@@ -18,7 +18,9 @@ pub use stream::{AudioWriter, ConfigFormat, Frame, FrameBuffer, Stream, Written,
 use crate::error::{Error, Result};
 use crate::events::{Event, Paired, PinRequest, Unpaired};
 use crate::media::item::Item;
-use crate::net::target::{parse_addr, Wanted};
+use crate::net::discover::DeviceInfo;
+use crate::net::probe;
+use crate::net::target::{parse_addr, protocol_at, Wanted};
 use crate::opts::{InputSpec, PlayOptions, ScreenTarget};
 use crate::session::Frames;
 
@@ -64,15 +66,17 @@ fn pair_wanted(
     Ok(paired)
 }
 
-/// The name of the receiver at `address` (`ip` or `ip:port`), for one that
-/// discovery does not find; `Ok(None)` when it does not say. Blocks for up to
-/// a few seconds.
-pub fn receiver_name(address: &str) -> Result<Option<String>> {
-    use crate::airplay::{info, pair};
-    let addr = parse_addr(address)
-        .ok_or_else(|| Error::usage(format!("{address:?} is not an IP address")))?;
-    let name = info::get_info(&mut pair::open(addr)?)?.name;
-    Ok(name.filter(|name| !name.trim().is_empty()))
+/// Asks the receiver at `address` who it is and what it speaks, for one that
+/// discovery does not find. An `ip:port` is asked for one protocol only, as in
+/// [`Options::to`]. One that does not say its name has the address for it.
+/// Blocks for up to a few seconds.
+pub fn probe(address: &str, options: &Options) -> Result<DeviceInfo> {
+    let receiver = match (address.parse(), parse_addr(address)) {
+        (Ok(ip), _) => probe::probe(ip)?,
+        (_, Some(addr)) => probe::ask(protocol_at(&addr), addr)?,
+        _ => return Err(Error::usage(format!("{address:?} is not an IP address"))),
+    };
+    Ok(discovery::info(receiver, &options.ctx().storage))
 }
 
 /// Forgets the pairing with `target` (a name or an address) in the
@@ -234,8 +238,12 @@ fn pair_on_demand(options: &Options, e: Error) -> Result<()> {
         (e.code(), e.device(), options.on_pin.clone())
     {
         info!("{device} needs pairing");
-        let wanted = options.to.iter().find(|w| w.to_string() == device);
         let named = Wanted::Name(device.to_owned());
+        let wanted = match options.to.as_slice() {
+            // Discovery may not know one that was given by its address.
+            [only] => Some(only),
+            several => several.iter().find(|w| w.to_string() == device),
+        };
         pair_wanted(wanted.unwrap_or(&named), options, |req| {
             (f.lock().unwrap_or_else(|e| e.into_inner()))(req)
         })?;
@@ -453,16 +461,27 @@ mod tests {
     use super::*;
     use crate::airplay::fake_mirror::{Behaviour, FakeMirror};
     use crate::airplay::pairing::fake::{Config, FakeReceiver};
+    use crate::cast::fake::FakeCast;
     use crate::events::{ConnectedEvent, EndReason};
+    use crate::net::device::Endpoint;
+    use crate::net::receiver::{Kind, Receiver};
+    use crate::net::target::UNREACHABLE;
+    use crate::types::Protocol;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     #[test]
-    fn the_name_of_the_receiver_at_an_address() {
+    fn the_receiver_at_an_address() {
         let fake = FakeMirror::start(Behaviour::default());
-        let name = receiver_name(&fake.addr.to_string()).unwrap();
-        assert_eq!(name.as_deref(), Some("Fake TV"));
-        assert!(receiver_name("Living Room").is_err());
+        let options = Options::new().storage(crate::Storage::memory());
+        let tv = probe(&fake.addr.to_string(), &options).unwrap();
+        assert_eq!(tv.name, "Fake TV");
+        assert_eq!(
+            tv.protocols(crate::Kind::Screen),
+            [crate::Protocol::AirPlay]
+        );
+        let e = probe("Living Room", &options).unwrap_err();
+        assert_eq!(e.kind(), crate::ErrorKind::Usage);
     }
 
     /// A receiver that accepts connections and never answers.
@@ -560,6 +579,65 @@ mod tests {
         let r = start_session(&options, |o| unpaired_session(o, &addr, &attempts));
         assert_eq!(r.unwrap_err().code(), Some("stopped"));
         assert_eq!(attempts.into_inner(), 1);
+    }
+
+    /// A TV that announces AirPlay, but does not answer there.
+    #[cfg(feature = "h264")]
+    #[test]
+    fn what_works_is_used_where_the_best_does_not() {
+        use crate::events::ReceiverState;
+
+        let cast = FakeCast::tv();
+        let nobody = ([127, 0, 0, 1], 9).into();
+        let mut airplay = crate::net::device::tests::lan_devices().remove(0);
+        let service = airplay.airplay.as_mut().unwrap();
+        service.endpoint = Endpoint::at(nobody, "Living Room".into());
+        (service.txt.features, service.txt.flags) = (Some(1 << 7), None);
+        let tv = Receiver {
+            airplay: Some(airplay),
+            ..cast.receiver()
+        };
+        let storage = crate::Storage::memory();
+        let tv = discovery::info(tv, &storage);
+        assert_eq!(
+            tv.protocols(Kind::Screen),
+            [Protocol::AirPlay, Protocol::Cast]
+        );
+
+        let share = |options: Options| {
+            let events = Arc::<Mutex<Vec<Event>>>::default();
+            let seen = events.clone();
+            let options = options
+                .to_device(&tv)
+                .size(640, 360)
+                .fps(30)
+                .storage(storage.clone())
+                .on_event(move |e| seen.lock().unwrap().push(e.clone()));
+            let session = test_pattern(options)?;
+            let since = std::time::Instant::now();
+            while cast.state().shown.pictures.is_empty() {
+                assert!(since.elapsed() < Duration::from_secs(20));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            cast.state().shown.pictures.clear();
+            session.stop()?;
+            let events = std::mem::take(&mut *events.lock().unwrap());
+            Ok::<_, Error>(events)
+        };
+        let events = share(Options::new()).unwrap();
+        let states = events.iter().filter_map(|e| match e {
+            Event::Receiver(r) => Some((&*r.name, r.state, r.error.as_deref())),
+            _ => None,
+        });
+        let expected = [ReceiverState::Connected, ReceiverState::Stopped];
+        let expected = expected.map(|state| (&*tv.name, state, None));
+        assert_eq!(states.collect::<Vec<_>>(), expected);
+
+        // The user may insist.
+        let e = share(Options::new().protocol(Protocol::AirPlay)).unwrap_err();
+        assert_eq!((e.code(), e.device()), (Some(UNREACHABLE), Some(&*tv.name)));
+        let e = share(Options::new().protocol(Protocol::Dlna)).unwrap_err();
+        assert!(e.to_string().contains("does not speak DLNA"), "{e}");
     }
 
     #[test]

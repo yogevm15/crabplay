@@ -10,8 +10,16 @@
 //! - [`media`]: files, which the receiver's own player fetches from here,
 //!   as they are or as [`hls`] makes them.
 
-#[cfg(all(target_os = "linux", feature = "portal"))]
-use crate::{ctx::Ctx, error::Result, net::target::Target};
+use std::net::SocketAddr;
+
+use crate::ctx::Ctx;
+use crate::error::Result;
+use crate::net::device::Endpoint;
+use crate::net::receiver::Cast;
+use crate::net::target::Target;
+use crate::storage::{clean, Storage};
+use crate::types::Protocol;
+use session::Session;
 
 mod channel;
 #[cfg(test)]
@@ -34,8 +42,29 @@ mod sound;
 pub use media::connect_player;
 pub use mirror::connect;
 
+/// Asks the receiver at `addr` what discovery says about others.
+pub fn describe(addr: SocketAddr) -> Result<Cast> {
+    let target = Target::at(Protocol::Cast, addr);
+    let info = Session::connect(&target, &Ctx::new(Storage::memory()))?.describe()?;
+    let text = |key: &str| {
+        let text = info[key].as_str().map(clean);
+        text.filter(|t| !t.is_empty())
+    };
+    let address = || addr.ip().to_string();
+    let name = text("friendlyName").unwrap_or_else(address);
+    // The bits of `ca`.
+    let can = info["deviceCapabilities"].as_u64().map(|can| can as u32);
+    Ok(Cast::new(
+        Endpoint::at(addr, name.clone()),
+        text("deviceId").unwrap_or_else(address),
+        name,
+        text("deviceModel"),
+        can,
+    ))
+}
+
 /// Whether the receiver answers.
 #[cfg(all(target_os = "linux", feature = "portal"))]
 pub fn check(target: &Target, ctx: &Ctx) -> Result<()> {
-    session::Session::connect(target, ctx).map(drop)
+    Session::connect(target, ctx).map(drop)
 }

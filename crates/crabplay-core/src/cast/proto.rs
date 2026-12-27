@@ -18,6 +18,8 @@ pub mod namespace {
     pub const HEARTBEAT: &str = "urn:x-cast:com.google.cast.tp.heartbeat";
     pub const RECEIVER: &str = "urn:x-cast:com.google.cast.receiver";
     pub const MEDIA: &str = "urn:x-cast:com.google.cast.media";
+    /// What the receiver is.
+    pub const DISCOVERY: &str = "urn:x-cast:com.google.cast.receiver.discovery";
     /// The mirroring app's.
     pub const WEBRTC: &str = "urn:x-cast:com.google.cast.webrtc";
 }

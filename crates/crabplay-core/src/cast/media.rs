@@ -811,6 +811,7 @@ mod tests {
 
     fn options() -> FileOptions {
         FileOptions {
+            protocol: None,
             reconnect: Duration::from_secs(20),
             looped: false,
             remote: Remote::new(),

@@ -55,7 +55,7 @@ use crate::net::receiver::Kind;
 use crate::net::target::{self, Target, Wanted};
 use crate::opts::{FileOptions, InputSpec, PlayOptions, Size};
 use crate::types::{
-    AudioInfo, Capabilities, Encoder, Mode, Player, Profile, Sink, StreamInfo, TrackKind,
+    AudioInfo, Capabilities, Encoder, Mode, Player, Profile, Protocol, Sink, StreamInfo, TrackKind,
     VideoCodec, Wish,
 };
 #[cfg(any(feature = "ffmpeg", feature = "h264"))]
@@ -480,8 +480,13 @@ fn by_name(wanted: &Wanted) -> bool {
 }
 
 /// Resolves every receiver in parallel (discovery browses for names), to
-/// send it `kind`.
-fn resolve_all(queries: &[Wanted], kind: Kind, ctx: &Ctx) -> Result<Vec<Contact>> {
+/// send it `kind`, with this `protocol` if there is one.
+fn resolve_all(
+    queries: &[Wanted],
+    kind: Kind,
+    protocol: Option<Protocol>,
+    ctx: &Ctx,
+) -> Result<Vec<Contact>> {
     let events = &ctx.events;
     let results = std::thread::scope(|s| {
         let handles: Vec<_> = queries
@@ -490,7 +495,10 @@ fn resolve_all(queries: &[Wanted], kind: Kind, ctx: &Ctx) -> Result<Vec<Contact>
                 if by_name(q) {
                     events.progress(Progress::Begin(Step::Find(q.to_string())));
                 }
-                s.spawn(move || Ok(Contact::new(target::resolve(q)?, kind, &ctx.storage)))
+                s.spawn(move || {
+                    let place = target::resolve(q)?;
+                    Ok(Contact::new(place, kind, protocol, &ctx.storage))
+                })
             })
             .collect();
         queries
@@ -816,7 +824,7 @@ fn play_with(
     let d = desired(&opts, &input);
 
     // 2. Receivers, before ffmpeg.
-    let contacts = resolve_all(&opts.to, kind(&opts), ctx);
+    let contacts = resolve_all(&opts.to, kind(&opts), opts.protocol, ctx);
     if stop.requested() {
         return Ok(());
     }
@@ -851,6 +859,7 @@ fn play_with(
             Opened::Mirrored(sink) => sinks.push(sink),
             Opened::Playing(file) => {
                 let opts = FileOptions {
+                    protocol: opts.protocol,
                     reconnect: opts.reconnect,
                     looped: opts.looped,
                     remote: opts.remote,

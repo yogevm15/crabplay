@@ -1,13 +1,15 @@
 //! The AirPlay side of a receiver, merged from its AirPlay and RAOP
 //! advertisements, plus finding one by name.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use super::dns::Name;
 use super::mdns::{Cache, Instance};
 use super::receiver::{CAST_SERVICE, DISPLAY_SERVICE};
 use crate::airplay::credentials::Query;
+use crate::airplay::info::{bits64, Info};
 use crate::airplay::txt::{split_raop_name, AirPlayTxt, Source};
+use crate::storage::clean;
 
 pub const AIRPLAY_SERVICE: &str = "_airplay._tcp.local";
 pub const RAOP_SERVICE: &str = "_raop._tcp.local";
@@ -32,6 +34,16 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
+    /// Of a receiver that was asked at `addr`.
+    pub fn at(addr: SocketAddr, instance: String) -> Endpoint {
+        Endpoint {
+            instance,
+            host: String::new(),
+            port: addr.port(),
+            addrs: vec![addr.ip()],
+        }
+    }
+
     pub(super) fn from_instance(inst: &Instance) -> Option<Endpoint> {
         let port = inst.port?;
         // A link-local IPv6 address is of no use without its interface.
@@ -91,6 +103,24 @@ impl Device {
             airplay,
             raop,
         }
+    }
+
+    /// The receiver at `addr`, by what it says about itself there.
+    pub fn at(addr: SocketAddr, info: Info) -> Device {
+        let flags = bits64(info.raw.get("statusFlags"));
+        let txt = AirPlayTxt {
+            features: Some(info.features),
+            flags: flags.map(|f| f as u32),
+            model: info.model,
+            srcvers: info.source_version,
+            deviceid: info.device_id,
+            pk: info.pk,
+            ..AirPlayTxt::default()
+        };
+        let name = info.name.map(|n| clean(&n)).filter(|n| !n.is_empty());
+        let name = name.unwrap_or_else(|| addr.ip().to_string());
+        let endpoint = Endpoint::at(addr, name);
+        Device::new(Some(AirPlayEndpoint { endpoint, txt }), None)
     }
 
     /// The service to connect to: AirPlay, else RAOP (older receivers).

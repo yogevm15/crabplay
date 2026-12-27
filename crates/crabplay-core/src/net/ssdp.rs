@@ -209,9 +209,11 @@ fn search_from(
     let mut buf = [0; MAX_PACKET];
     while !stop.requested() {
         while let Some((_, st)) = packets.next_if(|(at, _)| start.elapsed() >= *at) {
-            // Answers come within a second (`MX`), not all at once.
+            // Answers come within a second (`MX`), not all at once. Devices
+            // with libupnp answer nobody who names another host than this,
+            // also when they are asked directly.
             let ask = format!(
-                "M-SEARCH * HTTP/1.1\r\nHOST: {target}\r\nMAN: \"ssdp:discover\"\r\n\
+                "M-SEARCH * HTTP/1.1\r\nHOST: {SSDP}\r\nMAN: \"ssdp:discover\"\r\n\
                  MX: 1\r\nST: {st}\r\n\r\n"
             );
             if let Err(e) = socket.send_to(ask.as_bytes(), target) {

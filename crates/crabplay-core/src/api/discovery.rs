@@ -33,6 +33,11 @@ fn infos(receivers: Vec<Receiver>, storage: &Storage) -> Vec<DeviceInfo> {
         .collect()
 }
 
+/// One of [`infos`].
+pub(super) fn info(receiver: Receiver, storage: &Storage) -> DeviceInfo {
+    infos(vec![receiver], storage).swap_remove(0)
+}
+
 /// Always uses `protocol` for `device`, or again what suits best (`None`).
 /// The choice is kept in the storage of `options`, for all programs that
 /// share it. [`Device::chosen`](DeviceInfo::chosen) says it from the next

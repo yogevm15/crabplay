@@ -29,7 +29,7 @@ pub use api::{
     PairingState, PixelFormat, ReceiverInfo, ScreenSource, Session, SessionState, Shareable,
     Stopper, Stream, Written, H264,
 };
-pub use api::{pair, pair_with, receiver_name, unpair, Pairing};
+pub use api::{pair, pair_with, probe, unpair, Pairing};
 pub use error::{Error, ErrorKind, Result};
 pub use events::{Behind, EndInfo, Event, Paired, Picture, PinRequest, Started, Stats};
 pub use media::item::{AudioTrack, Contents, Item, VideoTrack};

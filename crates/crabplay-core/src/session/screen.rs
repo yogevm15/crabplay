@@ -44,13 +44,18 @@ fn capture_fps(fps: Ratio) -> u32 {
 /// the user what to share before the session connects: that would be for
 /// nothing when the receiver is off, and once more after pairing with it.
 #[cfg(all(target_os = "linux", feature = "portal"))]
-fn check_receivers(to: &[Wanted], ctx: &Ctx) -> Result<()> {
+fn check_receivers(opts: &PlayOptions, ctx: &Ctx) -> Result<()> {
     let check = |to: &Wanted| {
-        let contact = Contact::new(target::resolve(to)?, Kind::Screen, &ctx.storage);
+        let place = target::resolve(to)?;
+        let contact = Contact::new(place, Kind::Screen, opts.protocol, &ctx.storage);
         // What works is remembered: the session begins with it.
         contact.connect(|t, _| target::reach(t, |t| ways::check(t, ctx)), ctx)
     };
-    let results = to.iter().map(|to| (to.to_string(), check(to))).collect();
+    let results = opts
+        .to
+        .iter()
+        .map(|to| (to.to_string(), check(to)))
+        .collect();
     keep_working("reachable", results).map(drop)
 }
 
@@ -66,7 +71,7 @@ fn screen_portal(target: ScreenTarget, opts: PlayOptions, ctx: &Ctx) -> Result<(
         height: 720,
     };
 
-    check_receivers(&opts.to, ctx)?;
+    check_receivers(&opts, ctx)?;
     let (default_size, default_fps) =
         match live_encoder(opts.encoder, &mut Tools::new(opts.ffmpeg.as_deref())) {
             Ok(()) => (DEFAULT_SIZE, Ratio::integer(60)),

@@ -135,7 +135,9 @@ impl App {
         for address in added.filter(|a| a.name.is_none()).map(|a| &a.address) {
             let address = address.clone();
             cx.spawn_background(move |_| {
-                let name = crabplay_core::receiver_name(&address).ok().flatten();
+                let name = crabplay_core::probe(&address, &Options::new())
+                    .ok()
+                    .map(|d| d.name);
                 Message::Named(address, name)
             });
         }

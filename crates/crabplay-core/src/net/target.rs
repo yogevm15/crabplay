@@ -8,6 +8,7 @@ use std::time::Duration;
 use crate::error::{Error, Result};
 use crate::net::device::Device;
 use crate::net::discover;
+use crate::net::probe::probe;
 use crate::net::receiver::Receiver;
 use crate::types::Protocol;
 
@@ -41,6 +42,8 @@ impl fmt::Display for Wanted {
 pub enum Place {
     /// The user gave the address. The port says what it speaks.
     Address(SocketAddr),
+    /// The user gave the address, and this is what answered there.
+    Asked(Box<Receiver>),
     /// It was found on the network.
     Found(Box<Receiver>),
 }
@@ -49,12 +52,8 @@ impl Place {
     /// Where `protocol` connects to it.
     pub fn target(&self, protocol: Protocol) -> Result<Target> {
         match self {
-            Place::Address(addr) => Ok(Target {
-                protocol,
-                addr: *addr,
-                receiver: None,
-            }),
-            Place::Found(r) => {
+            Place::Address(addr) => Ok(Target::at(protocol, *addr)),
+            Place::Asked(r) | Place::Found(r) => {
                 let direct = protocol == Protocol::Miracast && r.only_direct();
                 let nowhere = || direct.then_some((Ipv4Addr::UNSPECIFIED, 0).into());
                 let addr = r.addr(protocol).or_else(nowhere).ok_or_else(|| {
@@ -64,6 +63,7 @@ impl Place {
                     protocol,
                     addr,
                     receiver: Some(r.clone()),
+                    asked: matches!(self, Place::Asked(_)),
                 })
             }
         }
@@ -73,7 +73,7 @@ impl Place {
     pub fn label(&self) -> String {
         match self {
             Place::Address(addr) => addr.to_string(),
-            Place::Found(r) => r.name().to_owned(),
+            Place::Asked(r) | Place::Found(r) => r.name().to_owned(),
         }
     }
 }
@@ -85,11 +85,24 @@ pub struct Target {
     pub protocol: Protocol,
     /// Unspecified if it has none before it is joined by Wi-Fi Direct.
     pub addr: SocketAddr,
-    /// All that discovery knows about it, unless an address was given.
+    /// All that is known about it, unless the user gave an address with a
+    /// port.
     pub receiver: Option<Box<Receiver>>,
+    /// The user gave the address: discovery may not find it.
+    pub asked: bool,
 }
 
 impl Target {
+    /// What speaks `protocol` at `addr`, of which nothing else is known.
+    pub fn at(protocol: Protocol, addr: SocketAddr) -> Target {
+        Target {
+            protocol,
+            addr,
+            receiver: None,
+            asked: false,
+        }
+    }
+
     /// A receiver whose AirPlay control port is at `addr`.
     #[cfg(test)]
     pub fn airplay(addr: SocketAddr, device: Option<Device>) -> Target {
@@ -100,9 +113,8 @@ impl Target {
             })
         });
         Target {
-            protocol: Protocol::AirPlay,
-            addr,
             receiver,
+            ..Target::at(Protocol::AirPlay, addr)
         }
     }
 
@@ -141,9 +153,35 @@ pub fn parse_addr(s: &str) -> Option<SocketAddr> {
     s.parse::<SocketAddr>().ok()
 }
 
-/// Finds out where the receiver is. Browses for a name, but not for a
-/// device that discovery already knows all about (see [`reach`]).
+/// What a receiver speaks of which only the address is known: AirPlay, unless
+/// the port is that of Google Cast (all but groups) or Miracast.
+pub fn protocol_at(addr: &SocketAddr) -> Protocol {
+    match addr.port() {
+        8009 => Protocol::Cast,
+        7250 => Protocol::Miracast,
+        _ => Protocol::AirPlay,
+    }
+}
+
+/// Finds out where the receiver is and what it speaks: asks an address that
+/// comes without a port, else as [`locate`] does.
 pub fn resolve(wanted: &Wanted) -> Result<Place> {
+    if let Wanted::Name(name) = wanted {
+        if let Ok(ip) = name.parse() {
+            match probe(ip) {
+                Ok(receiver) => return Ok(Place::Asked(Box::new(receiver))),
+                // Whoever connects says it better.
+                Err(e) => debug!("{e}"),
+            }
+        }
+    }
+    locate(wanted)
+}
+
+/// Finds out where the receiver is; an address without a port is that of an
+/// AirPlay receiver. Browses for a name, but not for a device that discovery
+/// already knows all about (see [`reach`]).
+pub fn locate(wanted: &Wanted) -> Result<Place> {
     let name = match wanted {
         Wanted::Device(r) => {
             let partly = |d: &Device| d.service().is_some() && !d.is_complete();
@@ -168,7 +206,8 @@ pub fn resolve(wanted: &Wanted) -> Result<Place> {
 /// Looks a receiver up again, which may have a new address by now; the known
 /// one if browsing does not find it, or cannot.
 pub fn look_up(target: &Target) -> Target {
-    let Some(known) = target.receiver.as_ref().filter(|_| target.on_network()) else {
+    let elsewhere = target.on_network() && !target.asked;
+    let Some(known) = target.receiver.as_ref().filter(|_| elsewhere) else {
         return target.clone();
     };
     discover::find_again(known, target.protocol, DISCOVER_TIMEOUT)

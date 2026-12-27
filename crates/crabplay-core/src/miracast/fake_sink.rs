@@ -147,11 +147,7 @@ impl FakeSink {
     }
 
     pub fn target(&self) -> Target {
-        Target {
-            protocol: Protocol::Miracast,
-            addr: self.addr,
-            receiver: None,
-        }
+        Target::at(Protocol::Miracast, self.addr)
     }
 
     /// The way to it by Wi-Fi Direct, in the fast band.

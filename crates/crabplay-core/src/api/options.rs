@@ -15,7 +15,7 @@ use crate::net::target::Wanted;
 use crate::opts::{FileOptions, InputSpec, PlayOptions, RawAudioSpec, RawVideoSpec, Size};
 use crate::session::Remote;
 use crate::storage::Storage;
-use crate::types::Encoder;
+use crate::types::{Encoder, Protocol};
 use crate::util::ratio::Ratio;
 
 /// How long a receiver that dropped out is reconnected by default.
@@ -157,6 +157,7 @@ type EventFn = dyn FnMut(&Event) + Send;
 #[non_exhaustive]
 pub struct Options {
     pub(crate) to: Vec<Wanted>,
+    pub(crate) protocol: Option<Protocol>,
     pub(crate) video: Option<VideoSpec>,
     pub(crate) audio: Option<(u32, u8)>,
     pub(crate) size: Option<(u32, u32)>,
@@ -207,6 +208,7 @@ impl Options {
     pub fn new() -> Options {
         Options {
             to: Vec::new(),
+            protocol: None,
             video: None,
             audio: None,
             size: None,
@@ -232,7 +234,9 @@ impl Options {
     /// A receiver (repeatable: several receivers play on one timeline): a
     /// name from [`discover`](crate::discover) or a unique part of one
     /// (`"Living Room"`, `"living"`), an [id](DeviceInfo::id), or an address
-    /// (`"192.168.1.20"`, `"192.168.1.20:7000"`).
+    /// (`"192.168.1.20"`). An address with a port is not asked what it
+    /// speaks: that is Google Cast at 8009, Miracast at 7250, and AirPlay at
+    /// any other, unless [`protocol`](Self::protocol) says it.
     pub fn to(mut self, target: impl Into<String>) -> Self {
         self.to.push(Wanted::Name(target.into()));
         self
@@ -244,6 +248,14 @@ impl Options {
     pub fn to_device(mut self, device: &DeviceInfo) -> Self {
         self.to
             .push(Wanted::Device(Box::new(device.receiver.clone())));
+        self
+    }
+
+    /// Uses this protocol and no other. Without it, one that the user
+    /// [chose](crate::choose_protocol) is used; else what suits the receiver
+    /// best, and the next when that does not work.
+    pub fn protocol(mut self, protocol: Protocol) -> Self {
+        self.protocol = Some(protocol);
         self
     }
 
@@ -423,6 +435,7 @@ impl Options {
 
     pub(crate) fn file_options(&self) -> FileOptions {
         FileOptions {
+            protocol: self.protocol,
             reconnect: self.reconnect,
             looped: self.looped,
             remote: self.remote.clone(),
@@ -452,6 +465,7 @@ impl Options {
         };
         PlayOptions {
             to: self.to.clone(),
+            protocol: self.protocol,
             reconnect: self.reconnect,
             latency_ms: self.latency.map(|l| l.as_millis().clamp(5, 2000) as u32),
             size: self.size.map(|(width, height)| Size { width, height }),
