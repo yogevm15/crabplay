@@ -89,6 +89,8 @@ struct App {
     styles: Option<Styles>,
     /// While the page is open that says what can be shared.
     lister: Option<Lister>,
+    /// The dialog for a file is open, or will be in a moment.
+    picking: bool,
     timer: Option<ComponentTimer>,
 }
 
@@ -154,6 +156,10 @@ impl App {
         let (Some(window), Some(to)) = (self.window, self.state.ready().cloned()) else {
             return;
         };
+        // A double click asks twice.
+        if std::mem::replace(&mut self.picking, true) {
+            return;
+        }
         let done = cx.completion();
         std::thread::spawn(move || {
             let file = system::pick_file(window, kind);
@@ -246,6 +252,7 @@ impl Component for App {
             links: Links::new(&cx.sender()),
             styles,
             lister: None,
+            picking: false,
             timer: None,
         };
         app.ask_names(cx);
@@ -315,6 +322,7 @@ impl Component for App {
             Message::PlayVideo => self.pick(VIDEO, What::Video, cx),
             Message::PlayMusic => self.pick(MUSIC, What::Audio, cx),
             Message::Picked(what, to) => {
+                self.picking = false;
                 if let Some(what) = what {
                     self.start(what, to, cx);
                 }
@@ -344,7 +352,12 @@ impl Component for App {
                 }
             }
 
-            Message::Stop => self.stop(),
+            Message::Stop => {
+                let started = |s: &model::Session| s.just_started(system::double_click_time());
+                if !state.session.as_ref().is_some_and(started) {
+                    self.stop();
+                }
+            }
             Message::Session(msg) => self.session(msg, cx),
             Message::ShowDetails(show) => {
                 if let Some(session) = &mut state.session {
@@ -394,14 +407,17 @@ impl Drop for App {
     /// The window was closed.
     fn drop(&mut self) {
         self.state.settings.save();
+        let dialog = self.state.prompt.is_some();
         // The receiver has to hear that it is over, or it would keep showing
         // the last picture.
         if let Some(running) = &self.running {
             running.stopper.stop();
+            // It may be waiting for the PIN.
+            self.state.prompt = None;
             let _ = running.ended.recv_timeout(CLOSE_WAIT);
         }
         // WinUI crashes when it goes away with a dialog open.
-        if self.state.prompt.is_some() {
+        if dialog {
             std::process::exit(0);
         }
     }

@@ -4,10 +4,11 @@
 
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use crabplay_core::ScreenSource;
 use windows::core::{w, Result, GUID, HSTRING, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{ERROR_CANCELLED, HANDLE, HWND, LPARAM, WPARAM};
 use windows::Win32::Globalization::{
     GetLocaleInfoEx, GetUserPreferredUILanguages, LOCALE_SDECIMAL, MUI_LANGUAGE_NAME,
 };
@@ -25,8 +26,11 @@ use windows::Win32::System::Registry::{
     RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ,
 };
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
+use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
-use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
+use windows::Win32::UI::Shell::{
+    FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, SIGDN_FILESYSPATH,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     FlashWindowEx, GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, LoadImageW,
     SendMessageW, SetWindowLongPtrW, SystemParametersInfoW, FLASHWINFO, FLASHW_TIMERNOFG,
@@ -123,10 +127,14 @@ pub fn pick_file(owner: Window, kind: FileKind) -> Option<PathBuf> {
     // strings given to it outlive the calls.
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().ok()?;
-        // An error is the user closing the dialog.
-        let file = show_file_dialog(owner, kind).ok();
+        let file = show_file_dialog(owner, kind);
         CoUninitialize();
-        file
+        file.inspect_err(|e| {
+            if e.code() != ERROR_CANCELLED.to_hresult() {
+                eprintln!("crabplay: cannot let the user choose a file: {e}");
+            }
+        })
+        .ok()
     }
 }
 
@@ -154,12 +162,20 @@ unsafe fn show_file_dialog(owner: Window, kind: FileKind) -> Result<PathBuf> {
         dialog.SetClientGuid(&GUID::from_u128(kind.id))?;
         dialog.SetTitle(&HSTRING::from((kind.title)(t())))?;
         dialog.SetFileTypes(&filters)?;
+        // ffmpeg needs a path: nothing on a phone, say.
+        dialog.SetOptions(dialog.GetOptions()? | FOS_FORCEFILESYSTEM)?;
         dialog.Show(Some(owner.handle()))?;
         let path = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
         let file = PathBuf::from(path.to_hstring().to_os_string());
         CoTaskMemFree(Some(path.0.cast()));
         Ok(file)
     }
+}
+
+/// How far apart the clicks of a double click may be.
+pub fn double_click_time() -> Duration {
+    // SAFETY: only reads a setting.
+    Duration::from_millis(unsafe { GetDoubleClickTime() }.into())
 }
 
 pub fn copy_text(owner: Window, text: &str) {
