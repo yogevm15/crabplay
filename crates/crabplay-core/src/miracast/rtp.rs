@@ -37,6 +37,10 @@ const PAYLOAD: usize = 7 * ts::PACKET;
 const RTP_HEADER: usize = 12;
 /// RTP packets that leave together.
 const BURST: usize = 8;
+/// The same between two frames of sound that wait. LPCM has two packets in
+/// each, so it stays whole as long as the network carries half as much again
+/// as that.
+const SMALL_BURST: usize = 1;
 /// How fast a picture leaves, in bits per second: several times as fast as
 /// pictures come, and slow enough for Wi-Fi.
 const PACE: u64 = 40_000_000;
@@ -425,8 +429,10 @@ pub struct Sender {
 
 enum Next {
     Sound(SoundFrame),
-    Picture(Picture),
-    Burst,
+    /// The first packets of a picture, so many at most.
+    Picture(Picture, usize),
+    /// More of them.
+    Burst(usize),
     Tick,
     Stop,
 }
@@ -470,9 +476,9 @@ impl Sender {
                     self.send_sound(frames.unwrap_or_default());
                     Ok(())
                 }
-                Next::Picture(picture) => self.begin(picture, shared),
-                Next::Burst => {
-                    self.burst(shared);
+                Next::Picture(picture, packets) => self.begin(picture, packets, shared),
+                Next::Burst(packets) => {
+                    self.burst(packets, shared);
                     Ok(())
                 }
                 Next::Tick => {
@@ -513,13 +519,17 @@ impl Sender {
                     return Next::Tick;
                 }
             }
+            let packets = match st.sound.is_empty() {
+                true => BURST,
+                false => SMALL_BURST,
+            };
             let mut until = self.next_tick;
             if !burst_is_due {
                 until = until.min(self.next_burst);
             } else if !self.picture.is_empty() {
-                return Next::Burst;
+                return Next::Burst(packets);
             } else if let Some(picture) = st.next_picture(now, self.wait) {
-                return Next::Picture(picture);
+                return Next::Picture(picture, packets);
             } else if sounded {
                 continue;
             }
@@ -532,7 +542,7 @@ impl Sender {
         }
     }
 
-    fn begin(&mut self, picture: Picture, shared: &Shared) -> Result<()> {
+    fn begin(&mut self, picture: Picture, packets: usize, shared: &Shared) -> Result<()> {
         let now = self.clock.at(Instant::now());
         // Receivers go by the order of the timestamps, too.
         self.last_pts = picture.pts.max(self.last_pts + 1);
@@ -541,15 +551,15 @@ impl Sender {
         self.picture.clear();
         self.muxer
             .video(&picture.data, self.last_pts, now, &mut self.picture)?;
-        self.burst(shared);
+        self.burst(packets, shared);
         Ok(())
     }
 
-    /// Sends some packets of the picture.
-    fn burst(&mut self, shared: &Shared) {
+    /// Sends some `packets` of the picture.
+    fn burst(&mut self, packets: usize, shared: &Shared) {
         let picture = std::mem::take(&mut self.picture);
         let mut bits = 0;
-        for packet in picture[self.out..].chunks(PAYLOAD).take(BURST) {
+        for packet in picture[self.out..].chunks(PAYLOAD).take(packets) {
             if !self.send(packet) {
                 break;
             }
