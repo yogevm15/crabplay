@@ -17,11 +17,25 @@ pub enum Media {
     Music(PathBuf),
 }
 
+/// The MIME types of video files.
+pub const VIDEO_TYPES: [&str; 4] = [
+    "video/*",
+    "application/mxf",
+    "application/vnd.ms-asf",
+    "application/vnd.rn-realmedia",
+];
+
+/// The MIME types of music files. The containers for videos can have nothing
+/// but music in them, too, which their type does not say.
+pub const MUSIC_TYPES: [&str; 4] = ["audio/*", "application/ogg", "video/mp4", "video/webm"];
+
 impl Media {
-    /// `None` if a file of this MIME type is neither.
+    /// For a file of which nobody said what it is; `None` if a file of this
+    /// MIME type is neither.
     pub fn from_file(path: PathBuf, mime: &str) -> Option<Media> {
         match mime.split('/').next()? {
             "video" => Some(Media::Video(path)),
+            _ if VIDEO_TYPES.contains(&mime) => Some(Media::Video(path)),
             "audio" => Some(Media::Music(path)),
             // Both can be in there; players take it for music as well.
             _ if mime == "application/ogg" => Some(Media::Music(path)),
@@ -357,6 +371,8 @@ mod tests {
         let music = Media::from_file(path(), "audio/flac");
         assert_eq!(music, Some(Media::Music(path())));
         assert_eq!(Media::from_file(path(), "text/plain"), None);
+        let old = Media::from_file(path(), "application/vnd.ms-asf");
+        assert_eq!(old, Some(Media::Video(path())));
     }
 
     fn session() -> Session {
