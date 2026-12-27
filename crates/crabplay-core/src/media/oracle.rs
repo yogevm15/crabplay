@@ -1,8 +1,12 @@
-//! What the tests of the encoders share: something to encode, and ffmpeg to
-//! tell what came out.
+//! What the tests of the encoders and muxers share: something to encode, and
+//! ffmpeg to tell what came out.
 
 #[cfg(feature = "ffmpeg")]
-use crate::media::ffmpeg::{command, locate_sibling, tests::real_ffmpeg};
+use crate::media::{
+    ffmpeg::{command, locate_sibling, tests::real_ffmpeg},
+    h264::AvcConfig,
+    mkv,
+};
 
 /// A stereo chord that swells and fades, different on both sides.
 pub fn chord(rate: u32, samples: usize) -> Vec<i16> {
@@ -29,6 +33,28 @@ pub fn snr(original: &[i16], decoded: &[i16]) -> f64 {
     10.0 * (signal / noise).log10()
 }
 
+/// A moving picture as ffmpeg encodes it with these options: 100 frames.
+#[cfg(feature = "ffmpeg")]
+pub fn h264(options: &[&str]) -> Option<(AvcConfig, Vec<mkv::Frame>)> {
+    let (bin, _) = real_ffmpeg()?;
+    let out = command(&bin)
+        .args(["-v", "error", "-f", "lavfi", "-i"])
+        .args(["testsrc2=s=640x360:r=25:d=4", "-c:v", "libx264"])
+        .args(options)
+        .args(["-f", "matroska", "-"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let mut demuxer = mkv::Demuxer::new(&out.stdout[..]).unwrap();
+    let config = AvcConfig::parse(&demuxer.tracks()[0].codec_private).unwrap();
+    let mut frames = Vec::new();
+    while let Some(frame) = demuxer.next_frame().unwrap() {
+        frames.push(frame);
+    }
+    assert_eq!(frames.len(), 100);
+    Some((config, frames))
+}
+
 /// What ffmpeg or ffprobe (`program`) writes with these options about a file
 /// of `data`. It must not complain about anything.
 #[cfg(feature = "ffmpeg")]
@@ -52,4 +78,23 @@ pub fn read_back(program: &str, data: &[u8], options: &str) -> Vec<u8> {
     assert_eq!(String::from_utf8_lossy(&out.stderr), "");
     assert!(out.status.success());
     out.stdout
+}
+
+/// The packets that ffprobe finds, sorted: stream, timestamp, and whether it
+/// is a keyframe.
+#[cfg(feature = "ffmpeg")]
+pub fn packets(data: &[u8]) -> Vec<(usize, u64, bool)> {
+    let show = "-show_entries packet=stream_index,pts,flags -of csv=p=0";
+    let mut packets: Vec<_> = String::from_utf8(read_back("ffprobe", data, show))
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let mut fields = line.split(',');
+            let mut number = || fields.next().unwrap().parse().unwrap();
+            let (stream, pts) = (number() as usize, number());
+            (stream, pts, fields.next().unwrap().starts_with('K'))
+        })
+        .collect();
+    packets.sort_unstable();
+    packets
 }

@@ -38,5 +38,8 @@ pub mod portal;
 pub mod screencap;
 #[cfg(feature = "ffmpeg")]
 pub mod source;
+// Until a sink uses it.
+#[cfg_attr(not(test), expect(dead_code))]
+pub mod ts;
 #[cfg(all(windows, feature = "ffmpeg"))]
 pub mod windows;
