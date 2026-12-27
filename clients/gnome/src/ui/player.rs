@@ -34,6 +34,27 @@ struct Drag {
     to: Cell<Option<f64>>,
 }
 
+impl Drag {
+    fn end(&self) -> Option<f64> {
+        self.down.set(false);
+        self.to.take()
+    }
+}
+
+/// The keys for its actions, while it is there.
+pub fn keys() -> [(&'static str, &'static str); 3] {
+    let (back, forward) = match gtk::Widget::default_direction() {
+        // Time runs the other way there.
+        gtk::TextDirection::Rtl => ("Right", "Left"),
+        _ => ("Left", "Right"),
+    };
+    [
+        ("win.play-pause", "space"),
+        ("win.skip-back", back),
+        ("win.skip-forward", forward),
+    ]
+}
+
 impl Player {
     pub fn new() -> Player {
         let slider = gtk::Scale::new(gtk::Orientation::Horizontal, gtk::Adjustment::NONE);
@@ -154,22 +175,29 @@ impl Player {
 fn follow_pointer(slider: &gtk::Scale, drag: &Rc<Drag>) {
     let events = gtk::EventControllerLegacy::new();
     events.set_propagation_phase(gtk::PropagationPhase::Capture);
-    let (slider_, drag) = (slider.downgrade(), drag.clone());
+    let (slider_, d) = (slider.downgrade(), drag.clone());
     events.connect_event(move |_, event| {
         use gdk::EventType::*;
         match event.event_type() {
-            ButtonPress | TouchBegin => drag.down.set(true),
-            ButtonRelease | TouchEnd | TouchCancel => {
-                drag.down.set(false);
-                if let (Some(slider), Some(to)) = (slider_.upgrade(), drag.to.take()) {
+            ButtonPress | TouchBegin => d.down.set(true),
+            ButtonRelease | TouchEnd => {
+                if let (Some(slider), Some(to)) = (slider_.upgrade(), d.end()) {
                     seek(&slider, to);
                 }
+            }
+            TouchCancel | GrabBroken => {
+                d.end();
             }
             _ => {}
         }
         glib::Propagation::Proceed
     });
     slider.add_controller(events);
+    // When the session ends meanwhile, nobody hears of the release.
+    let drag = drag.clone();
+    slider.connect_unmap(move |_| {
+        drag.end();
+    });
 }
 
 fn seek(slider: &gtk::Scale, to: f64) {
@@ -191,4 +219,51 @@ fn button(icon: &str, action: &str) -> gtk::Button {
         .valign(gtk::Align::Center)
         .css_classes(["circular"])
         .build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::tests::receiver;
+    use crate::model::Media;
+    use crate::ui::tests::on_display;
+    use crabplay_client::Msg;
+    use crabplay_core::{Playback, Protocol};
+
+    /// At `position` of a film of 100 s.
+    fn film(position: u64) -> Session {
+        let tv = receiver("TV", &[Protocol::Dlna]);
+        let mut session = Session::new(Media::Video("/films/a.mkv".into()), None, tv);
+        let mut now = Playback::default();
+        now.state = PlayState::Playing;
+        now.position = Duration::from_secs(position);
+        now.duration = Some(Duration::from_secs(100));
+        now.seekable = true;
+        session.update(&Msg::Playback(now));
+        session
+    }
+
+    #[test]
+    fn a_session_that_ends_takes_the_slider_from_the_user() {
+        on_display(|| {
+            let player = Player::new();
+            let window = gtk::Window::builder().child(&player.widget).build();
+            player.show(&film(10));
+            window.present();
+            assert!(player.slider.is_mapped());
+
+            // The user drags it.
+            player.drag.down.set(true);
+            player.drag.to.set(Some(90.0));
+            player.show(&film(11));
+            assert_eq!(player.slider.value(), 10.0);
+
+            player.widget.set_visible(false);
+            player.widget.set_visible(true);
+            player.show(&film(5));
+            assert_eq!(player.slider.value(), 5.0);
+            assert_eq!(player.drag.to.get(), None);
+            window.destroy();
+        });
+    }
 }

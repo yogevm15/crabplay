@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 use crabplay_core::ScreenSource;
+use gtk::glib;
 
 use crate::i18n::gettext;
 use crate::settings::{Settings, FPS, LATENCIES, SIZES};
@@ -30,7 +31,7 @@ pub fn preferences(settings: &Shared) -> adw::PreferencesDialog {
         |s, size| s.size = size,
     );
 
-    size.set_subtitle(&gettext("Automatic keeps the full quality of files"));
+    size.set_subtitle(&gettext("Larger films cannot be paused"));
     let names = LATENCIES.map(|ms| match ms {
         0 => gettext("Automatic"),
         100 => gettext("Shortest (0.1 s)"),
@@ -119,6 +120,9 @@ fn choice<T: PartialEq + Copy + 'static>(
         .model(&gtk::StringList::new(&names))
         .selected(selected as u32)
         .build();
+    // The texts beside the value wrap before it is cut off.
+    row.set_list_factory(row.factory().as_ref());
+    row.set_factory(Some(&value()));
     let settings = settings.clone();
     row.connect_selected_notify(move |row| {
         if let Some(value) = values.get(row.selected() as usize) {
@@ -126,6 +130,25 @@ fn choice<T: PartialEq + Copy + 'static>(
         }
     });
     row
+}
+
+/// Shows a name in full.
+fn value() -> gtk::SignalListItemFactory {
+    let item = |object: &glib::Object| object.clone().downcast::<gtk::ListItem>();
+    let factory = gtk::SignalListItemFactory::new();
+    factory.connect_setup(move |_, object| {
+        if let Ok(item) = item(object) {
+            item.set_child(Some(&gtk::Label::new(None)));
+        }
+    });
+    factory.connect_bind(move |_, object| {
+        let Ok(item) = item(object) else { return };
+        let name = item.item().and_downcast::<gtk::StringObject>();
+        if let (Some(label), Some(name)) = (item.child().and_downcast::<gtk::Label>(), name) {
+            label.set_label(&name.string());
+        }
+    });
+    factory
 }
 
 fn switch(

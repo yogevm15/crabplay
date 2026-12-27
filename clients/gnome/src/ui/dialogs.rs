@@ -5,6 +5,7 @@ use std::cell::Cell;
 use adw::prelude::*;
 use crabplay_core::Protocol;
 
+use super::player;
 use crate::i18n::{gettext, gettext_with};
 use crate::model::Receiver;
 use crate::APP_ID;
@@ -54,11 +55,13 @@ pub fn method(
         let text = receiver.trade_off(method);
         (Some(method), method.to_string(), text)
     });
+    // Not one that it does not have now.
+    let choice = receiver.choice();
     let mut first: Option<gtk::CheckButton> = None;
     for (method, name, text) in std::iter::once(automatic).chain(methods) {
         let radio = gtk::CheckButton::builder()
             .valign(gtk::Align::Center)
-            .active(method == receiver.chosen)
+            .active(method == choice)
             .build();
         radio.set_group(first.as_ref());
         radio.update_property(&[
@@ -203,10 +206,11 @@ pub fn shortcuts() -> gtk::ShortcutsWindow {
     for (title, shortcuts) in groups {
         let group = gtk::ShortcutsGroup::builder().title(title).build();
         for (title, action) in shortcuts {
-            let shortcut = gtk::ShortcutsShortcut::builder()
-                .title(title)
-                .action_name(action)
-                .build();
+            let shortcut = gtk::ShortcutsShortcut::builder().title(title).build();
+            match player::keys().into_iter().find(|(name, _)| *name == action) {
+                Some((_, key)) => shortcut.set_accelerator(Some(key)),
+                None => shortcut.set_action_name(Some(action)),
+            }
             group.add_shortcut(&shortcut);
         }
         section.add_group(&group);
@@ -219,6 +223,31 @@ pub fn shortcuts() -> gtk::ShortcutsWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::tests::receiver;
+    use crate::ui::tests::on_display;
+
+    /// Under `widget`.
+    fn chosen(widget: &gtk::Widget) -> usize {
+        let radio = widget.downcast_ref::<gtk::CheckButton>();
+        let own = radio.is_some_and(CheckButtonExt::is_active);
+        let children = std::iter::successors(widget.first_child(), |w| w.next_sibling());
+        usize::from(own) + children.map(|w| chosen(&w)).sum::<usize>()
+    }
+
+    #[test]
+    fn one_method_is_always_chosen() {
+        on_display(|| {
+            use Protocol::*;
+            for method in [None, Some(Dlna), Some(Miracast)] {
+                let tv = Receiver {
+                    chosen: method,
+                    ..receiver("TV", &[AirPlay, Dlna])
+                };
+                let dialog = super::method(&tv, |_| {});
+                assert_eq!(chosen(&dialog.child().unwrap()), 1, "{method:?}");
+            }
+        });
+    }
 
     #[test]
     fn addresses() {

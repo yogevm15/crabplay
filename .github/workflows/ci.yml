@@ -27,7 +27,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config clang cmake libgtk-4-dev libadwaita-1-dev libpipewire-0.3-dev ffmpeg \
-            appstream desktop-file-utils
+            appstream desktop-file-utils xvfb xauth
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
@@ -38,9 +38,11 @@ jobs:
             cargo clippy -p crabplay-core --no-default-features --features "$features" -- -D warnings
           done
       - run: cargo test --workspace
+      # Without a display, some of its tests skip themselves.
+      - run: xvfb-run cargo test -p crabplay-gnome
       - name: Receivers that others have written
         run: |
-          sudo apt-get install -y --no-install-recommends gmediarender uxplay avahi-daemon xvfb \
+          sudo apt-get install -y --no-install-recommends gmediarender uxplay avahi-daemon \
             gstreamer1.0-libav gstreamer1.0-plugins-good gstreamer1.0-plugins-bad
           sudo systemctl start avahi-daemon
           # The package may start one of its own.

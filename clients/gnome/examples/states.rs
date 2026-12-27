@@ -16,7 +16,9 @@ use std::time::Duration;
 use adw::prelude::*;
 use crabplay_client::{Failure, Msg, Rates, Reason};
 use crabplay_core::{Kind, Need, PlayState, Playback, Protocol};
-use crabplay_gnome::model::{self, Home, Media, Phase, Receiver, Session, Way};
+use crabplay_gnome::model::{
+    self, Answer, Home, Limit, Media, Nearby, Phase, Receiver, Session, Way,
+};
 use crabplay_gnome::settings::{Added, Settings};
 use crabplay_gnome::ui::{self, dialogs, Window, ACTIONS};
 use gtk::{gdk, gio, glib, gsk};
@@ -172,7 +174,7 @@ fn allow_actions(window: &adw::ApplicationWindow, home: &Home) {
     window.add_action(&gio::SimpleAction::new("choose-method", text));
     let seconds = Some(glib::VariantTy::DOUBLE);
     window.add_action(&gio::SimpleAction::new("seek", seconds));
-    let nearby = home.nearby.unwrap_or_default();
+    let nearby = home.nearby.is_some_and(|n| n != Nearby::Off);
     window.add_action(&gio::SimpleAction::new_stateful(
         "look-nearby",
         None,
@@ -213,7 +215,7 @@ fn shots() -> Vec<Shot> {
     add("home-nothing-found", &nothing, None, None, NORMAL);
     add("home-nothing-found-narrow", &nothing, None, None, NARROW);
     let nothing_nearby = Home {
-        nearby: Some(false),
+        nearby: Some(Nearby::Off),
         ..nothing.clone()
     };
     add(
@@ -223,6 +225,17 @@ fn shots() -> Vec<Shot> {
         None,
         NORMAL,
     );
+    for (name, state, look) in [
+        ("home-nothing-found-looking-nearby", Nearby::On, NORMAL),
+        ("home-nothing-found-no-wifi", Nearby::NoWifi, NORMAL),
+        ("home-nothing-found-no-wifi-dark", Nearby::NoWifi, DARK),
+    ] {
+        let looking = Home {
+            nearby: Some(state),
+            ..nothing.clone()
+        };
+        add(name, &looking, None, None, look);
+    }
     add(
         "home-nothing-found-large-text",
         &nothing,
@@ -266,7 +279,7 @@ fn shots() -> Vec<Shot> {
         },
         tv("Old TV", &[Protocol::Dlna]),
     ];
-    mixed.nearby = Some(false);
+    mixed.nearby = Some(Nearby::Off);
     let choose = |i: usize| Home {
         chosen: Some(mixed.receivers[i].clone()),
         ..mixed.clone()
@@ -292,7 +305,14 @@ fn shots() -> Vec<Shot> {
     add("home-speaker-film", &film_for_speaker, None, None, NORMAL);
     let mut nearby = one.clone();
     nearby.help = true;
-    nearby.nearby = Some(true);
+    nearby.nearby = Some(Nearby::On);
+    add("home-looking-nearby", &nearby, None, None, NORMAL);
+    add("home-looking-nearby-dark", &nearby, None, None, DARK);
+    let no_wifi = Home {
+        nearby: Some(Nearby::NoWifi),
+        ..nearby.clone()
+    };
+    add("home-no-wifi", &no_wifi, None, None, NORMAL);
     nearby.receivers.push(needs(
         tv("Meeting Room TV", &[Protocol::Miracast]),
         Need::WifiDirect,
@@ -320,7 +340,9 @@ fn shots() -> Vec<Shot> {
     added.chosen = added.receivers.first().cloned();
     add("home-added-address", &added, None, None, NORMAL);
     let mut unnamed = one.clone();
-    let answers = HashMap::from([("192.168.1.20".to_owned(), None)]);
+    let mut nobody = Answer::default();
+    nobody.update(None);
+    let answers = HashMap::from([("192.168.1.20".to_owned(), nobody)]);
     let silent = model::receivers(&[], &[on_demand(None)], &answers);
     unnamed.receivers.extend(silent);
     add("home-added-address-away", &unnamed, None, None, NORMAL);
@@ -535,13 +557,29 @@ fn shots() -> Vec<Shot> {
     add("player-music", &one, song, None, NORMAL);
     let behind = |by| Msg::Behind(Duration::from_millis(by));
     let late = session(Media::Screen, &[Msg::Playing, behind(3200), good()]);
-    let mut soon = session(Media::Screen, &[Msg::Playing, good()]);
+    let first = Msg::Rates(Rates {
+        elapsed_ms: 2_000,
+        ..Rates::default()
+    });
+    let mut soon = session(Media::Screen, &[Msg::Playing, first]);
     if let Some(s) = &mut soon {
         s.receiver = tv("Living Room", &[Protocol::Dlna]);
     }
-    add("session-behind-soon", &one, soon, None, NORMAL);
+    add("session-behind-soon", &one, soon.clone(), None, NORMAL);
+    add("session-behind-soon-dark", &one, soon, None, DARK);
     add("session-behind", &one, late.clone(), None, NORMAL);
     add("session-behind-dark", &one, late, None, DARK);
+    for (name, limit) in [
+        ("session-playing-limited", Limit::Resolution),
+        ("session-playing-limited-by-sound", Limit::NoSound),
+    ] {
+        let mut limited = session(movie(), &[Msg::Playing, behind(3200), good()]);
+        if let Some(s) = &mut limited {
+            s.receiver = tv("Living Room", &[Protocol::Dlna]);
+            s.limit = Some(limit);
+        }
+        add(name, &one, limited, None, NORMAL);
+    }
     let silent = session(Media::Screen, &[Msg::Playing, Msg::NoSound, good()]);
     add("session-playing-screen-silent", &one, silent, None, NORMAL);
     let slow = [Msg::Playing, bad(true)];
@@ -575,15 +613,16 @@ fn shots() -> Vec<Shot> {
     let pairing = phase(session(Media::Screen, &[]), Phase::Pairing { slow: true });
     add("session-pairing-slowly-screen", &one, pairing, None, NARROW);
 
-    let over = |reason, detail: &str| {
+    let end = |session, reason, detail: &str| {
         let failure = Failure {
             reason,
             title: String::new(),
             hint: String::new(),
             detail: detail.into(),
         };
-        phase(session(movie(), &[]), Phase::Over(failure))
+        phase(session, Phase::Over(failure))
     };
+    let over = |reason, detail| end(session(movie(), &[]), reason, detail);
     let failed = over(
         Reason::NoAnswer,
         "connect to 192.168.1.20:7000: No route to host (os error 113)",
@@ -620,7 +659,47 @@ fn shots() -> Vec<Shot> {
         s.receiver = tv("Living Room", &[Protocol::Cast, Protocol::Dlna]);
         s.receiver.chosen = Some(Protocol::Cast);
     }
-    add("session-blocked-method", &one, method, None, NORMAL);
+    add("session-blocked-method", &one, method.clone(), None, NORMAL);
+    add(
+        "session-blocked-method-dark",
+        &one,
+        method.clone(),
+        None,
+        DARK,
+    );
+    add(
+        "session-blocked-method-narrow",
+        &one,
+        method.clone(),
+        None,
+        NARROW,
+    );
+    add(
+        "session-blocked-method-large-text",
+        &one,
+        method.clone(),
+        None,
+        LARGE_TEXT,
+    );
+    add(
+        "session-blocked-method-smallest",
+        &one,
+        method,
+        None,
+        SMALLEST,
+    );
+    let mut nearby_tv = session(Media::Screen, &[Msg::Asks]);
+    if let Some(s) = &mut nearby_tv {
+        s.receiver = needs(tv("Living Room", &[Protocol::Miracast]), Need::WifiDirect);
+    }
+    let nearby_tv = end(nearby_tv, Reason::Blocked, "the technical side of it");
+    add("session-blocked-nearby", &one, nearby_tv, None, NORMAL);
+    let half_way = session(movie(), &there(PlayState::Playing, true, film));
+    let lost = end(half_way.clone(), Reason::ConnectionLost, "timed out");
+    add("session-lost-half-way", &one, lost.clone(), None, NORMAL);
+    add("session-lost-half-way-dark", &one, lost, None, DARK);
+    let left = end(half_way, Reason::ReceiverLeft, "");
+    add("session-ended-half-way", &one, left, None, NORMAL);
     let left = over(Reason::ReceiverLeft, "");
     add("session-ended-by-receiver", &one, left, None, NORMAL);
     let no_capture = over(Reason::NoCapture, "no ScreenCast portal");
@@ -662,6 +741,10 @@ fn shots() -> Vec<Shot> {
     add("dialog-method-dark", &one, None, method, tall(DARK));
     add("dialog-method-narrow", &one, None, method, NARROW);
     add("dialog-method-large-text", &one, None, method, LARGE_TEXT);
+    let chosen: Option<fn(&Window)> = Some(|ui| show_methods(ui, Protocol::Dlna));
+    add("dialog-method-chosen", &one, None, chosen, NORMAL);
+    let gone: Option<fn(&Window)> = Some(|ui| show_methods(ui, Protocol::Miracast));
+    add("dialog-method-gone", &one, None, gone, NORMAL);
     let options: Option<fn(&Window)> = Some(|ui| {
         let settings = Rc::new(RefCell::new(Settings::default()));
         ui::preferences(&settings).present(Some(&ui.window));
@@ -716,6 +799,15 @@ fn tv(name: &str, protocols: &[Protocol]) -> Receiver {
         music: way,
         ..Receiver::default()
     }
+}
+
+/// Opens the choice of the method, where the user chose this one.
+fn show_methods(ui: &Window, chosen: Protocol) {
+    let tv = Receiver {
+        chosen: Some(chosen),
+        ..tv("Living Room", &[Protocol::AirPlay, Protocol::Dlna])
+    };
+    dialogs::method(&tv, |_| {}).present(Some(&ui.window));
 }
 
 fn speaker(name: &str) -> Receiver {

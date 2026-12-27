@@ -11,7 +11,7 @@ use crabplay_core::{Device, Kind, Need, Protocol};
 use crate::i18n::{gettext, gettext_with};
 use crate::settings::Added;
 
-pub use session::{explain, Health, Phase, Session};
+pub use session::{Health, Limit, Phase, Remedy, Session};
 
 /// What to send to a receiver.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,6 +91,38 @@ pub struct Receiver {
     pub address: Option<String>,
     /// It does not answer now.
     pub away: bool,
+    /// What a session needs to find it, if it was ever found.
+    pub device: Option<Device>,
+}
+
+/// What came of asking at an address that the user added.
+#[derive(Debug, Clone, Default)]
+pub struct Answer {
+    /// Who answered last.
+    device: Option<Device>,
+    /// How often in a row nobody did.
+    missed: u32,
+}
+
+impl Answer {
+    /// Takes the next one: `None` if nobody answered.
+    pub fn update(&mut self, device: Option<Device>) {
+        self.missed = match device {
+            Some(_) => 0,
+            None => self.missed + 1,
+        };
+        self.device = device.or(self.device.take());
+    }
+
+    /// Somebody answered, and did so the last time.
+    pub fn is_settled(&self) -> bool {
+        self.device.is_some() && self.missed == 0
+    }
+
+    /// A single answer gets lost now and then.
+    fn is_away(&self) -> bool {
+        self.missed > u32::from(self.device.is_some())
+    }
 }
 
 impl Receiver {
@@ -107,22 +139,24 @@ impl Receiver {
             video: way(Kind::Video),
             music: way(Kind::Audio),
             chosen: device.chosen(),
+            device: Some(device.clone()),
             ..Receiver::default()
         };
         Some(receiver).filter(|r| !r.methods().is_empty())
     }
 
-    /// One the user added, with the `answer` from its address: `None` as long
-    /// as nobody asked, `Some(None)` if there was none.
-    fn added(added: &Added, answer: Option<&Option<Device>>) -> Receiver {
-        let device = answer.and_then(Option::as_ref);
+    /// One the user added, with the `answer` from its address if it was asked.
+    fn added(added: &Added, answer: Option<&Answer>) -> Receiver {
+        let device = answer.and_then(|a| a.device.as_ref());
         let found = device.and_then(Receiver::found).unwrap_or_default();
         let ids = std::iter::once(added.address.clone()).chain(found.ids);
+        let name = added.name.as_deref();
+        let name = name.or(device.and_then(|d| name_at(d, &added.address)));
         Receiver {
             ids: ids.collect(),
-            name: added.name.as_ref().unwrap_or(&added.address).clone(),
+            name: name.unwrap_or(&added.address).to_owned(),
             address: Some(added.address.clone()),
-            away: answer.is_some_and(Option::is_none),
+            away: answer.is_some_and(Answer::is_away),
             ..found
         }
     }
@@ -216,12 +250,18 @@ impl Receiver {
     }
 }
 
+/// What the one that answered at `address` is called, if it has a name: one
+/// without is called by its address.
+pub fn name_at<'a>(device: &'a Device, address: &str) -> Option<&'a str> {
+    Some(device.name.as_str()).filter(|name| !address.contains(name))
+}
+
 /// The receivers that were `found`, by name, then the `added` ones, as far as
 /// these gave `answers`.
 pub fn receivers(
     found: &[Device],
     added: &[Added],
-    answers: &HashMap<String, Option<Device>>,
+    answers: &HashMap<String, Answer>,
 ) -> Vec<Receiver> {
     let found = found.iter().filter_map(Receiver::found);
     let added = added
@@ -236,6 +276,16 @@ fn sort(receivers: &mut [Receiver]) {
     receivers.sort_by_cached_key(|r| (r.address.is_some(), r.name.to_lowercase()));
 }
 
+/// How it goes with looking for receivers by Wi-Fi Direct.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Nearby {
+    /// The user did not ask for it.
+    Off,
+    On,
+    /// The user did, but Wi-Fi is off.
+    NoWifi,
+}
+
 /// Choosing between the three actions, and where they go.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Home {
@@ -244,8 +294,8 @@ pub struct Home {
     pub chosen: Option<Receiver>,
     /// The search takes long enough to say what may be wrong.
     pub help: bool,
-    /// Whether to look for receivers by Wi-Fi Direct, if this computer can.
-    pub nearby: Option<bool>,
+    /// If this computer can do it.
+    pub nearby: Option<Nearby>,
     /// A file the user opened: it only needs a receiver.
     pub file: Option<Media>,
 }
@@ -268,6 +318,30 @@ impl Home {
             self.receivers.push(chosen.clone());
             sort(&mut self.receivers);
         }
+    }
+
+    /// Has the receiver with this `id` use `method`. Returns whether it is
+    /// known to do so already.
+    pub fn choose(&mut self, id: &str, method: Option<Protocol>) -> bool {
+        let mut known = false;
+        for receiver in self.receivers.iter_mut().chain(&mut self.chosen) {
+            if receiver.id() == id {
+                known = std::mem::replace(&mut receiver.chosen, method) == method;
+            }
+        }
+        known
+    }
+
+    /// `receiver` as it was when last seen.
+    pub fn latest(&self, receiver: Receiver) -> Receiver {
+        let latest = self.receivers.iter().find(|r| r.is(&receiver.ids));
+        latest.cloned().unwrap_or(receiver)
+    }
+
+    /// Whether receivers nearby are looked for and none is there yet.
+    pub fn is_looking_nearby(&self) -> bool {
+        let direct = |r: &Receiver| !r.away && r.screen.need == Some(Need::WifiDirect);
+        self.nearby == Some(Nearby::On) && !self.receivers.iter().any(direct)
     }
 
     /// Chooses for the user where that is clear: the `last` one used, by its
@@ -317,6 +391,7 @@ impl Home {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crabplay_core::{DirectPeer, Discovery, Options, Storage};
     use Protocol::*;
 
     /// One that takes everything by `protocols`.
@@ -459,7 +534,7 @@ pub(crate) mod tests {
             address: "10.0.0.7".into(),
             name: Some("Office".into()),
         };
-        let mut answers = HashMap::new();
+        let mut answers = HashMap::<String, Answer>::new();
         let list = |answers: &HashMap<_, _>| {
             let mut list = receivers(&[], std::slice::from_ref(&added), answers);
             list.swap_remove(0)
@@ -470,7 +545,7 @@ pub(crate) mod tests {
         assert_eq!(office.hint(None), None);
         assert!(office.takes(Kind::Screen));
 
-        answers.insert("10.0.0.7".into(), None);
+        answers.entry("10.0.0.7".into()).or_default().update(None);
         let mut home = Home::default();
         home.update(vec![list(&answers)]);
         home.preselect(&ids("10.0.0.7"));
@@ -478,6 +553,65 @@ pub(crate) mod tests {
         assert!(home.can_play(Kind::Screen), "it may be on by now");
         home.update(Vec::new());
         assert_eq!(home.chosen, None, "the user removed it");
+    }
+
+    /// One that Wi-Fi Direct found: the only kind that needs no network here.
+    fn device(name: &str) -> Device {
+        let options = Options::new().storage(Storage::memory());
+        let discovery = Discovery::start(&options).unwrap();
+        discovery.pause();
+        discovery.set_direct(vec![DirectPeer::new(name, "02:00:00:00:00:01").unwrap()]);
+        let mut devices = discovery.devices().into_iter();
+        devices.find(|d| d.name == name).unwrap()
+    }
+
+    #[test]
+    fn an_address_that_answered_says_who_it_is_and_when_it_is_gone() {
+        let mut answers = HashMap::from([("10.0.0.7".to_owned(), Answer::default())]);
+        let mut show = |device| {
+            answers.get_mut("10.0.0.7").unwrap().update(device);
+            // Added again, so the settings do not have its name.
+            let added = Added {
+                address: "10.0.0.7".into(),
+                name: None,
+            };
+            receivers(&[], &[added], &answers).swap_remove(0)
+        };
+        let office = show(Some(device("Office")));
+        assert_eq!((office.name.as_str(), office.away), ("Office", false));
+        assert!(!show(None).away, "a lost answer");
+        let gone = show(None);
+        assert!(gone.away);
+        assert_eq!(gone.name, "Office");
+        assert!(!show(Some(device("Office"))).away);
+    }
+
+    #[test]
+    fn what_is_needed_to_reach_a_receiver_outlives_it() {
+        let found = Receiver::found(&device("Beamer")).unwrap();
+        let mut home = Home {
+            receivers: vec![found.clone()],
+            chosen: Some(found.clone()),
+            ..Home::default()
+        };
+        home.update(Vec::new());
+        assert!(home.receivers[0].away);
+        assert_eq!(home.latest(found.clone()).device, found.device);
+        // Also of one that is not even remembered in the list.
+        home.chosen = None;
+        home.update(Vec::new());
+        assert_eq!(home.latest(found.clone()), found);
+    }
+
+    #[test]
+    fn a_chosen_method_shows_before_the_search_knows_it() {
+        let mut home = home(&["Attic", "Bedroom"]);
+        home.preselect(&ids("Bedroom"));
+        assert!(!home.choose("Bedroom", Some(Dlna)));
+        assert_eq!(home.receivers[1].chosen, Some(Dlna));
+        assert_eq!(home.chosen, Some(home.receivers[1].clone()));
+        assert!(home.choose("Bedroom", Some(Dlna)));
+        assert_eq!(home.receivers[0].chosen, None);
     }
 
     #[test]

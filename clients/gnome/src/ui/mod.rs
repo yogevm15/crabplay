@@ -19,22 +19,25 @@ use session::SessionView;
 
 pub use preferences::preferences;
 
-/// What the views' buttons, the menu and the shortcuts do, with the keys for
-/// it. Not here: `win.receiver` (stateful), `win.choose-method` and
+/// What the views' buttons, the menu and the shortcuts do, with the keys that
+/// work everywhere in the window: before what has the focus sees them, so never
+/// a key alone. Those are the [player's](player::keys). Not here: `win.receiver` (stateful), `win.choose-method` and
 /// `win.remove-address`, which take a receiver, `win.seek`, which takes a time
 /// in seconds, and the switch `win.look-nearby`.
-pub const ACTIONS: [(&str, &str); 15] = [
+pub const ACTIONS: [(&str, &str); 17] = [
     ("win.share-screen", "<Control>s"),
     ("win.play-video", "<Control>o"),
     ("win.play-music", "<Control>m"),
     ("win.play-file", ""),
     ("win.discard-file", ""),
     ("win.add-address", "<Control>l"),
-    ("win.play-pause", "space"),
-    ("win.skip-back", "Left"),
-    ("win.skip-forward", "Right"),
+    ("win.play-pause", ""),
+    ("win.skip-back", ""),
+    ("win.skip-forward", ""),
     ("win.stop", "<Control>period"),
     ("win.try-again", "<Control>r"),
+    ("win.try-automatic", ""),
+    ("win.choose-other-file", ""),
     ("win.copy-details", ""),
     ("win.preferences", "<Control>comma"),
     ("win.show-help-overlay", "<Control>question"),
@@ -254,4 +257,26 @@ fn pill(label: &str, action: &str) -> gtk::Button {
         .halign(gtk::Align::Center)
         .css_classes(["pill"])
         .build()
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// Runs `test` on GTK's thread, if there is a display.
+    pub(crate) fn on_display(test: fn()) {
+        let display = |name| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+        if display("DISPLAY") || display("WAYLAND_DISPLAY") {
+            gtk::test_synced(test);
+        } else {
+            eprintln!("skipped: no display");
+        }
+    }
+
+    #[test]
+    fn keys_alone_belong_to_what_has_the_focus() {
+        for (action, key) in ACTIONS {
+            assert!(key.is_empty() || key.starts_with('<'), "{action}: {key}");
+        }
+    }
 }

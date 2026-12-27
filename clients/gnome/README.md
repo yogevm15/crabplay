@@ -52,6 +52,9 @@ GSK_RENDERER=cairo xvfb-run dbus-run-session \
   cargo run -p crabplay-gnome --example states -- /tmp/states
 ```
 
+Tests of the views need a display, too, and skip themselves without one:
+`xvfb-run cargo test -p crabplay-gnome`.
+
 To translate the app, fill in the file that this makes, and install it with
 `msgfmt` as `share/locale/<language>/LC_MESSAGES/crabplay-gnome.mo` beside `bin`:
 

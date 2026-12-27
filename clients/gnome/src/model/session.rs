@@ -4,13 +4,21 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crabplay_client::{Failure, Msg, Rates, Reason};
-use crabplay_core::{Kind, Playback, Protocol};
+use crabplay_core::{Need, PlayState, Playback, Protocol};
 
 use super::{Media, Receiver};
 use crate::i18n::{gettext, gettext_with, ngettext_with};
+use crate::settings::Settings;
 
 /// How much news of a position may ignore a seek: it was refused then.
 const PATIENCE: u32 = 10;
+
+/// How long a DLNA receiver may take to show the picture, in seconds. It has
+/// said by then how far it is behind, or never will.
+const BEGINS: u32 = 15;
+
+/// Nobody minds to see less than that again.
+const WORTH: Duration = Duration::from_secs(10);
 
 /// From the start of a job until the user leaves its view.
 #[derive(Debug, Clone, PartialEq)]
@@ -26,8 +34,14 @@ pub struct Session {
     /// How it goes with a file that the receiver plays by itself.
     pub playback: Option<Playback>,
     seek: Option<Seek>,
+    /// Where an earlier session left the file.
+    pub resume: Option<Duration>,
+    /// What may be in the way of [`playback`](Session::playback).
+    pub limit: Option<Limit>,
     /// The receiver may be asking its viewer whether to allow this.
     asks: bool,
+    /// It did at some time.
+    asked: bool,
     /// How much later than here the receiver shows the picture.
     behind: Option<Duration>,
     /// The screen is shared, but its sound could not be had.
@@ -60,6 +74,36 @@ struct Seek {
     elsewhere: u32,
 }
 
+/// An option that has films sent as a picture, although the receiver could
+/// play them by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Limit {
+    NoSound,
+    /// If the film is larger.
+    Resolution,
+}
+
+impl Limit {
+    pub fn of(settings: &Settings) -> Option<Limit> {
+        match settings {
+            Settings { sound: false, .. } => Some(Limit::NoSound),
+            Settings { size: Some(_), .. } => Some(Limit::Resolution),
+            _ => None,
+        }
+    }
+}
+
+/// What to do after an end that the user did not ask for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Remedy {
+    TryAgain,
+    /// The same, from this place in the file.
+    Continue(Duration),
+    /// With the method that suits best, instead of the one that was chosen.
+    TryAutomatic,
+    ChooseFile,
+}
+
 /// How well the network carries it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Health {
@@ -81,7 +125,10 @@ impl Session {
             rates: None,
             playback: None,
             seek: None,
+            resume: None,
+            limit: None,
             asks: false,
+            asked: false,
             behind: None,
             silent: false,
             network: Network::default(),
@@ -107,6 +154,16 @@ impl Session {
         self.asks && self.phase == Phase::Connecting
     }
 
+    /// The picture is on its way, but the receiver does not show it yet: one
+    /// that speaks DLNA puts some seconds of it aside first.
+    pub fn is_starting(&self) -> bool {
+        self.phase == Phase::Playing
+            && self.playback.is_none()
+            && self.behind.is_none()
+            && self.network.seconds < BEGINS
+            && self.receiver.method(self.media.kind()) == Some(Protocol::Dlna)
+    }
+
     /// What the user may have to know or do now, if anything.
     pub fn note(&self) -> String {
         match (&self.phase, &self.media) {
@@ -119,10 +176,7 @@ impl Session {
             (Phase::Pairing { slow: true }, _) => {
                 gettext("After a wrong PIN, your TV may make you wait a minute.")
             }
-            (Phase::Playing, Media::Screen)
-                if self.behind.is_none()
-                    && self.receiver.method(Kind::Screen) == Some(Protocol::Dlna) =>
-            {
+            _ if self.is_starting() => {
                 gettext("It takes some seconds until the TV shows the picture")
             }
             _ => {
@@ -135,16 +189,51 @@ impl Session {
                     let seconds = by.as_secs_f64().round().max(1.0) as u32;
                     ngettext_with("About {} second behind", "About {} seconds behind", seconds)
                 });
-                let notes: Vec<String> = behind.into_iter().chain(silent).collect();
-                notes.join("\n")
+                let notes = behind
+                    .into_iter()
+                    .chain(silent)
+                    .chain(self.missing_controls());
+                notes.collect::<Vec<String>>().join("\n")
             }
         }
+    }
+
+    /// How to get pause and seek for a film that is sent as a picture.
+    fn missing_controls(&self) -> Option<String> {
+        let method = self.receiver.method(self.media.kind());
+        let could = matches!(method, Some(Protocol::Cast | Protocol::Dlna));
+        // Numbers come with a picture only.
+        if !could || self.rates.is_none() || !matches!(self.media, Media::Video(_)) {
+            return None;
+        }
+        Some(match self.limit? {
+            Limit::NoSound => gettext("Turn on Send Sound to pause and skip"),
+            Limit::Resolution => gettext("Set Resolution to Automatic to pause and skip"),
+        })
     }
 
     /// Where the file is, or will be once the receiver has followed.
     pub fn position(&self) -> Duration {
         let playback = self.playback.unwrap_or_default();
-        self.seek.map_or(playback.position, |seek| seek.to)
+        let goal = self.seek.map(|seek| seek.to).or(self.resume);
+        goal.unwrap_or(playback.position)
+    }
+
+    /// Where to go on from, once the receiver can be told.
+    pub fn take_resume(&mut self) -> Option<Duration> {
+        let begun = self.playback.filter(|p| p.state != PlayState::Buffering)?;
+        // It stays where it is without `seekable`.
+        self.resume.take().filter(|_| begun.seekable)
+    }
+
+    /// Where another session can go on; `None` for the beginning.
+    pub fn place(&self) -> Option<Duration> {
+        let there = match self.playback {
+            _ if self.resume.is_some() => true,
+            Some(playback) => playback.seekable && playback.state != PlayState::Ended,
+            None => false,
+        };
+        Some(self.position()).filter(|at| there && *at >= WORTH)
     }
 
     /// Notes that the receiver was told to go on from `to`; returns that place
@@ -169,7 +258,7 @@ impl Session {
                 self.asks = false;
             }
             Msg::Paired => self.phase = Phase::Connecting,
-            Msg::Asks => self.asks = true,
+            Msg::Asks => (self.asks, self.asked) = (true, true),
             Msg::Playing => {
                 self.phase = Phase::Playing;
                 self.asks = false;
@@ -181,14 +270,115 @@ impl Session {
                 self.rates = Some(*rates);
                 self.network.update(rates);
             }
-            Msg::Playback(now) => {
-                self.playback = Some(*now);
-                self.seek.take_if(|seek| !seek.waits(now));
-            }
+            Msg::Playback(now) => match &mut self.playback {
+                // The rest is about something else.
+                Some(ours) if now.state == PlayState::Taken => ours.state = now.state,
+                _ => {
+                    self.playback = Some(*now);
+                    self.seek.take_if(|seek| !seek.waits(now));
+                }
+            },
             Msg::Behind(by) => self.behind = Some(*by),
             Msg::NoSound => self.silent = true,
             Msg::Ended(_) => {}
         }
+    }
+
+    /// The method the user chose, if it may be the `reason` for the end.
+    fn suspect(&self, reason: Reason) -> Option<Protocol> {
+        let methods = [
+            Reason::NoAnswer,
+            Reason::PairingFailed,
+            Reason::Blocked,
+            Reason::NotPlayable,
+            Reason::WifiDirectFailed,
+            Reason::ReceiverUnsupported,
+        ];
+        let used = self.receiver.method(self.media.kind());
+        let choice = self.receiver.choice().filter(|c| Some(*c) == used);
+        choice.filter(|_| methods.contains(&reason))
+    }
+
+    /// What helps after an end for `reason`, the best first.
+    pub fn remedies(&self, reason: Reason) -> Vec<Remedy> {
+        let again = match reason {
+            Reason::NotPlayable | Reason::FileMissing | Reason::NoVideo => Remedy::ChooseFile,
+            _ => self.place().map_or(Remedy::TryAgain, Remedy::Continue),
+        };
+        let automatic = self.suspect(reason).map(|_| Remedy::TryAutomatic);
+        automatic.into_iter().chain([again]).collect()
+    }
+
+    /// Why it ended, and what to do about it.
+    pub fn explain(&self, reason: Reason) -> (String, String) {
+        let title = title(reason, &self.receiver.name);
+        let hint = self.hint(reason);
+        match self.suspect(reason) {
+            Some(chosen) => {
+                let method = gettext_with(
+                    "You chose {} for it. Automatic may work better.",
+                    &chosen.to_string(),
+                );
+                (title, format!("{hint}\n\n{method}"))
+            }
+            None => (title, hint),
+        }
+    }
+
+    fn hint(&self, reason: Reason) -> String {
+        match reason {
+            Reason::ReceiverLeft => {
+                gettext("It was stopped there, or something else is playing on it now.")
+            }
+            Reason::NoAnswer => gettext("Check that it is switched on and on the same network."),
+            Reason::ConnectionLost => gettext("Check your network and that the TV is switched on."),
+            Reason::PairingFailed => {
+                gettext("After several wrong PINs, wait a few minutes before you try again.")
+            }
+            Reason::PairingLost => gettext("Try again, and enter the PIN it shows."),
+            Reason::Refused => gettext("Try again, and allow CrabPlay when the TV asks."),
+            Reason::Blocked => self.unblock(),
+            Reason::Taken => gettext("Try again to play this there instead."),
+            Reason::NotPlayable => gettext("Try another file, or another TV or speaker."),
+            Reason::WifiDirectFailed => gettext(
+                "Check that Wi-Fi is on here, and that the TV is near and shows its screen mirroring page. Allow this computer there if it asks.",
+            ),
+            Reason::ReceiverUnsupported => {
+                gettext("It lacks something that is needed. The details say what.")
+            }
+            Reason::ComputerUnsupported => {
+                gettext("Something that is needed is missing. The details say what.")
+            }
+            Reason::NoCapture => gettext("Your desktop does not allow it. The details say why."),
+            Reason::CaptureLost => gettext("Your desktop stopped sending the picture."),
+            Reason::FfmpegMissing => gettext("Install FFmpeg, then try again."),
+            Reason::FileMissing => gettext("It was moved or deleted."),
+            Reason::NoVideo => gettext("If it is music, go back and choose Play Music."),
+            Reason::Other => {
+                gettext("Trying again may help. The details say what happened.")
+            }
+        }
+    }
+
+    /// What lets the receiver connect to this computer.
+    fn unblock(&self) -> String {
+        let kind = self.media.kind();
+        let mut steps = Vec::new();
+        // Miracast receivers do not tell that nobody did.
+        if self.asked {
+            steps.push(gettext("Allow CrabPlay on the TV if it asks."));
+        }
+        steps.push(match self.receiver.method(kind) {
+            // The details say so if it was another one.
+            Some(Protocol::Miracast) => gettext(
+                "Allow CrabPlay (TCP port 7236) in the firewall of this computer, then try again.",
+            ),
+            _ => gettext("Allow CrabPlay in the firewall of this computer, then try again."),
+        });
+        if self.receiver.way(kind).need != Some(Need::WifiDirect) {
+            steps.push(gettext("Both have to be on the same network."));
+        }
+        steps.join(" ")
     }
 }
 
@@ -201,31 +391,8 @@ impl Seek {
     }
 }
 
-/// Why it ended on `receiver`, and what to do about it.
-pub fn explain(reason: Reason, receiver: &Receiver) -> (String, String) {
-    let (title, hint) = causes(reason, &receiver.name);
-    let methods = [
-        Reason::NoAnswer,
-        Reason::PairingFailed,
-        Reason::Blocked,
-        Reason::NotPlayable,
-        Reason::WifiDirectFailed,
-        Reason::ReceiverUnsupported,
-    ];
-    match receiver.choice() {
-        Some(chosen) if methods.contains(&reason) => {
-            let method = gettext_with(
-                "You chose {} for it. Automatic may work better.",
-                &chosen.to_string(),
-            );
-            (title, format!("{hint}\n\n{method}"))
-        }
-        _ => (title, hint),
-    }
-}
-
-fn causes(reason: Reason, receiver: &str) -> (String, String) {
-    let title = match reason {
+fn title(reason: Reason, receiver: &str) -> String {
+    match reason {
         Reason::ReceiverLeft => gettext_with("{} Ended the Session", receiver),
         Reason::NoAnswer => gettext_with("{} Does Not Answer", receiver),
         Reason::ConnectionLost => gettext("Connection Lost"),
@@ -244,40 +411,7 @@ fn causes(reason: Reason, receiver: &str) -> (String, String) {
         Reason::FileMissing => gettext("The File Is Gone"),
         Reason::NoVideo => gettext("No Video in This File"),
         Reason::Other => gettext("Something Went Wrong"),
-    };
-    let hint = match reason {
-        Reason::ReceiverLeft => {
-            gettext("It was stopped there, or something else is playing on it now.")
-        }
-        Reason::NoAnswer => gettext("Check that it is switched on and on the same network."),
-        Reason::ConnectionLost => gettext("Check your network and that the TV is switched on."),
-        Reason::PairingFailed => {
-            gettext("After several wrong PINs, wait a few minutes before you try again.")
-        }
-        Reason::PairingLost => gettext("Try again, and enter the PIN it shows."),
-        Reason::Refused => gettext("Try again, and allow CrabPlay when the TV asks."),
-        Reason::Blocked => {
-            gettext("Allow CrabPlay in the firewall of this computer, then try again. Both have to be on the same network.")
-        }
-        Reason::Taken => gettext("Try again to play this there instead."),
-        Reason::NotPlayable => gettext("Try another file, or another TV or speaker."),
-        Reason::WifiDirectFailed => gettext(
-            "Check that Wi-Fi is on here, and that the TV is near and shows its screen mirroring page. Allow this computer there if it asks.",
-        ),
-        Reason::ReceiverUnsupported => {
-            gettext("It lacks something that is needed. The details say what.")
-        }
-        Reason::ComputerUnsupported => {
-            gettext("Something that is needed is missing. The details say what.")
-        }
-        Reason::NoCapture => gettext("Your desktop does not allow it. The details say why."),
-        Reason::CaptureLost => gettext("Your desktop stopped sending the picture."),
-        Reason::FfmpegMissing => gettext("Install FFmpeg, then try again."),
-        Reason::FileMissing => gettext("It was moved or deleted. Go back and choose it again."),
-        Reason::NoVideo => gettext("If it is music, go back and choose Play Music."),
-        Reason::Other => gettext("Trying again may help. The details say what happened."),
-    };
-    (title, hint)
+    }
 }
 
 /// Whether the network is slow, judged over some seconds: a verdict that
@@ -377,11 +511,33 @@ mod tests {
     }
 
     #[test]
+    fn nothing_is_well_before_the_tv_shows_the_picture() {
+        let mut s = session();
+        s.update(&Msg::Playing);
+        assert!(!s.is_starting(), "it shows it at once");
+        s.receiver = receiver("TV", &[Protocol::Dlna]);
+        assert!(s.is_starting());
+        assert!(s.note().contains("until the TV shows"));
+        let mut mute = s.clone();
+        s.update(&Msg::Behind(secs(3)));
+        assert!(!s.is_starting());
+        // One that never tells.
+        for _ in 0..BEGINS {
+            second(&mut mute, 0);
+        }
+        assert!(!mute.is_starting());
+        // Nor when the receiver has the whole file.
+        let mut film = Session::new(Media::Video("/films/a.mkv".into()), None, s.receiver);
+        film.update(&Msg::Playing);
+        film.update(&at(1));
+        assert!(!film.is_starting());
+    }
+
+    #[test]
     fn says_how_far_the_picture_is_behind() {
         let mut s = session();
         s.receiver = receiver("TV", &[Protocol::Dlna]);
         s.update(&Msg::Playing);
-        assert!(s.note().contains("until the TV shows"));
         for (ms, text) in [
             (400, "About 1 second behind"),
             (3300, "About 3 seconds behind"),
@@ -397,12 +553,117 @@ mod tests {
 
     #[test]
     fn a_chosen_method_may_be_the_reason() {
-        let mut tv = receiver("TV", &[Protocol::Cast, Protocol::Dlna]);
-        let hint = |tv: &Receiver, reason| explain(reason, tv).1;
-        assert!(!hint(&tv, Reason::Blocked).contains("Automatic"));
-        tv.chosen = Some(Protocol::Cast);
-        assert!(hint(&tv, Reason::Blocked).contains("You chose Google Cast"));
-        assert!(!hint(&tv, Reason::FileMissing).contains("Automatic"));
+        let mut s = session();
+        s.receiver = receiver("TV", &[Protocol::Cast, Protocol::Dlna]);
+        let hint = |s: &Session, reason| s.explain(reason).1;
+        assert!(!hint(&s, Reason::Blocked).contains("Automatic"));
+        assert_eq!(s.remedies(Reason::Blocked), [Remedy::TryAgain]);
+        s.receiver.chosen = Some(Protocol::Cast);
+        assert!(hint(&s, Reason::Blocked).contains("You chose Google Cast"));
+        let both = [Remedy::TryAutomatic, Remedy::TryAgain];
+        assert_eq!(s.remedies(Reason::Blocked), both);
+        assert!(!hint(&s, Reason::ConnectionLost).contains("Automatic"));
+        // It was not used for this.
+        s.receiver.screen.protocols = vec![Protocol::Dlna];
+        assert!(!hint(&s, Reason::Blocked).contains("Automatic"));
+    }
+
+    #[test]
+    fn another_file_when_it_is_the_file() {
+        for reason in [Reason::NotPlayable, Reason::FileMissing, Reason::NoVideo] {
+            assert_eq!(film().remedies(reason), [Remedy::ChooseFile]);
+        }
+    }
+
+    #[test]
+    fn says_what_may_keep_the_receiver_away() {
+        let mut s = session();
+        let hint = |s: &Session| s.explain(Reason::Blocked).1;
+        assert!(!hint(&s).contains("on the TV"));
+        assert!(hint(&s).contains("same network"));
+        // It still counts once the connection was tried.
+        s.receiver = receiver("TV", &[Protocol::Miracast]);
+        s.update(&Msg::Asks);
+        s.update(&Msg::Playing);
+        assert!(hint(&s).starts_with("Allow CrabPlay on the TV"));
+        assert!(hint(&s).contains("7236"));
+        s.receiver.screen.need = Some(Need::WifiDirect);
+        assert!(!hint(&s).contains("same network"));
+    }
+
+    /// Before it plays.
+    fn film() -> Session {
+        let tv = receiver("TV", &[Protocol::Dlna]);
+        Session::new(Media::Video("/films/a.mkv".into()), None, tv)
+    }
+
+    #[test]
+    fn a_film_goes_on_where_it_was_lost() {
+        let mut s = film();
+        assert_eq!(s.place(), None);
+        s.update(&at(4));
+        assert_eq!(s.place(), None, "that is the beginning");
+        s.update(&at(50));
+        assert_eq!(s.place(), Some(secs(50)));
+        let again = s.remedies(Reason::ConnectionLost);
+        assert_eq!(again, [Remedy::Continue(secs(50))]);
+        // Where something else is now does not matter.
+        let mut now = Playback::default();
+        now.state = PlayState::Taken;
+        s.update(&Msg::Playback(now));
+        assert_eq!(s.place(), Some(secs(50)));
+
+        let mut next = film();
+        next.resume = s.place();
+        assert_eq!(next.take_resume(), None, "nothing plays yet");
+        // It fails again before.
+        assert_eq!(next.place(), Some(secs(50)));
+        next.update(&Msg::Playback(Playback::default()));
+        assert_eq!(next.take_resume(), None, "it loads");
+        assert_eq!(next.position(), secs(50));
+        next.update(&at(1));
+        assert_eq!(next.take_resume(), Some(secs(50)));
+        assert_eq!(next.take_resume(), None, "only once");
+    }
+
+    #[test]
+    fn a_film_that_cannot_go_on_begins_anew() {
+        let mut s = film();
+        s.resume = Some(secs(50));
+        let mut now = Playback::default();
+        now.state = PlayState::Playing;
+        s.update(&Msg::Playback(now));
+        assert_eq!(s.take_resume(), None);
+        assert_eq!(s.position(), Duration::ZERO);
+
+        s.update(&at(99));
+        now.state = PlayState::Ended;
+        (now.position, now.seekable) = (secs(100), true);
+        s.update(&Msg::Playback(now));
+        assert_eq!(s.place(), None);
+    }
+
+    #[test]
+    fn says_why_a_film_has_no_controls() {
+        let mut s = film();
+        s.update(&Msg::Playing);
+        s.update(&Msg::Behind(secs(3)));
+        second(&mut s, 0);
+        assert_eq!(s.note(), "");
+        let mut settings = Settings {
+            size: Some((1280, 720)),
+            ..Settings::default()
+        };
+        s.limit = Limit::of(&settings);
+        assert!(s.note().contains("Resolution"));
+        // That alone would not help.
+        settings.sound = false;
+        s.limit = Limit::of(&settings);
+        assert!(s.note().contains("Send Sound"));
+        // Nor would this.
+        s.receiver = receiver("TV", &[Protocol::AirPlay]);
+        assert_eq!(s.note(), "");
+        assert_eq!(Limit::of(&Settings::default()), None);
     }
 
     fn secs(n: u64) -> Duration {
@@ -412,6 +673,7 @@ mod tests {
     /// The receiver is at `position` of a film of 100 s.
     fn at(position: u64) -> Msg {
         let mut now = Playback::default();
+        now.state = PlayState::Playing;
         now.position = secs(position);
         now.duration = Some(secs(100));
         now.seekable = true;

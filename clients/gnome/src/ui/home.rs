@@ -7,7 +7,7 @@ use gtk::{gio, glib, pango};
 
 use super::{clamp, icon, pill, set_classes, set_margins};
 use crate::i18n::gettext;
-use crate::model::{Home, Media, Receiver};
+use crate::model::{Home, Media, Nearby, Receiver};
 
 const SEARCH: &str = "search";
 const CHOICE: &str = "choice";
@@ -26,7 +26,7 @@ pub struct HomeView {
     search: adw::StatusPage,
     add_address: gtk::Button,
     /// Whether to look for receivers by Wi-Fi Direct, here and in the list.
-    search_nearby: (gtk::ListBox, adw::ActionRow),
+    search_nearby: (gtk::ListBox, NearbyRow),
 
     group: adw::PreferencesGroup,
     list: gtk::ListBox,
@@ -35,7 +35,7 @@ pub struct HomeView {
     more: adw::ActionRow,
     more_spinner: gtk::Spinner,
     more_help: gtk::Image,
-    list_nearby: adw::ActionRow,
+    list_nearby: NearbyRow,
 
     below: gtk::Box,
     /// Why some of the actions are not possible.
@@ -61,8 +61,8 @@ impl HomeView {
             .height_request(32)
             .build();
         let add_address = pill(&gettext("_Add by Address…"), "win.add-address");
-        let search_nearby = (boxed_list(), nearby_row());
-        search_nearby.0.append(&search_nearby.1);
+        let search_nearby = (boxed_list(), NearbyRow::new());
+        search_nearby.0.append(&search_nearby.1.widget);
         let child = gtk::Box::new(gtk::Orientation::Vertical, 24);
         child.append(&spinner);
         child.append(&add_address);
@@ -80,8 +80,8 @@ impl HomeView {
         add_sign(&more, &more_help);
         let list = boxed_list();
         list.append(&more);
-        let list_nearby = nearby_row();
-        list.append(&list_nearby);
+        let list_nearby = NearbyRow::new();
+        list.append(&list_nearby.widget);
         let group = adw::PreferencesGroup::new();
         group.add(&list);
         set_margins(&group, 12);
@@ -212,15 +212,8 @@ impl HomeView {
         self.show_receivers(&home.receivers, home.file.as_ref());
         self.show_more(home.help);
 
-        self.list_nearby.set_visible(home.nearby.is_some());
-        let hint = if home.nearby == Some(true) {
-            gettext("Open the screen mirroring page of your TV")
-        } else {
-            gettext("For TVs that are not on your network")
-        };
-        for row in [&self.list_nearby, &self.search_nearby.1] {
-            row.set_subtitle(&hint);
-        }
+        self.list_nearby.show(home);
+        self.search_nearby.1.show(home);
         let obstacle = home.obstacle();
         self.obstacle.set_visible(obstacle.is_some());
         self.obstacle
@@ -392,23 +385,49 @@ fn add_sign(row: &adw::ActionRow, sign: &impl IsA<gtk::Widget>) {
 
 /// Wi-Fi Direct disturbs the network a little, so it is only searched when
 /// the user wants that.
-fn nearby_row() -> adw::ActionRow {
-    let title = gettext("Look for Miracast Devices Nearby");
-    let switch = gtk::Switch::builder()
-        .valign(gtk::Align::Center)
-        .action_name("win.look-nearby")
-        .build();
-    switch.update_property(&[gtk::accessible::Property::Label(&title)]);
-    let row = adw::ActionRow::builder()
-        .title(&title)
-        .activatable_widget(&switch)
-        .build();
-    add_sign(
-        &row,
-        &gtk::Image::from_icon_name("network-wireless-symbolic"),
-    );
-    row.add_suffix(&switch);
-    row
+struct NearbyRow {
+    widget: adw::ActionRow,
+    /// It searches, but has not found any.
+    spinner: gtk::Spinner,
+    icon: gtk::Image,
+}
+
+impl NearbyRow {
+    fn new() -> NearbyRow {
+        let title = gettext("Look for Miracast Devices Nearby");
+        let switch = gtk::Switch::builder()
+            .valign(gtk::Align::Center)
+            .action_name("win.look-nearby")
+            .build();
+        switch.update_property(&[gtk::accessible::Property::Label(&title)]);
+        let widget = adw::ActionRow::builder()
+            .title(&title)
+            .activatable_widget(&switch)
+            .build();
+        let spinner = gtk::Spinner::new();
+        let icon = gtk::Image::from_icon_name("network-wireless-symbolic");
+        add_sign(&widget, &spinner);
+        add_sign(&widget, &icon);
+        widget.add_suffix(&switch);
+        NearbyRow {
+            widget,
+            spinner,
+            icon,
+        }
+    }
+
+    fn show(&self, home: &Home) {
+        self.widget.set_visible(home.nearby.is_some());
+        self.widget.set_subtitle(&match home.nearby {
+            Some(Nearby::On) => gettext("Open the screen mirroring page of your TV"),
+            Some(Nearby::NoWifi) => gettext("Turn on Wi-Fi to find them"),
+            _ => gettext("For TVs that are not on your network"),
+        });
+        let looking = home.is_looking_nearby();
+        self.spinner.set_visible(looking);
+        self.spinner.set_spinning(looking);
+        self.icon.set_visible(!looking);
+    }
 }
 
 /// The file to play. Not an `AdwActionRow`: the end of a file's name says as
