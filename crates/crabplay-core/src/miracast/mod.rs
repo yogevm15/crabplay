@@ -45,7 +45,7 @@ mod rtp;
 mod rtsp;
 mod wfd;
 
-use mice::{Dialect, Invitation, Status};
+use mice::{Invitation, Status};
 use rtp::{Clock, End, Picture, Sender, Shared, SoundFrame, Wire};
 use rtsp::{Control, Said};
 use wfd::Offer;
@@ -60,8 +60,6 @@ const BROADCOM_PORT: u16 = 8554;
 const DIAL_BACK: Duration = Duration::from_secs(30);
 /// One that has not done so by now most likely asks its viewer first.
 const ASKS: Duration = Duration::from_secs(3);
-/// One that does not understand the invitation hangs up at once.
-const CONFUSED: Duration = Duration::from_secs(2);
 /// The pause between two looks at who connects.
 const POLL: Duration = Duration::from_millis(20);
 
@@ -235,15 +233,10 @@ fn invite(target: &Target, ctx: &Ctx) -> Result<Contact> {
     let (media, media_port) = media_socket(local)?;
     let listener = listen(local, PORT).or_else(|_| listen(local, 0))?;
     let port = port_of(&listener)?;
-    let send = |dialect| {
-        let socket = mice::reach(target.addr, stop)?;
-        Invitation::send(socket, port, dialect)
-    };
     let name = target.label();
 
-    let mut invitation = send(Dialect::Microsoft)?;
-    let mut dialect = Dialect::Microsoft;
-    let mut sent = Instant::now();
+    let mut invitation = Invitation::send(mice::reach(target.addr, stop)?, port)?;
+    let sent = Instant::now();
     let until = sent + DIAL_BACK;
     let mut asks_at = Some(sent + ASKS);
     // Why the last connection came to nothing.
@@ -275,18 +268,13 @@ fn invite(target: &Target, ctx: &Ctx) -> Result<Contact> {
         }
         match status {
             Status::Open if Instant::now() < until => std::thread::sleep(POLL),
-            Status::Open => return Err(failure.unwrap_or_else(|| blocked(target, port))),
             Status::Stopped => {
                 let e = Error::closed(format!("{name} declined the connection"));
                 return Err(e.with_code("refused"));
             }
-            Status::Closed if dialect == Dialect::Microsoft && sent.elapsed() < CONFUSED => {
-                debug!("miracast: {name} hung up; trying the other kind of invitation");
-                dialect = Dialect::Alliance;
-                invitation = send(dialect).map_err(|_| blocked(target, port))?;
-                sent = Instant::now();
+            Status::Open | Status::Closed => {
+                return Err(failure.unwrap_or_else(|| blocked(target, port)))
             }
-            Status::Closed => return Err(failure.unwrap_or_else(|| blocked(target, port))),
         }
     }
 }
@@ -596,7 +584,7 @@ fn converse(shared: &Shared, link: Link) {
             Err(e) if e.kind() == ErrorKind::Closed => break End::Finished,
             Err(e) => break End::Failed(e),
         }
-        // One of the Wi-Fi Alliance's kind may close it once it has connected.
+        // That it closes this one says nothing: the other one is in use.
         let status = invitation.as_mut().map(Invitation::status);
         if status == Some(Status::Stopped) {
             break End::Finished;

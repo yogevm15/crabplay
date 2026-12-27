@@ -246,8 +246,7 @@ fn a_session_from_beginning_to_end() {
 /// Each does something its own way.
 #[test]
 fn receivers_with_habits() {
-    let habits: [fn(&mut Behaviour); 5] = [
-        |b| b.alliance = true,
+    let habits: [fn(&mut Behaviour); 4] = [
         |b| b.stumbles = true,
         |b| b.terse = true,
         // It only decodes AAC.

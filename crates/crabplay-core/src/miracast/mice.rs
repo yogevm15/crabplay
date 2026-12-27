@@ -3,8 +3,7 @@
 //! listens on TCP port 7250, where we say on which port we wait for it.
 //!
 //! Sources: \[MS-MICE\] v20240423, §2.2 (messages) and §3.2 (the sender's
-//! side); Miracast Specification 2.3, §4.5.4 and §5.3, which has another
-//! message for the same.
+//! side).
 
 use std::io::{ErrorKind as IoError, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -30,15 +29,6 @@ const SOURCE_ID: u8 = 3;
 /// Our name, which the receiver may show.
 const NAME: &str = "CrabPlay";
 
-/// The language of the first message.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Dialect {
-    /// Of Windows, Roku and all others that are known.
-    Microsoft,
-    /// Of the Miracast specification.
-    Alliance,
-}
-
 /// What became of the connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
@@ -53,7 +43,6 @@ pub enum Status {
 /// ends the projection: some receivers show the last picture until then.
 pub struct Invitation {
     socket: TcpStream,
-    dialect: Dialect,
     /// What the receiver tells sessions apart by.
     id: [u8; 16],
     /// Received, but not a whole message yet.
@@ -78,23 +67,15 @@ pub fn reach(addr: SocketAddr, stop: &Stop) -> Result<TcpStream> {
 
 impl Invitation {
     /// Tells the receiver behind `socket` to connect to us at `port`.
-    pub fn send(mut socket: TcpStream, port: u16, dialect: Dialect) -> Result<Invitation> {
+    pub fn send(mut socket: TcpStream, port: u16) -> Result<Invitation> {
         let id = random_array()?;
-        let message = match dialect {
-            Dialect::Microsoft => source_ready(port, &id),
-            Dialect::Alliance => {
-                let [high, low] = port.to_be_bytes();
-                vec![0, 2, high, low]
-            }
-        };
         socket
             .set_nodelay(true)
-            .and_then(|()| socket.write_all(&message))
+            .and_then(|()| socket.write_all(&source_ready(port, &id)))
             .and_then(|()| socket.set_nonblocking(true))
             .map_err(|e| Error::io("miracast: invite the receiver", e))?;
         Ok(Invitation {
             socket,
-            dialect,
             id,
             buffer: Vec::new(),
         })
@@ -127,10 +108,8 @@ impl Invitation {
 
 impl Drop for Invitation {
     fn drop(&mut self) {
-        if self.dialect == Dialect::Microsoft {
-            // It may have gone already.
-            let _ = self.socket.write_all(&stop_projection(&self.id));
-        }
+        // It may have gone already.
+        let _ = self.socket.write_all(&stop_projection(&self.id));
     }
 }
 
@@ -192,10 +171,10 @@ mod tests {
     #[test]
     fn notices_that_it_is_over() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let open = |dialect| {
+        let open = || {
             let addr = listener.local_addr().unwrap();
             let socket = reach(addr, &Stop::new()).unwrap();
-            let invitation = Invitation::send(socket, 7236, dialect).unwrap();
+            let invitation = Invitation::send(socket, 7236).unwrap();
             (invitation, listener.accept().unwrap().0)
         };
         let wait = |invitation: &mut Invitation| {
@@ -212,7 +191,7 @@ mod tests {
         };
 
         // Something that we do not know comes first, and in pieces.
-        let (mut invitation, mut receiver) = open(Dialect::Microsoft);
+        let (mut invitation, mut receiver) = open();
         assert_eq!(invitation.status(), Status::Open);
         receiver.write_all(&[0, 6, 1, 9, 2]).unwrap();
         std::thread::sleep(Duration::from_millis(50));
@@ -226,11 +205,9 @@ mod tests {
         let sent = [source_ready(7236, &id), stop_projection(&id)].concat();
         assert_eq!(read(receiver), sent);
 
-        let (mut invitation, receiver) = open(Dialect::Alliance);
+        let (mut invitation, receiver) = open();
         receiver.shutdown(std::net::Shutdown::Write).unwrap();
         assert_eq!(wait(&mut invitation), Some(Status::Closed));
-        drop(invitation);
-        assert_eq!(read(receiver), [0, 2, 0x1c, 0x44]);
     }
 
     #[test]

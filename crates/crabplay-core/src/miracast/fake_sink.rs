@@ -31,9 +31,6 @@ const SOUND: u16 = 0x1100;
 pub struct Behaviour {
     pub video: &'static str,
     pub audio: &'static str,
-    /// Knows only the invitation of the Miracast specification, and closes
-    /// that connection once it has connected.
-    pub alliance: bool,
     /// Hangs up on every invitation.
     pub hangs_up: bool,
     /// Its user declines.
@@ -52,7 +49,6 @@ impl Default for Behaviour {
         Behaviour {
             video: "40 00 01 10 0001FFFF 1FFFFFFF 00000FFF 00 0000 0000 00 none none",
             audio: "LPCM 00000003 00, AAC 00000001 00",
-            alliance: false,
             hangs_up: false,
             declines: false,
             hesitates: false,
@@ -285,20 +281,15 @@ fn invited(mut invitation: TcpStream, state: &Arc<State>) -> io::Result<()> {
     let behaviour = &state.behaviour;
     let mut head = [0; 4];
     invitation.read_exact(&mut head)?;
-    let theirs = head[..2] == [0, 2];
-    if behaviour.hangs_up || behaviour.alliance != theirs {
+    if behaviour.hangs_up {
         return Ok(());
     }
-    let port = if theirs {
-        u16::from_be_bytes([head[2], head[3]])
-    } else {
-        assert_eq!(head[2..], [1, 1], "not SOURCE_READY");
-        let len = usize::from(u16::from_be_bytes([head[0], head[1]]));
-        let mut fields = vec![0; len - 4];
-        invitation.read_exact(&mut fields)?;
-        let at = fields.windows(3).position(|w| w == [2, 0, 2]).unwrap();
-        u16::from_be_bytes([fields[at + 3], fields[at + 4]])
-    };
+    assert_eq!(head[2..], [1, 1], "not SOURCE_READY");
+    let len = usize::from(u16::from_be_bytes([head[0], head[1]]));
+    let mut fields = vec![0; len - 4];
+    invitation.read_exact(&mut fields)?;
+    let at = fields.windows(3).position(|w| w == [2, 0, 2]).unwrap();
+    let port = u16::from_be_bytes([fields[at + 3], fields[at + 4]]);
     if behaviour.declines {
         invitation.write_all(&[0, 4, 1, 2])?;
     }
@@ -307,12 +298,7 @@ fn invited(mut invitation: TcpStream, state: &Arc<State>) -> io::Result<()> {
         if behaviour.stumbles {
             TcpStream::connect(sender)?;
         }
-        let socket = TcpStream::connect(sender)?;
-        if theirs {
-            drop(invitation);
-            return converse(socket, state);
-        }
-        converse(socket, state)?;
+        converse(TcpStream::connect(sender)?, state)?;
     }
     // Until the sender says that it is over.
     let mut rest = Vec::new();
