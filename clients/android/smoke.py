@@ -17,8 +17,8 @@ from pathlib import Path
 APP = "io.github.crabplay"
 DUMP = "/data/local/tmp/ui.xml"
 PATIENCE = 120
-# A new emulator can be this slow; about the app itself it would be a failure.
-SLOW = "process system isn't responding"
+# On a new emulator other apps can be this slow; the app itself must not.
+SLOW = " isn't responding"
 
 
 def adb(*args):
@@ -47,7 +47,8 @@ def wait_for(text, tapping=None):
         if text.lower() in found:
             print("saw", text, flush=True)
             return
-        tap = "wait" if SLOW in found else tapping and tapping.lower()
+        slow = any(t.endswith(SLOW) and not t.startswith("crabplay") for t in found)
+        tap = "wait" if slow else tapping and tapping.lower()
         if tap in found:
             x, y = found[tap]
             shell(f"input tap {x} {y}")
