@@ -244,6 +244,20 @@ if ($States) {
     Stop-Process $app
     $app.WaitForExit()
 
+    # The slider again, with a finger.
+    $script:seen = 0
+    Start-State "player"
+    $slider = (Find "Position").Current.BoundingRectangle
+    $y = [int]($slider.Y + $slider.Height / 2)
+    $from, $to = [int]($slider.X + 0.5 * $slider.Width), [int]($slider.X + 0.8 * $slider.Width)
+    [Win.Input]::FingerDown($from, $to, $y)
+    [Win.Input]::FingerUp($to, $y)
+    Test-Did "drag with a finger, release"
+    (Find "Position" ([System.Windows.Automation.RangeValuePattern])).SetValue(3000)
+    Test-Did "drag"
+    Stop-Process $app
+    $app.WaitForExit()
+
     # A lost connection must not move the keyboard to what ends the film.
     $script:seen = 0
     Start-State "player-loss"
@@ -267,20 +281,6 @@ if ($States) {
     Test-Focus "Google Cast. No PIN. The TV plays files by itself."
     [System.Windows.Forms.SendKeys]::SendWait(" ")
     Test-Did "choose Some(Cast)"
-    Stop-Process $app
-    $app.WaitForExit()
-
-    # The slider again, with a finger.
-    $script:seen = 0
-    Start-State "player"
-    $slider = (Find "Position").Current.BoundingRectangle
-    $y = [int]($slider.Y + $slider.Height / 2)
-    $from, $to = [int]($slider.X + 0.5 * $slider.Width), [int]($slider.X + 0.8 * $slider.Width)
-    [Win.Input]::FingerDown($from, $to, $y)
-    [Win.Input]::FingerUp($to, $y)
-    Test-Did "drag with a finger, release"
-    (Find "Position" ([System.Windows.Automation.RangeValuePattern])).SetValue(3000)
-    Test-Did "drag"
     Stop-Process $app
 }
 "It works."

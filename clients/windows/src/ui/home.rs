@@ -369,10 +369,8 @@ fn no_ffmpeg(state: &State, links: &Links, send: &Send) -> Option<View> {
                 .navigate_uri(FFMPEG)
                 .expect("a valid address")
                 .content(t().ffmpeg_download);
-            let buttons = row(
-                8.0,
-                (install(t().try_again), by_hand, toggle(*details, send)),
-            );
+            let hyperlinks = vec![by_hand.into(), toggle(*details, send).into()];
+            let buttons = to_do(vec![install(t().try_again).into()], hyperlinks);
             (t().ffmpeg_failed, t().ffmpeg_by_hand, buttons)
         }
     };
@@ -412,7 +410,7 @@ fn failed(notice: &Notice, look: Look, links: &Links, send: &Send) -> View {
         buttons.push(button(t().dismiss, || Message::Dismiss));
     }
     let first = buttons.remove(0).element_ref(&links.start.control);
-    let mut buttons: Vec<View> = [first].into_iter().chain(buttons).map(Into::into).collect();
+    let buttons = [first].into_iter().chain(buttons).map(Into::into).collect();
     let mut hyperlinks: Vec<View> = Vec::new();
     if notice.blocked {
         let settings = HyperlinkButton::new()
@@ -424,17 +422,7 @@ fn failed(notice: &Notice, look: Look, links: &Links, send: &Send) -> View {
     if !notice.detail.is_empty() {
         hyperlinks.push(toggle(notice.details, send).into());
     }
-    // More than two do not fit beside each other into a narrow window.
-    if buttons.len() + hyperlinks.len() <= 2 {
-        buttons.append(&mut hyperlinks);
-    }
-    let mut actions: Vec<View> = vec![row(8.0, buttons).into()];
-    if !hyperlinks.is_empty() {
-        // Their text begins where the sentence does.
-        let hyperlinks = row(0.0, hyperlinks).margin(Thickness::new(-11.0, 0.0, 0.0, 0.0));
-        actions.push(hyperlinks.into());
-    }
-    let actions = column(4.0, actions);
+    let actions = to_do(buttons, hyperlinks);
     let tone = if notice.error {
         Tone::Critical
     } else {
@@ -452,6 +440,21 @@ fn failed(notice: &Notice, look: Look, links: &Links, send: &Send) -> View {
         lines.push(details(&notice.detail, send));
     }
     column(4.0, lines).into()
+}
+
+/// The buttons of a message, and the links beside or below them: more than two
+/// in a row do not fit into a narrow window.
+fn to_do(mut buttons: Vec<View>, mut hyperlinks: Vec<View>) -> StackPanel {
+    if buttons.len() + hyperlinks.len() <= 2 {
+        buttons.append(&mut hyperlinks);
+    }
+    let mut lines: Vec<View> = vec![row(8.0, buttons).into()];
+    if !hyperlinks.is_empty() {
+        // Their text begins where the sentence does.
+        let left = Thickness::new(-11.0, 0.0, 0.0, 0.0);
+        lines.push(row(0.0, hyperlinks).margin(left).into());
+    }
+    column(4.0, lines)
 }
 
 fn toggle(shown: bool, send: &Send) -> HyperlinkButton {
