@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -96,13 +97,15 @@ impl WifiDirect {
     /// during a session.
     pub fn search(&self) -> Result<Search> {
         let found = Arc::<Mutex<Vec<DirectPeer>>>::default();
-        let (wifi, list) = (self.clone(), found.clone());
+        let refused = Arc::<AtomicBool>::default();
+        let (wifi, list, refusal) = (self.clone(), found.clone(), refused.clone());
         let task = runtime()?.spawn(async move {
-            let mut asked = None;
+            let mut started = None;
             loop {
-                if asked.is_none_or(|at: Instant| at.elapsed() >= FIND_AGAIN) {
-                    wifi.start_find().await;
-                    asked = Some(Instant::now());
+                if started.is_none_or(|at: Instant| at.elapsed() >= FIND_AGAIN) {
+                    // One that was refused is tried again with the next look.
+                    started = wifi.start_find().await.then(Instant::now);
+                    refusal.store(started.is_none(), Ordering::Relaxed);
                 }
                 match wifi.receivers().await {
                     Ok(peers) => {
@@ -114,7 +117,11 @@ impl WifiDirect {
                 tokio::time::sleep(LOOK).await;
             }
         });
-        Ok(Search { found, task })
+        Ok(Search {
+            found,
+            refused,
+            task,
+        })
     }
 
     /// Joins one of the receivers for a session
@@ -126,15 +133,16 @@ impl WifiDirect {
         }
     }
 
-    /// Never followed by `StopFind`, which would also end the connection that
-    /// comes next.
-    async fn start_find(&self) {
+    /// Returns whether NetworkManager does it. Never followed by `StopFind`,
+    /// which would also end the connection that comes next.
+    async fn start_find(&self) -> bool {
         let options = HashMap::<&str, Variant>::new();
         let started = call::<_, ()>(&self.bus, &self.device, P2P_DEVICE, "StartFind", &options);
-        if let Err(e) = started.await {
-            // Wi-Fi may be off.
+        let started = started.await;
+        if let Err(e) = &started {
             debug!("Wi-Fi Direct: cannot search: {e}");
         }
+        started.is_ok()
     }
 
     /// The Miracast receivers around, and what NetworkManager calls them.
@@ -258,6 +266,7 @@ impl WifiDirect {
 #[derive(Debug)]
 pub struct Search {
     found: Arc<Mutex<Vec<DirectPeer>>>,
+    refused: Arc<AtomicBool>,
     task: JoinHandle<()>,
 }
 
@@ -267,6 +276,12 @@ impl Search {
     pub fn peers(&self) -> Vec<DirectPeer> {
         let found = self.found.lock().unwrap_or_else(PoisonError::into_inner);
         found.clone()
+    }
+
+    /// Whether the system does not search now: Wi-Fi is off, most likely. The
+    /// search begins by itself once it does.
+    pub fn is_refused(&self) -> bool {
+        self.refused.load(Ordering::Relaxed)
     }
 }
 
@@ -414,6 +429,8 @@ mod tests {
     struct State {
         /// Its computer cannot do Wi-Fi Direct.
         plain: bool,
+        /// Wi-Fi is off.
+        off: bool,
         /// The receiver declines.
         declines: bool,
         /// The user may not connect to anything.
@@ -448,6 +465,7 @@ mod tests {
                 let devices = ["/org/freedesktop/NetworkManager/Devices/1", P2P];
                 reply.build(&devices.map(object).to_vec())
             }
+            (P2P, "StartFind") if state.off => return None,
             (P2P, "StartFind") => {
                 state.searches += 1;
                 reply.build(&())
@@ -559,6 +577,27 @@ mod tests {
         }
         let beamer = DirectPeer::new("Beamer", MAC).unwrap();
         assert_eq!(search.peers(), [beamer]);
+        assert_eq!(state.lock().unwrap().searches, 1);
+    }
+
+    #[test]
+    fn a_search_begins_once_wifi_is_on() {
+        let off = State {
+            off: true,
+            ..State::default()
+        };
+        let (wifi, state) = computer(off);
+        let search = wifi.unwrap().search().unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        let wait = |refused| {
+            while search.is_refused() != refused {
+                assert!(Instant::now() < until, "is_refused() is not {refused}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        wait(true);
+        state.lock().unwrap().off = false;
+        wait(false);
         assert_eq!(state.lock().unwrap().searches, 1);
     }
 
