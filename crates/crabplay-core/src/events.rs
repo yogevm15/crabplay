@@ -2,7 +2,7 @@
 //! they go out through.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::error::Error;
 use crate::types::{Playback, Protocol};
@@ -13,7 +13,9 @@ use crate::types::{Playback, Protocol};
 pub enum Event {
     /// A receiver changed state.
     Receiver(ReceiverEvent),
-    /// Every receiver that could be connected is; the input opens next.
+    /// Every receiver that could be connected is; the input opens next. Comes
+    /// once more when a receiver does not take the picture with that protocol,
+    /// but does with another.
     Connected(ConnectedEvent),
     /// The input is open and the receivers started.
     Started(Started),
@@ -280,6 +282,10 @@ pub struct Stats {
     /// last showed it, and this goes back to there: another session can
     /// [start](crate::Options::start_at) there, too.
     pub position: Option<Duration>,
+    /// A receiver has shown what was sent before this, by its last sign of
+    /// life. After a loss, a program that sends a film itself goes back to what
+    /// it sent then. `None`: there was no sign yet.
+    pub shown: Option<Instant>,
     /// Per receiver.
     pub receivers: Vec<ReceiverStats>,
 }

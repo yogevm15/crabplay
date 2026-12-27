@@ -33,13 +33,15 @@ pub fn resolve(query: &str, timeout: Duration) -> Result<Receiver> {
     receiver::select(&merge(found), query).cloned()
 }
 
-/// Finds a receiver again that may have a new address or name, by its
-/// `protocol` side.
+/// Finds a receiver again that may have a new address or name: by its
+/// `protocol` side or, if that does not answer, by another.
 pub fn find_again(known: &Receiver, protocol: Protocol, timeout: Duration) -> Result<Receiver> {
     let found = browse(timeout, &Renderers::default(), |found| {
         again(&merge(found), known, protocol).map(|(_, wait)| wait)
     })?;
-    match again(&merge(found), known, protocol) {
+    let found = merge(found);
+    let mut sides = std::iter::once(protocol).chain(Protocol::ALL);
+    match sides.find_map(|side| again(&found, known, side)) {
         Some((now, _)) => Ok(now.clone().or(known)),
         None => Err(
             Error::not_found(format!("{:?} does not answer on the network", known.name()))

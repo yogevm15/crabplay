@@ -34,13 +34,22 @@ fun titleOf(context: Context, uri: Uri): String? = try {
 /**
  * When a file's media times play, on the clock of [System.nanoTime]. It only
  * goes on while the receiver [isReady], or that part of the file would be lost.
+ * After a loss it goes [back] to what the receiver has shown: that it was lost
+ * is noticed later, [missedMs] after that was sent (0: not known).
  */
-class Timeline(private val firstUs: Long, private val isReady: () -> Boolean) {
-    private var startNs = Long.MAX_VALUE
-    /** Since when it stands still. */
-    private var stoppedNs: Long? = null
+class Timeline(private val firstUs: Long, private val isReady: () -> Boolean, private val missedMs: () -> Long) {
+    /** The file goes on from [us]. */
+    class Back(val us: Long)
 
-    /** How long it stood still so far. */
+    private var startNs = Long.MAX_VALUE
+    /** Where it goes on once the receiver is ready again. */
+    private var next: Back? = null
+
+    /** Another one after each loss: whoever reads the file goes there. */
+    @Volatile var back: Back? = null
+        private set
+
+    /** By how much it is later than without a loss. */
     @Volatile var waitedMs = 0L
         private set
 
@@ -49,17 +58,24 @@ class Timeline(private val firstUs: Long, private val isReady: () -> Boolean) {
     fun timeNs(ptsUs: Long): Long {
         val now = System.nanoTime()
         if (!isReady()) {
-            if (startNs != Long.MAX_VALUE) stoppedNs = stoppedNs ?: now
+            if (startNs != Long.MAX_VALUE && next == null) {
+                val shownNs = now - missedMs() * 1_000_000
+                // It may be lost again before it has shown anything.
+                val leastUs = back?.us ?: firstUs
+                next = Back((firstUs + (shownNs - startNs) / 1000).coerceAtLeast(leastUs))
+            }
             return Long.MAX_VALUE
         }
         // Enough for one more placeholder: the receiver takes nothing before that keyframe.
-        val next = now + 300_000_000
-        if (startNs == Long.MAX_VALUE) startNs = next
-        stoppedNs?.let {
-            startNs += next - it
-            waitedMs += (next - it) / 1_000_000
+        val soon = now + 300_000_000
+        if (startNs == Long.MAX_VALUE) startNs = soon
+        next?.let {
+            val before = startNs
+            startNs = soon - (it.us - firstUs) * 1000
+            waitedMs += (startNs - before) / 1_000_000
+            back = it
         }
-        stoppedNs = null
+        next = null
         return startNs + (ptsUs - firstUs) * 1000
     }
 }
@@ -151,27 +167,39 @@ abstract class FileSession(context: Context, job: Job, options: Options) : Sessi
         report(Phase.Remote(playback))
     }
 
-    protected fun timeline(firstUs: Long) = Timeline(firstUs) { Native.streamReady(stream) }
+    protected fun timeline(firstUs: Long) =
+        Timeline(firstUs, { Native.streamReady(stream) }, { Native.streamStats(stream)?.get(5) ?: 0 })
 
-    /**
-     * Waits until [ptsUs] plays and returns when that is; null when the session is over.
-     * Calls [meanwhile] every [REPEAT_MS].
-     */
-    protected fun Timeline.await(ptsUs: Long, meanwhile: () -> Unit = {}): Long? {
-        while (true) {
-            val timeNs = timeNs(ptsUs)
-            val next = minOf(timeNs, System.nanoTime() + REPEAT_MS * 1_000_000)
-            if (!sleepUntil(next)) return null
-            if (next == timeNs) return timeNs
-            meanwhile()
+    /** Reads one track of the file for [timeline], and goes back with it by [seekTo]. */
+    protected inner class Reader(private val timeline: Timeline, private val seekTo: (Long) -> Unit) {
+        private var back: Timeline.Back? = null
+
+        /**
+         * Waits until [ptsUs] plays and returns when that is; null when the session is over, or
+         * what comes next is from another place. Calls [meanwhile] every [REPEAT_MS].
+         */
+        fun await(ptsUs: Long, meanwhile: () -> Unit = {}): Long? {
+            while (true) {
+                val timeNs = timeline.timeNs(ptsUs)
+                timeline.back?.takeIf { it !== back }?.let {
+                    back = it
+                    seekTo(it.us)
+                    return null
+                }
+                val next = minOf(timeNs, System.nanoTime() + REPEAT_MS * 1_000_000)
+                if (!sleepUntil(next)) return null
+                if (next == timeNs) return timeNs
+                meanwhile()
+            }
         }
     }
 
     /** Sends the sound at the time it plays; the receiver does the buffering. */
     protected fun playAudio(audio: AudioDecoder, timeline: Timeline) {
+        val reader = Reader(timeline, audio::seekTo)
         while (!isOver && !audio.ended) {
             val chunk = audio.poll() ?: continue
-            val timeNs = timeline.await(chunk.ptsUs) ?: return
+            val timeNs = reader.await(chunk.ptsUs) ?: continue
             Native.streamAudio(stream, chunk.pcm, chunk.pcm.size, timeNs / 1000)
         }
     }
@@ -264,6 +292,14 @@ class VideoSession(context: Context, job: Job, options: Options) : FileSession(c
                 val late = LatePictures()
                 var inputDone = false
                 var moreKeyframes = true
+                // Decoding starts at the keyframe before it.
+                var fromUs = Long.MIN_VALUE
+                val reader = Reader(timeline) { us ->
+                    codec.flush()
+                    extractor.seekTo(us, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                    inputDone = false
+                    fromUs = us
+                }
                 while (!isOver) {
                     if (!inputDone) inputDone = extractor.feed(codec)
                     val i = codec.dequeueOutputBuffer(info, 5_000)
@@ -273,7 +309,11 @@ class VideoSession(context: Context, job: Job, options: Options) : FileSession(c
                         codec.releaseOutputBuffer(i, false)
                         if (end) return else continue
                     }
-                    val timeNs = timeline.await(info.presentationTimeUs, canvas::drawAgain) ?: return
+                    if (info.presentationTimeUs < fromUs) {
+                        codec.releaseOutputBuffer(i, false)
+                        continue
+                    }
+                    val timeNs = reader.await(info.presentationTimeUs, canvas::drawAgain) ?: continue
                     val now = System.nanoTime()
                     val showNs = late.show(timeNs, now)
                     codec.releaseOutputBuffer(i, showNs != null)

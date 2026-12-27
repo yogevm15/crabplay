@@ -13,7 +13,7 @@ use std::thread::JoinHandle;
 pub use discovery::{choose_protocol, discover, discover_with, Discovery};
 pub use options::{Input, Options, PixelFormat};
 pub use session::{ReceiverInfo, Session, SessionState, Stopper};
-pub use stream::{AudioWriter, ConfigFormat, Frame, FrameBuffer, Stream, Written, H264};
+pub use stream::{AudioWriter, ConfigFormat, Stream, Written, H264};
 
 use crate::error::{Error, Result};
 use crate::events::{Event, Paired, PinRequest, Unpaired};

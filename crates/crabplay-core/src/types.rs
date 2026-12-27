@@ -38,6 +38,13 @@ pub enum Protocol {
 }
 
 impl Protocol {
+    pub(crate) const ALL: [Protocol; 4] = [
+        Protocol::AirPlay,
+        Protocol::Cast,
+        Protocol::Miracast,
+        Protocol::Dlna,
+    ];
+
     /// Its short name, in ids and files: it never changes.
     pub fn as_str(self) -> &'static str {
         match self {
@@ -50,10 +57,7 @@ impl Protocol {
 
     /// The one with this [short name](Self::as_str).
     pub fn from_name(name: &str) -> Option<Protocol> {
-        use Protocol::*;
-        [AirPlay, Cast, Miracast, Dlna]
-            .into_iter()
-            .find(|p| p.as_str() == name)
+        Self::ALL.into_iter().find(|p| p.as_str() == name)
     }
 }
 

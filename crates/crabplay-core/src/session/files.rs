@@ -17,7 +17,7 @@ use crate::events::{
 use crate::media::item::Item;
 use crate::net::receiver::Kind;
 use crate::net::serve::MediaServer;
-use crate::net::target::{self, Target, Wanted};
+use crate::net::target::{Target, Wanted};
 use crate::opts::FileOptions;
 use crate::types::{PlayState, Playback, Player, Protocol};
 
@@ -138,8 +138,8 @@ pub(super) fn load<'a>(
     at: Duration,
     connect: PlayerConnector<'_>,
 ) -> Result<Loaded<'a>> {
-    let (mut player, reached) = target::reach(target, |t| Ok((connect(t)?, t.clone())))?;
-    let server = MediaServer::start(&reached)?;
+    let mut player = connect(target)?;
+    let server = MediaServer::start(target)?;
     let at = start(at, item.contents.duration);
     if let Err(e) = player.load(item, &server, at) {
         if let Err(e) = player.stop() {

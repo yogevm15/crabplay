@@ -367,7 +367,7 @@ struct Live {
     other: Mutex<Option<Device>>,
     /// How many milliseconds later than others the receiver shows the picture.
     behind: Arc<AtomicI64>,
-    /// How the receiver was reached.
+    /// How the receiver was reached that plays such a file.
     protocol: Arc<OnceLock<Protocol>>,
 }
 
@@ -442,7 +442,6 @@ pub extern "system" fn Java_io_github_crabplay_Native_streamConnect(
         };
         let stream = crabplay_core::stream(o)?;
         let connected = stream.connected().ok_or("it is not connected")?;
-        note(&live.protocol, &connected);
         let picture = connected.picture.ok_or("no picture is wanted")?;
         *lock(&live.stream) = Some(stream);
         let array = env.new_int_array(5)?;
@@ -575,7 +574,7 @@ fn take_exception(env: &mut JNIEnv) -> Option<(Option<&'static str>, String)> {
 
 /// Whether the connection to the receiver is lost and being restored.
 fn is_lost(s: &Stream) -> bool {
-    s.receivers().iter().any(|r| r.state == ReceiverState::Lost)
+    s.receivers().iter().any(|r| r.lost)
 }
 
 #[no_mangle]
@@ -596,8 +595,11 @@ pub extern "system" fn Java_io_github_crabplay_Native_streamProtocol(
     id: jlong,
 ) -> jstring {
     throwing(&mut env, std::ptr::null_mut(), |env| {
-        let live = STREAMS.get(id);
-        let protocol = live.as_ref().and_then(|live| live.protocol.get());
+        // It may turn out that the picture has to go another way.
+        let connected = with_stream(id, |s| s.connected()).flatten();
+        let protocol = connected
+            .and_then(|c| Some(c.receivers.first()?.protocol))
+            .or_else(|| STREAMS.get(id)?.protocol.get().copied());
         match protocol {
             Some(protocol) => Ok(env.new_string(protocol.as_str())?.into_raw()),
             None => Ok(std::ptr::null_mut()),
@@ -713,9 +715,9 @@ pub extern "system" fn Java_io_github_crabplay_Native_streamStats(
     })
 }
 
-/// Milliseconds, pictures sent, their bytes, pictures dropped, and 1 while
-/// reconnecting; `None` when the session is over.
-fn stats(s: &Stream) -> Option<[jlong; 5]> {
+/// The numbers of `Native.streamStats`, but how far the receiver is behind;
+/// `None` when the session is over.
+fn stats(s: &Stream) -> Option<[jlong; 6]> {
     if s.state() == SessionState::Ended {
         return None;
     }
@@ -723,7 +725,9 @@ fn stats(s: &Stream) -> Option<[jlong; 5]> {
     let (sent, bytes, dropped) = stats.receivers.first().map_or((0, 0, 0), |r| {
         (r.video_sent, r.video_bytes_sent, r.video_dropped)
     });
-    let numbers = [stats.elapsed_ms, sent, bytes, dropped, is_lost(s).into()];
+    let missed = stats.shown.map_or(0, |at| at.elapsed().as_millis() as u64);
+    let lost = is_lost(s).into();
+    let numbers = [stats.elapsed_ms, sent, bytes, dropped, lost, missed];
     Some(numbers.map(|n| n as jlong))
 }
 

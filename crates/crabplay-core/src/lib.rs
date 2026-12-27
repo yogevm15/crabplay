@@ -25,9 +25,9 @@ mod util;
 pub use api::find_ffmpeg;
 pub use api::{
     choose_protocol, discover, discover_with, play, play_audio, play_item, screen, screen_sources,
-    stream, test_pattern, AudioWriter, ConfigFormat, Discovery, Frame, FrameBuffer, Input, Options,
-    PairingState, PixelFormat, ReceiverInfo, ScreenSource, Session, SessionState, Shareable,
-    Stopper, Stream, Written, H264,
+    stream, test_pattern, AudioWriter, ConfigFormat, Discovery, Input, Options, PairingState,
+    PixelFormat, ReceiverInfo, ScreenSource, Session, SessionState, Shareable, Stopper, Stream,
+    Written, H264,
 };
 pub use api::{pair, pair_with, probe, unpair, Pairing};
 pub use error::{Error, ErrorKind, Result};

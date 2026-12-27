@@ -27,6 +27,9 @@
 //! error). One that was taken over or switched off while it was away has
 //! ended the session, too ([`Wish::again`]).
 //!
+//! A receiver that does not take the stream to begin with is connected in
+//! another way, if there is one ([`Rejoining::or_else`]).
+//!
 //! Logs (INFO): "lost X (reason); reconnecting…", "X back after N s",
 //! "gave up on X after N s".
 
@@ -34,10 +37,10 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::ways;
+use super::ways::{self, Contact, How, Way};
 use crate::ctx::Ctx;
 use crate::error::{Error, ErrorKind, Result};
-use crate::events::ReceiverState;
+use crate::events::{ConnectedEvent, Event, ReceiverState};
 use crate::media::clock::SessionClock;
 use crate::net::target::{self, Target};
 use crate::types::{
@@ -103,15 +106,16 @@ pub(super) fn wrap(
     initial: Result<Box<dyn Sink>>,
     rejoin: &Rejoin,
     wish: &Wish,
-) -> Result<Box<dyn Sink>> {
+) -> Result<Rejoining> {
     let (sink, retry_record) = match initial {
         Err(e) if e.code() == Some("record-closed") => {
             ((rejoin.connect)(target, wish, &rejoin.ctx)?, false)
         }
         result => (result?, true),
     };
-    Ok(Box::new(Rejoining {
+    Ok(Rejoining {
         retry_record,
+        others: None,
         name: sink.name().to_owned(),
         caps: sink.capabilities().clone(),
         job: Arc::new(Job {
@@ -127,7 +131,7 @@ pub(super) fn wrap(
             sink,
             need_key: false,
         },
-    }))
+    })
 }
 
 /// Whether a sink's error means the receiver is out of reach (and might
@@ -217,6 +221,8 @@ enum State {
 /// A sink that reconnects its receiver (module docs).
 pub(super) struct Rejoining {
     retry_record: bool,
+    /// The other ways, and what was said about the one that is used.
+    others: Option<(Contact, ConnectedEvent)>,
     name: String,
     /// The first connection's, which the fanout planned with.
     caps: Capabilities,
@@ -230,6 +236,83 @@ pub(super) struct Rejoining {
 }
 
 impl Rejoining {
+    /// Connects in one of the `others` where the stream is not taken, and says
+    /// so by `connected`, which came for this one.
+    pub fn or_else(&mut self, others: Contact, connected: ConnectedEvent) {
+        self.others = Some((others, connected));
+    }
+
+    /// Connects `target`, and starts the stream there that is made for this
+    /// receiver.
+    fn open(
+        &self,
+        target: &Target,
+        video: &VideoInfo,
+        audio: Option<&AudioInfo>,
+    ) -> Result<Box<dyn Sink>> {
+        let Job { rejoin, wish, .. } = &*self.job;
+        let mut sink = (rejoin.connect)(target, wish, &rejoin.ctx)?;
+        let started = compatible(sink.capabilities(), &self.caps, video).and_then(|()| {
+            if let Some(clock) = &self.clock {
+                sink.set_clock(clock.clone());
+            }
+            sink.start(video, audio)
+        });
+        match started {
+            Ok(()) => Ok(sink),
+            Err(e) => {
+                let _ = sink.stop();
+                Err(e)
+            }
+        }
+    }
+
+    /// The receiver is connected, but the stream failed there with `e`: goes on
+    /// in another way.
+    fn start_elsewhere(
+        &mut self,
+        e: Error,
+        video: &VideoInfo,
+        audio: Option<&AudioInfo>,
+    ) -> Result<()> {
+        let Rejoin { ctx, .. } = self.job.rejoin.clone();
+        let may_work = !ctx.stop.requested() && ways::another_may_work(&e);
+        let Some((others, mut connected)) = self.others.take().filter(|_| may_work) else {
+            return Err(e);
+        };
+        let failed = Way {
+            protocol: self.job.target.protocol,
+            how: How::Mirrors,
+        };
+        info!("{}: {failed} does not work: {e}", self.name);
+        if !is_loss(&e) {
+            others.put_last(&[failed], &ctx.storage);
+        }
+        if let State::Live { sink, .. } = &mut self.state {
+            let _ = sink.stop();
+        }
+        let open = |t: &Target, _| Ok((t.clone(), self.open(t, video, audio)?));
+        let Ok((target, sink)) = others.connect(open, &ctx) else {
+            return Err(e);
+        };
+        for receiver in &mut connected.receivers {
+            receiver.protocol = target.protocol;
+        }
+        ctx.events.emit(Event::Connected(connected));
+        self.caps = sink.capabilities().clone();
+        self.job = Arc::new(Job {
+            name: self.name.clone(),
+            target,
+            rejoin: self.job.rejoin.clone(),
+            wish: self.job.wish,
+        });
+        self.state = State::Live {
+            sink,
+            need_key: false,
+        };
+        Ok(())
+    }
+
     /// Keeps the counts of a sink that ends.
     fn retire(&mut self, sink: &dyn Sink) {
         self.before = add(self.before, sink.video_progress());
@@ -330,25 +413,19 @@ impl Sink for Rejoining {
         let State::Live { sink, .. } = &mut self.state else {
             return Err(Error::protocol("rejoin: start after a loss"));
         };
-        if let Err(e) = sink.start(video, audio) {
-            if !self.retry_record || e.code() != Some("record-closed") {
-                return Err(e);
-            }
+        let mut started = sink.start(video, audio);
+        if matches!(&started, Err(e) if e.code() == Some("record-closed")) && self.retry_record {
             self.retry_record = false;
             let _ = sink.stop();
-            let Job {
-                target,
-                wish,
-                rejoin,
-                ..
-            } = &*self.job;
-            let mut replacement = (rejoin.connect)(target, wish, &rejoin.ctx)?;
-            compatible(replacement.capabilities(), &self.caps, video)?;
-            if let Some(clock) = &self.clock {
-                replacement.set_clock(clock.clone());
-            }
-            replacement.start(video, audio)?;
-            *sink = replacement;
+            started = self.open(&self.job.target, video, audio).map(|sink| {
+                self.state = State::Live {
+                    sink,
+                    need_key: false,
+                }
+            });
+        }
+        if let Err(e) = started {
+            self.start_elsewhere(e, video, audio)?;
         }
         self.media = Some((video.clone(), audio.cloned()));
         Ok(())
@@ -858,7 +935,7 @@ mod tests {
         let first = (rejoin.connect)(&tv.target(), &WISH, &ctx);
         let mut sink = wrap(&tv.target(), first, &rejoin, &WISH).unwrap();
         sink.start(&video_info(1920, 1080), None).unwrap();
-        sink
+        Box::new(sink)
     }
 
     /// Pushes keyframes until `done`, for 20 s at most. The receiver must not

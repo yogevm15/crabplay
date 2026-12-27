@@ -217,6 +217,13 @@ fn waits_for(what: &str, input: InputSpec, [before, after]: [Tv; 2]) {
     );
     std::thread::sleep(secs(3));
     assert_eq!(show.position(), place, "{what}");
+    // A program that sends the film itself finds the place by this.
+    let sign = |(_, e): &(Instant, Event)| match e {
+        Event::Stats(s) => s.shown,
+        _ => None,
+    };
+    let sign = show.events().iter().filter_map(sign).next_back();
+    assert!(sign.unwrap() < gone + secs(1), "{what}");
 
     show.back.store(true, Ordering::Release);
     let returned = show.wait_for(ReceiverState::Reconnected);
@@ -258,6 +265,58 @@ fn a_film_does_not_wait_for_some_of_its_receivers() {
     let positions = show.positions();
     let ahead = |w: &[(Instant, Duration)]| w[1].1 > w[0].1;
     assert!(positions.windows(2).all(ahead), "{positions:?}");
+    show.end();
+    std::fs::remove_dir_all(film.parent().unwrap()).unwrap();
+}
+
+/// Stops the ffmpeg that reads `film`, as when the computer sleeps, or has it
+/// go on.
+#[cfg(target_os = "linux")]
+fn freeze(film: &Path, on: bool) {
+    let reads = |pid: &str| {
+        let arguments = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        let arguments = String::from_utf8_lossy(&arguments).into_owned();
+        pid.parse::<u32>().is_ok() && arguments.contains(film.to_str().unwrap())
+    };
+    let processes = std::fs::read_dir("/proc").unwrap();
+    let pids = processes.map(|p| p.unwrap().file_name().into_string().unwrap());
+    let pid = pids.into_iter().find(|pid| reads(pid)).unwrap();
+    let signal = if on { "-STOP" } else { "-CONT" };
+    let kill = std::process::Command::new("kill")
+        .args([signal, &pid])
+        .status();
+    assert!(kill.unwrap().success());
+}
+
+/// ffmpeg keeps to the clock, and would rush through what it missed.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_film_goes_on_where_it_was_when_the_computer_wakes_up() {
+    const ASLEEP: Duration = Duration::from_secs(4);
+    let Some(film) = film("asleep") else {
+        return;
+    };
+    let [tv, other] = pair(FakeMirror::tv);
+    let input = InputSpec::Path(film.clone().into());
+    let show = Show::start(input, vec![[tv.clone(), other]]);
+    show.wait("the film", |(_, e)| match e {
+        Event::Stats(s) if s.position? >= START + secs(2) => Some(()),
+        _ => None,
+    });
+    let before = show.position();
+    freeze(&film, true);
+    std::thread::sleep(ASLEEP);
+    freeze(&film, false);
+    let awake = Instant::now();
+    tv.pictures();
+    std::thread::sleep(ASLEEP);
+    let went = show.position() - before;
+    let time = awake.elapsed();
+    assert!(
+        went > time - secs(2) && went < time + secs(1),
+        "{went:?} in {time:?}"
+    );
+    steady("AirPlay", &tv);
     show.end();
     std::fs::remove_dir_all(film.parent().unwrap()).unwrap();
 }

@@ -24,6 +24,7 @@
 //!    sink's `stop()` runs and the input finishes (ffmpeg is reaped).
 
 use std::cmp::Reverse;
+use std::collections::VecDeque;
 use std::ffi::OsString;
 #[cfg(feature = "ffmpeg")]
 use std::fs::File;
@@ -78,7 +79,7 @@ mod ways;
 pub use files::{play_item, Remote};
 pub use screen::screen;
 
-use rejoin::Rejoin;
+use rejoin::{Rejoin, Rejoining};
 use ways::{Contact, How};
 
 /// Largest default output (an input larger than this is scaled down).
@@ -238,6 +239,9 @@ fn probe_input(ffmpeg: &Path, url: &OsString) -> InputInfo {
 const LEFT: Duration = Duration::from_secs(2);
 /// How often a file that waits looks for a receiver.
 const LOOK: Duration = Duration::from_millis(20);
+/// How long before its time a frame of a file is sent at the most: more than
+/// sound and picture are apart when they leave ffmpeg.
+const AHEAD: Duration = Duration::from_millis(100);
 
 /// Where a file of this `length` starts that is wanted from `at` on.
 fn start(at: Duration, length: Option<Duration>) -> Duration {
@@ -257,6 +261,9 @@ struct Place {
     begin: Duration,
     /// Pictures that receivers got, and the position then.
     seen: (u64, Duration),
+    /// The last keyframe that a receiver has shown, and those after it: when
+    /// each was made, and its timestamp.
+    made: VecDeque<(Instant, Duration)>,
     /// No receiver is there.
     waits: bool,
 }
@@ -269,6 +276,7 @@ impl Place {
             start,
             begin: Duration::ZERO,
             seen: (0, start),
+            made: VecDeque::new(),
             waits: false,
         }
     }
@@ -291,14 +299,23 @@ impl Place {
         self.seen.1
     }
 
-    /// Has the file wait, now that the picture `played` is made: it goes on
-    /// from where a receiver last showed it, `missed` ago. It takes a while to
-    /// notice that one is gone.
-    fn wait(&mut self, played: Duration, missed: Option<Duration>) {
-        let shown = played.saturating_sub(missed.unwrap_or(played));
-        let end = self.length.saturating_sub(LEFT);
-        self.start = self.of(shown).min(end);
+    /// The keyframe `played` was made `now`; a receiver has shown everything up
+    /// to `shown`.
+    fn made(&mut self, played: Duration, now: Instant, shown: Option<Instant>) {
+        self.made.push_back((now, played));
+        while self.made.get(1).is_some_and(|(at, _)| Some(*at) <= shown) {
+            self.made.pop_front();
+        }
+    }
+
+    /// Has the file wait: it goes on from what a receiver has `shown`. It takes
+    /// a while to notice that one is gone, and the computer may have slept.
+    fn wait(&mut self, shown: Option<Instant>) {
+        let last = self.made.iter().rfind(|(at, _)| Some(*at) <= shown);
+        let place = last.map_or(self.start, |(_, played)| self.of(*played));
+        self.start = place.min(self.length.saturating_sub(LEFT));
         self.seen.1 = self.start;
+        self.made.clear();
         self.waits = true;
     }
 
@@ -638,7 +655,7 @@ fn connect_all<T: Send>(
 
 /// A receiver once it is connected.
 enum Opened<'a> {
-    Mirrored(Protocol, Box<dyn Sink>),
+    Mirrored(Protocol, Box<Rejoining>),
     Playing(files::Loaded<'a>),
 }
 
@@ -855,7 +872,7 @@ impl Frames {
 /// `opts.reconnect`.
 pub fn play(opts: PlayOptions, frames: Frames, ctx: &Ctx) -> Result<()> {
     let rejoin = Rejoin::system(opts.reconnect, ctx);
-    let connect = |t: &Target, w: &Wish| target::reach(t, |t| ways::connect(t, w, ctx));
+    let connect = |t: &Target, w: &Wish| ways::connect(t, w, ctx);
     let connect_player = |t: &Target| ways::connect_player(t, ctx);
     play_with(opts, frames, &connect, &connect_player, ctx, &rejoin)
 }
@@ -956,7 +973,7 @@ fn play_with(
         }
         // The sink reconnects when its receiver drops out.
         _ => rejoin::wrap(t, connect(t, &wish), rejoin, &wish)
-            .map(|sink| Opened::Mirrored(t.protocol, sink)),
+            .map(|sink| Opened::Mirrored(t.protocol, Box::new(sink))),
     };
     let (mut receivers, mut sinks) = (Vec::new(), Vec::new());
     for opened in connect_all(&contacts, &open, ctx)? {
@@ -981,17 +998,21 @@ fn play_with(
         }
     }
     let caps: Vec<&Capabilities> = sinks.iter().map(|s| s.capabilities()).collect();
-    let picture = match program_picture(&d, &caps) {
-        Ok(picture) => picture,
-        Err(e) => {
-            stop_all(sinks);
-            return Err(e);
-        }
-    };
-    ctx.events.emit(Event::Connected(ConnectedEvent {
+    let picture = program_picture(&d, &caps);
+    let connected = ConnectedEvent {
         receivers,
-        picture: Some(picture),
-    }));
+        picture: picture.as_ref().ok().copied(),
+    };
+    if let ([contact], [receiver], [sink]) = (&*contacts, &*connected.receivers, &mut *sinks) {
+        sink.or_else(contact.after(receiver.protocol), connected.clone());
+    }
+    let sinks = sinks.into_iter().map(|sink| sink as Box<dyn Sink>);
+    let sinks: Vec<_> = sinks.collect();
+    if let Err(e) = picture {
+        stop_all(sinks);
+        return Err(e);
+    }
+    ctx.events.emit(Event::Connected(connected));
     if stop.requested() {
         stop_all(sinks);
         return Ok(());
@@ -1190,9 +1211,7 @@ fn ffmpeg_source(opts: &PlayOptions, input: &InputInfo) -> Result<Source> {
     Ok(match &opts.input {
         InputSpec::Path(p) => Source::Url {
             url: p.clone(),
-            realtime: opts
-                .realtime
-                .unwrap_or(contents.duration.is_some() || Path::new(p).is_file()),
+            realtime: contents.duration.is_some() || Path::new(p).is_file(),
             start,
             looped: opts.looped,
             mpeg: matches!(&*contents.mime, "video/mp2t" | "video/mpeg"),
@@ -1291,13 +1310,14 @@ fn stream(
                 video_bytes,
                 input.quality_lowered(),
                 place.as_mut().map(|place| place.after(played, pictures)),
+                fanout.shown(),
                 &sinks,
             )));
         }
         let next = match &mut place {
             Some(place) if fanout.is_away() => {
                 if !place.waits {
-                    place.wait(played, fanout.shown().map(|at| at.elapsed()));
+                    place.wait(fanout.shown());
                     info!("no receiver is left; the file waits at {:?}", place.start);
                     next_stats = Instant::now();
                 }
@@ -1319,9 +1339,19 @@ fn stream(
                 } else {
                     frames[1] += 1;
                 }
-                fanout.push(&f);
+                let due = fanout.push(&f);
                 input.want_keyframe(fanout.keyframe_wanted());
                 input.network_wait(fanout.backlog());
+                if let Some(place) = &mut place {
+                    if f.track == TrackKind::Video && f.keyframe {
+                        place.made(played, Instant::now(), fanout.shown());
+                    }
+                    // Where it could not go on for a while, as the computer
+                    // slept, ffmpeg would make up for that.
+                    while due.is_some_and(|due| due > Instant::now() + AHEAD) && !stop.requested() {
+                        std::thread::sleep(LOOK);
+                    }
+                }
             }
             Ok(None) if stop.requested() => break EndReason::Interrupted,
             Ok(None) => break EndReason::Eof,
@@ -1455,6 +1485,7 @@ fn stats_event(
     video_bytes: u64,
     quality_lowered: bool,
     position: Option<Duration>,
+    shown: Option<Instant>,
     stats: &[(String, SinkStats)],
 ) -> Stats {
     Stats {
@@ -1465,6 +1496,7 @@ fn stats_event(
         video_bytes,
         quality_lowered,
         position,
+        shown,
     }
 }
 
@@ -1638,8 +1670,15 @@ mod tests {
         }
         // Lengths are not exact.
         assert_eq!(place(false).after(secs(11), 1), secs(60));
-        // It goes on where it was seen, also when that is in the last round.
-        looped.wait(secs(131), Some(secs(3)));
+        // It goes on where it was seen, also when that is in the last round,
+        // however long ago that was.
+        let t0 = Instant::now();
+        let at = |n| t0 + secs(n);
+        for n in 120..=131 {
+            looped.made(secs(n), at(n), Some(at(n - 3)));
+        }
+        assert_eq!(looped.made.len(), 4);
+        looped.wait(Some(at(128)));
         assert_eq!(
             (looped.start, looped.after(secs(131), 95)),
             (secs(58), secs(58))
@@ -1648,14 +1687,17 @@ mod tests {
         assert_eq!(looped.after(secs(131), 95), secs(58));
         assert_eq!(looped.after(secs(136), 96), secs(2));
         // It is lost again before it shows anything.
-        looped.wait(secs(133), Some(secs(200)));
+        looped.made(secs(132), at(140), Some(at(128)));
+        looped.wait(Some(at(128)));
         assert_eq!(looped.start, secs(58));
         // Something has to be left.
         let mut film = place(false);
-        film.wait(secs(9), Some(Duration::ZERO));
+        film.made(secs(9), at(9), None);
+        film.wait(Some(at(9)));
         assert_eq!(film.start, secs(58));
         film.go_on(secs(10));
-        film.wait(secs(11), None);
+        film.made(secs(11), at(11), None);
+        film.wait(None);
         assert_eq!(film.start, secs(58));
     }
 
@@ -1777,5 +1819,90 @@ mod tests {
         // And one that takes sound is enough for sound.
         assert_eq!(audio_plan(&[&simple, &tv]).unwrap().sample_rate, 48_000);
         assert_eq!(audio_plan(&[&simple]), None);
+    }
+
+    /// A TV that lets AirPlay connect, but not send, and has Google Cast.
+    #[cfg(feature = "h264")]
+    #[test]
+    fn another_protocol_gets_the_picture_where_one_does_not() {
+        use crate::cast::fake::FakeCast;
+        use crate::events::Events;
+        use crate::net::receiver::Receiver;
+        use crate::session::contract::Screen;
+        use crate::types::{EncodedFrame, KeyframeNeed, SinkStatus, VideoInfo, VideoProgress};
+        use std::sync::Mutex;
+
+        struct Refusing(Capabilities);
+        impl Sink for Refusing {
+            fn name(&self) -> &str {
+                "TV"
+            }
+            fn capabilities(&self) -> &Capabilities {
+                &self.0
+            }
+            fn set_clock(&mut self, _: crate::media::clock::SessionClock) {}
+            fn start(&mut self, _: &VideoInfo, _: Option<&AudioInfo>) -> Result<()> {
+                Err(Error::protocol("SETUP: RTSP/1.0 400 Bad Request"))
+            }
+            fn push(&mut self, _: &EncodedFrame) -> Result<SinkStatus> {
+                panic!("it did not start");
+            }
+            fn keyframe_need(&self) -> KeyframeNeed {
+                KeyframeNeed::None
+            }
+            fn video_progress(&self) -> VideoProgress {
+                VideoProgress::default()
+            }
+            fn stop(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let cast = Arc::new(FakeCast::tv());
+        let mut airplay = crate::net::device::tests::lan_devices().remove(0);
+        let service = airplay.airplay.as_mut().unwrap();
+        (service.txt.features, service.txt.flags) = (Some(1 << 7), None);
+        let tv = Receiver {
+            airplay: Some(airplay),
+            ..cast.receiver()
+        };
+        let storage = crate::storage::Storage::memory();
+        // AirPlay is not even tried the next time.
+        for expected in [&[Protocol::AirPlay, Protocol::Cast][..], &[Protocol::Cast]] {
+            let connected = Arc::<Mutex<Vec<Protocol>>>::default();
+            let mut ctx = Ctx::new(storage.clone());
+            let heard = connected.clone();
+            ctx.events = Events::to(move |e| match e {
+                Event::Connected(c) => heard.lock().unwrap().push(c.receivers[0].protocol),
+                Event::Receiver(r) => assert_ne!(r.state, ReceiverState::Failed, "{r:?}"),
+                _ => {}
+            });
+            let opts = PlayOptions {
+                to: vec![Wanted::Device(Box::new(tv.clone()))],
+                size: Some(FALLBACK_SIZE),
+                ..crate::Options::new().play_options(InputSpec::TestPattern)
+            };
+            let mut rejoin = Rejoin::system(Duration::ZERO, &ctx);
+            let there = cast.clone();
+            rejoin.connect = Arc::new(move |t, wish, _| match t.protocol {
+                Protocol::Cast => there.connect(wish),
+                _ => Ok(Box::new(Refusing(receiver(&[])))),
+            });
+            let stop = ctx.stop.clone();
+            let session = std::thread::spawn(move || {
+                let connect = |t: &Target, wish: &Wish| (rejoin.connect)(t, wish, &ctx);
+                let no_player = |_: &Target| Err(Error::unsupported("no files"));
+                play_with(opts, Frames::none(), &connect, &no_player, &ctx, &rejoin)
+            });
+            let since = Instant::now();
+            while cast.pictures().is_empty() {
+                assert!(!session.is_finished(), "{:?}", session.join());
+                assert!(since.elapsed() < Duration::from_secs(20), "no picture");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            stop.request();
+            session.join().unwrap().unwrap();
+            assert_eq!(*connected.lock().unwrap(), expected);
+        }
     }
 }

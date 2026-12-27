@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use super::options::{Options, PixelFormat, VideoSpec};
+use super::options::{Options, VideoSpec};
 use super::session::{ReceiverInfo, Session, SessionState, Stopper};
 use crate::error::{Error, Result};
 use crate::events::{ConnectedEvent, EndInfo, Event, Picture, Started, Stats};
@@ -40,54 +40,6 @@ pub enum Written {
     /// It was dropped: the receivers are not connected yet, the encoder
     /// is busy, or it came sooner than the stream's frame rate.
     Dropped,
-}
-
-/// A raw frame whose rows are `stride` bytes apart (a GPU readback's
-/// padded rows, a sub-rectangle of a larger buffer), optionally stored
-/// bottom row first (OpenGL's `glReadPixels`).
-#[derive(Debug, Clone, Copy)]
-#[non_exhaustive]
-pub struct Frame<'a> {
-    /// The first plane, `stride * height` bytes (the last row may be
-    /// shorter).
-    pub data: &'a [u8],
-    /// Bytes from one row to the next.
-    pub stride: usize,
-    /// Rows are stored bottom to top.
-    pub bottom_up: bool,
-    /// The other planes of NV12 (UV) and YUV 4:2:0 (U, V) with their
-    /// strides.
-    pub planes: [Option<(&'a [u8], usize)>; 2],
-}
-
-impl<'a> Frame<'a> {
-    /// Packed or padded rows, top to bottom.
-    pub fn new(data: &'a [u8], stride: usize) -> Frame<'a> {
-        Frame {
-            data,
-            stride,
-            bottom_up: false,
-            planes: [None, None],
-        }
-    }
-
-    /// Rows bottom to top.
-    pub fn bottom_up(mut self, bottom_up: bool) -> Frame<'a> {
-        self.bottom_up = bottom_up;
-        self
-    }
-
-    /// A planar frame: Y, then UV (NV12) or U and V (YUV 4:2:0), each with
-    /// its stride.
-    pub fn planes(planes: &[(&'a [u8], usize)]) -> Frame<'a> {
-        let (data, stride) = planes.first().copied().unwrap_or((&[], 0));
-        Frame {
-            data,
-            stride,
-            bottom_up: false,
-            planes: [planes.get(1).copied(), planes.get(2).copied()],
-        }
-    }
 }
 
 /// How [`Stream::write_h264_config`] describes the decoder configuration.
@@ -195,44 +147,14 @@ impl PacketSource for PipeReader {
     }
 }
 
-/// A raw frame to fill in place (a GPU readback writing straight into
-/// it skips a copy): from [`Stream::frame_buffer`], queued with
-/// [`Stream::submit`]. Derefs to the frame's packed bytes.
-pub struct FrameBuffer(Buffer);
-
-impl std::fmt::Debug for FrameBuffer {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("FrameBuffer")
-            .field("len", &self.0.len())
-            .finish()
-    }
-}
-
-impl std::ops::Deref for FrameBuffer {
-    type Target = [u8];
-
-    fn deref(&self) -> &[u8] {
-        &self.0
-    }
-}
-
-impl std::ops::DerefMut for FrameBuffer {
-    fn deref_mut(&mut self) -> &mut [u8] {
-        &mut self.0
-    }
-}
-
 // ---------------------------------------------------------------------------
 // The stream
 
 /// Cuts the program's raw frames down to the stream's rate.
 struct RateLimit {
     /// By the frames' timestamps.
-    pts: FramePacer,
+    pacer: FramePacer,
     last_pts: Duration,
-    /// By when the frames were given: [`Stream::wants_frame`] has no
-    /// timestamp, and the program's may be on a clock of its own.
-    given: FramePacer,
 }
 
 fn micros(t: Duration) -> u64 {
@@ -241,17 +163,10 @@ fn micros(t: Duration) -> u64 {
 
 impl RateLimit {
     fn new(fps: u32) -> RateLimit {
-        let pacer = FramePacer::new(Ratio::integer(fps));
         RateLimit {
-            pts: pacer.clone(),
+            pacer: FramePacer::new(Ratio::integer(fps)),
             last_pts: Duration::ZERO,
-            given: pacer,
         }
-    }
-
-    /// Whether a frame given at `now` would be taken.
-    fn wants(&self, now: Duration) -> bool {
-        micros(now) >= self.given.next()
     }
 
     /// Whether the frame with `pts` is taken.
@@ -263,13 +178,12 @@ impl RateLimit {
                 self.last_pts
             )));
         }
-        Ok(micros(pts) >= self.pts.next())
+        Ok(micros(pts) >= self.pacer.next())
     }
 
-    /// The frame with `pts` was taken at `now`.
-    fn take(&mut self, pts: Duration, now: Duration) {
-        self.pts.keep(micros(pts));
-        self.given.keep(micros(now));
+    /// The frame with `pts` was taken.
+    fn take(&mut self, pts: Duration) {
+        self.pacer.keep(micros(pts));
         self.last_pts = pts;
     }
 }
@@ -307,7 +221,6 @@ pub struct Stream {
     need_idr: bool,
     t0: Instant,
     audio_clock: Arc<AudioClock>,
-    scratch: Vec<u8>,
 }
 
 impl std::fmt::Debug for Stream {
@@ -382,7 +295,6 @@ impl Stream {
                 origin_us: AtomicU64::new(0),
                 samples: AtomicU64::new(0),
             }),
-            scratch: Vec::new(),
         })
     }
 
@@ -401,31 +313,6 @@ impl Stream {
         self.t0.elapsed()
     }
 
-    /// Whether a frame written now would be encoded: skip the GPU readback
-    /// when it would not.
-    pub fn wants_frame(&self) -> bool {
-        self.video.format.is_some()
-            && self.open()
-            && self.pipe.lock().video < VIDEO_QUEUE
-            && self.rate.wants(self.elapsed())
-    }
-
-    fn raw_format(&self) -> Result<PixelFormat> {
-        self.video
-            .format
-            .ok_or_else(|| Error::usage("this stream takes H.264 (write_h264)"))
-    }
-
-    fn accepts_video(&self, pts: Duration) -> Result<bool> {
-        Ok(self.rate.accepts(pts)? && self.open() && self.pipe.lock().video < VIDEO_QUEUE)
-    }
-
-    fn queue_video(&mut self, frame: Buffer, pts: Duration) -> Written {
-        self.pipe.push(Kind::Video, pts, frame);
-        self.rate.take(pts, self.elapsed());
-        Written::Queued
-    }
-
     /// One raw frame in the stream's size and pixel format, rows packed.
     ///
     /// `pts` is when to show it, on the clock of the sound's timestamps.
@@ -433,7 +320,9 @@ impl Stream {
     /// any clock will do, as long as it goes forward: a frame from before
     /// the last one is an error.
     pub fn write_video(&mut self, frame: &[u8], pts: Duration) -> Result<Written> {
-        let format = self.raw_format()?;
+        let Some(format) = self.video.format else {
+            return Err(Error::usage("this stream takes H.264 (write_h264)"));
+        };
         if frame.len() != self.frame_size {
             return Err(Error::usage(format!(
                 "a {}x{} {} frame is {} bytes, not {}",
@@ -444,87 +333,15 @@ impl Stream {
                 frame.len()
             )));
         }
-        if !self.accepts_video(pts)? {
+        let has_room = self.pipe.lock().video < VIDEO_QUEUE;
+        if !(self.rate.accepts(pts)? && self.open() && has_room) {
             return Ok(Written::Dropped);
         }
         let mut buffer = self.pipe.pool.get(frame.len());
         buffer.copy_from_slice(frame);
-        Ok(self.queue_video(buffer, pts))
-    }
-
-    /// One raw frame with padded rows, bottom-up rows or separate planes
-    /// (see [`Frame`]); packed while copied.
-    pub fn write_video_frame(&mut self, frame: Frame<'_>, pts: Duration) -> Result<Written> {
-        let format = self.raw_format()?;
-        if !self.accepts_video(pts)? {
-            return Ok(Written::Dropped);
-        }
-        let mut buffer = self.pipe.pool.get(self.frame_size);
-        let mut out = &mut buffer[..];
-        let planes = format.planes(self.video.width as usize, self.video.height as usize);
-        let sources = [
-            Some((frame.data, frame.stride)),
-            frame.planes[0],
-            frame.planes[1],
-        ];
-        for (i, &(row, rows)) in planes.iter().enumerate() {
-            let (data, stride) = sources[i].ok_or_else(|| {
-                Error::usage(format!(
-                    "a {} frame has {} planes",
-                    format.as_str(),
-                    planes.len()
-                ))
-            })?;
-            if stride < row || (rows > 0 && data.len() < stride * (rows - 1) + row) {
-                return Err(Error::usage(format!(
-                    "plane {i}: {} bytes with stride {stride} is too small for {rows} rows of \
-                     {row} bytes",
-                    data.len()
-                )));
-            }
-            for y in 0..rows {
-                let src = if frame.bottom_up { rows - 1 - y } else { y };
-                let (to, rest) = out.split_at_mut(row);
-                to.copy_from_slice(&data[src * stride..src * stride + row]);
-                out = rest;
-            }
-        }
-        Ok(self.queue_video(buffer, pts))
-    }
-
-    /// A buffer for one packed raw frame (reused between frames) to fill
-    /// and [`submit`](Stream::submit): no copy of the frame on the
-    /// caller's thread.
-    pub fn frame_buffer(&mut self) -> FrameBuffer {
-        FrameBuffer(self.pipe.pool.get(self.frame_size))
-    }
-
-    /// Queues a filled [`FrameBuffer`] (or drops it, like
-    /// [`write_video`](Stream::write_video); the buffer is reused).
-    pub fn submit(&mut self, buffer: FrameBuffer, pts: Duration) -> Result<Written> {
-        self.raw_format()?;
-        if buffer.len() != self.frame_size {
-            return Err(Error::usage("a frame buffer of another stream"));
-        }
-        if !self.accepts_video(pts)? {
-            return Ok(Written::Dropped);
-        }
-        Ok(self.queue_video(buffer.0, pts))
-    }
-
-    /// One frame of `0x00RRGGBB` pixels (softbuffer, minifb): the
-    /// stream's format must be [`PixelFormat::Bgr0`] on little-endian
-    /// machines.
-    pub fn write_video_u32(&mut self, frame: &[u32], pts: Duration) -> Result<Written> {
-        let mut bytes = std::mem::take(&mut self.scratch);
-        bytes.clear();
-        bytes.reserve(frame.len() * 4);
-        for p in frame {
-            bytes.extend_from_slice(&p.to_le_bytes());
-        }
-        let r = self.write_video(&bytes, pts);
-        self.scratch = bytes;
-        r
+        self.pipe.push(Kind::Video, pts, buffer);
+        self.rate.take(pts);
+        Ok(Written::Queued)
     }
 
     /// Interleaved 16-bit PCM in the stream's rate and channels. `pts` is
@@ -537,20 +354,6 @@ impl Stream {
             return Err(Error::usage("PCM must hold whole sample frames"));
         }
         push_audio(&self.pipe, self.open(), pcm, pts);
-        Ok(())
-    }
-
-    /// Interleaved float PCM (-1.0..1.0) in the stream's rate and
-    /// channels.
-    pub fn write_audio_f32(&mut self, pcm: &[f32], pts: Duration) -> Result<()> {
-        let Some((_, ch)) = self.audio else {
-            return Err(Error::usage("this stream has no audio (Options::audio)"));
-        };
-        if !pcm.len().is_multiple_of(ch as usize) {
-            return Err(Error::usage("PCM must hold whole sample frames"));
-        }
-        let pcm: Vec<i16> = pcm.iter().map(|&s| f32_to_i16(s)).collect();
-        push_audio(&self.pipe, self.open(), &pcm, pts);
         Ok(())
     }
 
@@ -704,13 +507,6 @@ impl Drop for Stream {
     }
 }
 
-/// -1.0..1.0 to s16: negative samples scale by 32768, positive ones by
-/// 32767.
-pub(crate) fn f32_to_i16(s: f32) -> i16 {
-    let s = if s.is_nan() { 0.0 } else { s.clamp(-1.0, 1.0) };
-    (if s < 0.0 { s * 32768.0 } else { s * 32767.0 }).round() as i16
-}
-
 fn push_audio(pipe: &Pipe, open: bool, pcm: &[i16], pts: Duration) {
     if !open || pcm.is_empty() {
         return;
@@ -773,17 +569,6 @@ impl AudioWriter {
             push_audio(&self.pipe, open, pcm, pts);
         }
     }
-
-    /// Interleaved float PCM (-1.0..1.0).
-    pub fn write_f32(&self, pcm: &[f32]) {
-        let Some((_, ch)) = self.format else { return };
-        let frames = (pcm.len() / ch as usize) as u64;
-        if let Some(pts) = self.pts(frames) {
-            let open = self.session_open.connected();
-            let pcm: Vec<i16> = pcm.iter().map(|&s| f32_to_i16(s)).collect();
-            push_audio(&self.pipe, open, &pcm, pts);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -791,16 +576,15 @@ mod rate_tests {
     use super::*;
 
     /// Frames taken of ten seconds at `fps`, with the program's clock
-    /// `ahead` of the stream's. The program asks first, like one that
-    /// reads frames back from the GPU.
+    /// `ahead` of the stream's.
     fn taken(fps: u64, ahead: Duration) -> usize {
         let mut rate = RateLimit::new(60);
         (0..fps * 10)
-            .map(|n| Duration::from_micros(3_000_000 + n * 1_000_000 / fps))
-            .filter(|&now| {
-                let take = rate.wants(now) && rate.accepts(now + ahead).unwrap();
+            .map(|n| ahead + Duration::from_micros(3_000_000 + n * 1_000_000 / fps))
+            .filter(|&pts| {
+                let take = rate.accepts(pts).unwrap();
                 if take {
-                    rate.take(now + ahead, now);
+                    rate.take(pts);
                 }
                 take
             })
@@ -816,7 +600,7 @@ mod rate_tests {
     }
 
     #[test]
-    fn frames_are_wanted_whatever_the_programs_clock() {
+    fn frames_are_taken_whatever_the_programs_clock() {
         let n = taken(75, Duration::from_secs(100_000));
         assert!((597..=601).contains(&n), "{n}");
     }
@@ -826,7 +610,7 @@ mod rate_tests {
         let mut rate = RateLimit::new(60);
         let s = Duration::from_secs;
         assert!(rate.accepts(s(600)).unwrap());
-        rate.take(s(600), s(1));
+        rate.take(s(600));
         assert!(rate.accepts(s(0)).is_err());
         assert!(!rate.accepts(s(600)).unwrap());
         assert!(rate.accepts(s(601)).unwrap());

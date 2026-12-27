@@ -43,6 +43,9 @@ pub struct ReceiverInfo {
     pub name: String,
     /// Its latest state.
     pub state: ReceiverState,
+    /// The connection broke and is being restored. Its viewer may be asked
+    /// meanwhile ([`ReceiverState::Asks`]).
+    pub lost: bool,
     /// What went wrong, with `failed`, `lost`, `gave-up`.
     pub error: Option<String>,
     /// A stable code for the error, e.g. `pairing-required`.
@@ -94,14 +97,20 @@ impl Shared {
         let mut st = self.lock();
         match e {
             Event::Receiver(r) => {
-                if !st.receivers.contains_key(&r.name) {
+                let known = st.receivers.get(&r.name).map(|known| known.lost);
+                if known.is_none() {
                     st.order.push(r.name.clone());
                 }
+                let lost = match r.state {
+                    ReceiverState::Asks => known.unwrap_or(false),
+                    state => state == ReceiverState::Lost,
+                };
                 st.receivers.insert(
                     r.name.clone(),
                     ReceiverInfo {
                         name: r.name.clone(),
                         state: r.state,
+                        lost,
                         error: r.error.clone(),
                         code: r.code.clone(),
                     },
@@ -429,7 +438,21 @@ impl Drop for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::events::ReceiverEvent;
     use crate::storage::Storage;
+
+    #[test]
+    fn a_receiver_that_asks_after_a_loss_is_still_lost() {
+        use ReceiverState::*;
+        let session = Session::spawn(|_| Ok(()), Ctx::new(Storage::memory()), None).unwrap();
+        let events = [Asks, Connected, Lost, Asks, Lost, Reconnected, Asks];
+        let lost = events.map(|state| {
+            let event = ReceiverEvent::new("TV", state, None);
+            session.shared.record(&Event::Receiver(event));
+            session.receivers()[0].lost
+        });
+        assert_eq!(lost, [false, false, true, true, true, false, false]);
+    }
 
     #[test]
     fn stop_does_not_wait_for_a_reconnect_attempt() {

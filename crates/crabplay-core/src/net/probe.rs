@@ -76,6 +76,11 @@ fn probe_at(ip: IpAddr, ports: &Ports) -> Result<Receiver> {
     })
 }
 
+/// Finds out where the renderer at `ip` is by now.
+pub fn ask_renderer(ip: IpAddr) -> Result<Receiver> {
+    ask(Protocol::Dlna, SocketAddr::new(ip, PORTS.dlna))
+}
+
 /// The side of the receiver that speaks `protocol` at `addr`.
 pub fn ask(protocol: Protocol, addr: SocketAddr) -> Result<Receiver> {
     let mut receiver = Receiver::default();

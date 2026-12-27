@@ -114,25 +114,38 @@ fn read_frames(stdout: ChildStdout, size: usize, desktop: &Desktop) -> Result<()
 }
 
 /// Finds out when frames were captured. ffmpeg's timestamps say so from some
-/// moment on: the frame that came through it fastest tells which one.
+/// moment on: the frame that came through it fastest tells which one. Only the
+/// newest frames count: some timestamps are of the computer's clock, which may
+/// be set back a little, and the picture would be late from then on.
 #[derive(Default)]
 struct Clock {
     offset: Option<i64>,
+    /// How many frames came since the offset was looked at, and the least that
+    /// one of them says.
+    newest: (u32, i64),
 }
 
 impl Clock {
-    /// No frame takes this long: the timestamps jumped (some are of the
-    /// computer's clock, which may be set).
+    /// No frame takes this long: the clock was set by more than a little.
     const JUMP: i64 = 1_000_000;
+    /// Some of so many frames are fast, however busy the computer is.
+    const FRAMES: u32 = 300;
 
     /// The time of the frame at `pts` that comes at `now`, both in
     /// microseconds.
     fn time(&mut self, pts: i64, now: i64) -> u64 {
         let latest = now - pts;
-        let offset = match self.offset {
-            Some(offset) if latest - offset < Self::JUMP => offset.min(latest),
-            _ => latest,
+        let known = self.offset.filter(|offset| latest - offset < Self::JUMP);
+        let (frames, least) = match known {
+            Some(_) if self.newest.0 > 0 => self.newest,
+            _ => (0, latest),
         };
+        self.newest = (frames + 1, least.min(latest));
+        let mut offset = known.map_or(latest, |offset| offset.min(latest));
+        if self.newest.0 == Self::FRAMES {
+            offset = self.newest.1;
+            self.newest.0 = 0;
+        }
         self.offset = Some(offset);
         (pts + offset).max(0) as u64
     }
@@ -266,5 +279,23 @@ pub(crate) mod tests {
         // The computer's clock was set back.
         assert_eq!(clock.time(S, 3 * S), 3_000_000);
         assert_eq!(clock.time(2 * S, 4 * S), 4_000_000);
+    }
+
+    /// Hours of a screen that is shared while the time is synchronised.
+    #[test]
+    fn a_clock_that_is_set_back_a_little_makes_nothing_late() {
+        let mut clock = Clock::default();
+        let mut late = 0;
+        for n in 0..3000i64 {
+            let captured = n * 33_333;
+            let set = if n < 500 { 0 } else { -600_000 };
+            // Nine of ten frames take longer.
+            let takes = if n % 10 == 0 { 5_000 } else { 80_000 };
+            let time = clock.time(captured + set, captured + takes);
+            let off = time as i64 - (captured + 5_000);
+            assert!(off <= 0 || n == 0, "{n}: {off}");
+            late += u32::from(off < 0);
+        }
+        assert!(late <= 2 * Clock::FRAMES, "{late} frames are late");
     }
 }

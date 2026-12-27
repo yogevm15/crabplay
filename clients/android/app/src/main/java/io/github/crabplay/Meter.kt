@@ -5,7 +5,7 @@ package io.github.crabplay
  * the receiver was reached by.
  */
 class Meter(private val protocol: Protocol? = null) {
-    private var last = LongArray(5)
+    private var last = LongArray(7)
     private var rates = Rates()
     private var changedAt = 0L
 
@@ -20,7 +20,7 @@ class Meter(private val protocol: Protocol? = null) {
     /** [now] is any clock in milliseconds. A file has stood still for [waited] of them. */
     fun next(stats: LongArray, now: Long, waited: Long = 0): Pair<Health, Rates> {
         val (ms, sent, bytes, dropped, reconnecting) = stats
-        val behind = stats[5]
+        val (missed, behind) = stats.drop(5)
         val interval = ms - last[0]
         // The counters move once a second.
         if (interval > 0) {
@@ -32,7 +32,8 @@ class Meter(private val protocol: Protocol? = null) {
                 dropped = dropped,
             )
             last = stats
-            if (sentNow > 0) seenMs = (ms - waited - behind).coerceAtLeast(0)
+            // It takes a while to notice that a receiver is gone.
+            if (sentNow > 0) seenMs = (ms - waited - maxOf(missed, behind)).coerceAtLeast(0)
             // Without a connection every picture is dropped; that says nothing about the network.
             // A single lost picture does not either.
             if (reconnecting == 0L) adapt(slow = droppedNow * 20 > sentNow + droppedNow, now)

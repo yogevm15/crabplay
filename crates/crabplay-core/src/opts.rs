@@ -88,9 +88,6 @@ pub struct PlayOptions {
     pub looped: bool,
     /// For a file that the receiver plays by itself.
     pub remote: Remote,
-    /// `None` means: decide from the input (files yes, live no).
-    #[cfg(feature = "ffmpeg")]
-    pub realtime: Option<bool>,
     pub raw_video: Option<RawVideoSpec>,
     pub raw_audio: Option<RawAudioSpec>,
     pub ffmpeg: Option<PathBuf>,
