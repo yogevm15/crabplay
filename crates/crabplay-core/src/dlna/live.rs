@@ -54,6 +54,9 @@ pub const STUCK: Duration = Duration::from_secs(1);
 pub const HUNG: Duration = Duration::from_millis(400);
 /// Between two looks at whether what waits becomes more.
 const MOMENT: Duration = Duration::from_millis(400);
+/// A connection that takes nothing for so long is one that the renderer forgot
+/// to close, if it reads another one.
+const FORGOTTEN: Duration = Duration::from_secs(5);
 /// How long a renderer may take to stop for want of data.
 const AFTERMATH: Duration = Duration::from_secs(15);
 
@@ -89,6 +92,8 @@ struct Client {
     /// It gets the sound, too.
     sound: bool,
     opened: Instant,
+    /// When it last asked for more.
+    asked: Instant,
     queue: VecDeque<Arc<Unit>>,
     /// Since when the unit that is being written waits.
     writing: Option<(Instant, Kind)>,
@@ -186,9 +191,21 @@ struct State {
 }
 
 impl State {
-    /// The client that plays: the last one that got something.
+    /// The client that plays: the last one that got something, of those that
+    /// still read when the others do.
     fn player(&self) -> Option<&Client> {
-        self.clients.iter().rfind(|c| c.shift.is_some())
+        let mut started = self.clients.iter().filter(|c| c.shift.is_some());
+        let last = started.clone().map(|c| c.asked).max()?;
+        started.rfind(|c| last - c.asked <= STUCK)
+    }
+
+    /// Forgets who takes nothing while the client that plays does.
+    fn clean(&mut self, now: Instant) {
+        let idle = |c: &Client| now.saturating_duration_since(c.asked);
+        if let Some(player) = self.player().filter(|c| idle(c) <= STUCK) {
+            let id = player.id;
+            self.clients.retain(|c| c.id == id || idle(c) < FORGOTTEN);
+        }
     }
 
     /// How long the oldest thing waits that the renderer has not got yet. One
@@ -210,12 +227,15 @@ impl State {
     /// The client `id` has written what it took last.
     fn written(&mut self, id: u64, bytes: usize) {
         let plays = self.player().is_some_and(|c| c.id == id);
-        let client = self.clients.iter_mut().find(|c| c.id == id);
-        let Some((at, kind)) = client.and_then(|c| c.writing.take()) else {
+        let Some(client) = self.clients.iter_mut().find(|c| c.id == id) else {
+            return;
+        };
+        client.asked = Instant::now();
+        let Some((at, kind)) = client.writing.take().filter(|_| plays) else {
             return;
         };
         self.note_wait(at.elapsed());
-        if plays && kind != Kind::Sound {
+        if kind != Kind::Sound {
             self.progress.sent += 1;
             self.progress.bytes_sent += bytes as u64;
         }
@@ -287,6 +307,7 @@ impl Stream {
         } else if !st.latest.is_empty() || kind != Kind::Sound {
             st.latest.push(unit.clone());
         }
+        st.clean(now);
         let player = st.player().map(|c| c.id);
         let mut dropped = 0;
         for client in &mut st.clients {
@@ -334,10 +355,8 @@ impl Stream {
     pub fn wants_keyframe(&self) -> bool {
         let st = self.lock();
         let newest = st.newest.unwrap_or(0);
-        st.clients.iter().any(|c| match c.gap {
-            Some(gap) => gap.until <= newest,
-            None => c.shift.is_none(),
-        })
+        let gap = st.player().and_then(|c| c.gap);
+        gap.is_some_and(|gap| gap.until <= newest) || st.clients.iter().any(|c| c.shift.is_none())
     }
 
     /// How much the renderer got, from its first picture to the newest one:
@@ -374,8 +393,8 @@ impl Stream {
     pub fn trim(&self, time: Duration) {
         let mut st = self.lock();
         let until = st.newest.unwrap_or(0) + rescale(time.as_millis() as u64, 1000, TICKS as u32);
-        let player = st.clients.iter_mut().rfind(|c| c.shift.is_some());
-        if let Some(player) = player {
+        let player = st.player().map(|c| c.id);
+        if let Some(player) = st.clients.iter_mut().find(|c| Some(c.id) == player) {
             player.gap.get_or_insert(Gap { from: None, until });
         }
     }
@@ -504,6 +523,7 @@ impl Body for Live {
             offer: self.offer,
             sound,
             opened: Instant::now(),
+            asked: Instant::now(),
             queue: VecDeque::new(),
             writing: None,
             shift: None,
@@ -758,6 +778,49 @@ mod tests {
         assert_eq!(read(&mut *reader), (after.clone(), after));
         let length = stream.length().unwrap().as_millis();
         assert_eq!(length, 6 * 1000 / 30);
+    }
+
+    /// Renderers do not close every connection that they only looked at. It is
+    /// the one that is read that counts, first or last.
+    #[test]
+    fn a_forgotten_connection_does_not_matter() {
+        let check = |first: bool| {
+            let stream = Arc::new(Stream::new());
+            let offer = stream.offer(forms(true)[0], &video(), Arc::default());
+            let offer = offer.unwrap();
+            let (mut a, mut b) = (offer.open(0).unwrap(), offer.open(0).unwrap());
+            (0..3).for_each(|n| push(&stream, n));
+            assert_eq!(read(&mut *a).0, [0, 1, 2]);
+            assert_eq!(read(&mut *b).0, [0, 1, 2]);
+            let (mut played, mut forgotten) = if first { (a, b) } else { (b, a) };
+            push(&stream, 3);
+            // It takes something once more, and then nothing.
+            forgotten.read_exact(&mut [0; 9]).unwrap();
+            let mut buf = vec![0; 1 << 16];
+            let mut wanted = 0;
+            for n in 4..80 {
+                std::thread::sleep(Duration::from_millis(80));
+                // The picture and the sound.
+                for _ in 0..2 {
+                    assert!(played.read(&mut buf).unwrap() > 0);
+                }
+                push(&stream, n);
+                wanted += u32::from(stream.wants_keyframe());
+                let length = stream.length().unwrap().as_millis() as u64;
+                // Until it is clear.
+                assert!(n < 20 || length == n * 1000 / 30, "{length} at {n}");
+            }
+            assert_eq!(wanted, 0);
+            assert_eq!(stream.progress().dropped, 0);
+            assert!(stream.longest_wait() < STUCK);
+            // Its connection ends.
+            let mut rest = Vec::new();
+            forgotten.read_to_end(&mut rest).unwrap();
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| check(true));
+            scope.spawn(|| check(false));
+        });
     }
 
     #[test]
