@@ -281,6 +281,7 @@ dependencies = [
  "if-addrs",
  "pipewire",
  "ring",
+ "ruaac",
  "rustix",
  "serde_json",
  "socket2",
@@ -1289,6 +1290,12 @@ dependencies = [
  "untrusted",
  "windows-sys 0.52.0",
 ]
+
+[[package]]
+name = "ruaac"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fc45b4c3b8c69502aa5ed9c9f08370b9063d9a45e8f0d62c67657db51526871e"
 
 [[package]]
 name = "rustc-hash"
