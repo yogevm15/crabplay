@@ -24,8 +24,7 @@ use crate::events::{Behind, Event, Events};
 use crate::media::aac;
 use crate::media::clock::{SessionClock, SinkClock, Tolerance};
 use crate::media::pcm::Pcm;
-use crate::net::iface;
-use crate::net::serve::{Body, MediaServer, Resource, Shelf};
+use crate::net::serve::{self, Body, MediaServer, Resource, Shelf};
 use crate::net::target::Target;
 use crate::types::{
     AudioInfo, Capabilities, EncodedFrame, KeyframeNeed, Profile, Sink, SinkStatus, TrackKind,
@@ -75,7 +74,7 @@ const BEFORE: u64 = 10;
 /// Connects the renderer that discovery found.
 pub fn connect(target: &Target, wish: &Wish, ctx: &Ctx) -> Result<Box<dyn Sink>> {
     let device = Device::connect(target, &ctx.stop, &ctx.storage)?;
-    if wish.again && plays_something_else(&device.control.look()?, target)? {
+    if wish.again && plays_something_else(&device.control.look()?) {
         let e = Error::closed(format!("{} plays something else now", device.name));
         return Err(e.with_code("taken"));
     }
@@ -105,12 +104,10 @@ pub fn check(target: &Target, ctx: &Ctx) -> Result<()> {
     Device::connect(target, &ctx.stop, &ctx.storage).map(drop)
 }
 
-/// Whether the renderer is busy with something that does not come from this
-/// computer.
-fn plays_something_else(look: &Look, target: &Target) -> Result<bool> {
-    let here = iface::local_addr_for(target.addr.ip())?;
-    let ours = look.url.is_empty() || look.url.contains(&format!("//{here}:"));
-    Ok(look.transport != Transport::Stopped && !ours)
+/// Whether the renderer is busy with something that does not come from us.
+fn plays_something_else(look: &Look) -> bool {
+    let ours = look.url.is_empty() || serve::is_ours(&look.url);
+    look.transport != Transport::Stopped && !ours
 }
 
 struct ScreenSink {
@@ -634,6 +631,7 @@ mod tests {
     use super::super::fake::{FakeRenderer, Habits, Memory, Trouble};
     use super::super::player::tests::target;
     use super::*;
+    use crate::net::http::Headers;
     use crate::session::contract::{self, Arrival, Screen};
     use crate::storage::Storage;
 
@@ -804,10 +802,17 @@ mod tests {
     #[test]
     fn what_others_play_is_left_alone() {
         let fake = FakeRenderer::tv(Duration::ZERO);
-        // Something of ours, from before the connection was lost.
-        fake.take(Some("http://127.0.0.1:9/old.ts"));
+        // Something of ours, from before the connection was lost: this computer
+        // had another address then.
+        let offered = MediaServer::start(&target(&fake)).unwrap();
+        let resource = Resource {
+            body: contract::film().file,
+            headers: Headers::new(),
+        };
+        let url = offered.add(resource, "ts").unwrap();
+        fake.take(Some(&url.replace("127.0.0.1", "10.0.0.7")));
         Screen::connect(&fake, &wish(true)).unwrap();
-        fake.take(Some("http://10.0.0.9/other.mp4"));
+        fake.take(Some("http://127.0.0.1:9/other.mp4"));
         let e = Screen::connect(&fake, &wish(true)).err().unwrap();
         assert_eq!(e.code(), Some("taken"));
         // The user wants it now.
