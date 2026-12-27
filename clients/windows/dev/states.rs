@@ -38,9 +38,10 @@ mod scene {
     use std::time::Duration;
 
     use crabplay_client::{Failure, Msg, Rates, Reason};
-    use crabplay_core::{Kind, PlayState, Playback, Protocol, ScreenSource, Shareable};
+    use crabplay_core::{PlayState, Playback, Protocol, ScreenSource, Shareable};
     use crabplay_windows::app::Message;
-    use crabplay_windows::model::{tiles, Ffmpeg, Note, Page, Prompt, Receiver, State, What};
+    use crabplay_windows::model::{tiles, Ffmpeg, Page, Prompt, State, What};
+    use crabplay_windows::receiver::{Note, Receiver};
     use crabplay_windows::settings::{Place, Settings};
     use crabplay_windows::ui::{self, Links};
     use crabplay_windows::xaml::Styles;
@@ -173,7 +174,7 @@ mod scene {
     /// What a home may have, each with something to know.
     fn all_notes() -> Vec<Receiver> {
         let mut speaker = receiver("Kitchen speaker", Some(Note::MusicOnly));
-        speaker.kinds = vec![Kind::Audio];
+        speaker.music_only = true;
         let mut projector = receiver("Projector", Some(Note::Using(Protocol::Miracast)));
         projector.methods = vec![Protocol::AirPlay, Protocol::Miracast, Protocol::Dlna];
         projector.method = Some(Protocol::Miracast);

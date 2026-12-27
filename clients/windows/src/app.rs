@@ -8,9 +8,10 @@ use crabplay_client::Msg;
 use crabplay_core::{Discovery, Kind, Options, Protocol, ScreenSource, Stopper};
 use windows_reactor::*;
 
-use crate::model::{self, Ffmpeg, Page, Prompt, Receiver, State, What};
+use crate::model::{self, Ffmpeg, Page, Prompt, State, What};
 use crate::player::Player;
 use crate::previews::{Lister, News};
+use crate::receiver::Receiver;
 use crate::settings::{self, Settings};
 use crate::system::{self, FileKind, Window};
 use crate::text::{self, Language};

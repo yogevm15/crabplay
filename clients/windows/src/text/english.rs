@@ -165,7 +165,8 @@ pub const ENGLISH: Texts = Texts {
     picture: "Picture",
     automatic: "Automatic",
     resolution: "Resolution",
-    resolution_about: "Automatic is up to 1080p. A TV never gets more than it can show.",
+    resolution_about: "Automatic keeps the full quality of files. Files larger than what you \
+                       choose can't be paused.",
     frame_rate_about: "For sharing the screen. Higher is smoother but needs a faster network.",
     delay: "Delay",
     delay_about: "Longer is steadier on slow networks. Shorter responds faster.",

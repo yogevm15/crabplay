@@ -210,6 +210,8 @@ if ($States) {
     [System.Windows.Forms.SendKeys]::SendWait(" ")
     Test-Focus "Automatic (recommended). Uses what works best."
     [System.Windows.Forms.SendKeys]::SendWait("{DOWN}")
+    Test-Focus "Google Cast. No PIN. The TV plays files by itself."
+    [System.Windows.Forms.SendKeys]::SendWait(" ")
     Test-Did "choose Some(Cast)"
     Stop-Process $app
 }

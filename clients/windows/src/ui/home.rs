@@ -6,7 +6,8 @@ use windows_reactor::*;
 use super::parts::*;
 use super::{Links, Send};
 use crate::app::Message;
-use crate::model::{Ffmpeg, Look, Note, Notice, Receiver, State};
+use crate::model::{Ffmpeg, Look, Notice, State};
+use crate::receiver::{Note, Receiver};
 use crate::text::{t, with};
 
 const FFMPEG: &str = "https://ffmpeg.org/download.html#build-windows";
@@ -149,10 +150,7 @@ fn several(r: &Receiver) -> bool {
 /// Every row has room for a note: those of a grid view are as high as the first
 /// one.
 fn receiver(r: &Receiver, look: Look, width: f64, send: &Send) -> View {
-    let icon = match r.takes(Kind::Screen) || r.takes(Kind::Video) {
-        true => SCREEN,
-        false => SPEAKER,
-    };
+    let icon = if r.music_only { SPEAKER } else { SCREEN };
     let mut words: Vec<View> = vec![line(body(&r.name)).tooltip(&*r.name)];
     if let Some(note) = &r.note {
         words.push(line(quiet(note.text(), 12.0, look)).into());

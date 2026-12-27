@@ -52,8 +52,8 @@ powershell -File clients/windows/package.ps1 CrabPlay
 The first build downloads the Windows App Runtime; the script collects what
 the app needs into the directory `CrabPlay`.
 
-`model.rs`, `player.rs`, `settings.rs` and `text.rs` hold the logic and are tested on every
-system. From Linux, the rest can be type-checked:
+`model.rs`, `receiver.rs`, `player.rs`, `settings.rs` and `text.rs` hold the logic
+and are tested on every system. From Linux, the rest can be type-checked:
 
 ```sh
 sudo apt install gcc-mingw-w64-x86-64 cmake
