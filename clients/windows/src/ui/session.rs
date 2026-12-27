@@ -196,8 +196,8 @@ fn status(session: &Session, state: &State) -> View {
         .max_width(item_width(state, f64::INFINITY) - ICON - GAP)
         .text_alignment(TextAlignment::Center)
         .into()];
-    let playing = session.phase == Phase::Playing;
-    if !words.is_empty() && (playing || session.needs_a_look()) {
+    let shows_picture = session.phase == Phase::Playing && session.player.is_none();
+    if shows_picture || session.needs_a_look() {
         let (icon, tone) = match (session.needs_a_look(), session.troubled()) {
             (_, true) => (WARNING, Tone::Caution),
             (true, _) => (INFO, Tone::Plain),
@@ -210,7 +210,10 @@ fn status(session: &Session, state: &State) -> View {
         parts.insert(0, icon.into());
     }
     row(GAP, parts)
-        .margin(above(4.0))
+        .margin(above(match session.player {
+            Some(_) => 16.0,
+            None => 4.0,
+        }))
         .min_height(2.0 * look.line(14.0))
         .horizontal_alignment(HorizontalAlignment::Center)
         .into()

@@ -1,6 +1,6 @@
 //! Shows one state of the app's window, with made-up receivers:
 //! `crabplay-windows-states <state> [width height] [rtl]`. For looking at the
-//! UI; `shots.ps1` takes a picture of each.
+//! UI; `shots.ps1` takes a picture of each. Prints some of what the user does.
 
 #![cfg_attr(not(windows), allow(unused))]
 
@@ -138,6 +138,15 @@ mod scene {
                 Message::Resized(size) => state.size = (size.width, size.height),
                 Message::Scheme(scheme) => state.look.dark = scheme == ColorScheme::Dark,
                 Message::MoreBelow(more) => state.more_below = more,
+                // For `try.ps1`.
+                Message::ChooseMethod(_, method) => println!("choose {method:?}"),
+                Message::PlayOrPause => println!("play or pause"),
+                Message::Skip(forward) => println!("skip {forward}"),
+                Message::Drag(to) => {
+                    println!("drag");
+                    state.control(|player, _| player.drag(Duration::from_secs_f64(to)));
+                }
+                Message::Release => println!("release"),
                 _ => {}
             }
         }

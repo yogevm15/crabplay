@@ -525,9 +525,7 @@ impl Session {
             Some(seconds @ 2..) => Some(with(t().behind, &seconds.to_string())),
             Some(_) => Some(t().behind_one.to_owned()),
             // It is not known yet, nor is there a picture.
-            None if self.what.kind() == Kind::Screen && self.to.is_behind() => {
-                Some(with(t().picture_soon, &self.to.name))
-            }
+            None if self.to.is_behind() => Some(with(t().picture_soon, &self.to.name)),
             None => None,
         }
     }
@@ -594,7 +592,8 @@ pub struct Notice {
     pub blocked: bool,
     /// The technical message, if there is one.
     pub detail: String,
-    /// Something went wrong; otherwise the receiver ended it.
+    /// Something went wrong; otherwise the receiver ended it, or does not do
+    /// that.
     pub error: bool,
     pub what: What,
     pub to: Receiver,
@@ -1073,7 +1072,7 @@ impl State {
             hint: t().choose_tv.to_owned(),
             blocked: false,
             detail: String::new(),
-            error: true,
+            error: false,
             what,
             to,
             details: false,
@@ -1108,7 +1107,8 @@ impl State {
                 let Some(Session { what, to, .. }) = self.session.take() else {
                     return;
                 };
-                let error = |f: &Failure| f.reason != Reason::ReceiverLeft;
+                let theirs = [Reason::ReceiverLeft, Reason::Taken];
+                let error = |f: &Failure| !theirs.contains(&f.reason);
                 let error = failure.as_ref().is_none_or(error);
                 let reason = failure.as_ref().map(|f| f.reason);
                 let (title, hint) = match reason {

@@ -33,7 +33,7 @@ pub const ENGLISH: Texts = Texts {
     dlna_about: "The TV plays files by itself. The screen is several seconds behind.",
 
     nearby: "Look for Miracast devices nearby",
-    nearby_about: "For TVs that aren't on your network. Opens screen casting in Windows.",
+    nearby_about: "For TVs not on your network. Opens casting in Windows.",
     nearby_failed: "Windows didn't open it. Press Windows + K.",
 
     music_only_why: "{} only plays music",
@@ -140,7 +140,7 @@ pub const ENGLISH: Texts = Texts {
     blocked: "{} cannot reach this computer",
     blocked_hint: "Allow CrabPlay in Windows Firewall, on private networks, then try again.",
     taken: "Something else started playing on {}",
-    taken_hint: "Try again to play this there instead.",
+    taken_hint: "Start again to play this there instead.",
     not_playable: "{} can't play this file",
     not_playable_hint: "Try another file, or another TV.",
     direct_failed: "Can't connect to {}",

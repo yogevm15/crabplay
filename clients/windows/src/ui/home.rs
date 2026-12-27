@@ -126,7 +126,11 @@ fn receivers(state: &State, send: &Send) -> View {
     let select = send.clone();
     GridView::new()
         .automation_name(t().receivers)
-        .margin(OVERHANG)
+        // A grid view keeps some room below, too.
+        .margin(Thickness {
+            bottom: -14.0,
+            ..OVERHANG
+        })
         .keyed_items(items)
         .selected_index(state.chosen_index())
         .on_selection_changed(move |index: Option<usize>| {
@@ -243,8 +247,8 @@ fn nearby(state: &State, send: &Send) -> View {
         .automation_name(format!("{}. {about}", t().nearby))
         .horizontal_alignment(HorizontalAlignment::Stretch)
         .horizontal_content_alignment(HorizontalAlignment::Stretch)
-        // Its icon is in line with those of the list.
-        .padding(Thickness::new(16.0, 8.0, 16.0, 8.0))
+        // Its icons are in line with those of the list.
+        .padding(Thickness::new(16.0, 8.0, 21.0, 8.0))
         .on_click(send.callback(|()| Message::Nearby))
         .content(
             Grid::new()
@@ -415,15 +419,19 @@ fn failed(notice: &Notice, look: Look, links: &Links, send: &Send) -> View {
             .content(t().dismiss),
     };
     let mut buttons: Vec<View> = vec![first.into()];
+    if !notice.detail.is_empty() {
+        buttons.push(toggle(notice.details, send).into());
+    }
+    let mut actions = row(8.0, buttons);
     if notice.blocked {
+        // In a row they do not fit into a narrow window.
         let settings = HyperlinkButton::new()
             .navigate_uri(FIREWALL)
             .expect("a valid address")
+            // Its text begins where the sentence does.
+            .margin(Thickness::new(-11.0, 0.0, 0.0, 0.0))
             .content(t().firewall_settings);
-        buttons.push(settings.into());
-    }
-    if !notice.detail.is_empty() {
-        buttons.push(toggle(notice.details, send).into());
+        actions = column(4.0, (settings, actions));
     }
     let tone = if notice.error {
         Tone::Critical
@@ -435,7 +443,7 @@ fn failed(notice: &Notice, look: Look, links: &Links, send: &Send) -> View {
         look,
         &notice.title,
         &notice.hint,
-        Some(row(8.0, buttons)),
+        Some(actions),
         Some(send),
     )];
     if notice.details {
