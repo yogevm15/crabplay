@@ -1926,7 +1926,8 @@ mod tests {
                 play_with(opts, Frames::none(), &connect, &no_player, &ctx, &rejoin)
             });
             let since = Instant::now();
-            while cast.pictures().is_empty() {
+            // Pictures of the first round may still arrive in the second.
+            while connected.lock().unwrap().len() < expected.len() || cast.pictures().is_empty() {
                 assert!(!session.is_finished(), "{:?}", session.join());
                 assert!(since.elapsed() < Duration::from_secs(20), "no picture");
                 std::thread::sleep(Duration::from_millis(10));
