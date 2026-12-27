@@ -139,7 +139,8 @@ impl Discovery {
     }
 
     /// The devices on the network, by name. A device stays through a few
-    /// lost answers and goes away about 20 seconds after its last one.
+    /// lost answers and goes away about 20 seconds after its last one, Google
+    /// Cast receivers after two minutes.
     pub fn devices(&self) -> Vec<DeviceInfo> {
         self.shared.lock().devices.clone()
     }
