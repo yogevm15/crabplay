@@ -80,6 +80,7 @@ import io.github.crabplay.State
 import io.github.crabplay.ended
 import io.github.crabplay.isAboutFile
 import io.github.crabplay.playing
+import io.github.crabplay.suspect
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 import kotlinx.coroutines.delay
@@ -189,7 +190,7 @@ private fun Over(state: State.Over, actions: AppActions) {
             Quiet(hint)
             if (failure != null) DetailsButton { showDetails = true }
         },
-        buttons = { _ ->
+        buttons = { low ->
             val label = when {
                 otherFile -> stringResource(R.string.choose_file)
                 startMs > 0 -> stringResource(R.string.continue_at, formatElapsedTime(startMs / 1000))
@@ -198,8 +199,19 @@ private fun Over(state: State.Over, actions: AppActions) {
                 else -> stringResource(R.string.try_again)
             }
             val icon = if (otherFile) R.drawable.ic_file else R.drawable.ic_again
-            BigButton(icon, label, again, Modifier.fillMaxWidth())
-            BigButton(R.drawable.ic_close, stringResource(R.string.close), actions::dismiss, Modifier.fillMaxWidth(), quiet = true)
+            val byHand = state.suspect != null
+            val height = if (low) 48.dp else ButtonDefaults.MediumContainerHeight
+            if (byHand) {
+                BigButton(
+                    R.drawable.ic_automatic, stringResource(R.string.try_automatic),
+                    { actions.startAutomatically(state.job) }, Modifier.fillMaxWidth(), height = height,
+                )
+            }
+            BigButton(icon, label, again, Modifier.fillMaxWidth(), quiet = byHand, height = height)
+            BigButton(
+                R.drawable.ic_close, stringResource(R.string.close), actions::dismiss, Modifier.fillMaxWidth(),
+                height = height, colors = ButtonDefaults.textButtonColors(),
+            )
         },
     )
     if (failure != null && showDetails) Sheet(stringResource(R.string.details), { showDetails = false }) { TechnicalText(failure.detail) }
@@ -260,9 +272,7 @@ fun SessionLayout(
 @Composable
 fun Ring(kind: Kind, progress: Float?, isStill: Boolean = false) {
     val stroke = with(LocalDensity.current) { Stroke(8.dp.toPx(), cap = StrokeCap.Round) }
-    // The rest needs the room of a small phone more.
-    val size = LocalWindowInfo.current.containerDpSize
-    val part = if (isLow() && size.height > size.width) .6f else 1f
+    val part = pictureScale()
     val modifier = Modifier.size(208.dp * part).clearAndSetSemantics {}
     val icon = when (kind) {
         Kind.SCREEN -> R.drawable.ic_screen
@@ -289,15 +299,23 @@ fun Ring(kind: Kind, progress: Float?, isStill: Boolean = false) {
     }
 }
 
+/** The rest needs the room of a small phone more. */
+@Composable
+private fun pictureScale(): Float {
+    val size = LocalWindowInfo.current.containerDpSize
+    return if (isLow() && size.height > size.width) .6f else 1f
+}
+
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun EndPicture(@DrawableRes icon: Int, failed: Boolean) {
     val colors = MaterialTheme.colorScheme
+    val part = pictureScale()
     Surface(
-        Modifier.size(144.dp), MaterialShapes.Cookie9Sided.toShape(),
+        Modifier.size(144.dp * part), MaterialShapes.Cookie9Sided.toShape(),
         if (failed) colors.errorContainer else colors.surfaceContainerHighest,
     ) {
-        Icon(painterResource(icon), null, Modifier.padding(44.dp))
+        Icon(painterResource(icon), null, Modifier.padding(44.dp * part))
     }
 }
 

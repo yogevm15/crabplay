@@ -13,8 +13,10 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -209,12 +211,13 @@ class MainViewModel(app: Application, private val saved: SavedStateHandle) : And
         chosen.value = receiver.ids
     }
 
-    /** Always uses [method] for [receiver], or (null) what suits best. */
-    fun choose(receiver: Receiver, method: Protocol?) {
+    /** Always uses [method] for [receiver], or (null) what suits best. Gives false if that could not be saved. */
+    fun choose(receiver: Receiver, method: Protocol?): Deferred<Boolean> {
         methods.update { it + (receiver.id to method) }
-        viewModelScope.launch(Dispatchers.IO) {
+        return viewModelScope.async(Dispatchers.IO) {
             try {
                 Native.choose(receiver.id, method?.id)
+                true
             } catch (e: CodedException) {
                 Log.w(Session.TAG, "the choice is not kept", e)
                 methods.update { it - receiver.id }
@@ -222,6 +225,7 @@ class MainViewModel(app: Application, private val saved: SavedStateHandle) : And
                     val app = getApplication<Application>()
                     Toast.makeText(app, app.getString(R.string.choice_not_kept, receiver.name), Toast.LENGTH_LONG).show()
                 }
+                false
             }
         }
     }
