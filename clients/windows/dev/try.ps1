@@ -40,6 +40,7 @@ public static void FingerUp(int x, int y) { Inject(0x40000, x, y); }
 $ui = [System.Windows.Automation.AutomationElement]
 trap {
     [Win.Input]::mouse_event(4, 0, 0, 0, 0)
+    $_.ScriptStackTrace
     Get-Content "$config/log.txt", "$config/said.txt" -ErrorAction Ignore
     break
 }
@@ -111,22 +112,24 @@ function Press([string]$Name) {
 # Lets the window have what is typed.
 function Use-Keyboard {
     for ($i = 0; [Win.Input]::GetForegroundWindow() -ne $app.MainWindowHandle; $i++) {
-        if ($i -gt 20) { throw "The window does not come to the front" }
+        if ($i -gt 30) { throw "The window does not come to the front" }
+        Start-Sleep -Milliseconds 200
+        # It mostly comes by itself. The Alt key would open its menu then.
+        if ($i -lt 10) { continue }
         # Windows lets only a program do this that was just used.
         [System.Windows.Forms.SendKeys]::SendWait("%")
         [void][Win.Input]::SetForegroundWindow($app.MainWindowHandle)
-        Start-Sleep -Milliseconds 200
     }
 }
 
 # What has the keyboard.
 function Test-Focus([string]$Name) {
     for ($i = 0; $i -lt 50; $i++) {
-        $focused = $ui::FocusedElement.Current.Name
-        if ($focused -eq $Name) { return }
+        $focused = $ui::FocusedElement.Current
+        if ($focused.Name -eq $Name) { return }
         Start-Sleep -Milliseconds 100
     }
-    throw "The keyboard is at '$focused' and not at '$Name'"
+    throw "The keyboard is at '$($focused.Name)' ($($focused.ClassName)) and not at '$Name'"
 }
 
 # Whether the Tab key gets there.
