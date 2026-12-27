@@ -1,0 +1,166 @@
+//! The small dialogs.
+
+use std::cell::Cell;
+
+use adw::prelude::*;
+
+use crate::i18n::{gettext, gettext_with};
+use crate::APP_ID;
+
+const REPOSITORY: &str = "https://github.com/yogevm15/crabplay";
+
+/// Asks for the PIN `receiver` shows, `again` after a wrong one. `answer`
+/// gets it, or is dropped when the user gives up.
+pub fn pin(receiver: &str, again: bool, answer: impl FnOnce(String) + 'static) -> adw::AlertDialog {
+    let entry = gtk::Entry::builder()
+        .input_purpose(gtk::InputPurpose::Digits)
+        .activates_default(true)
+        .css_classes(["pin", "numeric"])
+        .build();
+    gtk::prelude::EntryExt::set_alignment(&entry, 0.5);
+    let label = gettext("PIN");
+    entry.update_property(&[gtk::accessible::Property::Label(&label)]);
+    // Receivers have PINs of different lengths.
+    let complete = |pin: &str| !pin.is_empty() && pin.chars().all(|c| c.is_ascii_digit());
+    ask(
+        &gettext_with("Pair With {}", receiver),
+        &if again {
+            gettext("Wrong PIN. Enter the one your TV shows now.")
+        } else {
+            gettext("Enter the PIN your TV shows.")
+        },
+        &gettext("_Pair"),
+        entry,
+        complete,
+        answer,
+    )
+}
+
+/// Asks for the address of a receiver that is not found.
+pub fn address(answer: impl FnOnce(String) + 'static) -> adw::AlertDialog {
+    let entry = gtk::Entry::builder()
+        .placeholder_text("192.168.1.20")
+        .activates_default(true)
+        .build();
+    let label = gettext("IP address");
+    entry.update_property(&[gtk::accessible::Property::Label(&label)]);
+    ask(
+        &gettext("Add TV by Address"),
+        &gettext(
+            "TVs appear by themselves when they are switched on and on the same network as this computer. Guest networks and VPNs can hide them.\n\nYou can also enter the IP address of your TV. It is in the TV’s network settings.",
+        ),
+        &gettext("_Add"),
+        entry,
+        is_address,
+        answer,
+    )
+}
+
+/// `192.168.1.20`, `192.168.1.20:7000`, `fe80::1` or `[fe80::1]:7000`.
+fn is_address(text: &str) -> bool {
+    text.parse::<std::net::IpAddr>().is_ok() || text.parse::<std::net::SocketAddr>().is_ok()
+}
+
+fn ask(
+    heading: &str,
+    body: &str,
+    accept: &str,
+    entry: gtk::Entry,
+    valid: fn(&str) -> bool,
+    answer: impl FnOnce(String) + 'static,
+) -> adw::AlertDialog {
+    let dialog = adw::AlertDialog::new(Some(heading), Some(body));
+    dialog.set_extra_child(Some(&entry));
+    dialog.set_focus(Some(&entry));
+    dialog.add_responses(&[("cancel", &gettext("_Cancel")), ("accept", accept)]);
+    dialog.set_response_appearance("accept", adw::ResponseAppearance::Suggested);
+    dialog.set_response_enabled("accept", false);
+    dialog.set_default_response(Some("accept"));
+    dialog.set_close_response("cancel");
+
+    let weak = dialog.downgrade();
+    entry.connect_changed(move |entry| {
+        if let Some(dialog) = weak.upgrade() {
+            dialog.set_response_enabled("accept", valid(entry.text().trim()));
+        }
+    });
+    let answer = Cell::new(Some(answer));
+    dialog.connect_response(None, move |_, response| {
+        let answer = answer.take();
+        if let (Some(answer), "accept") = (answer, response) {
+            answer(entry.text().trim().to_owned());
+        }
+    });
+    dialog
+}
+
+pub fn about() -> adw::AboutDialog {
+    let about = adw::AboutDialog::builder()
+        .application_name("CrabPlay")
+        .application_icon(APP_ID)
+        .version(env!("CARGO_PKG_VERSION"))
+        .developer_name(gettext("The CrabPlay contributors"))
+        .comments(gettext(
+            "Shares the screen and plays videos and music on AirPlay receivers.",
+        ))
+        .website(REPOSITORY)
+        .issue_url(format!("{REPOSITORY}/issues"))
+        .license_type(gtk::License::Apache20)
+        .build();
+    about.add_legal_section("crabplay-fairplay", None, gtk::License::Lgpl30, None);
+    about
+}
+
+pub fn shortcuts() -> gtk::ShortcutsWindow {
+    let groups = [
+        (
+            gettext("Playing"),
+            vec![
+                (gettext("Share the screen"), "win.share-screen"),
+                (gettext("Play a video"), "win.play-video"),
+                (gettext("Play music"), "win.play-music"),
+                (gettext("Stop"), "win.stop"),
+                (gettext("Try again"), "win.try-again"),
+            ],
+        ),
+        (
+            gettext("General"),
+            vec![
+                (gettext("Add a TV by address"), "win.add-address"),
+                (gettext("Preferences"), "win.preferences"),
+                (gettext("Keyboard shortcuts"), "win.show-help-overlay"),
+                (gettext("Quit"), "app.quit"),
+            ],
+        ),
+    ];
+    let section = gtk::ShortcutsSection::builder().visible(true).build();
+    for (title, shortcuts) in groups {
+        let group = gtk::ShortcutsGroup::builder().title(title).build();
+        for (title, action) in shortcuts {
+            let shortcut = gtk::ShortcutsShortcut::builder()
+                .title(title)
+                .action_name(action)
+                .build();
+            group.add_shortcut(&shortcut);
+        }
+        section.add_group(&group);
+    }
+    let window = gtk::ShortcutsWindow::builder().modal(true).build();
+    window.add_section(&section);
+    window
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn addresses() {
+        for good in ["192.168.1.20", "10.0.0.7:7000", "fe80::1", "[fe80::1]:7000"] {
+            assert!(is_address(good), "{good}");
+        }
+        for bad in ["", "192.168.1", "Living Room", "10.0.0.7:x"] {
+            assert!(!is_address(bad), "{bad}");
+        }
+    }
+}

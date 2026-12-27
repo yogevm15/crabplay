@@ -1,0 +1,23 @@
+.artwork {
+  min-width: 112px;
+  min-height: 112px;
+  border-radius: 9999px;
+  color: @accent_color;
+  background: alpha(@accent_bg_color, 0.15);
+}
+
+.artwork.small {
+  min-width: 56px;
+  min-height: 56px;
+}
+
+.pin {
+  font-size: 2em;
+  letter-spacing: 0.25em;
+  min-height: 2em;
+}
+
+.drop {
+  background: @window_bg_color;
+  box-shadow: inset 0 0 0 4px @accent_bg_color;
+}

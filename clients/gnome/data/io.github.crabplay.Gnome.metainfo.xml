@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.crabplay.Gnome</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>Apache-2.0 AND LGPL-3.0-or-later</project_license>
+  <name>CrabPlay</name>
+  <summary>Play your screen and files on a TV</summary>
+  <developer id="io.github.crabplay">
+    <name>The CrabPlay contributors</name>
+  </developer>
+  <description>
+    <p>
+      Share your screen, watch a video or listen to music on a TV that
+      supports AirPlay. TVs on your network appear by themselves: choose one,
+      then what to play.
+    </p>
+    <ul>
+      <li>Shares a screen or a window, with its sound</li>
+      <li>Plays most video and music files</li>
+      <li>Keeps a shared screen smooth when the network gets slow</li>
+      <li>Pairs with TVs that ask for a PIN</li>
+    </ul>
+  </description>
+  <branding>
+    <color type="primary" scheme_preference="light">#ffb39a</color>
+    <color type="primary" scheme_preference="dark">#8f2530</color>
+  </branding>
+  <launchable type="desktop-id">io.github.crabplay.Gnome.desktop</launchable>
+  <provides>
+    <binary>crabplay-gnome</binary>
+  </provides>
+  <url type="homepage">https://github.com/yogevm15/crabplay</url>
+  <url type="bugtracker">https://github.com/yogevm15/crabplay/issues</url>
+  <url type="vcs-browser">https://github.com/yogevm15/crabplay</url>
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+    <control>touch</control>
+  </supports>
+  <requires>
+    <display_length compare="ge">360</display_length>
+  </requires>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.0" date="2026-12-26"/>
+  </releases>
+</component>

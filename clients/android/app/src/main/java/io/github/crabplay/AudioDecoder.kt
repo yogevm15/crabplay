@@ -5,7 +5,19 @@ import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
+import java.io.FileNotFoundException
+import java.io.IOException
 import java.nio.ByteOrder
+
+/** Tells a file that cannot be read from one that Android has no decoder for. */
+fun MediaExtractor.open(context: Context, uri: Uri) {
+    val file = context.contentResolver.openAssetFileDescriptor(uri, "r") ?: throw FileNotFoundException("$uri")
+    try {
+        file.use { setDataSource(it) }
+    } catch (e: IOException) {
+        throw CodedException("unplayable", e.message ?: e.toString())
+    }
+}
 
 /** Selects the first track of type [kind] (`audio/`, `video/`) and returns its format. */
 fun MediaExtractor.selectFirst(kind: String): MediaFormat? {
@@ -54,8 +66,8 @@ class AudioDecoder(context: Context, uri: Uri) : AutoCloseable {
 
     init {
         try {
-            extractor.setDataSource(context, uri, null)
-            val format = extractor.selectFirst("audio/") ?: throw RuntimeException("the file has no sound")
+            extractor.open(context, uri)
+            val format = extractor.selectFirst("audio/") ?: throw CodedException("unplayable", "the file has no sound")
             durationUs = format.getLong(MediaFormat.KEY_DURATION, 0)
             setOutput(format)
             codec = MediaCodec.createDecoderByType(format.getString(MediaFormat.KEY_MIME)!!).apply {
@@ -65,7 +77,7 @@ class AudioDecoder(context: Context, uri: Uri) : AutoCloseable {
             // Only the first output tells the rate: HE-AAC doubles it.
             val deadline = System.nanoTime() + 5_000_000_000
             while (first == null && !outputDone) {
-                if (System.nanoTime() > deadline) throw RuntimeException("the sound cannot be decoded")
+                if (System.nanoTime() > deadline) throw CodedException("unplayable", "the sound cannot be decoded")
                 first = poll()
             }
             firstPtsUs = first?.ptsUs ?: 0

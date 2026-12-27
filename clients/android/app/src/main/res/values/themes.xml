@@ -1,0 +1,13 @@
+<resources>
+    <!-- Compose draws everything; this is what shows before it does. -->
+    <style name="Theme.CrabPlay" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/background</item>
+    </style>
+
+    <style name="Theme.CrabPlay.Starting" parent="Theme.SplashScreen.IconBackground">
+        <item name="windowSplashScreenBackground">@color/background</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/ic_launcher_foreground</item>
+        <item name="windowSplashScreenIconBackgroundColor">@color/coral</item>
+        <item name="postSplashScreenTheme">@style/Theme.CrabPlay</item>
+    </style>
+</resources>
