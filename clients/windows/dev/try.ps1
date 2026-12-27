@@ -3,7 +3,7 @@
 #   try.ps1 <directory of the package> [crabplay-windows-listen.exe] [crabplay-windows-states.exe]
 param([string]$Package, [string]$Listen, [string]$States)
 $ErrorActionPreference = "Stop"
-Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms, System.Drawing
 Add-Type -Namespace Win -Name Input -MemberDefinition @"
 [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool SetForegroundWindow(System.IntPtr w);
 [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern System.IntPtr GetForegroundWindow();
@@ -42,6 +42,12 @@ trap {
     [Win.Input]::mouse_event(4, 0, 0, 0, 0)
     $_.ScriptStackTrace
     Get-Content "$config/log.txt", "$config/said.txt" -ErrorAction Ignore
+    # What was on the screen, beside the pictures that CI keeps.
+    New-Item -ItemType Directory -Force shots | Out-Null
+    $screen = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+    $picture = [System.Drawing.Bitmap]::new($screen.Width, $screen.Height)
+    [System.Drawing.Graphics]::FromImage($picture).CopyFromScreen(0, 0, 0, 0, $picture.Size)
+    $picture.Save("$PWD/shots/try-failed.png")
     break
 }
 
@@ -103,6 +109,18 @@ function Find([string]$Name, $Pattern) {
         Start-Sleep -Milliseconds 100
     }
     throw "There is no '$Name', but: $($names -join ' | ')"
+}
+
+# Where the slider is, once a new window has put everything in its place.
+function Get-Slider {
+    for ($i = 0; $i -lt 50; $i++) {
+        $place = (Find "Position").Current.BoundingRectangle
+        $still = if ($place -eq $last) { $still + 1 } else { 0 }
+        if ($still -ge 5) { return $place }
+        $last = $place
+        Start-Sleep -Milliseconds 200
+    }
+    throw "The slider does not stand still"
 }
 
 function Press([string]$Name) {
@@ -231,7 +249,7 @@ if ($States) {
     # As Narrator and voice access do it.
     (Find "Position" ([System.Windows.Automation.RangeValuePattern])).SetValue(3000)
     Test-Did "drag"
-    $slider = (Find "Position").Current.BoundingRectangle
+    $slider = Get-Slider
     $y = [int]($slider.Y + $slider.Height / 2)
     $down, $up = 2, 4
     foreach ($x in 0.6, 0.7, 0.8) {
@@ -253,7 +271,7 @@ if ($States) {
     # The slider again, with a finger.
     $script:seen = 0
     Start-State "player"
-    $slider = (Find "Position").Current.BoundingRectangle
+    $slider = Get-Slider
     $y = [int]($slider.Y + $slider.Height / 2)
     $from, $to = [int]($slider.X + 0.5 * $slider.Width), [int]($slider.X + 0.8 * $slider.Width)
     [Win.Input]::FingerDown($from, $to, $y)
