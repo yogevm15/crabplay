@@ -855,7 +855,7 @@ impl Frames {
 /// `opts.reconnect`.
 pub fn play(opts: PlayOptions, frames: Frames, ctx: &Ctx) -> Result<()> {
     let rejoin = Rejoin::system(opts.reconnect, ctx);
-    let connect = |t: &Target, w: &Wish| target::reach(t, |t| ways::connect(t, w, ctx));
+    let connect = |t: &Target, w: &Wish| ways::connect(t, w, ctx);
     let connect_player = |t: &Target| ways::connect_player(t, ctx);
     play_with(opts, frames, &connect, &connect_player, ctx, &rejoin)
 }

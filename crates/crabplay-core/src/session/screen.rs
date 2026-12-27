@@ -61,8 +61,7 @@ fn check_receivers(opts: &PlayOptions, ctx: &Ctx) -> Result<()> {
     let check = |to: &Wanted| {
         let place = target::resolve(to)?;
         let contact = Contact::new(place, Kind::Screen, opts.protocol, &ctx.storage);
-        // What works is remembered: the session begins with it.
-        contact.connect(|t, _| target::reach(t, |t| ways::check(t, ctx)), ctx)
+        contact.connect(|t, _| ways::check(t, ctx), ctx)
     };
     let results = opts
         .to

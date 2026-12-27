@@ -14,7 +14,7 @@ use crate::ctx::Ctx;
 use crate::error::{Error, ErrorKind, Result};
 use crate::net::discover::{stored_pairings, DeviceInfo};
 use crate::net::receiver::{Kind, Receiver};
-use crate::net::target::{protocol_at, Place, Target};
+use crate::net::target::{self, protocol_at, Place, Target, UNREACHABLE};
 use crate::storage::{Memory, Storage};
 use crate::types::{Player, Protocol, Sink, Wish};
 
@@ -124,16 +124,16 @@ fn ways(receiver: &Receiver, kind: Kind, paired: bool, chosen: Option<Protocol>)
     ways
 }
 
-/// How long the way that worked instead of a better one is tried first.
+/// How long a way that was blocked is tried last.
 const REMEMBERED: Duration = Duration::from_secs(24 * 3600);
 
-/// The key in the [`Memory`] for the way that worked and when, in seconds
-/// since 1970: `cast mirrors 1798329600`.
-fn worked_key(kind: Kind) -> &'static str {
+/// The key in the [`Memory`] for the ways that were blocked and when, in
+/// seconds since 1970: `cast plays,dlna plays 1798329600`.
+fn blocked_key(kind: Kind) -> &'static str {
     match kind {
-        Kind::Screen => "worked.screen",
-        Kind::Video => "worked.video",
-        Kind::Audio => "worked.audio",
+        Kind::Screen => "blocked.screen",
+        Kind::Video => "blocked.video",
+        Kind::Audio => "blocked.audio",
     }
 }
 
@@ -165,9 +165,13 @@ impl Contact {
                 let info = DeviceInfo::new((**receiver).clone(), pairings.as_ref(), &memory);
                 let paired = info.paired() == Some(true);
                 let mut ways = ways(receiver, kind, paired, info.chosen());
-                if let Some(worked) = worked(&memory, receiver, kind) {
-                    ways.sort_by_key(|way| way.to_string() != worked);
-                }
+                let blocked = blocked(&memory, receiver, kind);
+                ways.sort_by_key(|way| {
+                    // Seconds late, the screen is only for when nothing else
+                    // works right now.
+                    let late = kind == Kind::Screen && way.protocol == Protocol::Dlna;
+                    (late, blocked.contains(&way.to_string()))
+                });
                 ways
             }
         };
@@ -189,23 +193,60 @@ impl Contact {
     }
 
     /// Runs `open` with one way after the other until it succeeds. If none
-    /// works, the error is that of the first one, which the user expects.
+    /// works, the error is that of the first one, which the user expects. A
+    /// receiver that cannot be reached is looked up again, once, as it may have
+    /// a new address.
     pub fn connect<T>(&self, open: impl Fn(&Target, How) -> Result<T>, ctx: &Ctx) -> Result<T> {
+        self.connect_with(open, target::find_again, ctx)
+    }
+
+    fn connect_with<T>(
+        &self,
+        open: impl Fn(&Target, How) -> Result<T>,
+        find_again: impl Fn(&Receiver, Protocol) -> Result<Receiver>,
+        ctx: &Ctx,
+    ) -> Result<T> {
         let name = self.label();
-        let mut first = None;
-        let mut remember = false;
-        let mut cut_off = false;
-        for (i, way) in self.ways.iter().enumerate() {
-            // A renderer fetches the picture from here as it does the file.
-            if cut_off && way.protocol == Protocol::Dlna {
+        let mut place = self.place.clone();
+        let mut looked_up = false;
+        // An address at which nobody is, and protocols that lead nowhere.
+        let (mut empty, mut useless) = (None, Vec::new());
+        let (mut first, mut blocked) = (None, Vec::new());
+        for way in &self.ways {
+            let target = match place.target(way.protocol) {
+                Ok(target) => target,
+                Err(e) => {
+                    first.get_or_insert(e);
+                    continue;
+                }
+            };
+            if useless.contains(&way.protocol) || empty == Some(target.addr.ip()) {
                 continue;
             }
-            let target = self.place.target(way.protocol);
-            let e = match target.and_then(|target| open(&target, way.how)) {
-                Ok(opened) => {
-                    if remember {
-                        self.remember(*way, &ctx.storage);
+            let attempt = |target: &Target| target::on_any_port(target, |t| open(t, way.how));
+            let mut result = attempt(&target);
+            if let (Err(e), Place::Found(known), false) = (&result, &place, looked_up) {
+                if e.code() == Some(UNREACHABLE) && !ctx.stop.requested() {
+                    looked_up = true;
+                    match find_again(known, way.protocol) {
+                        Ok(now) => {
+                            place = Place::Found(Box::new(now));
+                            let now = place.target(way.protocol)?;
+                            if now.addr != target.addr {
+                                info!("{name} moved to {}", now.addr);
+                                result = attempt(&now);
+                            }
+                        }
+                        Err(gone) => {
+                            debug!("{gone}");
+                            empty = target::is_silence(e).then_some(target.addr.ip());
+                        }
                     }
+                }
+            }
+            let e = match result {
+                Ok(opened) => {
+                    self.remember(&blocked, &ctx.storage);
                     return Ok(opened);
                 }
                 Err(e) => e,
@@ -213,43 +254,48 @@ impl Contact {
             if ctx.stop.requested() || !another_may_work(&e) {
                 return Err(e);
             }
-            if let Some(next) = self.ways.get(i + 1) {
-                info!("{name}: {way} does not work ({e}); trying {next}");
+            info!("{name}: {way} does not work: {e}");
+            let is_blocked = e.code() == Some("blocked");
+            if is_blocked {
+                blocked.push(*way);
             }
-            // Another file may do better, but a connection that fails takes
-            // its time every time.
-            let blocked = e.code() == Some("blocked");
-            remember |= e.kind() != ErrorKind::Unsupported || blocked;
-            cut_off |= blocked && way.protocol == Protocol::Dlna;
+            // A renderer fetches the picture from here as it does the file.
+            if e.code() == Some(UNREACHABLE) || is_blocked && way.protocol == Protocol::Dlna {
+                useless.push(way.protocol);
+            }
             first.get_or_insert(e);
         }
         Err(first.unwrap_or_else(|| Error::unsupported(format!("{name} cannot play this"))))
     }
 
-    /// Has the next sessions begin with `way`.
-    fn remember(&self, way: Way, storage: &Storage) {
+    /// Has the next sessions try the `blocked` ways last. A receiver that did
+    /// not answer may do so the next time, and another file may do better, but
+    /// this will be there again, and takes its time.
+    fn remember(&self, blocked: &[Way], storage: &Storage) {
         let (Place::Asked(receiver) | Place::Found(receiver)) = &self.place else {
             return;
         };
-        let value = format!("{way} {}", since_1970().as_secs());
-        let saved = Memory::set(
-            storage,
-            &receiver.ids(),
-            worked_key(self.kind),
-            Some(&value),
-        );
-        if let Err(e) = saved {
+        if blocked.is_empty() {
+            return;
+        }
+        let ways: Vec<_> = blocked.iter().map(Way::to_string).collect();
+        let value = format!("{} {}", ways.join(","), since_1970().as_secs());
+        let key = blocked_key(self.kind);
+        if let Err(e) = Memory::set(storage, &receiver.ids(), key, Some(&value)) {
             debug!("{}: {e}", self.label());
         }
     }
 }
 
-/// The way that worked lately where a better one did not.
-fn worked(memory: &Memory, receiver: &Receiver, kind: Kind) -> Option<String> {
-    let value = memory.get(&receiver.ids(), worked_key(kind))?;
-    let (way, at) = value.rsplit_once(' ')?;
-    let age = since_1970().checked_sub(Duration::from_secs(at.parse().ok()?))?;
-    (age < REMEMBERED).then(|| way.to_owned())
+/// The ways that were blocked lately.
+fn blocked(memory: &Memory, receiver: &Receiver, kind: Kind) -> Vec<String> {
+    let lately = || {
+        let value = memory.get(&receiver.ids(), blocked_key(kind))?;
+        let (ways, at) = value.rsplit_once(' ')?;
+        let age = since_1970().checked_sub(Duration::from_secs(at.parse().ok()?))?;
+        (age < REMEMBERED).then(|| ways.split(',').map(str::to_owned).collect())
+    };
+    lately().unwrap_or_default()
 }
 
 /// Whether the receiver may take it in another way after `e`. Not when
@@ -273,7 +319,8 @@ mod tests {
     use crate::net::discover::CHOSEN;
     use crate::net::http::{Response, Version};
     use crate::net::receiver::tests::{cast, display, dlna};
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
+    use std::io;
 
     /// A TV that speaks all but Miracast; it wants no PIN.
     fn tv() -> Receiver {
@@ -444,26 +491,104 @@ mod tests {
     }
 
     #[test]
-    fn what_worked_comes_first_the_next_time() {
+    fn what_was_blocked_comes_last_the_next_time() {
         let ctx = Ctx::new(Storage::memory());
-        let only_cast_answers = |way: &str| match way {
-            "cast mirrors" => Ok(()),
-            _ => Err(Error::timeout("no answer")),
+        let only_answers = |answers: &'static str, code: Option<&'static str>| {
+            move |way: &str| match (way, code) {
+                (way, _) if way == answers => Ok(()),
+                (_, Some(code)) => Err(Error::timeout("no answer").with_code(code)),
+                (_, None) => Err(Error::timeout("no answer")),
+            }
         };
-        let first = |kind| connect(&contact(kind, &ctx), &ctx, |_| Ok(())).0;
-        let screen = contact(Kind::Screen, &ctx);
-        assert!(connect(&screen, &ctx, only_cast_answers).1.is_none());
-        assert_eq!(first(Kind::Screen), ["cast mirrors"]);
-        assert_eq!(first(Kind::Video), ["cast plays"]);
+        let order = |kind| names(&contact(kind, &ctx).ways);
+        let usual = ["airplay mirrors", "cast mirrors", "dlna mirrors"];
 
-        // For a day.
-        let value = |age: u64| format!("dlna mirrors {}", since_1970().as_secs() - age);
-        for (age, way) in [(3600, "dlna mirrors"), (25 * 3600, "airplay mirrors")] {
-            let value = value(age);
-            let key = worked_key(Kind::Screen);
-            Memory::set(&ctx.storage, &tv().ids(), key, Some(&value)).unwrap();
-            assert_eq!(first(Kind::Screen), [way]);
+        // A TV that is still starting speaks AirPlay in a moment.
+        for code in [None, Some(UNREACHABLE)] {
+            let screen = contact(Kind::Screen, &ctx);
+            let (tried, e) = connect(&screen, &ctx, only_answers("dlna mirrors", code));
+            assert_eq!((tried.len(), e.is_none()), (3, true));
+            assert_eq!(order(Kind::Screen), usual);
         }
+
+        let screen = contact(Kind::Screen, &ctx);
+        let (_, e) = connect(&screen, &ctx, only_answers("cast mirrors", Some("blocked")));
+        assert!(e.is_none());
+        let expected = ["cast mirrors", "airplay mirrors", "dlna mirrors"];
+        assert_eq!(order(Kind::Screen), expected);
+        assert_eq!(order(Kind::Video)[0], "cast plays");
+
+        // For a day. The screen comes too late by DLNA to prefer that.
+        let ids = tv().ids();
+        for (hours, first) in [(1, "dlna mirrors"), (25, "cast plays")] {
+            let at = since_1970().as_secs() - hours * 3600;
+            let value = format!("airplay mirrors,cast mirrors {at}");
+            let key = blocked_key(Kind::Screen);
+            Memory::set(&ctx.storage, &ids, key, Some(&value)).unwrap();
+            assert_eq!(order(Kind::Screen), usual);
+            let key = blocked_key(Kind::Video);
+            let value = format!("cast plays,dlna plays,{value}");
+            Memory::set(&ctx.storage, &ids, key, Some(&value)).unwrap();
+            assert_eq!(order(Kind::Video)[0], first);
+        }
+    }
+
+    /// Connects a TV of which `found` is what the network says when it is
+    /// looked up again, and that nobody answers at 10.0.0.5. Returns the ways
+    /// tried, each with the address, and how often it was looked up.
+    fn reach(refuses: bool, found: Option<&str>) -> (Vec<String>, usize) {
+        let ctx = Ctx::new(Storage::memory());
+        let (tried, looked_up) = (RefCell::new(Vec::new()), Cell::new(0));
+        let open = |target: &Target, how| {
+            let protocol = target.protocol;
+            let ip = target.addr.ip().to_string();
+            let way = Way { protocol, how };
+            tried.borrow_mut().push(format!("{way} {ip}"));
+            let kind = match refuses {
+                true => io::ErrorKind::ConnectionRefused,
+                false => io::ErrorKind::TimedOut,
+            };
+            match &*ip {
+                "10.0.0.5" => Err(Error::io("connect", kind.into()).with_code(UNREACHABLE)),
+                _ => Ok(()),
+            }
+        };
+        let find_again = |known: &Receiver, _| {
+            looked_up.set(looked_up.get() + 1);
+            let mut now = known.clone();
+            let ip = found.ok_or_else(|| Error::not_found("it is gone"))?;
+            now.cast = Some(cast("TV", ip));
+            now.dlna = Some(dlna("TV", ip));
+            Ok(now)
+        };
+        let mut tv = tv();
+        tv.airplay = None;
+        let place = Place::Found(Box::new(tv));
+        let tv = Contact::new(place, Kind::Video, None, &ctx.storage);
+        let connected = tv.connect_with(open, find_again, &ctx);
+        assert_eq!(connected.is_ok(), found.is_some_and(|ip| ip != "10.0.0.5"));
+        (tried.into_inner(), looked_up.get())
+    }
+
+    /// Whoever waits for a TV that is off does not wait for each way.
+    #[test]
+    fn a_receiver_that_is_off_is_tried_and_looked_up_once() {
+        let (tried, looked_up) = reach(false, None);
+        assert_eq!(
+            (&*tried, looked_up),
+            (&["cast plays 10.0.0.5".into()][..], 1)
+        );
+        // It is there, but only that program is not.
+        let each = ["cast plays 10.0.0.5", "dlna plays 10.0.0.5"].map(str::to_owned);
+        for (refuses, found) in [
+            (true, None),
+            (true, Some("10.0.0.5")),
+            (false, Some("10.0.0.5")),
+        ] {
+            assert_eq!(reach(refuses, found), (each.to_vec(), 1));
+        }
+        let moved = ["cast plays 10.0.0.5", "cast plays 10.0.0.6"].map(str::to_owned);
+        assert_eq!(reach(false, Some("10.0.0.6")), (moved.to_vec(), 1));
     }
 
     #[test]
