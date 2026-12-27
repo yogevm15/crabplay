@@ -6,11 +6,20 @@ GTK 4 + libadwaita app on `crabplay-core`:
   (Wayland). The desktop asks once which screen or window, and every time with
   the option "Always Ask What to Share". On X11 it is the whole screen.
 - **Play video** and **play music**: anything ffmpeg plays, chosen in the app,
-  dropped onto its window, or opened with it from the file manager. Music is
-  shown on the TV as a title card.
+  dropped onto its window, or opened with it from the file manager. If the
+  receiver plays the file by itself, it can be paused (Space) and moved (Left,
+  Right), also with the media controls and keys of the desktop (MPRIS). Else it
+  is sent as a picture, music as a title card.
 
-TVs are found automatically or added by address, and paired with their PIN when
-they have one. The options are kept in `~/.config/crabplay/gnome.ini`.
+TVs and speakers are found automatically or added by address, and paired with
+their PIN when they have one. The button beside a receiver that speaks several
+protocols chooses one of them; crabplay does that by itself otherwise.
+
+With a Wi-Fi card that can do Wi-Fi Direct and NetworkManager, "Look for Miracast
+Devices Nearby" finds TVs that are not on the network. TVs that only answer to
+senders are not found that way.
+
+The options are kept in `~/.config/crabplay/gnome.ini`.
 
 ## Build and run
 
@@ -43,10 +52,13 @@ GSK_RENDERER=cairo xvfb-run dbus-run-session \
   cargo run -p crabplay-gnome --example states -- /tmp/states
 ```
 
+Tests of the views need a display, too, and skip themselves without one:
+`xvfb-run cargo test -p crabplay-gnome`.
+
 To translate the app, fill in the file that this makes, and install it with
 `msgfmt` as `share/locale/<language>/LC_MESSAGES/crabplay-gnome.mo` beside `bin`:
 
 ```sh
-xgettext --language=C --from-code=UTF-8 -kgettext -kgettext_with -o crabplay-gnome.pot \
-  $(find clients/gnome/src -name '*.rs')
+xgettext --language=C --from-code=UTF-8 -kgettext -kgettext_with -kngettext_with:1,2 \
+  -o crabplay-gnome.pot $(find clients/gnome/src -name '*.rs')
 ```

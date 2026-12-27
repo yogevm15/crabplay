@@ -7,7 +7,7 @@ use gtk::{gio, glib, pango};
 
 use super::{clamp, icon, pill, set_classes, set_margins};
 use crate::i18n::gettext;
-use crate::model::{Home, Receiver};
+use crate::model::{Home, Media, Nearby, Receiver};
 
 const SEARCH: &str = "search";
 const CHOICE: &str = "choice";
@@ -25,16 +25,21 @@ pub struct HomeView {
 
     search: adw::StatusPage,
     add_address: gtk::Button,
+    /// Whether to look for receivers by Wi-Fi Direct, here and in the list.
+    search_nearby: (gtk::ListBox, NearbyRow),
 
     group: adw::PreferencesGroup,
     list: gtk::ListBox,
-    rows: RefCell<Vec<(Receiver, adw::ActionRow)>>,
-    /// The last row: the search goes on, or what to do about it.
+    rows: RefCell<Vec<Row>>,
+    /// The search goes on, or what to do about it.
     more: adw::ActionRow,
     more_spinner: gtk::Spinner,
     more_help: gtk::Image,
+    list_nearby: NearbyRow,
 
     below: gtk::Box,
+    /// Why some of the actions are not possible.
+    obstacle: gtk::Label,
     /// What to do with a receiver.
     actions: gtk::Box,
     /// The two actions for files, side by side if there is room.
@@ -56,9 +61,12 @@ impl HomeView {
             .height_request(32)
             .build();
         let add_address = pill(&gettext("_Add by Address…"), "win.add-address");
+        let search_nearby = (boxed_list(), NearbyRow::new());
+        search_nearby.0.append(&search_nearby.1.widget);
         let child = gtk::Box::new(gtk::Orientation::Vertical, 24);
         child.append(&spinner);
         child.append(&add_address);
+        child.append(&clamp(&search_nearby.0));
         let search = adw::StatusPage::builder()
             .icon_name("tv-symbolic")
             .child(&child)
@@ -68,17 +76,12 @@ impl HomeView {
         let more = adw::ActionRow::new();
         let more_spinner = gtk::Spinner::new();
         let more_help = gtk::Image::from_icon_name("list-add-symbolic");
-        for sign in [
-            more_spinner.upcast_ref::<gtk::Widget>(),
-            more_help.upcast_ref(),
-        ] {
-            // Below the radio buttons.
-            sign.set_margin_start(5);
-            sign.set_margin_end(5);
-            more.add_prefix(sign);
-        }
+        add_sign(&more, &more_spinner);
+        add_sign(&more, &more_help);
         let list = boxed_list();
         list.append(&more);
+        let list_nearby = NearbyRow::new();
+        list.append(&list_nearby.widget);
         let group = adw::PreferencesGroup::new();
         group.add(&list);
         set_margins(&group, 12);
@@ -132,6 +135,12 @@ impl HomeView {
         let below = gtk::Box::new(gtk::Orientation::Vertical, 0);
         set_margins(&below, 12);
         below.set_margin_bottom(24);
+        let obstacle = gtk::Label::builder()
+            .wrap(true)
+            .justify(gtk::Justification::Center)
+            .margin_bottom(12)
+            .build();
+        below.append(&obstacle);
         below.append(&actions);
         below.append(&play_file);
 
@@ -149,6 +158,8 @@ impl HomeView {
         ];
         for (button, class) in &buttons {
             button.set_css_classes(&classes(Some("pill"), *class));
+            let reason = gtk::accessible::Relation::DescribedBy(&[obstacle.upcast_ref()]);
+            button.update_relation(&[reason]);
         }
         HomeView {
             page,
@@ -160,13 +171,16 @@ impl HomeView {
             file_name,
             search,
             add_address,
+            search_nearby,
             group,
             list,
             rows: RefCell::default(),
             more,
             more_spinner,
             more_help,
+            list_nearby,
             below,
+            obstacle,
             actions,
             files,
             buttons,
@@ -195,10 +209,17 @@ impl HomeView {
             self.file_name.set_tooltip_text(Some(&name));
         }
         self.show_search(home);
-        self.show_receivers(&home.receivers);
+        self.show_receivers(&home.receivers, home.file.as_ref());
         self.show_more(home.help);
 
-        let title = if home.selected().is_none() {
+        self.list_nearby.show(home);
+        self.search_nearby.1.show(home);
+        let obstacle = home.obstacle();
+        self.obstacle.set_visible(obstacle.is_some());
+        self.obstacle
+            .set_label(obstacle.as_deref().unwrap_or_default());
+
+        let title = if home.chosen.is_none() {
             gettext("Choose Where to Play")
         } else {
             gettext("Play On")
@@ -220,15 +241,15 @@ impl HomeView {
     fn show_search(&self, home: &Home) {
         let (title, description) = if home.help {
             (
-                gettext("No TVs Found Yet"),
+                gettext("Nothing Found Yet"),
                 gettext(
-                    "Check that your TV is switched on and on the same network as this computer. Guest networks and VPNs can hide it.",
+                    "Check that your TV or speaker is switched on and on the same network as this computer. Guest networks and VPNs can hide it.",
                 ),
             )
         } else {
             (
-                gettext("Looking for TVs…"),
-                gettext("TVs and other AirPlay receivers on your network appear here."),
+                gettext("Looking for TVs and Speakers…"),
+                gettext("They appear here when they are on your network."),
             )
         };
         if self.search.title() != title {
@@ -239,33 +260,47 @@ impl HomeView {
             }
         }
         self.add_address.set_visible(home.help);
+        self.search_nearby
+            .0
+            .set_visible(home.help && home.nearby.is_some());
     }
 
     /// Changes only the rows that have to: the others may be in use.
-    fn show_receivers(&self, receivers: &[Receiver]) {
+    fn show_receivers(&self, receivers: &[Receiver], file: Option<&Media>) {
         let mut rows = self.rows.borrow_mut();
-        rows.retain(|(receiver, row)| {
-            let stays = receivers.contains(receiver);
+        rows.retain(|row| {
+            let stays = receivers.iter().any(|r| r.id() == row.id);
             if !stays {
-                self.list.remove(row);
+                self.list.remove(&row.widget);
             }
             stays
         });
         for (i, receiver) in receivers.iter().enumerate() {
-            if rows.get(i).map(|(r, _)| r) != Some(receiver) {
-                let row = row(receiver);
-                self.list.insert(&row, i as i32);
-                rows.insert(i, (receiver.clone(), row));
-                self.announce(&receiver.name);
+            let place = rows.iter().position(|row| row.id == receiver.id());
+            if place != Some(i) {
+                let row = match place {
+                    Some(place) => {
+                        let row = rows.remove(place);
+                        self.list.remove(&row.widget);
+                        row
+                    }
+                    None => {
+                        self.announce(&receiver.name);
+                        Row::new(receiver)
+                    }
+                };
+                self.list.insert(&row.widget, i as i32);
+                rows.insert(i, row);
             }
+            rows[i].show(receiver, file);
         }
     }
 
     fn show_more(&self, help: bool) {
         self.more.set_title(&if help {
-            gettext("TV Not Listed?")
+            gettext("TV or Speaker Not Listed?")
         } else {
-            gettext("Looking for More TVs…")
+            gettext("Looking for More…")
         });
         self.more_spinner.set_visible(!help);
         self.more_spinner.set_spinning(!help);
@@ -285,36 +320,114 @@ impl HomeView {
     }
 }
 
-fn row(receiver: &Receiver) -> adw::ActionRow {
-    let row = adw::ActionRow::builder()
-        .title(&receiver.name)
-        .use_markup(false)
-        .build();
-    let id = receiver.id().to_variant();
-    // The target makes it a radio button.
-    let radio = gtk::CheckButton::builder()
-        .valign(gtk::Align::Center)
-        .action_name("win.receiver")
-        .action_target(&id)
-        .build();
-    radio.update_property(&[gtk::accessible::Property::Label(&receiver.name)]);
-    row.add_prefix(&radio);
-    row.set_activatable_widget(Some(&radio));
-    if receiver.needs_pin {
-        row.set_subtitle(&gettext("Needs a PIN"));
-    }
-    if let Some(address) = &receiver.address {
-        if *address != receiver.name {
-            row.set_subtitle(address);
-        }
-        row.add_suffix(&flat_button(
-            "user-trash-symbolic",
-            &gettext("Remove"),
-            "win.remove-address",
+/// A receiver in the list.
+struct Row {
+    id: String,
+    widget: adw::ActionRow,
+    radio: gtk::CheckButton,
+    method: gtk::Button,
+}
+
+impl Row {
+    fn new(receiver: &Receiver) -> Row {
+        let widget = adw::ActionRow::builder().use_markup(false).build();
+        let id = receiver.id().to_variant();
+        // The target makes it a radio button.
+        let radio = gtk::CheckButton::builder()
+            .valign(gtk::Align::Center)
+            .action_name("win.receiver")
+            .action_target(&id)
+            .build();
+        widget.add_prefix(&radio);
+        widget.set_activatable_widget(Some(&radio));
+        let method = flat_button(
+            "view-more-symbolic",
+            &gettext("How to Connect"),
+            "win.choose-method",
             Some(&id),
-        ));
+        );
+        widget.add_suffix(&method);
+        if let Some(address) = &receiver.address {
+            widget.set_tooltip_text(Some(address));
+            widget.add_suffix(&flat_button(
+                "user-trash-symbolic",
+                &gettext("Remove"),
+                "win.remove-address",
+                Some(&address.to_variant()),
+            ));
+        }
+        Row {
+            id: receiver.id().to_owned(),
+            widget,
+            radio,
+            method,
+        }
     }
-    row
+
+    fn show(&self, receiver: &Receiver, file: Option<&Media>) {
+        let hint = receiver.hint(file).unwrap_or_default();
+        self.widget.set_title(&receiver.name);
+        self.widget.set_subtitle(&hint);
+        self.radio.update_property(&[
+            gtk::accessible::Property::Label(&receiver.name),
+            gtk::accessible::Property::Description(&hint),
+        ]);
+        self.method.set_visible(receiver.methods().len() > 1);
+    }
+}
+
+/// Below the radio buttons.
+fn add_sign(row: &adw::ActionRow, sign: &impl IsA<gtk::Widget>) {
+    sign.set_margin_start(5);
+    sign.set_margin_end(5);
+    row.add_prefix(sign);
+}
+
+/// Wi-Fi Direct disturbs the network a little, so it is only searched when
+/// the user wants that.
+struct NearbyRow {
+    widget: adw::ActionRow,
+    /// It searches, but has not found any.
+    spinner: gtk::Spinner,
+    icon: gtk::Image,
+}
+
+impl NearbyRow {
+    fn new() -> NearbyRow {
+        let title = gettext("Look for Miracast Devices Nearby");
+        let switch = gtk::Switch::builder()
+            .valign(gtk::Align::Center)
+            .action_name("win.look-nearby")
+            .build();
+        switch.update_property(&[gtk::accessible::Property::Label(&title)]);
+        let widget = adw::ActionRow::builder()
+            .title(&title)
+            .activatable_widget(&switch)
+            .build();
+        let spinner = gtk::Spinner::new();
+        let icon = gtk::Image::from_icon_name("network-wireless-symbolic");
+        add_sign(&widget, &spinner);
+        add_sign(&widget, &icon);
+        widget.add_suffix(&switch);
+        NearbyRow {
+            widget,
+            spinner,
+            icon,
+        }
+    }
+
+    fn show(&self, home: &Home) {
+        self.widget.set_visible(home.nearby.is_some());
+        self.widget.set_subtitle(&match home.nearby {
+            Some(Nearby::On) => gettext("Open the screen mirroring page of your TV"),
+            Some(Nearby::NoWifi) => gettext("Turn on Wi-Fi to find them"),
+            _ => gettext("For TVs that are not on your network"),
+        });
+        let looking = home.is_looking_nearby();
+        self.spinner.set_visible(looking);
+        self.spinner.set_spinning(looking);
+        self.icon.set_visible(!looking);
+    }
 }
 
 /// The file to play. Not an `AdwActionRow`: the end of a file's name says as

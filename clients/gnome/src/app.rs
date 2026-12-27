@@ -2,6 +2,7 @@
 //! keeps the [model](crate::model) that the window draws.
 
 use std::cell::{OnceCell, RefCell};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc;
@@ -9,19 +10,33 @@ use std::time::Duration;
 
 use adw::prelude::*;
 use crabplay_client::{Failure, Job, Msg};
-use crabplay_core::{Device, Discovery, Encoder, Options, ScreenSource, Stopper};
+use crabplay_core::{
+    choose_protocol, probe, Device, Discovery, Encoder, Kind, Options, PlayState, Protocol, Remote,
+    ScreenSource, Search, Stopper, WifiDirect,
+};
 use gtk::{gio, glib};
 
 use crate::i18n::{self, gettext, gettext_with};
 use crate::model::{
-    self, explain, Home, Media, Phase, Receiver, Session, MUSIC_TYPES, VIDEO_TYPES,
+    self, Answer, Home, Limit, Media, Nearby, Phase, Receiver, Session, MUSIC_TYPES, VIDEO_TYPES,
 };
+use crate::mpris::Mpris;
 use crate::settings::{Added, Settings};
 use crate::ui::{self, dialogs, Window, ACTIONS};
 use crate::APP_ID;
 
 /// How long a search without a result is normal.
 const HELP_AFTER: Duration = Duration::from_secs(8);
+
+/// How often a receiver that did not answer at its address is asked again, in
+/// seconds.
+const ASK_AGAIN: u32 = 15;
+
+/// One that did is asked whether it is still there every so many times.
+const ASK_SETTLED: u32 = 4;
+
+/// How far the buttons and keys for it move in a file.
+const SKIP: Duration = Duration::from_secs(10);
 
 /// How long a closed window waits for its session to end (the receiver has
 /// to answer) before the program quits anyway.
@@ -69,7 +84,19 @@ struct App {
     /// All found so far.
     devices: RefCell<Vec<Device>>,
     discovery: Option<Discovery>,
+    /// What answered at the addresses that the user added.
+    answers: RefCell<HashMap<String, Answer>>,
+    /// Methods the user just chose, by the receiver's id: the devices do not
+    /// know yet.
+    choices: RefCell<HashMap<String, Option<Protocol>>>,
+    /// If this computer can do it.
+    wifi_direct: OnceCell<WifiDirect>,
+    /// Looks for receivers by Wi-Fi Direct.
+    search: RefCell<Option<Search>>,
+
     running: RefCell<Option<Running>>,
+    /// While the receiver plays a file by itself.
+    mpris: RefCell<Option<Mpris>>,
     /// From the running session's thread.
     messages: async_channel::Sender<Msg>,
 }
@@ -77,6 +104,7 @@ struct App {
 /// The part of a session that is not for show.
 struct Running {
     stopper: Stopper,
+    remote: Remote,
     /// Keeps the desktop from going to sleep.
     inhibitor: u32,
     /// The PIN dialog, the last one if there were several.
@@ -104,18 +132,30 @@ impl App {
             session: RefCell::default(),
             devices: RefCell::default(),
             discovery,
+            answers: RefCell::default(),
+            choices: RefCell::default(),
+            wifi_direct: OnceCell::new(),
+            search: RefCell::default(),
             running: RefCell::default(),
+            mpris: RefCell::default(),
             messages,
         });
         app.add_actions();
         app.connect_window();
         app.show();
         app.find_receivers();
-        app.ask_names();
+        app.ask_addresses(false);
+        app.find_wifi_direct();
 
         let a = app.clone();
         glib::timeout_add_seconds_local(1, move || {
             a.find_receivers();
+            glib::ControlFlow::Continue
+        });
+        let (a, mut round) = (app.clone(), 0);
+        glib::timeout_add_seconds_local(ASK_AGAIN, move || {
+            round = (round + 1) % ASK_SETTLED;
+            a.ask_addresses(round == 0);
             glib::ControlFlow::Continue
         });
         let a = app.clone();
@@ -141,8 +181,8 @@ impl App {
     }
 
     fn add_actions(self: &Rc<Self>) {
-        for (name, keys) in ACTIONS {
-            let keys: &[&str] = if keys.is_empty() { &[] } else { &[keys] };
+        for (name, key) in ACTIONS {
+            let keys: &[&str] = if key.is_empty() { &[] } else { &[key] };
             self.application.set_accels_for_action(name, keys);
         }
         self.application
@@ -156,14 +196,8 @@ impl App {
         self.application.add_action(&quit);
 
         self.add_action("share-screen", |app| app.start(Media::Screen));
-        self.add_action("play-video", |app| {
-            let (title, files) = (gettext("Play a Video"), gettext("Videos"));
-            app.choose_file(&title, &files, &VIDEO_TYPES, Media::Video);
-        });
-        self.add_action("play-music", |app| {
-            let (title, files) = (gettext("Play Music"), gettext("Music"));
-            app.choose_file(&title, &files, &MUSIC_TYPES, Media::Music);
-        });
+        self.add_action("play-video", App::choose_video);
+        self.add_action("play-music", App::choose_music);
         self.add_action("play-file", |app| {
             let file = app.home.borrow().file.clone();
             if let Some(file) = file {
@@ -175,11 +209,24 @@ impl App {
             app.show();
         });
         self.add_action("add-address", App::ask_address);
+        self.add_action("play-pause", App::play_or_pause);
+        self.add_action("skip-back", |app| {
+            app.seek(app.position().saturating_sub(SKIP));
+        });
+        self.add_action("skip-forward", |app| app.seek(app.position() + SKIP));
         self.add_action("stop", |app| app.stop());
-        self.add_action("try-again", |app| {
-            let session = app.session.borrow().clone();
-            if let Some(session) = session {
-                app.start_on(session.media, session.receiver);
+        self.add_action("try-again", App::try_again);
+        self.add_action("try-automatic", |app| {
+            let receiver = app.session.borrow().as_ref().map(|s| s.receiver.clone());
+            if receiver.is_some_and(|r| app.choose_method(&r, None)) {
+                app.try_again();
+            }
+        });
+        self.add_action("choose-other-file", |app| {
+            let kind = app.session.borrow().as_ref().map(|s| s.media.kind());
+            match kind {
+                Some(Kind::Audio) => app.choose_music(),
+                _ => app.choose_video(),
             }
         });
         self.add_action("copy-details", |app| {
@@ -199,22 +246,56 @@ impl App {
         let receiver = gio::SimpleAction::new_stateful("receiver", text, &"".to_variant());
         let app = self.clone();
         receiver.connect_activate(move |_, id| {
-            app.home.borrow_mut().chosen = id.and_then(glib::Variant::get);
+            let chosen = id.and_then(|id| app.receiver(id.str()?));
+            app.home.borrow_mut().chosen = chosen;
             app.show();
         });
         self.ui.window.add_action(&receiver);
         let remove = gio::SimpleAction::new("remove-address", text);
         let app = self.clone();
         remove.connect_activate(move |_, address| {
-            let address = address.and_then(glib::Variant::get::<String>);
-            app.remember(|s| s.added.retain(|a| Some(&a.address) != address.as_ref()));
-            // Another one can be preselected now.
-            if app.home.borrow().chosen == address {
-                app.home.borrow_mut().chosen = None;
+            if let Some(address) = address.and_then(glib::Variant::str) {
+                app.remember(|s| s.added.retain(|a| a.address != address));
+                app.answers.borrow_mut().remove(address);
+                app.find_receivers();
             }
-            app.find_receivers();
         });
         self.ui.window.add_action(&remove);
+        let method = gio::SimpleAction::new("choose-method", text);
+        let app = self.clone();
+        method.connect_activate(move |_, id| {
+            if let Some(receiver) = id.and_then(|id| app.receiver(id.str()?)) {
+                app.ask_method(&receiver);
+            }
+        });
+        self.ui.window.add_action(&method);
+
+        let seek = gio::SimpleAction::new("seek", Some(glib::VariantTy::DOUBLE));
+        let app = self.clone();
+        seek.connect_activate(move |_, to| {
+            let to = to.and_then(glib::Variant::get);
+            // Not a time if it is negative or too large.
+            if let Some(Ok(to)) = to.map(Duration::try_from_secs_f64) {
+                app.seek(to);
+            }
+        });
+        self.ui.window.add_action(&seek);
+
+        let nearby = gio::SimpleAction::new_stateful("look-nearby", None, &false.to_variant());
+        let app = self.clone();
+        nearby.connect_change_state(move |action, on| {
+            if let Some(on) = on.and_then(glib::Variant::get::<bool>) {
+                let on = app.look_nearby(on);
+                action.set_state(&on.to_variant());
+                app.home.borrow_mut().nearby = Some(if on { Nearby::On } else { Nearby::Off });
+                if let (Some(discovery), false) = (&app.discovery, on) {
+                    discovery.set_direct(Vec::new());
+                }
+                app.find_receivers();
+                app.show();
+            }
+        });
+        self.ui.window.add_action(&nearby);
     }
 
     fn add_action(self: &Rc<Self>, name: &str, run: impl Fn(&Rc<App>) + 'static) {
@@ -249,7 +330,7 @@ impl App {
             // Unlike a file opened from elsewhere, it was dropped with the
             // receiver in view.
             let file = app.home.borrow().file.clone();
-            if let (Some(file), true) = (file, app.can_start()) {
+            if let Some(file) = file.filter(|file| app.can_start(file.kind())) {
                 app.start(file);
             }
         });
@@ -270,21 +351,47 @@ impl App {
     fn show(&self) {
         // Copies: leaving the session's view comes back here.
         let (home, session) = (self.home.borrow().clone(), self.session.borrow().clone());
-        let selected = home.selected().map(Receiver::id).unwrap_or_default();
+        let selected = home.chosen.as_ref().map(Receiver::id).unwrap_or_default();
         self.ui
             .window
             .change_action_state("receiver", &selected.to_variant());
-        for name in ["share-screen", "play-video", "play-music", "play-file"] {
-            self.enable(name, self.can_start());
+        for (name, kind) in [
+            ("share-screen", Some(Kind::Screen)),
+            ("play-video", Some(Kind::Video)),
+            ("play-music", Some(Kind::Audio)),
+            ("play-file", home.file.as_ref().map(Media::kind)),
+        ] {
+            self.enable(name, kind.is_some_and(|kind| self.can_start(kind)));
         }
         let phase = session.as_ref().map(|s| &s.phase);
         let stoppable = !matches!(phase, None | Some(Phase::Stopping | Phase::Over(_)));
         self.enable("stop", stoppable);
-        self.enable("try-again", matches!(phase, Some(Phase::Over(_))));
+        let there = matches!(phase, Some(Phase::Playing | Phase::Reconnecting));
+        let playback = session.as_ref().and_then(|s| s.playback).filter(|_| there);
+        self.enable("play-pause", playback.is_some());
+        for name in ["seek", "skip-back", "skip-forward"] {
+            self.enable(name, playback.is_some_and(|p| p.seekable));
+        }
+        for name in ["try-again", "try-automatic", "choose-other-file"] {
+            self.enable(name, matches!(phase, Some(Phase::Over(_))));
+        }
         // It counts for the next session.
         self.enable("preferences", self.running.borrow().is_none());
         self.enable("add-address", phase.is_none());
         self.ui.show(&home, session.as_ref());
+        self.show_to_desktop(session.filter(|_| playback.is_some()));
+    }
+
+    /// Has the desktop's media controls show a file that the receiver plays.
+    fn show_to_desktop(&self, session: Option<Session>) {
+        let mut mpris = self.mpris.borrow_mut();
+        match (&*mpris, session) {
+            (Some(mpris), Some(session)) => mpris.show(&session),
+            (None, Some(session)) => {
+                *mpris = Mpris::new(&self.application, &self.ui.window, session);
+            }
+            (_, None) => *mpris = None,
+        }
     }
 
     fn enable(&self, action: &str, enabled: bool) {
@@ -304,31 +411,76 @@ impl App {
     // The receivers.
 
     fn find_receivers(&self) {
+        let before = self.home.borrow().clone();
         if let Some(discovery) = &self.discovery {
+            if let Some(search) = &*self.search.borrow() {
+                discovery.set_direct(search.peers());
+                self.home.borrow_mut().nearby = Some(if search.is_refused() {
+                    Nearby::NoWifi
+                } else {
+                    Nearby::On
+                });
+            }
             self.devices.replace(discovery.devices());
         }
         self.forget_found_addresses();
-        let receivers = model::receivers(&self.devices.borrow(), &self.settings.borrow().added);
-        if self.home.borrow().receivers == receivers {
+        let added = self.settings.borrow().added.clone();
+        let receivers = model::receivers(&self.devices.borrow(), &added, &self.answers.borrow());
+        self.home.borrow_mut().update(receivers);
+        self.choices
+            .borrow_mut()
+            .retain(|id, choice| !self.home.borrow_mut().choose(id, *choice));
+        if *self.home.borrow() == before {
             return;
         }
-        let was = self.home.borrow().selected().cloned();
-        self.home.borrow_mut().receivers = receivers;
         self.preselect();
         self.show();
-        if let (Some(was), None) = (was, self.home.borrow().selected()) {
+        let away = |home: &Home| home.chosen.as_ref().is_some_and(|r| r.away);
+        let home = self.home.borrow();
+        if let (Some(chosen), true, false) = (&home.chosen, away(&home), away(&before)) {
             self.ui
-                .announce(&gettext_with("{} is no longer available", &was.name));
+                .announce(&gettext_with("{} is no longer available", &chosen.name));
         }
     }
 
     fn preselect(&self) {
         let mut home = self.home.borrow_mut();
-        let was = home.selected().cloned();
-        home.preselect(self.settings.borrow().receiver.as_deref());
-        if let (None, Some(now)) = (was, home.selected()) {
+        let chosen = home.chosen.is_some();
+        home.preselect(&self.settings.borrow().receiver);
+        if let (false, Some(now)) = (chosen, &home.chosen) {
             self.ui.announce(&gettext_with("{} is selected", &now.name));
         }
+    }
+
+    /// The one that an action is about, by its id.
+    fn receiver(&self, id: &str) -> Option<Receiver> {
+        let home = self.home.borrow();
+        home.receivers.iter().find(|r| r.id() == id).cloned()
+    }
+
+    fn ask_method(self: &Rc<Self>, receiver: &Receiver) {
+        let (app, asked) = (self.clone(), receiver.clone());
+        let dialog = dialogs::method(receiver, move |method| {
+            app.choose_method(&asked, method);
+        });
+        dialog.present(Some(&self.ui.window));
+    }
+
+    /// Always connects to `receiver` with `method` from now on, or with what
+    /// suits best. Returns whether that is saved.
+    fn choose_method(&self, receiver: &Receiver, method: Option<Protocol>) -> bool {
+        let Some(device) = &receiver.device else {
+            return false;
+        };
+        if let Err(e) = choose_protocol(device, method, &Options::new()) {
+            eprintln!("crabplay: cannot save the method: {e}");
+            self.ui.toast(&gettext("The choice could not be saved"));
+            return false;
+        }
+        let id = receiver.id().to_owned();
+        self.choices.borrow_mut().insert(id, method);
+        self.find_receivers();
+        true
     }
 
     /// The receiver that the search found at an address the user added.
@@ -346,13 +498,13 @@ impl App {
                 continue;
             };
             let mut home = self.home.borrow_mut();
-            if home.chosen.as_ref() == Some(&address) {
-                home.chosen = Some(found.id().to_owned());
+            if home.chosen.as_ref().is_some_and(|r| r.id() == address) {
+                home.chosen = Some(found.clone());
             }
             self.remember(|s| {
                 s.added.retain(|a| a.address != address);
-                if s.receiver.as_ref() == Some(&address) {
-                    s.receiver = Some(found.id().to_owned());
+                if s.receiver.contains(&address) {
+                    s.receiver = found.ids;
                 }
             });
         }
@@ -369,40 +521,96 @@ impl App {
                     });
                 }
             });
-            // Before the search, which replaces it if it finds a name.
-            app.home.borrow_mut().chosen = Some(address);
             app.find_receivers();
+            // The search may have found it, too.
+            let added = app.receiver(&address).or_else(|| app.found_at(&address));
+            app.home.borrow_mut().chosen = added;
             app.show();
-            app.ask_names();
+            app.ask_addresses(false);
         });
         dialog.present(Some(&self.ui.window));
     }
 
-    /// Asks the receivers that the user added for their names: nobody knows
-    /// a TV by its address.
-    fn ask_names(self: &Rc<Self>) {
+    /// Asks who is at the addresses that the user added: where nobody has
+    /// answered, or at `all` of them.
+    fn ask_addresses(self: &Rc<Self>, all: bool) {
+        if self.running.borrow().is_some() {
+            return;
+        }
         let added = self.settings.borrow().added.clone();
-        for Added { address, .. } in added.into_iter().filter(|a| a.name.is_none()) {
+        for Added { address, name } in added {
+            let settled = self.answers.borrow().get(&address).map(Answer::is_settled);
+            if settled == Some(true) && !all {
+                continue;
+            }
             let app = self.clone();
             glib::spawn_future_local(async move {
                 let asked = address.clone();
-                let found =
-                    gio::spawn_blocking(move || crabplay_core::probe(&asked, &Options::new()));
-                // One that is off is asked again after it played something.
-                let Ok(Ok(Device { name, .. })) = found.await else {
-                    return;
-                };
-                app.remember(|s| {
-                    if let Some(added) = s.added.iter_mut().find(|a| a.address == address) {
-                        added.name = Some(name);
+                let answer = gio::spawn_blocking(move || probe(&asked, &Options::new()));
+                let device = answer.await.ok().and_then(Result::ok);
+                let new = device.as_ref().and_then(|d| model::name_at(d, &address));
+                if let Some(new) = new.filter(|new| name.as_deref() != Some(*new)) {
+                    if name.is_none() {
+                        app.ui.toast(&gettext_with("Found {}", new));
                     }
-                });
+                    app.remember(|s| {
+                        if let Some(added) = s.added.iter_mut().find(|a| a.address == address) {
+                            added.name = Some(new.to_owned());
+                        }
+                    });
+                }
+                // Not for one that was removed meanwhile.
+                if app
+                    .settings
+                    .borrow()
+                    .added
+                    .iter()
+                    .any(|a| a.address == address)
+                {
+                    let mut answers = app.answers.borrow_mut();
+                    answers.entry(address).or_default().update(device);
+                }
                 app.find_receivers();
             });
         }
     }
 
+    // Wi-Fi Direct.
+
+    fn find_wifi_direct(self: &Rc<Self>) {
+        let app = self.clone();
+        glib::spawn_future_local(async move {
+            if let Ok(Some(wifi)) = gio::spawn_blocking(WifiDirect::find).await {
+                app.wifi_direct.get_or_init(|| wifi);
+                app.home.borrow_mut().nearby = Some(Nearby::Off);
+                app.show();
+            }
+        });
+    }
+
+    /// Returns whether it looks for them now.
+    fn look_nearby(&self, on: bool) -> bool {
+        let wifi = self.wifi_direct.get().filter(|_| on);
+        let search = wifi.map(WifiDirect::search);
+        if let Some(Err(e)) = &search {
+            eprintln!("crabplay: cannot look for Miracast devices: {e}");
+            self.ui.toast(&gettext("The search did not start"));
+        }
+        self.search.replace(search.and_then(Result::ok));
+        self.search.borrow().is_some()
+    }
+
     // Files.
+
+    fn choose_video(self: &Rc<Self>) {
+        let (title, files) = (gettext("Play a Video"), gettext("Videos"));
+        self.choose_file(&title, &files, &VIDEO_TYPES, Media::Video);
+    }
+
+    fn choose_music(self: &Rc<Self>) {
+        let (title, files) = (gettext("Play Music"), gettext("Music"));
+        self.choose_file(&title, &files, &MUSIC_TYPES, Media::Music);
+    }
 
     /// Plays a file as what the user wants it to be, whatever its type says:
     /// a video's can be music as well.
@@ -429,12 +637,12 @@ impl App {
             .build();
         let app = self.clone();
         // The list may change while the user looks for the file.
-        let receiver = self.home.borrow().selected().cloned();
+        let receiver = self.home.borrow().chosen.clone();
         dialog.open(Some(&self.ui.window), gio::Cancellable::NONE, move |file| {
             // An error is the user closing the dialog.
             let path = file.ok().and_then(|f| app.path(&f));
             if let (Some(path), Some(receiver)) = (path, receiver) {
-                app.start_on(media(path), receiver);
+                app.start_on(media(path), receiver, None);
             }
         });
     }
@@ -489,28 +697,39 @@ impl App {
 
     // Sessions.
 
-    fn can_start(&self) -> bool {
-        self.home.borrow().selected().is_some() && self.running.borrow().is_none()
+    fn can_start(&self, kind: Kind) -> bool {
+        self.home.borrow().can_play(kind) && self.running.borrow().is_none()
     }
 
-    /// Sends `media` to the selected receiver.
+    /// Sends `media` to the chosen receiver.
     fn start(&self, media: Media) {
-        let receiver = self.home.borrow().selected().cloned();
+        let receiver = self.home.borrow().chosen.clone();
         if let Some(receiver) = receiver {
-            self.start_on(media, receiver);
+            self.start_on(media, receiver, None);
         }
     }
 
-    fn start_on(&self, media: Media, receiver: Receiver) {
+    /// Goes on with what ended.
+    fn try_again(self: &Rc<Self>) {
+        let session = self.session.borrow().clone();
+        if let Some(session) = session {
+            let place = session.place();
+            self.start_on(session.media, session.receiver, place);
+        }
+    }
+
+    /// Sends `media` to `receiver`, a file from the place `resume` if there is
+    /// one and the receiver can.
+    fn start_on(&self, media: Media, receiver: Receiver, resume: Option<Duration>) {
         // A file dialog can outlast the start of another session.
         if self.running.borrow().is_some() {
             return;
         }
         // It may have been found since the user chose its address.
         let found = receiver.address.as_deref().and_then(|a| self.found_at(a));
-        let receiver = found.unwrap_or(receiver);
-        self.home.borrow_mut().chosen = Some(receiver.id().to_owned());
-        self.remember(|s| s.receiver = Some(receiver.id().to_owned()));
+        let receiver = found.unwrap_or_else(|| self.home.borrow().latest(receiver));
+        self.home.borrow_mut().chosen = Some(receiver.clone());
+        self.remember(|s| s.receiver = receiver.ids.clone());
 
         // The laptop's own screen may go dark while it plays a file.
         let mut awake = gtk::ApplicationInhibitFlags::SUSPEND;
@@ -534,27 +753,32 @@ impl App {
         );
         self.running.replace(Some(Running {
             stopper: control.stopper,
+            remote: control.remote,
             inhibitor,
             pin: None,
         }));
-        // Its multicasts compete with the stream for the Wi-Fi.
+        // Their searches compete with the stream for the Wi-Fi.
+        self.look_nearby(false);
         if let Some(discovery) = &self.discovery {
             discovery.pause();
         }
         self.home.borrow_mut().file = None;
         let artwork = artwork(&media);
-        self.session
-            .replace(Some(Session::new(media, artwork, receiver)));
+        let mut session = Session::new(media, artwork, receiver);
+        session.resume = resume;
+        session.limit = Limit::of(&settings);
+        self.session.replace(Some(session));
         self.show();
     }
 
     fn options(&self, media: &Media, receiver: &Receiver, settings: &Settings) -> Options {
-        let devices = self.devices.borrow();
-        let mut options = match devices.iter().find(|d| d.is(receiver.id())) {
-            Some(device) => Options::new().to_device(device),
-            // An address, or it just went away.
-            None => Options::new().to(receiver.address.as_ref().unwrap_or(&receiver.name)),
+        let mut options = match (&receiver.address, &receiver.device) {
+            (None, Some(device)) => Options::new().to_device(device),
+            (address, _) => Options::new().to(address.as_ref().unwrap_or(&receiver.name)),
         };
+        if let Some(wifi) = self.wifi_direct.get() {
+            options = options.direct(wifi.link());
+        }
         if !settings.hardware_encoding {
             options = options.encoder(Encoder::X264);
         }
@@ -572,8 +796,13 @@ impl App {
     }
 
     fn handle(self: &Rc<Self>, msg: Msg) {
+        let mut resume = None;
         if let Some(session) = &mut *self.session.borrow_mut() {
             session.update(&msg);
+            resume = session.take_resume();
+        }
+        if let Some(place) = resume {
+            self.seek(place);
         }
         match msg {
             Msg::Pin(_, answer) => self.ask_pin(answer),
@@ -618,6 +847,31 @@ impl App {
         self.show();
     }
 
+    fn play_or_pause(self: &Rc<Self>) {
+        let playback = self.session.borrow().as_ref().and_then(|s| s.playback);
+        if let (Some(running), Some(playback)) = (&*self.running.borrow(), playback) {
+            // The receiver says when it has done so.
+            running
+                .remote
+                .set_playing(playback.state == PlayState::Paused);
+        }
+    }
+
+    /// Where the file is that plays.
+    fn position(&self) -> Duration {
+        let session = self.session.borrow();
+        session.as_ref().map(Session::position).unwrap_or_default()
+    }
+
+    fn seek(&self, to: Duration) {
+        if let (Some(running), Some(session)) =
+            (&*self.running.borrow(), &mut *self.session.borrow_mut())
+        {
+            running.remote.seek(session.seek(to));
+        }
+        self.show();
+    }
+
     fn stop(&self) {
         if let Some(running) = &mut *self.running.borrow_mut() {
             running.stopper.stop();
@@ -639,12 +893,17 @@ impl App {
         if let Some(discovery) = &self.discovery {
             discovery.resume();
         }
+        let nearby = self.home.borrow().nearby;
+        if matches!(nearby, Some(Nearby::On | Nearby::NoWifi)) {
+            let window = &self.ui.window;
+            window.change_action_state("look-nearby", &true.to_variant());
+        }
         let Some(mut session) = self.session.take() else {
             return self.quit_if_closed();
         };
         let mut news = None;
         if let Some(failure) = failure {
-            let (title, hint) = explain(failure.reason, &session.receiver.name);
+            let (title, hint) = session.explain(failure.reason);
             self.notify(&title, &hint);
             session.phase = Phase::Over(failure);
             self.session.replace(Some(session));
@@ -657,7 +916,7 @@ impl App {
             self.notify(&text, "");
             news = Some(text);
         }
-        self.ask_names();
+        self.ask_addresses(false);
         self.show();
         if let Some(text) = news {
             self.ui.toast(&text);
