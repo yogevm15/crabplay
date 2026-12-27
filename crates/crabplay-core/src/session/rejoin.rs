@@ -87,7 +87,9 @@ impl Rejoin {
             window,
             backoff: Backoff::DEFAULT,
             look_up: Arc::new(target::look_up),
-            connect: Arc::new(ways::connect),
+            connect: Arc::new(|target, wish, ctx| {
+                target::on_any_port(target, |t| ways::connect(t, wish, ctx))
+            }),
             ctx: ctx.clone(),
         }
     }
@@ -616,6 +618,24 @@ mod tests {
             d = b.next(d);
         }
         assert_eq!(seen, [1, 2, 4, 8, 16, 30, 30, 30]);
+    }
+
+    /// A receiver may announce a port at which nobody listens, and be lost.
+    #[test]
+    fn connects_again_at_the_other_port_that_it_announces() {
+        use crate::airplay::fake_mirror::{Behaviour, FakeMirror};
+        let tv = FakeMirror::start(Behaviour::default());
+        let mut device = crate::net::device::tests::lan_devices().remove(0);
+        let raop = device.airplay.clone().unwrap();
+        device.raop.insert(raop).endpoint.port = tv.addr.port();
+        let nobody = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let target = Target::airplay(nobody.local_addr().unwrap(), Some(device));
+        drop(nobody);
+        let ctx = Ctx::new(crate::storage::Storage::memory());
+        let rejoin = Rejoin::system(Duration::ZERO, &ctx);
+        // The fake refuses this kind of pairing: it was there.
+        let answer = (rejoin.connect)(&target, &WISH, &ctx).map(drop);
+        assert_eq!(answer.unwrap_err().kind(), ErrorKind::Auth);
     }
 
     #[test]
