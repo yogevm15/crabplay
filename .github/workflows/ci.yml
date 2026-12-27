@@ -97,10 +97,12 @@ jobs:
       - name: Start a receiver
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends avahi-daemon uxplay gstreamer1.0-libav gstreamer1.0-plugins-good
+          sudo apt-get install -y --no-install-recommends avahi-daemon uxplay gstreamer1.0-plugins-good gstreamer1.0-plugins-bad
           sudo systemctl start avahi-daemon
           # With -p 7000 it listens on 7001. It cannot reach the emulator to ask for the time, and must not mind.
           nohup uxplay -p 7000 -reset 0 -vs fakesink -as fakesink > uxplay.log 2>&1 &
+          sleep 5
+          nc -z localhost 7001 || { cat uxplay.log; exit 1; }
       # The release build: only there the shrinker could remove what Rust needs.
       - name: Share an emulator's screen
         uses: reactivecircus/android-emulator-runner@v2
