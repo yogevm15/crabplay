@@ -47,15 +47,15 @@ class Timeline(private val firstUs: Long, private val isReady: () -> Boolean) {
     }
 }
 
-/** Skips the pictures of a video that the phone decodes too slowly, so that the rest is on time. */
+/** Skips the pictures of a video that the phone plays too slowly, so that the rest is on time. */
 class LatePictures {
-    private var shownNs = 0L
+    /** When the last picture was drawn: drawing may be what is slow. */
+    var shownNs = 0L
 
     /** When to show the picture for [timeNs]; null: not at all, it is late and the last one is not old yet. */
     fun show(timeNs: Long, nowNs: Long): Long? {
         val earliest = nowNs - LATE_NS
         if (timeNs < earliest && nowNs - shownNs < Session.REPEAT_MS * 1_000_000) return null
-        shownNs = nowNs
         // An older time would hold up the sound: the core keeps the two together.
         return maxOf(timeNs, earliest)
     }
@@ -197,7 +197,10 @@ class VideoSession(context: Context, job: Job, options: Options) : FileSession(c
                     val now = System.nanoTime()
                     val showNs = late.show(timeNs, now)
                     codec.releaseOutputBuffer(i, showNs != null)
-                    showNs?.let(canvas::draw)
+                    if (showNs != null) {
+                        canvas.draw(showNs)
+                        late.shownNs = System.nanoTime()
+                    }
                     if (end) return
                     // The decoder does not catch up by itself; the sound does not wait for it.
                     if (now - timeNs > TOO_LATE_NS && moreKeyframes && !inputDone) {

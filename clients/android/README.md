@@ -13,7 +13,7 @@ A Kotlin app (Jetpack Compose, Material 3) on the Rust core through JNI
   encoder's picture with OpenGL (any codec the phone decodes; re-encoding
   also removes B-frames, which AirPlay mirroring cannot carry), audio
   decoded to PCM. It starts once the receiver is ready for pictures. A phone
-  too slow to decode it skips pictures; the sound goes on.
+  too slow for it skips pictures; the sound goes on.
 - **Play music**: decoded to PCM; the picture is a drawn title card with a
   progress bar.
 - Files shared from other apps ("Share" → CrabPlay) ask which receiver,

@@ -27,7 +27,11 @@ class TimingTest {
         return (0 until seconds * 60).mapNotNull { n ->
             val due = start + n * 1_000_000_000L / 60
             now = maxOf(now + (decodeMs * 1e6).toLong(), due)
-            late.show(due, now)?.also { now += (showMs * 1e6).toLong() }?.let { due to it }
+            late.show(due, now)?.let {
+                now += (showMs * 1e6).toLong()
+                late.shownNs = now
+                due to it
+            }
         }
     }
 
@@ -54,5 +58,12 @@ class TimingTest {
         assertTrue("${times.size}", times.size < 60 * 15)
         // It takes 22 ms for every 16.7 of the video.
         assertEquals(60 * 60 * .022, (times.last() - times.first()) / 1e9, .2)
+    }
+
+    @Test
+    fun `a phone very slow to show pictures still skips the rest`() {
+        val shown = play(seconds = 12, decodeMs = 5.0, showMs = 200.0)
+        assertTrue("${shown.size}", shown.size in 30..60)
+        assertTrue(shown.all { (due, time) -> time - due < 200_000_000 })
     }
 }
