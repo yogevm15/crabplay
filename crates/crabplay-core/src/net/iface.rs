@@ -2,6 +2,8 @@
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 
+use if_addrs::IfAddr;
+
 use crate::error::{Error, Result};
 
 /// The local address the OS would use to reach `peer`. Connecting a UDP
@@ -26,6 +28,18 @@ pub fn local_addr_for(peer: IpAddr) -> Result<IpAddr> {
         )));
     }
     Ok(local)
+}
+
+/// Whether `peer` is on the network of the interface with the address
+/// `local`.
+pub fn is_neighbour(local: IpAddr, peer: IpAddr) -> bool {
+    let interfaces = if_addrs::get_if_addrs().unwrap_or_default();
+    let own = interfaces.into_iter().find(|i| i.ip() == local);
+    match (own.map(|i| i.addr), peer) {
+        (Some(IfAddr::V4(own)), IpAddr::V4(peer)) => own.ip & own.netmask == peer & own.netmask,
+        (Some(IfAddr::V6(own)), IpAddr::V6(peer)) => own.ip & own.netmask == peer & own.netmask,
+        _ => false,
+    }
 }
 
 /// The IPv4 address of the default-route interface.
@@ -89,6 +103,14 @@ mod tests {
     fn loopback_reaches_loopback() {
         let a = local_addr_for(IpAddr::V4(Ipv4Addr::LOCALHOST)).unwrap();
         assert!(a.is_loopback());
+    }
+
+    #[test]
+    fn neighbours_share_the_network() {
+        let here = IpAddr::from([127, 0, 0, 1]);
+        assert!(is_neighbour(here, [127, 9, 9, 9].into()));
+        assert!(!is_neighbour(here, [192, 0, 2, 1].into()));
+        assert!(!is_neighbour([192, 0, 2, 1].into(), here));
     }
 
     fn interface(ip: [u8; 4], up: bool, is_p2p: bool) -> if_addrs::Interface {

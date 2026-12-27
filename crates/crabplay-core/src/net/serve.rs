@@ -24,6 +24,8 @@ use crate::crypto::ring::random_array;
 use crate::error::{Error, Result};
 use crate::net::http::{Conn, Headers, Request, Response, Version};
 use crate::net::iface;
+use crate::net::target::Target;
+use crate::types::Protocol;
 use crate::util::hex;
 use crate::util::stop::Stop;
 use crate::util::thread::join_until;
@@ -125,13 +127,28 @@ pub struct Resource {
 }
 
 struct Shared {
-    receiver: IpAddr,
+    /// The receiver, and where it reaches the server.
+    receiver: Target,
+    addr: SocketAddr,
     resources: Mutex<HashMap<String, Arc<Resource>>>,
     asked: AtomicBool,
     stop: Stop,
 }
 
 impl Shared {
+    /// Whether `from` is the receiver, or belongs to it. A TV may have several
+    /// addresses, for Ethernet and Wi-Fi, and not use the one it was found
+    /// at. The speakers of a Google Cast group may fetch on their own; nobody
+    /// says which they are, only that they are on the same network.
+    fn knows(&self, from: IpAddr) -> bool {
+        let found = self.receiver.receiver.as_ref();
+        let group = self.receiver.protocol == Protocol::Cast
+            && found.is_some_and(|r| r.cast.as_ref().is_some_and(|c| c.group));
+        from == self.receiver.addr.ip()
+            || found.is_some_and(|r| r.addrs().contains(&from))
+            || group && iface::is_neighbour(self.addr.ip(), from)
+    }
+
     fn resources(&self) -> MutexGuard<'_, HashMap<String, Arc<Resource>>> {
         self.resources.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -139,20 +156,21 @@ impl Shared {
 
 /// The server. Dropping it ends the responses under way.
 pub struct MediaServer {
-    addr: SocketAddr,
     shared: Arc<Shared>,
     listener: Option<JoinHandle<()>>,
 }
 
 impl MediaServer {
     /// Listens where `receiver` can reach it.
-    pub fn start(receiver: IpAddr) -> Result<MediaServer> {
+    pub fn start(receiver: &Target) -> Result<MediaServer> {
         let failed = |e| Error::io("listen for the receiver", e);
-        let listener = TcpListener::bind((iface::local_addr_for(receiver)?, 0)).map_err(failed)?;
+        let local = iface::local_addr_for(receiver.addr.ip())?;
+        let listener = TcpListener::bind((local, 0)).map_err(failed)?;
         listener.set_nonblocking(true).map_err(failed)?;
         let addr = listener.local_addr().map_err(failed)?;
         let shared = Arc::new(Shared {
-            receiver,
+            receiver: receiver.clone(),
+            addr,
             resources: Mutex::default(),
             asked: AtomicBool::new(false),
             stop: Stop::new(),
@@ -163,7 +181,6 @@ impl MediaServer {
             .spawn(move || listen(&listener, &s))
             .map_err(failed)?;
         Ok(MediaServer {
-            addr,
             shared,
             listener: Some(thread),
         })
@@ -178,13 +195,17 @@ impl MediaServer {
     )]
     pub fn add(&self, resource: Resource, extension: &str) -> Result<String> {
         let path = format!("/{}.{extension}", hex::encode(&random_array::<16>()?));
-        let url = format!("http://{}{path}", self.addr);
+        let url = format!("http://{}{path}", self.shared.addr);
         self.shared.resources().insert(path, Arc::new(resource));
         Ok(url)
     }
 
     /// Whether the receiver asked for anything yet. If not, something between
     /// the two, such as a firewall, may be in the way.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no protocol that plays files is there yet")
+    )]
     pub fn asked(&self) -> bool {
         self.shared.asked.load(Ordering::Relaxed)
     }
@@ -214,7 +235,7 @@ fn listen(listener: &TcpListener, shared: &Arc<Shared>) {
             }
         };
         connections.retain(|c| !c.is_finished());
-        if from.ip() != shared.receiver {
+        if !shared.knows(from.ip()) {
             debug!("media server: {} is not the receiver", from.ip());
             continue;
         }
@@ -483,13 +504,28 @@ fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::net::receiver::{tests::cast, Receiver};
+    use crate::net::target::Place;
     use std::sync::mpsc;
 
-    const LOCALHOST: IpAddr = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+    /// A receiver at this address, whose record lists `others`, too.
+    fn receiver(ip: [u8; 4], others: &[[u8; 4]]) -> Target {
+        let mut cast = cast("TV", &IpAddr::from(ip).to_string());
+        cast.endpoint
+            .addrs
+            .extend(others.iter().map(|ip| IpAddr::from(*ip)));
+        let found = Receiver {
+            cast: Some(cast),
+            ..Receiver::default()
+        };
+        Place::Found(Box::new(found))
+            .target(Protocol::Cast)
+            .unwrap()
+    }
 
     /// A server for the tests' own address with `body` on it, and the path.
     fn serve(body: impl Body + 'static, headers: &[(&str, &str)]) -> (MediaServer, String) {
-        let server = MediaServer::start(LOCALHOST).unwrap();
+        let server = MediaServer::start(&receiver([127, 0, 0, 1], &[])).unwrap();
         let mut resource = Resource {
             body: Arc::new(body),
             headers: Headers::new(),
@@ -498,13 +534,13 @@ mod tests {
             resource.headers.set(*name, *value);
         }
         let url = server.add(resource, "mp4").unwrap();
-        let host = format!("http://{}", server.addr);
+        let host = format!("http://{}", server.shared.addr);
         let path = url.strip_prefix(&host).unwrap().to_owned();
         (server, path)
     }
 
     fn connect(server: &MediaServer) -> Conn<TcpStream> {
-        let socket = TcpStream::connect(server.addr).unwrap();
+        let socket = TcpStream::connect(server.shared.addr).unwrap();
         let timeout = Some(Duration::from_secs(20));
         socket.set_read_timeout(timeout).unwrap();
         Conn::new(socket)
@@ -625,7 +661,7 @@ mod tests {
     #[test]
     fn only_the_receiver_is_answered() {
         let (server, _) = serve(Stream::new("x", false).0, &[]);
-        let other = MediaServer::start([127, 0, 0, 2].into()).unwrap();
+        let other = MediaServer::start(&receiver([127, 0, 0, 2], &[])).unwrap();
         assert_ne!(raw(&server, "GET / HTTP/1.0\r\n\r\n"), "");
         let mut stranger = connect(&other).into_parts().0;
         // It may be gone before it could ask.
@@ -634,6 +670,19 @@ mod tests {
         let _ = stranger.read_to_end(&mut answer);
         assert_eq!(answer, b"");
         assert!(!other.asked());
+    }
+
+    #[test]
+    fn a_receiver_may_have_several_addresses() {
+        let tv = receiver([127, 0, 0, 2], &[[127, 0, 0, 1]]);
+        let mut group = receiver([127, 0, 0, 2], &[]);
+        let found = group.receiver.as_mut().unwrap();
+        found.cast.as_mut().unwrap().group = true;
+        for receiver in [tv, group] {
+            let server = MediaServer::start(&receiver).unwrap();
+            assert_ne!(raw(&server, "GET / HTTP/1.0\r\n\r\n"), "");
+            assert!(server.asked());
+        }
     }
 
     #[test]
@@ -722,7 +771,7 @@ mod tests {
         let _silent = connect(&server);
         std::thread::sleep(Duration::from_millis(200));
         assert!(dropped.try_recv().is_err());
-        let addr = server.addr;
+        let addr = server.shared.addr;
         let start = Instant::now();
         drop(server);
         assert!(start.elapsed() < STOP_WAIT, "{:?}", start.elapsed());

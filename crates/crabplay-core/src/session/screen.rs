@@ -256,7 +256,8 @@ mod tests {
                 source: Box::new(source),
                 keyframe,
             };
-            play_with(opts, frames, &connect, &ways::connect_player, &ctx, &rejoin)
+            let connect_player = |t: &Target| ways::connect_player(t, &ctx);
+            play_with(opts, frames, &connect, &connect_player, &ctx, &rejoin)
         });
         let t0 = Instant::now();
         while fake.rec().video.len() < 10 {

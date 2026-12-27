@@ -126,7 +126,7 @@ fn soak() {
                 keyframe: hurry,
             },
             &connect,
-            &ways::connect_player,
+            &|t| ways::connect_player(t, &ctx),
             &ctx,
             &rejoin,
         )

@@ -9,7 +9,7 @@ use super::rejoin::{is_loss, Backoff};
 use super::ways::{self, How};
 use super::{connect_all, receiver_failed, resolve_all, PlayerConnector};
 use crate::ctx::Ctx;
-use crate::error::{Error, ErrorKind, Result};
+use crate::error::{Error, Result};
 use crate::events::{
     ConnectedEvent, EndInfo, EndReason, Event, ReceiverEnd, ReceiverEndInfo, ReceiverState,
     ReceiverStats,
@@ -85,7 +85,7 @@ impl Remote {
 
 /// Has the receiver `to` play `item`, until it ends.
 pub fn play_item(item: &Item, to: &[Wanted], opts: &FileOptions, ctx: &Ctx) -> Result<()> {
-    play_item_with(item, to, opts, &ways::connect_player, ctx)
+    play_item_with(item, to, opts, &|t| ways::connect_player(t, ctx), ctx)
 }
 
 /// [`play_item`] with the connector given: the tests use fakes.
@@ -132,26 +132,19 @@ pub(super) fn load<'a>(
     item: &'a Item,
     connect: PlayerConnector<'_>,
 ) -> Result<Loaded<'a>> {
-    let (mut player, addr) = target::reach(target, |t| Ok((connect(t)?, t.addr.ip())))?;
-    let server = MediaServer::start(addr)?;
-    let Err(e) = player.load(item, &server, Duration::ZERO) else {
-        return Ok(Loaded {
-            player,
-            server,
-            item,
-        });
-    };
-    if let Err(e) = player.stop() {
-        debug!("{}: stop: {e}", player.name());
+    let (mut player, reached) = target::reach(target, |t| Ok((connect(t)?, t.clone())))?;
+    let server = MediaServer::start(&reached)?;
+    if let Err(e) = player.load(item, &server, Duration::ZERO) {
+        if let Err(e) = player.stop() {
+            debug!("{}: stop: {e}", player.name());
+        }
+        return Err(e);
     }
-    // Before it refuses a file, it looks at it.
-    if e.kind() == ErrorKind::Unsupported && !server.asked() {
-        let blocked = format!("{} cannot reach this computer", player.name());
-        return Err(Error::unsupported(blocked)
-            .with_code("blocked")
-            .with_source(e));
-    }
-    Err(e)
+    Ok(Loaded {
+        player,
+        server,
+        item,
+    })
 }
 
 /// Lets the file play, and says how it ended.
@@ -288,6 +281,7 @@ fn reconnect(player: &mut dyn Player, loss: Error, window: Duration, ctx: &Ctx) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::ErrorKind;
     use crate::events::Events;
     use crate::net::http::{Conn, Headers, Request, Version};
     use crate::net::receiver::{self, tests::cast};
@@ -313,6 +307,8 @@ mod tests {
         unreachable: u32,
         /// It plays no file.
         refuses: bool,
+        /// It cannot reach this computer.
+        blocked: bool,
         /// It loads until it is stopped.
         hesitates: bool,
         /// The commands it got.
@@ -326,6 +322,7 @@ mod tests {
                 position: Duration::ZERO,
                 unreachable: 0,
                 refuses: false,
+                blocked: false,
                 hesitates: false,
                 log: Vec::new(),
             }
@@ -378,13 +375,17 @@ mod tests {
             let body = item.file.clone();
             let url = server.add(Resource { body, headers }, item.contents.extension())?;
             assert!(url.ends_with(".mp4"), "{url}");
-            let mut start = [0; 4];
-            item.file.open(0)?.read_exact(&mut start)?;
-            assert_eq!(fetch(&url), start);
             let mut tv = self.command(format!("load {}", at.as_secs()))?;
             if tv.refuses {
                 return Err(Error::unsupported("no player for it"));
             }
+            if tv.blocked {
+                let e = Error::unsupported("it cannot reach this computer");
+                return Err(e.with_code("blocked"));
+            }
+            let mut start = [0; 4];
+            item.file.open(0)?.read_exact(&mut start)?;
+            assert_eq!(fetch(&url), start);
             if tv.hesitates {
                 while !self.stop.requested() {
                     std::thread::sleep(Duration::from_millis(10));
@@ -483,6 +484,10 @@ mod tests {
 
         fn refuse(&self) {
             self.lock().unwrap().refuses = true;
+        }
+
+        fn block(&self) {
+            self.lock().unwrap().blocked = true;
         }
 
         fn hesitate(&self) {
@@ -730,12 +735,12 @@ mod tests {
     /// Fails to load the file, after something happened.
     struct Refuses<F>(F);
 
-    impl<F: FnMut(&Item, &MediaServer) -> Error + Send> Player for Refuses<F> {
+    impl<F: FnMut() -> Error + Send> Player for Refuses<F> {
         fn name(&self) -> &str {
             "Fake TV"
         }
-        fn load(&mut self, item: &Item, server: &MediaServer, _: Duration) -> Result<()> {
-            Err(self.0(item, server))
+        fn load(&mut self, _: &Item, _: &MediaServer, _: Duration) -> Result<()> {
+            Err(self.0())
         }
         fn set_playing(&mut self, _: bool) -> Result<()> {
             unreachable!()
@@ -754,31 +759,23 @@ mod tests {
         }
     }
 
+    /// Only the player knows why: a receiver that refuses a file by its type
+    /// alone does not ask for it either.
     #[test]
     fn a_refused_file_is_told_from_a_blocked_connection() {
-        let refused = || Error::unsupported("no player for it");
-        let plays = |fetches: bool| {
-            let connect = |_: &Target| {
-                let refuse = move |item: &Item, server: &MediaServer| {
-                    let resource = Resource {
-                        body: item.file.clone(),
-                        headers: Headers::new(),
-                    };
-                    let url = server.add(resource, "mp4").unwrap();
-                    if fetches {
-                        fetch(&url);
-                    }
-                    refused()
-                };
-                Ok(Box::new(Refuses(refuse)) as _)
+        for code in [None, Some("blocked")] {
+            let refuse = move || {
+                let e = Error::unsupported("no");
+                match code {
+                    Some(code) => e.with_code(code),
+                    None => e,
+                }
             };
+            let connect = |_: &Target| Ok(Box::new(Refuses(refuse)) as _);
             let (result, _) = play_on(&options(), ctx(), &connect);
             let e = result.unwrap_err();
-            assert_eq!(e.kind(), ErrorKind::Unsupported);
-            e.code()
-        };
-        assert_eq!(plays(true), None);
-        assert_eq!(plays(false), Some("blocked"));
+            assert_eq!((e.kind(), e.code()), (ErrorKind::Unsupported, code));
+        }
     }
 
     #[test]
@@ -787,7 +784,7 @@ mod tests {
         let stop = ctx.stop.clone();
         let connect = move |_: &Target| {
             let stop = stop.clone();
-            let refuse = move |_: &Item, _: &MediaServer| {
+            let refuse = move || {
                 stop.request();
                 Error::closed("stopped")
             };

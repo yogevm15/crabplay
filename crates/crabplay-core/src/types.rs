@@ -334,7 +334,9 @@ pub trait Player: Send {
 
     /// Plays `item` from `at` on, from a URL of `server`: the file as it is,
     /// or converted. [`Unsupported`](crate::ErrorKind::Unsupported): the
-    /// receiver refused every form of it.
+    /// receiver refused every form of it, or there is none for it. With the
+    /// code `blocked`: it took a URL but never [asked](MediaServer::asked) for
+    /// the file, so a firewall may be in the way.
     fn load(&mut self, item: &Item, server: &MediaServer, at: Duration) -> Result<()>;
 
     fn set_playing(&mut self, on: bool) -> Result<()>;

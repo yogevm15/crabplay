@@ -13,9 +13,10 @@ use crate::error::{ErrorKind, Result};
 use crate::media::clock::{MediaClock, SessionClock, Tolerance};
 use crate::media::item::{AudioTrack, Contents, Item, VideoTrack};
 use crate::net::serve::{Body, MediaServer};
+use crate::net::target::Target;
 use crate::storage::Storage;
 use crate::types::{
-    AudioInfo, EncodedFrame, KeyframeNeed, PlayState, Playback, Player, Sink, SinkStatus,
+    AudioInfo, EncodedFrame, KeyframeNeed, PlayState, Playback, Player, Protocol, Sink, SinkStatus,
     TrackKind, VideoCodec, VideoInfo, VideoProgress, Wish, PCM_FRAME, VIDEO_CLOCK_RATE,
 };
 use crate::util::ratio::Ratio;
@@ -365,6 +366,9 @@ pub trait Renderer {
     fn come_back(&self);
     /// From now on it refuses every file.
     fn refuse(&self);
+    /// From now on it cannot reach this computer, whose firewall is in the
+    /// way: it takes the URL of a file, but fetches nothing.
+    fn block(&self);
     /// From now on it takes forever to load a file.
     fn hesitate(&self);
 }
@@ -417,6 +421,7 @@ pub fn player<R: Renderer>(start: impl Fn() -> R) {
     leaves_others_alone(&start());
     comes_back_after_a_loss(&start());
     says_that_a_file_is_refused(&start());
+    says_that_it_is_blocked(&start());
     gives_up_when_stopped(&start());
 }
 
@@ -430,9 +435,14 @@ struct Playing {
 
 impl Playing {
     fn connect(receiver: &impl Renderer, ctx: &Ctx) -> Playing {
+        let here = Target {
+            protocol: Protocol::Cast,
+            addr: ([127, 0, 0, 1], 0).into(),
+            receiver: None,
+        };
         Playing {
             player: receiver.connect(ctx).unwrap(),
-            server: MediaServer::start([127, 0, 0, 1].into()).unwrap(),
+            server: MediaServer::start(&here).unwrap(),
         }
     }
 
@@ -537,6 +547,16 @@ fn says_that_a_file_is_refused(receiver: &impl Renderer) {
     let mut playing = Playing::connect(receiver, &ctx());
     let e = playing.load(Duration::ZERO).unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Unsupported, "{e:?}");
+    assert_ne!(e.code(), Some("blocked"), "{e:?}");
+    playing.stop();
+}
+
+fn says_that_it_is_blocked(receiver: &impl Renderer) {
+    receiver.block();
+    let mut playing = Playing::connect(receiver, &ctx());
+    let e = playing.load(Duration::ZERO).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Unsupported, "{e:?}");
+    assert_eq!(e.code(), Some("blocked"), "{e:?}");
     playing.stop();
 }
 
