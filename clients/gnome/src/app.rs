@@ -332,19 +332,20 @@ impl App {
         }
     }
 
+    /// The receiver that the search found at an address the user added.
+    fn found_at(&self, address: &str) -> Option<Receiver> {
+        let devices = self.devices.borrow();
+        let mut there = devices.iter().filter(|d| is_at(d, address));
+        there.find_map(Receiver::found)
+    }
+
     /// An address the user added is of no use once its receiver is found.
     fn forget_found_addresses(&self) {
-        let devices = self.devices.borrow();
-        let settings = self.settings.borrow();
-        let found: Vec<(String, String)> = devices
-            .iter()
-            .filter(|d| d.plays_video())
-            .flat_map(|d| settings.added.iter().map(move |a| (&a.address, d)))
-            .filter(|(address, device)| is_at(device, address))
-            .map(|(address, device)| (address.clone(), device.name.clone()))
-            .collect();
-        drop(settings);
-        for (address, name) in found {
+        let added = self.settings.borrow().added.clone();
+        for Added { address, .. } in added {
+            let Some(Receiver { name, .. }) = self.found_at(&address) else {
+                continue;
+            };
             let mut home = self.home.borrow_mut();
             if home.chosen.as_ref() == Some(&address) {
                 home.chosen = Some(name.clone());
@@ -505,6 +506,9 @@ impl App {
         if self.running.borrow().is_some() {
             return;
         }
+        // It may have been found since the user chose its address.
+        let found = receiver.address.as_deref().and_then(|a| self.found_at(a));
+        let receiver = found.unwrap_or(receiver);
         self.home.borrow_mut().chosen = Some(receiver.id().to_owned());
         self.remember(|s| s.receiver = Some(receiver.id().to_owned()));
 

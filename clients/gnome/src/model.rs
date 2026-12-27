@@ -65,6 +65,18 @@ pub struct Receiver {
 }
 
 impl Receiver {
+    /// `None` if it takes no pictures.
+    pub fn found(device: &Device) -> Option<Receiver> {
+        let airplay = device.airplay.as_ref().filter(|a| a.mirroring)?;
+        // Some announce that they show a PIN as a password.
+        let protected = airplay.pin || airplay.password;
+        Some(Receiver {
+            name: device.name.clone(),
+            needs_pin: protected && airplay.paired != Some(true),
+            address: None,
+        })
+    }
+
     /// What it is chosen, remembered and connected by.
     pub fn id(&self) -> &str {
         self.address.as_deref().unwrap_or(&self.name)
@@ -73,19 +85,7 @@ impl Receiver {
 
 /// The receivers that take pictures, by name, then the `added` ones.
 pub fn receivers(found: &[Device], added: &[Added]) -> Vec<Receiver> {
-    let mut list: Vec<Receiver> = found
-        .iter()
-        .filter_map(|d| {
-            let airplay = d.airplay.as_ref().filter(|a| a.mirroring)?;
-            // Some announce that they show a PIN as a password.
-            let protected = airplay.pin || airplay.password;
-            Some(Receiver {
-                name: d.name.clone(),
-                needs_pin: protected && airplay.paired != Some(true),
-                address: None,
-            })
-        })
-        .collect();
+    let mut list: Vec<Receiver> = found.iter().filter_map(Receiver::found).collect();
     list.sort_by_cached_key(|r| r.name.to_lowercase());
     list.extend(added.iter().map(|a| Receiver {
         name: a.name.as_ref().unwrap_or(&a.address).clone(),
