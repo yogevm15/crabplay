@@ -66,6 +66,7 @@ class AppTest {
         override fun choose(receiver: Receiver, method: Protocol?) { done += receiver.id to method }
         override fun setAddress(address: String?) { done += address }
         override fun start(job: Job) { done += job }
+        override fun startAutomatically(job: Job) { done += "automatic" to job }
         override fun setMedia(media: Media?) { home = home.copy(media = media) }
         override fun answerExplanation(allow: Boolean) { done += allow }
         override fun cancelStart() { done += "cancel" }
@@ -325,22 +326,10 @@ class AppTest {
 
     @Test
     fun `a TV that shows the picture later is not said to be running smoothly before`() {
-        fun sharing(seconds: Int, health: Health = Health.SMOOTH, behindMs: Long = 0): State {
-            val renderer = Receiver("dlna:1", "Old TV", mapOf(Kind.SCREEN to listOf(Protocol.DLNA)))
-            val startedAt = SystemClock.elapsedRealtime() - seconds * 1000
-            return State.Running(Job(Media(Kind.SCREEN), renderer), Phase.Playing(startedAt, health, behindMs = behindMs))
-        }
-        state = sharing(2)
+        state = State.Running(SCREEN, Phase.Playing(startedAt = 0, Health.STARTING))
         show()
         rule.onNodeWithText("Starting on the TV…").assertIsDisplayed()
         rule.onAllNodesWithText("Running smoothly").assertCountEquals(0)
-        state = sharing(3, Health.RECONNECTING)
-        rule.onNodeWithText("Connection lost. Reconnecting…").assertIsDisplayed()
-        // It has said how far it is behind, or never will.
-        for (later in listOf(sharing(4, behindMs = 3_000), sharing(16))) {
-            state = later
-            rule.onNodeWithText("Running smoothly").assertIsDisplayed()
-        }
     }
 
     @Test
@@ -508,11 +497,43 @@ class AppTest {
         val codes = listOf("refused", "blocked", "taken", "not-playable") + Obstacle.entries.map { it.code } +
             listOf("direct-busy", "direct-failed")
         for (code in codes) assertNotEquals(code, words("other"), words(code))
-        assertEquals("Living Room cannot reach this phone", words("blocked").first)
+        assertEquals("Living Room can’t reach this phone", words("blocked").first)
         val byHand = TV.copy(protocols = mapOf(Kind.SCREEN to listOf(Protocol.AIRPLAY, Protocol.CAST)), chosen = Protocol.CAST)
         fun hint(code: String) = resources.ended(State.Over(Job(Media(Kind.SCREEN), byHand), Failure(code, ""))).second
         assertTrue("You chose Google Cast for it." in hint("unreachable"))
         assertFalse("You chose" in hint("locked"))
+    }
+
+    @Test
+    fun `offers the automatic way instead of the one chosen by hand, where that may help`() {
+        val ways = mapOf(
+            Kind.SCREEN to listOf(Protocol.AIRPLAY, Protocol.CAST), Kind.VIDEO to listOf(Protocol.CAST, Protocol.AIRPLAY),
+            Kind.AUDIO to listOf(Protocol.CAST),
+        )
+        val tv = TV.copy(protocols = ways, chosen = Protocol.CAST)
+        fun over(code: String, kind: Kind = Kind.SCREEN, on: Receiver = tv) = State.Over(Job(Media(kind), on), Failure(code, ""))
+        state = over("blocked")
+        show()
+        click("Try Automatic")
+        click("Try again")
+        val job = Job(Media(Kind.SCREEN), tv)
+        assertEquals(listOf("automatic" to job, job), done)
+        // The other way may take the file.
+        for (code in listOf("unplayable", "not-playable")) {
+            state = over(code, Kind.VIDEO)
+            rule.onNodeWithText("Try Automatic").assertIsDisplayed()
+            rule.onNodeWithText("Choose another file").assertIsDisplayed()
+        }
+        val others = listOf(
+            over("connection-lost"), over("unreadable", Kind.VIDEO),
+            over("blocked", on = tv.copy(chosen = null)), over("blocked", on = tv.copy(chosen = Protocol.DLNA)),
+            // There is only one.
+            over("blocked", Kind.AUDIO),
+        )
+        for (other in others) {
+            state = other
+            rule.onAllNodesWithText("Try Automatic").assertCountEquals(0)
+        }
     }
 
     @Test

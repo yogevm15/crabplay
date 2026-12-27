@@ -164,23 +164,29 @@ abstract class Session(
     protected fun sleepUntil(timeNs: Long): Boolean =
         !over.await(timeNs - System.nanoTime(), TimeUnit.NANOSECONDS)
 
-    /** Reports how it goes, and has [encoder] adapt to it, until [done] or the session is over. */
+    /** Reports how it goes, and has [encoder] adapt to it, until [done] or the session is over. A file starts at [fromMs]. */
     protected fun monitor(
-        encoder: Encoder, durationMs: Long? = null, silent: Boolean = false, done: () -> Boolean = { false },
+        encoder: Encoder, fromMs: Long = 0, durationMs: Long? = null, silent: Boolean = false,
+        done: () -> Boolean = { false },
     ) {
-        val meter = Meter()
+        val meter = Meter(Native.streamProtocol(stream)?.let(Protocol::of))
         var startedAt = 0L
         while (!done() && !over.await(500, TimeUnit.MILLISECONDS)) {
             val stats = Native.streamStats(stream) ?: return
             if (startedAt == 0L) {
                 if (stats[0] == 0L) continue // still connecting
-                startedAt = SystemClock.elapsedRealtime() - stats[0]
+                startedAt = SystemClock.elapsedRealtime() - stats[0] - fromMs
                 remember()
             }
             val (health, rates) = meter.next(stats, SystemClock.elapsedRealtime())
             encoder.quality = meter.quality
             if (health != Health.RECONNECTING) asks = false
-            report(Phase.Playing(startedAt, if (asks) Health.ASKS else health, rates, durationMs, silent, behindMs = stats[5]))
+            report(
+                Phase.Playing(
+                    startedAt, if (asks) Health.ASKS else health, rates, durationMs, silent,
+                    behindMs = stats[5], seenMs = fromMs + meter.seenMs,
+                ),
+            )
         }
     }
 

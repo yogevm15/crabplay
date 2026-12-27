@@ -30,9 +30,11 @@ import androidx.core.content.IntentCompat
 import androidx.core.net.toUri
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
 import io.github.crabplay.ui.App
 import io.github.crabplay.ui.AppActions
 import io.github.crabplay.ui.CrabPlayTheme
+import kotlinx.coroutines.launch
 
 /**
  * Shows the app and asks Android for what a session needs: permissions, a
@@ -150,9 +152,20 @@ class MainActivity : ComponentActivity() {
 
     private val actions = object : AppActions {
         override fun select(receiver: Receiver) = model.select(receiver)
-        override fun choose(receiver: Receiver, method: Protocol?) = model.choose(receiver, method)
+        override fun choose(receiver: Receiver, method: Protocol?) {
+            model.choose(receiver, method)
+        }
         override fun setAddress(address: String?) = model.setAddress(address)
         override fun start(job: Job) = ask(job)
+
+        override fun startAutomatically(job: Job) {
+            lifecycleScope.launch {
+                // What it needs was about the other method.
+                val receiver = job.receiver.copy(chosen = null, needs = emptyMap())
+                if (model.choose(receiver, null).await()) ask(job.copy(receiver = receiver))
+            }
+        }
+
         override fun setMedia(media: Media?) = model.setMedia(media)
         override fun answerExplanation(allow: Boolean) = this@MainActivity.answerExplanation(allow)
         override fun cancelStart() = model.cancel()

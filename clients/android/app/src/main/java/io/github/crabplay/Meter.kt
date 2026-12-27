@@ -1,7 +1,10 @@
 package io.github.crabplay
 
-/** Turns the running totals of [Native.streamStats] into what goes on now, and how to go on. */
-class Meter {
+/**
+ * Turns the running totals of [Native.streamStats] into what goes on now, and how to go on. [protocol] is the one that
+ * the receiver was reached by.
+ */
+class Meter(private val protocol: Protocol? = null) {
     private var last = LongArray(5)
     private var rates = Rates()
     private var changedAt = 0L
@@ -10,9 +13,14 @@ class Meter {
     var quality = 1f
         private set
 
+    /** How far the receiver showed the stream, in milliseconds; the stream goes on without it. */
+    var seenMs = 0L
+        private set
+
     /** [now] is any clock in milliseconds. */
     fun next(stats: LongArray, now: Long): Pair<Health, Rates> {
         val (ms, sent, bytes, dropped, reconnecting) = stats
+        val behind = stats[5]
         val interval = ms - last[0]
         // The counters move once a second.
         if (interval > 0) {
@@ -24,12 +32,16 @@ class Meter {
                 dropped = dropped,
             )
             last = stats
+            if (sentNow > 0) seenMs = (ms - behind).coerceAtLeast(0)
             // Without a connection every picture is dropped; that says nothing about the network.
             // A single lost picture does not either.
             if (reconnecting == 0L) adapt(slow = droppedNow * 20 > sentNow + droppedNow, now)
         }
         val health = when {
             reconnecting != 0L -> Health.RECONNECTING
+            // A renderer puts some seconds of the picture aside first. It has said by then how far it is behind, or
+            // never will.
+            protocol == Protocol.DLNA && behind == 0L && ms < STARTS_MS -> Health.STARTING
             quality < 1f -> Health.SLOW
             else -> Health.SMOOTH
         }
@@ -46,6 +58,7 @@ class Meter {
     }
 
     private companion object {
+        const val STARTS_MS = 15_000
         const val DOWN_MS = 2_000
         const val UP_MS = 5_000
         const val MIN_QUALITY = .15f

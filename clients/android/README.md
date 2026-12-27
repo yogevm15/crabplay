@@ -19,6 +19,7 @@ A Kotlin app (Jetpack Compose, Material 3) on the Rust core through JNI
   too slow for it skips pictures; the sound goes on.
 - **Play music**: the same; the picture for receivers that do not play it by
   themselves is a drawn title card with a progress bar.
+- When a file breaks off, it can go on from there, whoever plays it.
 - Files shared from other apps ("Share" → CrabPlay) ask which receiver,
   unless the only one around is the one that played last.
 

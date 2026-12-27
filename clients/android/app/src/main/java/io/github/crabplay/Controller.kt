@@ -106,12 +106,16 @@ object Controller {
 
     /** Where another session can go on with [media]. */
     private fun place(media: Media): Long {
-        // It has not come that far.
-        val phase = (current.value as? State.Running)?.phase as? Phase.Remote ?: return media.startMs
-        val ms = phase.positionMs(SystemClock.elapsedRealtime())
-        return if (phase.playback.seekable && ms >= WORTH_MS) ms else 0
+        val (ms, durationMs) = when (val phase = (current.value as? State.Running)?.phase) {
+            is Phase.Remote ->
+                phase.positionMs(SystemClock.elapsedRealtime()) to phase.playback.durationMs.takeIf { phase.playback.seekable }
+            is Phase.Playing -> phase.seenMs to phase.durationMs
+            // It has not come that far.
+            else -> return media.startMs
+        }
+        return if (durationMs != null && ms in WORTH_MS..durationMs - WORTH_MS) ms else 0
     }
 
-    /** Nobody minds to see less than that again. */
+    /** Nobody minds to see less than that again, or to miss it at the end. */
     private const val WORTH_MS = 10_000
 }

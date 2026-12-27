@@ -36,14 +36,26 @@ fun Resources.ended(over: State.Over): Pair<String, String> {
         "not-captured" -> R.string.error_not_captured to R.string.error_not_captured_text
         else -> R.string.error_other to R.string.error_other_text
     }
-    val (media, receiver) = over.job
-    val byHand = receiver.chosen?.takeIf { it == receiver.method(media.kind) && over.failure?.code in FAILURES_OF_METHOD }
-    val advice = byHand?.let { " " + getString(R.string.try_automatic, it.title) }.orEmpty()
+    val receiver = over.job.receiver
+    val advice = over.suspect?.let { " " + getString(R.string.chosen_by_hand, it.title) }.orEmpty()
     return getString(title, receiver.name) to getString(hint, receiver.name) + advice
 }
 
+/** The way to connect that the user chose, if another one may do better. */
+val State.Over.suspect: Protocol?
+    get() {
+        val ways = job.receiver.protocols[job.media.kind].orEmpty()
+        return job.receiver.chosen?.takeIf { it in ways && ways.size > 1 && failure?.code in FAILURES_OF_METHOD }
+    }
+
 /** Those that another way to connect may not have. */
-private val FAILURES_OF_METHOD = setOf("unreachable", "blocked", "unsupported", "fairplay-required")
+private val FAILURES_OF_METHOD = setOf(
+    "no-receiver", "unreachable", "blocked", "unsupported", "fairplay-required", "pairing-rejected", "pin-missing",
+    // The receiver may play what the phone cannot, or the other way round.
+    "not-playable", "unplayable",
+    // On the network, the receiver is reached without all that.
+    "direct-failed", "direct-busy", "needs-shizuku", "needs-android-14",
+)
 
 /** Trying again would fail the same way; another file may work. */
 val Failure.isAboutFile get() = code == "unreadable" || code == "unplayable" || code == "not-playable"

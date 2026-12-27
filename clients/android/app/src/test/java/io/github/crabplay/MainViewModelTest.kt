@@ -11,6 +11,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -93,8 +94,9 @@ class MainViewModelTest {
         val model = MainViewModel(app, SavedStateHandle())
         model.setAddress(address)
         val home = await(model) { home -> home.receivers.any { it.id == address } }
-        model.choose(home.receivers.single { it.id == address }, Protocol.CAST)
+        val kept = model.choose(home.receivers.single { it.id == address }, Protocol.CAST)
         await(model) { ShadowToast.shownToastCount() > 0 && it.receivers.none { tv -> tv.chosen != null } }
+        assertFalse(runBlocking { kept.await() })
         assertEquals("The choice could not be saved. Turn on $address first.", ShadowToast.getTextOfLatestToast())
     }
 

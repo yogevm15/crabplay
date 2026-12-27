@@ -32,6 +32,8 @@ interface AppActions {
     fun setAddress(address: String?)
     /** Asks for the file or the screen if [job] lacks it. */
     fun start(job: Job)
+    /** The same, but with what suits best from now on instead of the method that the user chose. */
+    fun startAutomatically(job: Job)
     /** Asks for a receiver for [media]; null: not any more. */
     fun setMedia(media: Media?)
     fun answerExplanation(allow: Boolean)
@@ -94,8 +96,9 @@ fun App(
     val prepared = remember(actions) {
         object : AppActions by actions {
             override fun start(job: Job) {
-                val isNearby = job.receiver.needs[job.media.kind] == Need.WIFI_DIRECT
-                if (isNearby && (shownHome.nearby.obstacles.isNotEmpty() || shownHome.found(job) == null)) {
+                val found = shownHome.found(job)
+                val isNearby = (found ?: job.receiver).needs[job.media.kind] == Need.WIFI_DIRECT
+                if (isNearby && (shownHome.nearby.obstacles.isNotEmpty() || found == null)) {
                     waiting = job
                     actions.lookNearby(true)
                     settingUp = true
