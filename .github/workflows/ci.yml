@@ -26,7 +26,8 @@ jobs:
       - run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            pkg-config clang libgtk-4-dev libadwaita-1-dev libpipewire-0.3-dev ffmpeg
+            pkg-config clang libgtk-4-dev libadwaita-1-dev libpipewire-0.3-dev ffmpeg \
+            appstream desktop-file-utils
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
@@ -37,6 +38,10 @@ jobs:
             cargo clippy -p crabplay-core --no-default-features --features "$features" -- -D warnings
           done
       - run: cargo test --workspace
+      - name: Desktop files
+        run: |
+          desktop-file-validate clients/gnome/data/*.desktop
+          appstreamcli validate --no-net clients/gnome/data/*.metainfo.xml
       - run: cargo doc -p crabplay-core --no-deps --features portal,fairplay
         env:
           RUSTDOCFLAGS: -D warnings

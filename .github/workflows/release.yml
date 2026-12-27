@@ -24,6 +24,7 @@ jobs:
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
           grep -q "versionName = \"$version\"" clients/android/app/build.gradle.kts
+          grep -q "<release version=\"$version\"" clients/gnome/data/*.metainfo.xml
           if [ "$GITHUB_EVENT_NAME" = release ]; then [ "$GITHUB_REF_NAME" = "v$version" ]; fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
@@ -42,6 +43,8 @@ jobs:
       - run: |
           install -Dm755 -t "$NAME/bin" target/release/crabplay target/release/crabplay-gnome
           install -Dm644 -t "$NAME/share/applications" clients/gnome/data/*.desktop
+          install -Dm644 -t "$NAME/share/metainfo" clients/gnome/data/*.metainfo.xml
+          cp -r clients/gnome/data/icons "$NAME/share"
           install -Dm644 -t "$NAME/share/doc/crabplay" \
             LICENSE NOTICE crates/crabplay-fairplay/LICENSE-* crates/crabplay-core/LICENSES/*
           "$NAME/bin/crabplay" --help
