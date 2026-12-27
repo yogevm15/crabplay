@@ -106,6 +106,9 @@ jobs:
           api-level: 35
           arch: x86_64
           target: default
+          cores: 4
+          disk-size: 4096M  # the default does not fit beside the builds
+          emulator-boot-timeout: 300
           working-directory: clients/android
           script: |
             python3 smoke.py app/build/outputs/apk/release/app-release.apk 10.0.2.2:7001 app/build/smoke || { adb exec-out screencap -p > app/build/smoke/failed.png; adb logcat -d -s AndroidRuntime:E crabplay:V; exit 1; }
