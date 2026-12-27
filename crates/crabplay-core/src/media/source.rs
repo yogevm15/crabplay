@@ -360,7 +360,6 @@ mod tests {
         assert!(pcm.windows(2).all(|w| w[1] - w[0] == 352), "{pcm:?}");
     }
 
-    /// The profile and the constraints in the decoder configuration.
     #[test]
     fn a_simple_decoder_gets_constrained_baseline() {
         use crate::media::ffmpeg::{self, Process, Source};
@@ -372,8 +371,15 @@ mod tests {
         let src = Source::TestPattern { clock: false };
         let inv = ffmpeg::build(&src, &plan, &probe, "error").unwrap();
         let mut ffmpeg = Process::spawn(&bin, &inv.args).unwrap();
-        let r = MediaReader::new(ffmpeg.take_stdout().unwrap(), &inv.tracks).unwrap();
+        let mut r = MediaReader::new(ffmpeg.take_stdout().unwrap(), &inv.tracks).unwrap();
         assert_eq!(r.info().video.avcc[1..3], [66, 0xc0]);
+        // And pictures in one piece.
+        let frames = std::iter::from_fn(|| r.next_frame().unwrap());
+        for frame in frames.filter(|f| f.track == TrackKind::Video).take(5) {
+            let slices = h264::avcc_nals(&frame.data, 4)
+                .filter(|nal| matches!(nal.as_ref().unwrap()[0] & 0x1f, 1 | 5));
+            assert_eq!(slices.count(), 1);
+        }
     }
 
     #[test]

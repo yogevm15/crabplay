@@ -40,7 +40,7 @@ use crate::media::pacer::FramePacer;
 use crate::media::packet::{Buffer, Kind, PacketSource};
 use crate::opts::{RawAudioSpec, RawVideoSpec};
 use crate::types::{
-    EncodedFrame, Encoder, StreamInfo, TrackKind, VideoCodec, VideoInfo, VideoPlan,
+    EncodedFrame, Encoder, Profile, StreamInfo, TrackKind, VideoCodec, VideoInfo, VideoPlan,
     VIDEO_CLOCK_RATE,
 };
 use crate::util::ratio::Ratio;
@@ -259,6 +259,11 @@ fn arguments(engine: &Engine, input: &RawVideoSpec, out: &VideoPlan, kbps: u32) 
         Engine::X264(_) => Encoder::X264,
     };
     add(ffmpeg::profile_options(encoder, out.profile));
+    if (encoder, out.profile) == (Encoder::X264, Profile::ConstrainedBaseline) {
+        // A picture must not wait for the next one, which may be long in
+        // coming when the screen is still.
+        add(&["-threads", "1"]);
+    }
     add(&["-bf", "0", "-g", &gop]);
     add(&["-b:v", &rate, "-maxrate", &rate, "-bufsize", &buffer]);
     // Frame 0 only warms the encoder up; the stream starts with frame 1.
@@ -1213,7 +1218,6 @@ mod tests {
     use crate::media::ffmpeg::tests::real_ffmpeg;
     use crate::media::packet::Packet;
     use crate::opts::Size;
-    use crate::types::Profile;
 
     fn probe(encoders: &[&str]) -> ffmpeg::Probe {
         ffmpeg::Probe {

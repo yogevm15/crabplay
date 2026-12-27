@@ -343,6 +343,13 @@ pub fn profile_options(encoder: Encoder, profile: Profile) -> &'static [&'static
         (Profile::ConstrainedBaseline, Encoder::Vaapi | Encoder::Amf) => {
             &["-profile:v", "constrained_baseline"]
         }
+        // Such receivers need not decode pictures in more than one slice.
+        // x264 has its threads work on one each, else on pictures of their
+        // own: then its output is as many pictures late as it has threads
+        // but one, and `-threads` has to say how many.
+        (Profile::ConstrainedBaseline, Encoder::X264) => {
+            &["-profile:v", "baseline", "-x264-params", "sliced-threads=0"]
+        }
         // It makes Baseline by itself and has no option for the profile.
         (Profile::ConstrainedBaseline, Encoder::MediaFoundation) => &[],
         (Profile::ConstrainedBaseline, _) => &["-profile:v", "baseline"],
@@ -617,6 +624,10 @@ fn push_video(
         }
     }
     a.extend(profile_options(encoder, v.profile));
+    if (encoder, v.profile) == (Encoder::X264, Profile::ConstrainedBaseline) {
+        // Fast enough for 1080p at 60 fps, for one picture of delay.
+        a.extend(["-threads", "2"]);
+    }
     Ok(())
 }
 
