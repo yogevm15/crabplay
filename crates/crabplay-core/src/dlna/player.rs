@@ -17,7 +17,7 @@ use super::http::AGENT;
 use super::soap::Failure;
 use crate::ctx::Ctx;
 use crate::error::{Error, ErrorKind, Result};
-use crate::media::item::Item;
+use crate::media::item::{Item, Refused};
 use crate::net::http::Headers;
 use crate::net::serve::{Body, MediaServer, Resource, Shelf};
 use crate::net::target::Target;
@@ -41,6 +41,8 @@ const ALONE: Duration = Duration::from_millis(1500);
 /// The key in the [`Memory`](crate::storage::Memory) for the form in which a renderer took a converted
 /// file.
 const FORM: &str = "dlna.form";
+/// The same for the files that it did not play as they are.
+const REFUSED: &str = "dlna.refused";
 
 /// Connects the renderer that discovery found.
 pub fn connect_player(target: &Target, ctx: &Ctx) -> Result<Box<dyn Player>> {
@@ -91,12 +93,19 @@ impl DlnaPlayer {
         self.shown.as_mut().ok_or_else(nothing)
     }
 
+    /// The files that this renderer did not play as they are.
+    fn refused(&self) -> Refused {
+        Refused::parse(&self.device.recall(REFUSED).unwrap_or_default())
+    }
+
     /// The forms to offer `item` in. The one that was taken last comes before
     /// the other converted ones.
     fn offers(&self, item: &Item) -> Vec<Offer> {
-        let mut offers = formats::offers(item, &self.device.formats);
+        let refused = self.refused().has(&item.contents);
+        let mut offers = formats::offers(item, &self.device.formats, refused);
         if let Some(form) = self.device.recall(FORM) {
-            offers.sort_by_key(|o| *o != Offer::File && o.id() != form);
+            let converted = usize::from(offers.first() == Some(&Offer::File));
+            offers[converted..].sort_by_key(|o| o.id() != form);
         }
         offers
     }
@@ -153,13 +162,16 @@ impl DlnaPlayer {
         self.begin(&item, &shelf, offer, at)
     }
 
-    /// Waits until the renderer really plays what it got.
+    /// Waits until the renderer really plays what it got, or has played it.
     fn confirm(&mut self) -> Result<()> {
         let nothing = || Error::usage("nothing is loaded");
         let shown = self.shown.as_mut().ok_or_else(nothing)?;
         self.device
             .confirm(&shown.offered, shown.follower.left(), || false)?;
-        shown.last_answer = Instant::now();
+        let now = Instant::now();
+        shown.last_answer = now;
+        // A short clip may never be seen playing again.
+        shown.follower.goes(PlayState::Playing, now);
         Ok(())
     }
 
@@ -208,14 +220,19 @@ impl Player for DlnaPlayer {
     fn load(&mut self, item: &Item, server: &MediaServer, at: Duration) -> Result<()> {
         let shelf = server.shelf();
         let mut first = None;
-        // Whether the first converted form was refused.
-        let mut picky = false;
+        // Whether the first converted form was refused, and the file as it is.
+        let (mut picky, mut refused) = (false, false);
         for offer in self.offers(item) {
             let begun = self.begin(item, &shelf, offer, at);
             match begun.and_then(|()| self.confirm()) {
                 Ok(()) => {
                     if picky {
                         self.device.remember(FORM, &offer.id());
+                    }
+                    if refused {
+                        let mut all = self.refused();
+                        all.add(&item.contents);
+                        self.device.remember(REFUSED, &all.to_string());
                     }
                     if offer == Offer::File && !at.is_zero() {
                         self.seek_within(at)?;
@@ -225,6 +242,7 @@ impl Player for DlnaPlayer {
                 Err(e) if e.kind() == ErrorKind::Unsupported && e.code().is_none() => {
                     info!("{e} ({offer:?})");
                     picky |= offer != Offer::File;
+                    refused |= offer == Offer::File;
                     first.get_or_insert(e);
                 }
                 Err(e) => return Err(e),
@@ -676,6 +694,27 @@ pub mod tests {
         assert_eq!(session.fake.log().last().unwrap(), "0:00:58");
     }
 
+    /// It is over before anybody asks again.
+    #[test]
+    fn a_clip_of_a_moment_ends() {
+        std::thread::scope(|scope| {
+            for millis in [400, 900, 1100] {
+                scope.spawn(move || {
+                    let mut clip = film();
+                    clip.contents.duration = Some(Duration::from_millis(millis));
+                    let mut session = Session::start(Habits::default(), &ctx());
+                    // As often as it is looped.
+                    for _ in 0..2 {
+                        session.load(&clip, Duration::ZERO).unwrap();
+                        let since = Instant::now();
+                        session.wait(PlayState::Ended);
+                        assert!(since.elapsed() < secs(4), "{:?}", since.elapsed());
+                    }
+                });
+            }
+        });
+    }
+
     /// Another device has its port by now.
     #[test]
     fn another_renderer_is_not_mistaken_for_it() {
@@ -778,6 +817,50 @@ pub mod tests {
             session.player.set_playing(false).unwrap();
             session.fake.take(Some("http://10.0.0.9/other.mp4"));
             session.wait(PlayState::Taken);
+        }
+
+        /// It would be a pity to convert it, so it is tried as it is, though
+        /// only newer TVs play it; but only once.
+        #[test]
+        fn a_file_for_newer_receivers() {
+            let Some(mut film) = old_film("dlna-newer") else {
+                return;
+            };
+            film.contents = crate::session::contract::film().contents;
+            film.contents.video.as_mut().unwrap().codec = "hevc".into();
+            let mimes = |habits: Habits, ctx: &Ctx| {
+                let mut session = Session::start(habits, ctx);
+                session.load(&film, Duration::ZERO).unwrap();
+                let loads = session.fake.log();
+                let loads = loads.iter().filter(|a| *a == "SetAVTransportURI").count();
+                (session.fake.offered().mime, loads)
+            };
+            assert_eq!(mimes(Habits::default(), &ctx()), ("video/mp4".into(), 1));
+            let old = || Habits {
+                refuses: |o| (o.mime == "video/mp4").then_some(714),
+                ..Habits::default()
+            };
+            let ctx = ctx();
+            assert_eq!(mimes(old(), &ctx), ("video/mpeg".into(), 2));
+            assert_eq!(mimes(old(), &ctx), ("video/mpeg".into(), 1));
+        }
+
+        /// What its list does not name is not tried first, but it is tried.
+        #[test]
+        fn the_file_itself_is_the_last_resort() {
+            let Some(mut film) = old_film("dlna-last") else {
+                return;
+            };
+            film.contents = crate::session::contract::film().contents;
+            film.contents.audio.as_mut().unwrap().codec = "dts".into();
+            let habits = Habits {
+                refuses: |o| (!o.features.contains("DLNA.ORG_CI=0")).then_some(714),
+                ..Habits::default()
+            };
+            let mut session = Session::start(habits, &ctx());
+            session.load(&film, Duration::ZERO).unwrap();
+            let features = session.fake.offered().features;
+            assert!(features.contains("DLNA.ORG_CI=0"), "{features}");
         }
 
         /// The first form that it plays is tried first the next time.

@@ -18,11 +18,11 @@ use super::proto::namespace;
 use super::session::{Said, Session, STEP};
 use crate::ctx::Ctx;
 use crate::error::{Error, Result};
-use crate::media::item::{AudioTrack, Contents, Item, VideoTrack};
+use crate::media::item::{AudioTrack, Contents, Item, Refused, VideoTrack};
 use crate::net::http::Headers;
 use crate::net::serve::{MediaServer, Resource};
 use crate::net::target::Target;
-use crate::storage::{clean, Memory};
+use crate::storage::Memory;
 use crate::types::{PlayState, Playback, Player};
 
 /// Google's app that plays any URL.
@@ -49,8 +49,6 @@ const SEEK: u64 = 2;
 
 /// The key in the [`Memory`] for the files that the receiver did not play.
 const REFUSED: &str = "cast.refused";
-/// Of how many it remembers that.
-const MAX_REFUSED: usize = 20;
 
 /// Connects a receiver that plays files by itself.
 pub fn connect_player(target: &Target, ctx: &Ctx) -> Result<Box<dyn Player>> {
@@ -246,15 +244,6 @@ fn forms(contents: &Contents, convertible: bool, refused: bool) -> Vec<Form> {
     forms
 }
 
-/// What a file is, for the list of those that the receiver did not play.
-fn describe(contents: &Contents) -> String {
-    let video = contents.video.as_ref();
-    let video = video.map(|v| format!(" {} {} {}", v.codec, v.profile, v.level));
-    let audio = contents.audio.as_ref().map(|a| format!(" {}", a.codec));
-    let (video, audio) = (video.unwrap_or_default(), audio.unwrap_or_default());
-    clean(&format!("{}{video}{audio}", contents.mime)).replace(';', "")
-}
-
 /// What came of a file that the receiver was given.
 enum Outcome {
     Plays,
@@ -279,19 +268,17 @@ impl CastPlayer {
         receiver.map(|r| r.ids()).unwrap_or_default()
     }
 
-    /// The files that this receiver did not play, the newest last.
-    fn refused(&self) -> Vec<String> {
+    /// The files that this receiver did not play.
+    fn refused(&self) -> Refused {
         let memory = Memory::load(&self.ctx.storage);
-        let refused = memory.get(&self.ids(), REFUSED).unwrap_or_default();
-        refused.split("; ").map(str::to_owned).collect()
+        Refused::parse(memory.get(&self.ids(), REFUSED).unwrap_or_default())
     }
 
     /// From now on, it gets such files converted at once.
     fn remember_refused(&self, contents: &Contents) {
         let mut all = self.refused();
-        all.push(describe(contents));
-        let newest = all.len().saturating_sub(MAX_REFUSED);
-        let value = all[newest..].join("; ");
+        all.add(contents);
+        let value = all.to_string();
         if let Err(e) = Memory::set(&self.ctx.storage, &self.ids(), REFUSED, Some(&value)) {
             debug!("{}: {e}", self.name);
         }
@@ -463,7 +450,7 @@ impl Player for CastPlayer {
         let convertible = item.converter.is_some() && contents.duration.is_some();
         #[cfg(not(feature = "ffmpeg"))]
         let convertible = false;
-        let known = self.refused().contains(&describe(contents));
+        let known = self.refused().has(contents);
         let forms = forms(contents, convertible, known);
         let mut refused_as_it_is = false;
         let mut launches = 0;

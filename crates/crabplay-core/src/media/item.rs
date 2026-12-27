@@ -8,6 +8,7 @@ use crate::error::Result;
 #[cfg(feature = "ffmpeg")]
 use crate::media::remux::Converter;
 use crate::net::serve::{Body, FileBody};
+use crate::storage::clean;
 
 /// What is in a file: from it, the session tells whether a receiver plays it
 /// as it is. What is not known stays empty.
@@ -79,6 +80,42 @@ impl Contents {
             "audio/wav" => "wav",
             _ => "bin",
         }
+    }
+}
+
+/// The kinds of files that a receiver did not play as they are, the newest
+/// last, as the [`Memory`](crate::storage::Memory) keeps them.
+pub(crate) struct Refused(Vec<String>);
+
+impl Refused {
+    /// Of how many to remember it.
+    const MAX: usize = 20;
+
+    pub fn parse(value: &str) -> Refused {
+        Refused(value.split("; ").map(str::to_owned).collect())
+    }
+
+    fn kind(contents: &Contents) -> String {
+        let video = contents.video.as_ref();
+        let video = video.map(|v| format!(" {} {} {}", v.codec, v.profile, v.level));
+        let audio = contents.audio.as_ref().map(|a| format!(" {}", a.codec));
+        let (video, audio) = (video.unwrap_or_default(), audio.unwrap_or_default());
+        clean(&format!("{}{video}{audio}", contents.mime)).replace(';', "")
+    }
+
+    pub fn has(&self, contents: &Contents) -> bool {
+        self.0.contains(&Refused::kind(contents))
+    }
+
+    pub fn add(&mut self, contents: &Contents) {
+        self.0.push(Refused::kind(contents));
+        self.0.drain(..self.0.len().saturating_sub(Refused::MAX));
+    }
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0.join("; "))
     }
 }
 

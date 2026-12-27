@@ -137,18 +137,21 @@ impl Formats {
         self.0.iter().any(mention)
     }
 
-    /// Whether it likely plays a file as it is. What is not known about the
-    /// file is no reason against it.
+    /// Whether a file is worth trying as it is, before it is converted. What
+    /// is not known about the file is no reason against it.
     fn suits(&self, contents: &Contents) -> bool {
         let mime = &*contents.mime;
         let webm = mime == "video/webm" || mime == "audio/webm";
         let video = contents.video.as_ref().is_none_or(|v| match &*v.codec {
             "" => true,
-            "h264" => eight_bit(&v.pixel_format) && v.level <= 42,
-            "hevc" => self.mentions(&["HEVC", "H265", "H.265"]),
+            // Newer TVs decode every level, and the others whether or not
+            // their list says so. To convert these costs their quality, and
+            // needs a fast computer.
+            "h264" => eight_bit(&v.pixel_format),
+            "hevc" | "vp9" | "av1" => true,
             "mpeg1video" | "mpeg2video" => matches!(mime, "video/mpeg" | "video/mp2t"),
             "mpeg4" => mime == "video/x-msvideo",
-            "vp8" | "vp9" => webm,
+            "vp8" => webm,
             _ => false,
         });
         let audio = contents.audio.as_ref().is_none_or(|a| match &*a.codec {
@@ -221,14 +224,16 @@ impl Length {
     }
 }
 
-/// The ways to offer `item`, the best first.
-pub fn offers(item: &Item, formats: &Formats) -> Vec<Offer> {
-    let converted = converted(item, formats);
-    let known = !names(&item.contents.mime).is_empty();
-    // Without a converter there is nothing else to try.
-    let file = known && (converted.is_empty() || formats.suits(&item.contents));
-    let file = file.then_some(Offer::File);
-    file.into_iter().chain(converted).collect()
+/// The ways to offer `item`, the best first. `refused`: this renderer is known
+/// not to play such files as they are.
+pub fn offers(item: &Item, formats: &Formats, refused: bool) -> Vec<Offer> {
+    let mut offers = converted(item, formats);
+    if !names(&item.contents.mime).is_empty() {
+        let first = !refused && formats.suits(&item.contents);
+        let place = if first { 0 } else { offers.len() };
+        offers.insert(place, Offer::File);
+    }
+    offers
 }
 
 #[cfg(not(feature = "ffmpeg"))]
@@ -537,8 +542,12 @@ pub fn time(text: &str) -> Option<Duration> {
         None => format!("0.{fraction}").parse().unwrap_or(0.0),
     };
     let fraction = Duration::try_from_secs_f64(fraction).ok()?;
-    Duration::from_secs(secs).checked_add(fraction)
+    let time = Duration::from_secs(secs).checked_add(fraction)?;
+    Some(time).filter(|t| *t < LONGEST)
 }
+
+/// Whoever says more than a thousand hours means something else.
+const LONGEST: Duration = Duration::from_secs(1000 * 3600);
 
 #[cfg(test)]
 mod tests {
@@ -612,7 +621,7 @@ mod tests {
         // It says that it plays everything.
         assert!(kodi.suits(&hevc) && kodi.suits(&mkv));
         assert!(gmediarender.suits(&hevc) && gmediarender.suits(&mkv));
-        assert!(!rygel.suits(&hevc) && rygel.suits(&mkv));
+        assert!(rygel.suits(&hevc) && rygel.suits(&mkv));
         // What it calls MP4.
         assert_eq!(gmediarender.name("video/mp4"), Some("video/quicktime"));
 
@@ -624,7 +633,9 @@ mod tests {
             ("video/mp4", "h264", "eac3", false),
             ("video/mp4", "", "aac", true),
             ("video/x-matroska", "h264", "dts", false),
-            ("video/x-matroska", "vp9", "aac", false),
+            ("video/x-matroska", "vp9", "aac", true),
+            ("video/x-matroska", "vp8", "aac", false),
+            ("video/mp4", "hevc", "dts", false),
             ("video/webm", "vp9", "opus", true),
             ("video/mpeg", "mpeg2video", "mp2", true),
             ("video/x-msvideo", "mpeg4", "mp3", true),
@@ -654,10 +665,13 @@ mod tests {
 
     #[test]
     fn without_a_converter_there_is_only_the_file() {
-        assert_eq!(offers(&film(), &Formats::default()), [Offer::File]);
+        for refused in [false, true] {
+            let offers = offers(&film(), &Formats::default(), refused);
+            assert_eq!(offers, [Offer::File]);
+        }
         let mut unknown = film();
         unknown.contents.mime = String::new();
-        assert_eq!(offers(&unknown, &Formats::default()), []);
+        assert_eq!(offers(&unknown, &Formats::default(), false), []);
     }
 
     #[cfg(feature = "ffmpeg")]
@@ -807,10 +821,8 @@ mod tests {
             ("1:2", None),
             ("-1:00:00", None),
             ("18446744073709551615:00:00", None),
-            (
-                "0:00:18446744073709551615.99",
-                Some(u64::MAX as u128 * 1000 + 990),
-            ),
+            ("999:59:59", Some(3_599_999_000)),
+            ("0:00:18446744073709551615.99", None),
         ] {
             assert_eq!(time(text).map(|t| t.as_millis()), millis, "{text}");
         }
