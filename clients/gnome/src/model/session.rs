@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crabplay_client::{Failure, Msg, Rates, Reason};
+use crabplay_client::{clock, Failure, Msg, Rates, Reason};
 use crabplay_core::{Need, PlayState, Playback, Protocol};
 
 use super::{Media, Receiver};
@@ -17,8 +17,12 @@ const PATIENCE: u32 = 10;
 /// said by then how far it is behind, or never will.
 const BEGINS: u32 = 15;
 
-/// Nobody minds to see less than that again.
+/// Nobody minds to see less than that again, or to miss it.
 const WORTH: Duration = Duration::from_secs(10);
+
+/// As much of a picture that was sent may never have arrived when the
+/// connection broke off.
+const ON_ITS_WAY: Duration = Duration::from_secs(5);
 
 /// From the start of a job until the user leaves its view.
 #[derive(Debug, Clone, PartialEq)]
@@ -27,15 +31,17 @@ pub struct Session {
     /// A picture of what plays: a frame of the video, the album's cover.
     pub artwork: Option<PathBuf>,
     pub receiver: Receiver,
+    /// Where in the file it starts.
+    pub start: Duration,
     pub phase: Phase,
+    /// How the receiver is connected, once it is.
+    protocol: Option<Protocol>,
     /// It got as far as playing.
     pub played: bool,
     pub rates: Option<Rates>,
     /// How it goes with a file that the receiver plays by itself.
     pub playback: Option<Playback>,
     seek: Option<Seek>,
-    /// Where an earlier session left the file.
-    pub resume: Option<Duration>,
     /// What may be in the way of [`playback`](Session::playback).
     pub limit: Option<Limit>,
     /// The receiver may be asking its viewer whether to allow this.
@@ -120,12 +126,13 @@ impl Session {
             media,
             artwork,
             receiver,
+            start: Duration::ZERO,
             phase: Phase::Connecting,
+            protocol: None,
             played: false,
             rates: None,
             playback: None,
             seek: None,
-            resume: None,
             limit: None,
             asks: false,
             asked: false,
@@ -157,11 +164,20 @@ impl Session {
     /// The picture is on its way, but the receiver does not show it yet: one
     /// that speaks DLNA puts some seconds of it aside first.
     pub fn is_starting(&self) -> bool {
-        self.phase == Phase::Playing
-            && self.playback.is_none()
-            && self.behind.is_none()
-            && self.network.seconds < BEGINS
-            && self.receiver.method(self.media.kind()) == Some(Protocol::Dlna)
+        self.phase == Phase::Playing && self.playback.is_none() && !self.is_shown()
+    }
+
+    /// Whether the receiver shows the picture that it was sent.
+    fn is_shown(&self) -> bool {
+        self.protocol != Some(Protocol::Dlna)
+            || self.behind.is_some()
+            || self.network.seconds >= BEGINS
+    }
+
+    /// The protocol for this, as far as is known before it is connected.
+    fn method(&self) -> Option<Protocol> {
+        let expected = || self.receiver.method(self.media.kind());
+        self.protocol.or_else(expected)
     }
 
     /// What the user may have to know or do now, if anything.
@@ -200,6 +216,7 @@ impl Session {
 
     /// How to get pause and seek for a film that is sent as a picture.
     fn missing_controls(&self) -> Option<String> {
+        // What sends the picture now may be another one.
         let method = self.receiver.method(self.media.kind());
         let could = matches!(method, Some(Protocol::Cast | Protocol::Dlna));
         // Numbers come with a picture only.
@@ -214,26 +231,54 @@ impl Session {
 
     /// Where the file is, or will be once the receiver has followed.
     pub fn position(&self) -> Duration {
-        let playback = self.playback.unwrap_or_default();
-        let goal = self.seek.map(|seek| seek.to).or(self.resume);
-        goal.unwrap_or(playback.position)
+        if let Some(seek) = &self.seek {
+            return seek.to;
+        }
+        let sent = self.rates.and_then(|rates| rates.position);
+        match (self.playback, sent.filter(|_| self.is_shown())) {
+            (Some(playback), _) => playback.position,
+            (None, Some(sent)) => sent.saturating_sub(self.behind.unwrap_or_default()),
+            (None, None) => self.start,
+        }
     }
 
-    /// Where to go on from, once the receiver can be told.
-    pub fn take_resume(&mut self) -> Option<Duration> {
-        let begun = self.playback.filter(|p| p.state != PlayState::Buffering)?;
-        // It stays where it is without `seekable`.
-        self.resume.take().filter(|_| begun.seekable)
+    /// What to count while a picture is sent: how far the file is, or how long
+    /// what has no length goes on.
+    pub fn clock(&self) -> String {
+        match &self.rates {
+            Some(rates) if rates.position.is_none() => rates.clock(),
+            _ => clock(self.position()),
+        }
     }
 
-    /// Where another session can go on; `None` for the beginning.
-    pub fn place(&self) -> Option<Duration> {
-        let there = match self.playback {
-            _ if self.resume.is_some() => true,
-            Some(playback) => playback.seekable && playback.state != PlayState::Ended,
-            None => false,
+    /// Where another session goes on with the file; zero for its beginning.
+    pub fn place(&self) -> Duration {
+        let at = match self.playback {
+            // It cannot be started anywhere else then.
+            Some(p) if !p.seekable || p.state == PlayState::Ended => Duration::ZERO,
+            Some(_) => self.position(),
+            None => self.position().saturating_sub(ON_ITS_WAY).max(self.start),
         };
-        Some(self.position()).filter(|at| there && *at >= WORTH)
+        if at < WORTH {
+            return Duration::ZERO;
+        }
+        at
+    }
+
+    /// Whether the file went on without the receiver since the last `rates`: a
+    /// picture is sent as fast as it plays, also while nobody gets it.
+    pub fn missed(&self, rates: &Rates) -> bool {
+        let before = self.rates.and_then(|r| r.position);
+        let (Some(before), Some(now)) = (before, rates.position) else {
+            return false;
+        };
+        now > before + WORTH
+    }
+
+    /// Whether another session has to go on for this one, which ended without
+    /// a failure: the receiver missed the rest of the file, or a part of it.
+    pub fn goes_on(&self) -> bool {
+        self.phase == Phase::Reconnecting && self.media != Media::Screen
     }
 
     /// Notes that the receiver was told to go on from `to`; returns that place
@@ -266,6 +311,8 @@ impl Session {
                 self.network = Network::default();
             }
             Msg::Reconnecting => self.phase = Phase::Reconnecting,
+            // Where it was before is where to go on.
+            Msg::Rates(rates) if self.missed(rates) => self.phase = Phase::Reconnecting,
             Msg::Rates(rates) => {
                 self.rates = Some(*rates);
                 self.network.update(rates);
@@ -280,7 +327,8 @@ impl Session {
             },
             Msg::Behind(by) => self.behind = Some(*by),
             Msg::NoSound => self.silent = true,
-            Msg::Connected(_) | Msg::Ended(_) => {}
+            Msg::Connected(protocol) => self.protocol = Some(*protocol),
+            Msg::Ended(_) => {}
         }
     }
 
@@ -294,7 +342,7 @@ impl Session {
             Reason::WifiDirectFailed,
             Reason::ReceiverUnsupported,
         ];
-        let used = self.receiver.method(self.media.kind());
+        let used = self.method();
         let choice = self.receiver.choice().filter(|c| Some(*c) == used);
         choice.filter(|_| methods.contains(&reason))
     }
@@ -303,7 +351,10 @@ impl Session {
     pub fn remedies(&self, reason: Reason) -> Vec<Remedy> {
         let again = match reason {
             Reason::NotPlayable | Reason::FileMissing | Reason::NoVideo => Remedy::ChooseFile,
-            _ => self.place().map_or(Remedy::TryAgain, Remedy::Continue),
+            _ => match self.place() {
+                Duration::ZERO => Remedy::TryAgain,
+                place => Remedy::Continue(place),
+            },
         };
         let automatic = self.suspect(reason).map(|_| Remedy::TryAutomatic);
         automatic.into_iter().chain([again]).collect()
@@ -362,20 +413,19 @@ impl Session {
 
     /// What lets the receiver connect to this computer.
     fn unblock(&self) -> String {
-        let kind = self.media.kind();
         let mut steps = Vec::new();
         // Miracast receivers do not tell that nobody did.
         if self.asked {
             steps.push(gettext("Allow CrabPlay on the TV if it asks."));
         }
-        steps.push(match self.receiver.method(kind) {
+        steps.push(match self.method() {
             // The details say so if it was another one.
             Some(Protocol::Miracast) => gettext(
                 "Allow CrabPlay (TCP port 7236) in the firewall of this computer, then try again.",
             ),
             _ => gettext("Allow CrabPlay in the firewall of this computer, then try again."),
         });
-        if self.receiver.way(kind).need != Some(Need::WifiDirect) {
+        if self.receiver.way(self.media.kind()).need != Some(Need::WifiDirect) {
             steps.push(gettext("Both have to be on the same network."));
         }
         steps.join(" ")
@@ -515,7 +565,8 @@ mod tests {
         let mut s = session();
         s.update(&Msg::Playing);
         assert!(!s.is_starting(), "it shows it at once");
-        s.receiver = receiver("TV", &[Protocol::Dlna]);
+        // Whatever was expected.
+        s.update(&Msg::Connected(Protocol::Dlna));
         assert!(s.is_starting());
         assert!(s.note().contains("until the TV shows"));
         let mut mute = s.clone();
@@ -528,6 +579,7 @@ mod tests {
         assert!(!mute.is_starting());
         // Nor when the receiver has the whole file.
         let mut film = Session::new(Media::Video("/films/a.mkv".into()), None, s.receiver);
+        film.update(&Msg::Connected(Protocol::Dlna));
         film.update(&Msg::Playing);
         film.update(&at(1));
         assert!(!film.is_starting());
@@ -536,7 +588,7 @@ mod tests {
     #[test]
     fn says_how_far_the_picture_is_behind() {
         let mut s = session();
-        s.receiver = receiver("TV", &[Protocol::Dlna]);
+        s.update(&Msg::Connected(Protocol::Dlna));
         s.update(&Msg::Playing);
         for (ms, text) in [
             (400, "About 1 second behind"),
@@ -589,6 +641,9 @@ mod tests {
         assert!(hint(&s).contains("7236"));
         s.receiver.screen.need = Some(Need::WifiDirect);
         assert!(!hint(&s).contains("same network"));
+        // Another method worked.
+        s.update(&Msg::Connected(Protocol::Cast));
+        assert!(!hint(&s).contains("7236"));
     }
 
     /// Before it plays.
@@ -600,47 +655,115 @@ mod tests {
     #[test]
     fn a_film_goes_on_where_it_was_lost() {
         let mut s = film();
-        assert_eq!(s.place(), None);
+        assert_eq!(s.place(), Duration::ZERO);
         s.update(&at(4));
-        assert_eq!(s.place(), None, "that is the beginning");
+        assert_eq!(s.place(), Duration::ZERO, "that is the beginning");
         s.update(&at(50));
-        assert_eq!(s.place(), Some(secs(50)));
+        assert_eq!(s.place(), secs(50));
         let again = s.remedies(Reason::ConnectionLost);
         assert_eq!(again, [Remedy::Continue(secs(50))]);
         // Where something else is now does not matter.
         let mut now = Playback::default();
         now.state = PlayState::Taken;
         s.update(&Msg::Playback(now));
-        assert_eq!(s.place(), Some(secs(50)));
+        assert_eq!(s.place(), secs(50));
 
         let mut next = film();
-        next.resume = s.place();
-        assert_eq!(next.take_resume(), None, "nothing plays yet");
-        // It fails again before.
-        assert_eq!(next.place(), Some(secs(50)));
-        next.update(&Msg::Playback(Playback::default()));
-        assert_eq!(next.take_resume(), None, "it loads");
-        assert_eq!(next.position(), secs(50));
-        next.update(&at(1));
-        assert_eq!(next.take_resume(), Some(secs(50)));
-        assert_eq!(next.take_resume(), None, "only once");
+        next.start = s.place();
+        // It fails again before it plays.
+        assert_eq!(next.place(), secs(50));
+        next.update(&at(52));
+        assert_eq!(next.place(), secs(52));
     }
 
     #[test]
     fn a_film_that_cannot_go_on_begins_anew() {
         let mut s = film();
-        s.resume = Some(secs(50));
+        s.start = secs(50);
         let mut now = Playback::default();
         now.state = PlayState::Playing;
+        now.position = secs(20);
         s.update(&Msg::Playback(now));
-        assert_eq!(s.take_resume(), None);
-        assert_eq!(s.position(), Duration::ZERO);
+        assert_eq!(s.place(), Duration::ZERO);
 
         s.update(&at(99));
         now.state = PlayState::Ended;
         (now.position, now.seekable) = (secs(100), true);
         s.update(&Msg::Playback(now));
-        assert_eq!(s.place(), None);
+        assert_eq!(s.place(), Duration::ZERO);
+    }
+
+    /// The film was sent this far as a picture, in two seconds.
+    fn sent(position: Option<Duration>) -> Msg {
+        Msg::Rates(Rates {
+            elapsed_ms: 2000,
+            position,
+            ..Rates::default()
+        })
+    }
+
+    #[test]
+    fn a_film_sent_as_a_picture_goes_on_too() {
+        let mut s = film();
+        s.start = secs(50);
+        s.update(&Msg::Connected(Protocol::AirPlay));
+        s.update(&Msg::Playing);
+        assert_eq!(s.clock(), "0:50");
+        s.update(&sent(Some(secs(52))));
+        assert_eq!(s.clock(), "0:52");
+        // Never further back than it began.
+        assert_eq!(s.place(), secs(50));
+        s.update(&sent(Some(secs(60))));
+        s.update(&Msg::Reconnecting);
+        assert_eq!(s.clock(), "1:00");
+        assert_eq!(s.place(), secs(55));
+        // Without a length it cannot, and only the time is known.
+        s = film();
+        s.update(&sent(None));
+        assert_eq!(s.clock(), "0:02");
+        assert_eq!(s.place(), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_film_goes_back_to_what_the_tv_missed() {
+        let mut s = film();
+        s.update(&Msg::Connected(Protocol::AirPlay));
+        s.update(&Msg::Playing);
+        s.update(&sent(Some(secs(60))));
+        s.update(&Msg::Reconnecting);
+        s.update(&Msg::Playing);
+        let mut short = s.clone();
+        short.update(&sent(Some(secs(66))));
+        assert_eq!(short.clock(), "1:06");
+        assert!(!short.goes_on());
+        // The last one of the session that is stopped then comes late.
+        for position in [150, 151] {
+            s.update(&sent(Some(secs(position))));
+            assert!(s.goes_on());
+            assert_eq!(s.place(), secs(55));
+        }
+        s.phase = Phase::Stopping;
+        assert!(!s.goes_on(), "the user stopped it");
+
+        let mut screen = session();
+        screen.update(&Msg::Reconnecting);
+        assert!(!screen.goes_on());
+    }
+
+    #[test]
+    fn what_the_tv_does_not_show_yet_was_not_seen() {
+        let mut s = film();
+        s.start = secs(50);
+        s.update(&Msg::Connected(Protocol::Dlna));
+        s.update(&Msg::Playing);
+        s.update(&sent(Some(secs(53))));
+        assert_eq!(s.clock(), "0:50");
+        let mut lost = s.clone();
+        lost.update(&Msg::Reconnecting);
+        assert_eq!(lost.place(), secs(50));
+        s.update(&Msg::Behind(secs(3)));
+        s.update(&sent(Some(secs(54))));
+        assert_eq!(s.clock(), "0:51");
     }
 
     #[test]

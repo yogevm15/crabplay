@@ -563,10 +563,8 @@ fn shots() -> Vec<Shot> {
         elapsed_ms: 2_000,
         ..Rates::default()
     });
-    let mut soon = session(Media::Screen, &[Msg::Playing, first]);
-    if let Some(s) = &mut soon {
-        s.receiver = tv("Living Room", &[Protocol::Dlna]);
-    }
+    let dlna = || Msg::Connected(Protocol::Dlna);
+    let soon = session(Media::Screen, &[dlna(), Msg::Playing, first]);
     add("session-behind-soon", &one, soon.clone(), None, NORMAL);
     add("session-behind-soon-dark", &one, soon, None, DARK);
     add("session-behind", &one, late.clone(), None, NORMAL);
@@ -600,6 +598,42 @@ fn shots() -> Vec<Shot> {
     );
     let lost = session(Media::Screen, &[Msg::Playing, good(), Msg::Reconnecting]);
     add("session-reconnecting", &one, lost, None, NORMAL);
+    // A film that goes on where it broke off, sent as a picture.
+    let goes_on = |msgs: &[Msg]| {
+        let mut session = session(movie(), msgs);
+        if let Some(s) = &mut session {
+            s.start = Duration::from_secs(1934);
+        }
+        session
+    };
+    let sent = |seconds: u64| {
+        Msg::Rates(Rates {
+            elapsed_ms: seconds * 1000,
+            fps: 24.0,
+            mbit_per_s: 6.4,
+            position: Some(Duration::from_secs(1934 + seconds)),
+            ..Rates::default()
+        })
+    };
+    let begins = goes_on(&[dlna(), Msg::Playing, sent(2)]);
+    add("session-goes-on-soon", &one, begins, None, NORMAL);
+    let further = goes_on(&[Msg::Playing, sent(63)]);
+    add("session-goes-on", &one, further.clone(), None, NORMAL);
+    add("session-goes-on-dark", &one, further.clone(), None, DARK);
+    add(
+        "session-goes-on-narrow",
+        &one,
+        further.clone(),
+        None,
+        NARROW,
+    );
+    add(
+        "session-goes-on-large-text",
+        &one,
+        further.clone(),
+        None,
+        LARGE_TEXT,
+    );
     let phase = |mut session: Option<Session>, phase: Phase| {
         if let Some(s) = &mut session {
             s.phase = phase;
@@ -700,6 +734,8 @@ fn shots() -> Vec<Shot> {
     let lost = end(half_way.clone(), Reason::ConnectionLost, "timed out");
     add("session-lost-half-way", &one, lost.clone(), None, NORMAL);
     add("session-lost-half-way-dark", &one, lost, None, DARK);
+    let lost = end(further, Reason::ConnectionLost, "timed out");
+    add("session-lost-picture", &one, lost, None, NORMAL);
     let left = end(half_way, Reason::ReceiverLeft, "");
     add("session-ended-half-way", &one, left, None, NORMAL);
     let left = over(Reason::ReceiverLeft, "");

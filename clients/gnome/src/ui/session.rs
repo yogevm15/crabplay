@@ -299,8 +299,7 @@ impl Running {
         let plays_itself = session.playback.is_some();
         self.clock.set_visible(!plays_itself);
         reveal(&self.clock, session.played);
-        self.clock
-            .set_label(&session.rates.unwrap_or_default().clock());
+        self.clock.set_label(&session.clock());
         // A music file only has a still picture, whose numbers say nothing.
         self.details
             .set_visible(!plays_itself && !matches!(session.media, Media::Music(_)));
