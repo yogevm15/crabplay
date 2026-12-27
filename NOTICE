@@ -40,4 +40,7 @@ and licensed under the GNU Lesser General Public License, version 3 or later
 
 The Windows release contains the Windows App Runtime
 (https://github.com/microsoft/WindowsAppSDK), Copyright Microsoft Corporation,
-under the Microsoft Software License Terms of the Windows App SDK.
+under the Microsoft Software License Terms of the Windows App SDK, and
+Microsoft.Web.WebView2.Core.dll (https://aka.ms/webview), Copyright Microsoft
+Corporation, licensed under the BSD 3-Clause License. Both texts are in its
+directory "licenses".

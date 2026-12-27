@@ -604,7 +604,7 @@ class AppTest {
         rule.onNodeWithContentDescription("Settings").performClick()
         rule.onNodeWithText("Open-source licences").performScrollTo().performClick()
         val list = rule.onNode(hasScrollAction())
-        val files = rule.activity.assets.list("licences")!!.toList() - "NOTICE"
+        val files = rule.activity.assets.list("licences")!!.map { it.removeSuffix(".txt") } - "NOTICE"
         // From the repository, and from what cargo has downloaded.
         val some = listOf("opus, BSD-3-Clause", "crabplay-fairplay, LGPL-3.0 (with GPL-3.0)", "ring, Apache-2.0 AND ISC", "bytes, MIT")
         assertTrue("$files", files.containsAll(some))
