@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "CrabPlay on the command line: play video and audio files to AirPlay receivers"
+description = "CrabPlay on the command line: play video and audio files on TVs and speakers"
 
 [[bin]]
 name = "crabplay"

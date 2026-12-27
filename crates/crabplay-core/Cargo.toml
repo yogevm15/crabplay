@@ -3,7 +3,7 @@ name = "crabplay-core"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "AirPlay screen-mirroring sender: discovery, HAP pairing, mirroring sessions, and the media inputs that feed them (files through ffmpeg, raw frames, H.264). Extracted from crabplay."
+description = "Sender for AirPlay, Google Cast, Miracast and DLNA receivers: discovery, pairing, sessions, and the media inputs that feed them (files through ffmpeg, raw frames, H.264). Extracted from crabplay."
 license = "Apache-2.0"
 readme = "README.md"
 

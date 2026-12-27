@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "CrabPlay for GNOME: share the screen, play videos and music on AirPlay receivers"
+description = "CrabPlay for GNOME: share the screen, play videos and music on TVs"
 
 [dependencies]
 crabplay-client = { path = "../common" }

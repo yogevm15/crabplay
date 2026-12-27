@@ -1,10 +1,8 @@
 # crabplay
 
-Mirrors your screen, videos and music to AirPlay receivers (Apple TV, LG,
-Samsung and Sonos TVs, UxPlay) and Google Cast receivers (Chromecasts, Android
-TVs) from Linux, Windows and Android. On Linux and Windows, Cast receivers,
-speakers and groups of them too, play videos and music by themselves. Written
-in Rust.
+Shows your screen, videos and music on TVs, and plays music on speakers, from
+Linux, Windows and Android. It speaks AirPlay, Google Cast, Miracast and DLNA.
+Written in Rust.
 
 | Path | What |
 |---|---|
@@ -16,6 +14,37 @@ in Rust.
 | `crates/crabplay-core` | The library the clients are built on: discovery, pairing, the mirroring session, and the inputs that feed it. |
 | `crates/crabplay-ffi` | JNI bindings of the core for the Android app. |
 | `crates/crabplay-fairplay` | FairPlay, for receivers without HomeKit pairing (LGPL). |
+
+## Receivers
+
+| | Found on | Screen | Files |
+|---|---|---|---|
+| AirPlay | Apple TV, TVs of LG and Samsung, UxPlay | 0.1 to 0.75 s behind, up to 60 fps; some ask for a PIN once | sent as a picture |
+| Google Cast | Chromecast, Android TV, speakers and groups of them | 0.1 to 0.4 s behind, 30 fps on most | played by the receiver |
+| Miracast | TVs and dongles, Windows computers | about 0.1 s behind, up to 60 fps | sent as a picture |
+| DLNA | most TVs, network speakers, Kodi | one to several seconds behind, 30 fps: for watching, not for working | played by the receiver |
+
+A TV that speaks several is listed once. crabplay uses what suits the job best,
+without a PIN if possible, and tries the next when that does not work. Receivers
+that are not found can be added by their IP address: they are asked for all four.
+
+A receiver that plays a file by itself gets it in its own quality, and its remote
+control pauses it and goes to another place in it. ffmpeg converts, meanwhile,
+what it does not play. Linux and Windows do this; Android sends every file as a
+picture.
+
+What to expect:
+
+- With Google Cast files, Miracast and DLNA, the receiver connects to this
+  computer: a firewall has to let it in (Miracast uses TCP port 7236, the others
+  one that changes). crabplay says so when that seems to be the reason.
+- Google Cast, Miracast and DLNA are new, and were only tried with receivers that
+  are programs, such as Google's own, Kodi and gmediarender. Real TVs may differ.
+- Miracast receivers have to be on the same network, and must not insist on
+  encryption or a PIN.
+- The apps only list receivers with a screen; speakers play from the command line.
+- Films with copy protection, subtitles and the volume of the receiver are not
+  supported.
 
 ## Install
 
@@ -38,12 +67,13 @@ Playing files needs ffmpeg (6 or newer) on `PATH` or beside the program.
 cargo build --release -p crabplay-cli
 ./target/release/crabplay discover
 ./target/release/crabplay video movie.mp4 --to "Living Room"
-./target/release/crabplay audio album.flac --to "Living Room"
+./target/release/crabplay audio album.flac --to 192.168.1.20 --protocol dlna
 ```
 
-A Google Cast receiver plays the file by itself and fetches it from this
-computer, so a firewall has to let it in. What it does not play is converted
-meanwhile.
+`discover` says what each receiver speaks. `--to` takes its name, a part of it, or
+its address; with a port (`192.168.1.20:7000`) the address is only asked for one
+protocol. `--protocol` leaves out the others: `airplay`, `cast`, `miracast` or
+`dlna`.
 
 The apps' READMEs say how to build them.
 
@@ -60,9 +90,11 @@ gets warm and on Wi-Fi that gets worse. On Wayland crabplay
 
 To see what it does, run the app with `CRABPLAY_LOG=debug` (or `info`).
 
-The picture is shown 0.1 to 0.75 s after it was captured, depending on the
-receiver: LG TVs, for example, stutter or stay silent with less than 0.75 s
-when there is sound. The apps' "Delay" setting overrides that.
+With AirPlay, the picture is shown 0.1 to 0.75 s after it was captured, depending
+on the receiver: LG TVs, for example, stutter or stay silent with less than
+0.75 s when there is sound. The apps' "Delay" setting overrides that, for the
+other protocols as well. Only DLNA receivers decide for themselves: they put
+seconds of the picture aside, and the command line says how many.
 
 ## Development
 
@@ -83,16 +115,15 @@ its path (`media/portal.rs`, `media/live.rs`, `airplay/sink.rs`,
 - sound and video never wait for each other.
 
 This measures the whole path against a fake receiver, here on a 40 Mbit/s
-network that drops to 6 for ten seconds. Run it before and after a change. The
-receiver speaks AirPlay, or Miracast with `SINK=miracast`:
+network that drops to 6 for ten seconds. Run it before and after a change:
 
 ```sh
 SECS=60 MBIT=40 DIP=6 DIP_FROM=10 DIP_TO=20 LOG=1 \
   cargo test --release -p crabplay-core --features portal soak -- --ignored --nocapture
 ```
 
-The receiver is an AirPlay one; `SINK=cast`, `SINK=dlna` and `SINK=miracast` choose
-the others. The DLNA renderer keeps two seconds of the picture in its memory:
+The receiver speaks AirPlay; `SINK=cast`, `SINK=miracast` and `SINK=dlna` choose the
+others. The DLNA renderer keeps two seconds of the picture in its memory:
 after the slow time it has to come back to that.
 
 Google Cast receivers play files with the code of Chrome, so desktop Chrome
@@ -107,9 +138,10 @@ FILE=film.mkv SECS=60 cargo test -p crabplay-core play_a_file_for_a_browser \
 To try a real session without a TV, run [UxPlay](https://github.com/FDH2/UxPlay).
 It pairs differently from TVs, so changes to pairing need a TV as well. For
 DLNA there are [gmediarender](https://github.com/hzeller/gmrender-resurrect) and
-Kodi (Settings, Services, UPnP / DLNA: allow remote control). They have to run on
-another computer or in a network namespace: renderers at our own address are not
-listed.
+Kodi (Settings, Services, UPnP / DLNA: allow remote control). Renderers on the
+same computer are not listed: give the address of its network interface.
+`crates/crabplay-core/tests/receivers.sh` starts UxPlay and gmediarender, and plays
+a file and a screen to them, as CI does.
 
 ## License
 

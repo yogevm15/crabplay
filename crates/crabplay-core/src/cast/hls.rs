@@ -10,8 +10,8 @@
 //! on. When the video is encoded, they are placed that way; else the plan is
 //! made of the keyframes that are there.
 //!
-//! Sources: RFC 8216 (HLS); <https://developers.google.com/cast/docs/media/
-//! streaming_protocols>.
+//! Sources: RFC 8216 (HLS);
+//! <https://developers.google.com/cast/docs/media/streaming_protocols>.
 
 use std::collections::BTreeMap;
 use std::fmt::Write;

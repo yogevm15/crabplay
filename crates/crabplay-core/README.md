@@ -1,20 +1,31 @@
 # crabplay-core
 
-A screen-mirroring **sender** for AirPlay and Google Cast in Rust: find
-receivers (mDNS), pair with AirPlay ones (HAP, with a PIN when the TV asks;
-legacy pairing and FairPlay for older receivers with the `fairplay` feature),
-and stream H.264 video with audio, from a synchronous Rust API.
+A **sender** for AirPlay, Google Cast, Miracast and DLNA receivers in Rust: find
+them (mDNS, SSDP, or by address with [`probe`]), pair with AirPlay ones (HAP, with
+a PIN when the TV asks; legacy pairing and FairPlay for older receivers with the
+`fairplay` feature), and send them files, or H.264 video with audio as it is made,
+from a synchronous Rust API.
+
+A receiver that speaks several protocols is one [`Device`]. A session uses the one
+that suits what is sent, and tries the others when that does not work;
+[`choose_protocol`] and [`Options::protocol`] say otherwise.
 
 What it sends:
 
 - **Files and URLs** through an ffmpeg subprocess ([`play`], [`play_audio`]).
-  A Google Cast receiver gets the file itself, or converted by ffmpeg when it
-  does not play it, and plays it on its own.
+  Google Cast and DLNA receivers get the file itself, or converted by ffmpeg when
+  they do not play it, and play it on their own: [`Event::Playback`] tells how it
+  goes, and a [`Remote`] pauses and moves it. The others get a picture.
 - **The screen** natively ([`screen`]): the desktop's ScreenCast portal and
   PipeWire on Wayland (feature `portal`), ffmpeg's x11grab / ddagrab /
   gfxcapture / avfoundation elsewhere.
 - **A program's own frames**: raw pixels (built-in or ffmpeg H.264 encoder)
   or H.264 it encoded itself, e.g. with a hardware encoder ([`stream`]).
+  [`Stream::picture`] says what the receiver takes.
+
+Miracast receivers that are on no network are reached by Wi-Fi Direct, which the
+program has to bring ([`DirectLink`]); there is one for Linux with the feature
+`portal`.
 
 Audio given in any rate or channel count is converted to what the receiver
 takes.
