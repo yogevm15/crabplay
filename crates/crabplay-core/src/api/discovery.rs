@@ -66,6 +66,9 @@ pub struct Discovery {
 struct Shared {
     /// What is known about the devices.
     storage: Storage,
+    /// What the devices come from. Locked before `state`, and for longer: many
+    /// services take a moment to be put together.
+    around: Mutex<Around>,
     state: Mutex<State>,
     /// Signalled when `mode` changes.
     changed: Condvar,
@@ -73,8 +76,6 @@ struct Shared {
 
 #[derive(Default)]
 struct State {
-    around: Around,
-    /// Those of `around`.
     devices: Vec<DeviceInfo>,
     mode: Mode,
 }
@@ -105,9 +106,10 @@ impl Shared {
 
     /// Lists the devices anew after `change`, if that returns true.
     fn update(&self, change: impl FnOnce(&mut Around) -> bool) {
-        let mut state = self.lock();
-        if change(&mut state.around) {
-            state.devices = infos(state.around.receivers(), &self.storage);
+        let mut around = self.around.lock().unwrap_or_else(|e| e.into_inner());
+        if change(&mut around) {
+            let devices = infos(around.receivers(), &self.storage);
+            self.lock().devices = devices;
         }
     }
 
@@ -150,6 +152,7 @@ impl Discovery {
     ) -> Result<Discovery> {
         let shared = Arc::new(Shared {
             storage,
+            around: Mutex::default(),
             state: Mutex::default(),
             changed: Condvar::new(),
         });

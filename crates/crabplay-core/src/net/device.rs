@@ -319,6 +319,9 @@ pub fn devices(cache: &Cache) -> Vec<Device> {
 
 /// Rounds a service may be missing from before it is dropped.
 pub(super) const MAX_MISSED: u32 = 5;
+/// The most services of one protocol to keep. No home has that many, but a
+/// device may announce new ones all the time: they only get what room there is.
+pub(super) const MAX_SERVICES: usize = 300;
 
 /// The receivers found by browsing again and again. Multicast answers get
 /// lost, so a service stays until several rounds in a row lacked it.
@@ -338,7 +341,7 @@ impl Known {
         for seen in &mut self.0 {
             seen.missed = seen.missed.map(|n| n + 1);
         }
-        let mut heard = Vec::new();
+        let (mut heard, mut strangers) = (Vec::new(), Vec::new());
         for device in &found {
             let take = |known: &mut Vec<Seen>, same: &dyn Fn(&Device) -> bool| {
                 let (same, rest) = std::mem::take(known)
@@ -358,10 +361,15 @@ impl Known {
                 device: Device::new(device.airplay.clone(), device.raop.clone()),
                 missed: [0, 0],
             };
-            for old in same {
-                new.keep_missing_from(old);
+            match same.is_empty() {
+                true => strangers.push(new),
+                false => {
+                    for old in same {
+                        new.keep_missing_from(old);
+                    }
+                    heard.push(new);
+                }
             }
-            heard.push(new);
         }
         self.0.append(&mut heard);
         for seen in &mut self.0 {
@@ -373,6 +381,8 @@ impl Known {
             }
         }
         self.0.retain(|s| s.device.service().is_some());
+        strangers.truncate(MAX_SERVICES.saturating_sub(self.0.len()));
+        self.0.append(&mut strangers);
     }
 
     /// Every receiver, by name.

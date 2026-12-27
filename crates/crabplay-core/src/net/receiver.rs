@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 
-use super::device::{eq_name, Device, Endpoint, Known, MAX_MISSED};
+use super::device::{eq_name, Device, Endpoint, Known, MAX_MISSED, MAX_SERVICES};
 use super::direct::{format_mac, parse_mac, DirectPeer};
 use super::dns::Name;
 use super::mdns::{Cache, Instance};
@@ -252,14 +252,18 @@ impl<T> Default for Kept<T> {
 const CAST_MISSED: u32 = 35;
 
 impl<T: Service> Kept<T> {
-    /// Takes what was `found` this time. What was missing from `max_missed`
-    /// rounds is dropped.
+    /// Takes what was `found` this time, up to [`MAX_SERVICES`]. What was
+    /// missing from `max_missed` rounds is dropped.
     fn round(&mut self, found: Vec<T>, max_missed: u32) {
         for (_, missed) in self.0.values_mut() {
             *missed += 1;
         }
-        self.0.extend(found.into_iter().map(|s| (s.id(), (s, 0))));
+        let found = found.into_iter().map(|s| (s.id(), (s, 0)));
+        let (known, new): (Vec<_>, Vec<_>) = found.partition(|(id, _)| self.0.contains_key(id));
+        self.0.extend(known);
         self.0.retain(|_, (_, missed)| *missed < max_missed);
+        let room = MAX_SERVICES.saturating_sub(self.0.len());
+        self.0.extend(new.into_iter().take(room));
     }
 
     fn services(&self) -> Vec<T> {
@@ -1054,6 +1058,44 @@ pub(crate) mod tests {
             around.round(Found::default());
         }
         assert_eq!(rows(&around.receivers()), []);
+    }
+
+    /// Something on the network announces new services all the time. The list
+    /// stays short enough to be put together at once, and what is really there
+    /// stays in it, also when an answer is lost.
+    #[test]
+    fn a_flood_of_services_has_a_limit() {
+        let mut around = Around::default();
+        let airplay = lan_devices();
+        around.round(Found {
+            airplay: airplay.clone(),
+            cast: vec![cast("TV", TV)],
+            ..Found::default()
+        });
+        for round in 0..CAST_MISSED {
+            let mut found = Found::default();
+            for n in 0..1300u32 {
+                let name = format!("{round}.{n}");
+                let ip = std::net::Ipv4Addr::from(0x0a00_0000 + round * 2000 + n);
+                let mut device = airplay[0].clone();
+                let service = device.airplay.as_mut().unwrap();
+                service.endpoint.instance.clone_from(&name);
+                service.endpoint.addrs = vec![ip.into()];
+                service.txt.deviceid = None;
+                device.raop = None;
+                found.airplay.push(device);
+                found.cast.push(cast(&name, &ip.to_string()));
+            }
+            if round % 2 == 0 {
+                found.cast.insert(700, cast("TV", TV));
+                found.airplay.extend(airplay.clone());
+            }
+            around.round(found);
+            let rows = around.receivers();
+            assert!(rows.len() <= 2 * MAX_SERVICES);
+            let there = |name| rows.iter().any(|r| r.is(name));
+            assert!(there("Martin") && there("TV"), "{round}");
+        }
     }
 
     /// The answers of a TV, a speaker that announces little, and a group on
