@@ -39,19 +39,22 @@ def on_screen():
             yield html.unescape(text), (x1 + x2) // 2, (y1 + y2) // 2
 
 
-def wait_for(text, tapping=None):
-    """Waits until `text` shows; taps what says `tapping` as long as it is there instead."""
+def wait_for(text, tapping=None, typing=None):
+    """Waits until `text` shows; until then taps what says `tapping`, or types `typing`."""
     end = time.monotonic() + PATIENCE
     while time.monotonic() < end:
         found = {shown.lower(): (x, y) for shown, x, y in on_screen()}
-        if text.lower() in found:
+        slow = any(t.endswith(SLOW) and not t.startswith("crabplay") for t in found)
+        if text.lower() in found and not slow:
             print("saw", text, flush=True)
             return
-        slow = any(t.endswith(SLOW) and not t.startswith("crabplay") for t in found)
         tap = "wait" if slow else tapping and tapping.lower()
         if tap in found:
             x, y = found[tap]
             shell(f"input tap {x} {y}")
+        elif typing:
+            # That message can swallow keys: begin again.
+            shell(f"input keyevent KEYCODE_MOVE_END {'KEYCODE_DEL ' * len(typing)}; input text {typing}")
         time.sleep(2)
     sys.exit(f"{text!r} did not appear, but {sorted(found)}")
 
@@ -69,7 +72,7 @@ def main(apk, receiver, pictures):
     wait_for("Connect by address")
     picture("home")
     wait_for("Add", tapping="Connect by address")
-    shell(f"input text {receiver}")
+    wait_for(receiver, typing=receiver)
     picture("address")
     # What lies behind a dialog does not count as shown.
     wait_for("Share screen", tapping="Add")
