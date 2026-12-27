@@ -166,7 +166,9 @@ impl MediaServer {
     pub fn start(receiver: &Target) -> Result<MediaServer> {
         let failed = |e| Error::io("listen for the receiver", e);
         let local = iface::local_addr_for(receiver.addr.ip())?;
-        let listener = TcpListener::bind((local, 0)).map_err(failed)?;
+        let listener = TcpListener::bind((local, iface::PORT))
+            .or_else(|_| TcpListener::bind((local, 0)))
+            .map_err(failed)?;
         listener.set_nonblocking(true).map_err(failed)?;
         let addr = listener.local_addr().map_err(failed)?;
         let shared = Arc::new(Shared {
@@ -227,6 +229,16 @@ impl Shelf {
     /// the two, such as a firewall, may be in the way.
     pub fn asked(&self) -> bool {
         self.0.asked.load(Ordering::Relaxed)
+    }
+
+    /// The error for a receiver that never [asked](Self::asked).
+    pub fn blocked(&self) -> Error {
+        let port = self.0.addr.port();
+        Error::unsupported(format!(
+            "the receiver cannot fetch anything from this computer: if there is a firewall, \
+             allow CrabPlay in it (TCP port {port})"
+        ))
+        .with_code("blocked")
     }
 
     /// Whether `url` leads here, also in the words of a receiver.
@@ -708,6 +720,20 @@ mod tests {
         let _ = stranger.read_to_end(&mut answer);
         assert_eq!(answer, b"");
         assert!(!other.asked());
+    }
+
+    #[test]
+    fn a_firewall_can_have_a_rule_for_it() {
+        let servers = [(); 2].map(|()| MediaServer::start(&receiver([127, 0, 0, 1], &[])).unwrap());
+        // One has it, or somebody else on this computer.
+        assert!(TcpListener::bind(("127.0.0.1", iface::PORT)).is_err());
+        let ports = servers.each_ref().map(|s| s.shared.addr.port());
+        assert_ne!(ports[0], ports[1]);
+        for (server, port) in servers.iter().zip(ports) {
+            assert_ne!(raw(server, "GET / HTTP/1.0\r\n\r\n"), "");
+            let e = server.shelf().blocked();
+            assert!(e.to_string().contains(&port.to_string()), "{e}");
+        }
     }
 
     #[test]

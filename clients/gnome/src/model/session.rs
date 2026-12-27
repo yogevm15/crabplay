@@ -396,13 +396,10 @@ impl Session {
         if self.asked {
             steps.push(gettext("Allow CrabPlay on the TV if it asks."));
         }
-        steps.push(match self.method() {
-            // The details say so if it was another one.
-            Some(Protocol::Miracast) => gettext(
-                "Allow CrabPlay (TCP port 7236) in the firewall of this computer, then try again.",
-            ),
-            _ => gettext("Allow CrabPlay in the firewall of this computer, then try again."),
-        });
+        // The details say so if it was another port.
+        steps.push(gettext(
+            "Allow CrabPlay (TCP port 7236) in the firewall of this computer, then try again.",
+        ));
         if self.receiver.way(self.media.kind()).need != Some(Need::WifiDirect) {
             steps.push(gettext("Both have to be on the same network."));
         }
@@ -610,18 +607,15 @@ mod tests {
         let mut s = session();
         let hint = |s: &Session| s.explain(Reason::Blocked).1;
         assert!(!hint(&s).contains("on the TV"));
+        assert!(hint(&s).contains("7236"));
         assert!(hint(&s).contains("same network"));
         // It still counts once the connection was tried.
         s.receiver = receiver("TV", &[Protocol::Miracast]);
         s.update(&Msg::Asks);
         s.update(&Msg::Playing);
         assert!(hint(&s).starts_with("Allow CrabPlay on the TV"));
-        assert!(hint(&s).contains("7236"));
         s.receiver.screen.need = Some(Need::WifiDirect);
         assert!(!hint(&s).contains("same network"));
-        // Another method worked.
-        s.update(&Msg::Connected(Protocol::Cast));
-        assert!(!hint(&s).contains("7236"));
     }
 
     /// Before it plays.

@@ -27,7 +27,7 @@ use crate::media::h264::{self, nal_type, AvcConfig};
 use crate::media::pcm::Pcm;
 use crate::media::ts::Sound;
 use crate::net::direct::{Direct, Joined};
-use crate::net::iface;
+use crate::net::iface::{self, PORT};
 use crate::net::target::Target;
 use crate::types::{
     AudioInfo, Capabilities, EncodedFrame, KeyframeNeed, Mode, Profile, Sink, SinkStatus,
@@ -50,9 +50,6 @@ use rtp::{Clock, End, Picture, Sender, Shared, SoundFrame, Wire};
 use rtsp::{Control, Said};
 use wfd::Offer;
 
-/// The usual port for the receiver to connect to: a firewall can have a rule
-/// for it. It is told another one if this is taken.
-const PORT: u16 = 7236;
 /// Some receivers with a Broadcom chip connect to this one after they were
 /// joined by Wi-Fi Direct, whatever they were told.
 const BROADCOM_PORT: u16 = 8554;

@@ -254,14 +254,6 @@ enum Outcome {
     Closed,
 }
 
-pub fn blocked() -> Error {
-    let e = Error::unsupported(
-        "the receiver cannot fetch the file from this computer; \
-         if there is a firewall, allow CrabPlay in it",
-    );
-    e.with_code("blocked")
-}
-
 impl CastPlayer {
     fn ids(&self) -> Vec<String> {
         let receiver = self.target.receiver.as_ref();
@@ -342,14 +334,14 @@ impl CastPlayer {
         // If it never asked for the file, that says nothing about the file.
         let refused = |why| match server.asked() {
             true => Ok(Outcome::Refused(why)),
-            false => Err(blocked()),
+            false => Err(server.shelf().blocked()),
         };
         let since = Instant::now();
         while self.session.has_app() {
             self.session.check_stop()?;
             let waited = since.elapsed();
             if waited > PLAYS_WITHIN && !server.asked() {
-                return Err(blocked());
+                return Err(server.shelf().blocked());
             }
             if waited > PLAYS_WITHIN && !last {
                 return Ok(Outcome::TooSlow);

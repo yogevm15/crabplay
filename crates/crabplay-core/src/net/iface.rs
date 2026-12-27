@@ -6,6 +6,11 @@ use if_addrs::IfAddr;
 
 use crate::error::{Error, Result};
 
+/// Where receivers connect to this computer: the usual port of Miracast, for
+/// files as well, so that one rule in a firewall lets them all in. They are
+/// told another one if it is taken.
+pub const PORT: u16 = 7236;
+
 /// The local address the OS would use to reach `peer`. Connecting a UDP
 /// socket sends nothing, but makes the OS pick the route and the source
 /// address.
