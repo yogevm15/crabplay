@@ -79,8 +79,8 @@ pub enum Msg {
     /// About every second while a picture is sent.
     Rates(Rates),
     /// Instead of [`Msg::Rates`], how it goes with a file that the receiver
-    /// plays by itself: on every change, and about every second. Then
-    /// [`Control::remote`] works.
+    /// plays by itself: on every change, and about every second, also once
+    /// before the first [`Msg::Playing`]. Then [`Control::remote`] works.
     Playback(Playback),
     /// The receiver shows the picture this much later than others would.
     Behind(Duration),
@@ -159,11 +159,11 @@ pub fn start(
             }
             Event::Stats(s) => events(Msg::Rates(meter.next(s))),
             Event::Playback(p) => {
-                // It began before the first news of it.
+                events(Msg::Playback(*p));
+                // Not before: until then it could be a picture that plays.
                 if !std::mem::replace(&mut playing, true) {
                     events(Msg::Playing);
                 }
-                events(Msg::Playback(*p));
             }
             Event::Behind(b) => events(Msg::Behind(b.by)),
             _ => {}

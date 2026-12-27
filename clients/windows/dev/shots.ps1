@@ -59,7 +59,7 @@ $states = @("searching", "nothing-found", "one", "several", "undecided", "away",
     "music", "player", "player-paused", "player-loading", "player-music", "player-plain", "player-reconnecting",
     "sharing-details", "sharing-soon", "sharing-behind", "slow", "lowered", "reconnecting", "error",
     "error-details", "refused", "blocked", "taken", "not-playable", "method-failed", "method-blocked",
-    "only-music", "ended-by-receiver", "settings")
+    "only-music", "ended-by-receiver", "continue", "continue-method", "settings")
 $options = "How to connect to Living Room"
 
 foreach ($light in 1, 0) {
@@ -73,14 +73,14 @@ foreach ($light in 1, 0) {
 Set-ItemProperty $themes AppsUseLightTheme 1 -Type DWord
 Shot "methods-narrow" @("methods", "340", "560") $options
 foreach ($s in "notes", "twins", "speaker", "share", "player", "player-plain", "sharing-soon", "sharing-details", "settings",
-    "not-installed", "blocked", "not-playable", "method-blocked", "connecting-long", "error-details") {
+    "not-installed", "blocked", "not-playable", "method-blocked", "continue", "continue-method", "connecting-long", "error-details") {
     Shot "$s-narrow" @($s, "340", "560")
     Shot "$s-wide" @($s, "980", "700")
 }
 Set-ItemProperty $access TextScaleFactor 200 -Type DWord
 Shot "methods-large-text" @("methods") $options
 foreach ($s in "notes", "twins", "speaker", "many", "nothing-found", "no-ffmpeg", "not-installed", "share", "allow-long", "pin", "player", "slow",
-    "sharing-soon", "sharing-details", "settings", "not-playable", "method-blocked", "error-details") {
+    "sharing-soon", "sharing-details", "settings", "not-playable", "method-blocked", "continue", "continue-method", "error-details") {
     Shot "$s-large-text" @($s)
 }
 Set-ItemProperty $access TextScaleFactor 100 -Type DWord

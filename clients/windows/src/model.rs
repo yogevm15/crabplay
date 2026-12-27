@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
-use crabplay_client::{Failure, Job, Msg, Rates, Reason};
+use crabplay_client::{clock, Failure, Job, Msg, Rates, Reason};
 use crabplay_core::{Device, Kind, Options, Protocol, Remote, ScreenSource, Shareable};
 
 use crate::player::Player;
@@ -31,6 +31,9 @@ const FIREWALL_PATIENCE: u32 = 3;
 /// How long a receiver that is behind may take to show the picture. By then
 /// it is known how far, or never will be.
 const BEGINS: Duration = Duration::from_secs(20);
+
+/// Nobody minds to see less than that again.
+const WORTH: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -245,6 +248,10 @@ pub enum Phase {
 pub struct Session {
     pub what: What,
     pub to: Receiver,
+    /// Where in the file it began.
+    from: Duration,
+    /// The method that works, once it is connected.
+    method: Option<Protocol>,
     pub phase: Phase,
     pub rates: Rates,
     health: Health,
@@ -265,10 +272,12 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn new(what: What, to: Receiver) -> Session {
+    pub fn new(what: What, to: Receiver, from: Duration) -> Session {
         Session {
             what,
             to,
+            from,
+            method: None,
             phase: Phase::Connecting,
             rates: Rates::default(),
             health: Health::default(),
@@ -318,6 +327,10 @@ impl Session {
             Phase::Playing => match &self.player {
                 Some(player) if player.loading() => t().loading,
                 Some(_) => "",
+                None if self.is_starting() => {
+                    // Now is when it connects to this computer.
+                    return format!("{}\n{}", t().starting, t().starting_allow);
+                }
                 None if self.rates.lowered => t().lowered,
                 None if self.health.slow => t().slow,
                 None => return self.delay().unwrap_or(t().smooth.to_owned()),
@@ -336,18 +349,48 @@ impl Session {
         self.waiting >= patience
     }
 
-    /// How far the picture is behind, when that is much.
+    /// Whether the picture is on its way, but not to be seen yet: receivers
+    /// that speak DLNA put some seconds of it aside first.
+    pub fn is_starting(&self) -> bool {
+        self.player.is_none()
+            && self.method == Some(Protocol::Dlna)
+            && self.behind.is_none()
+            && self.rates.elapsed_ms < BEGINS.as_millis() as u64
+    }
+
+    /// How far the screen is behind, when that is much. Nobody notices with a
+    /// film.
     fn delay(&self) -> Option<String> {
-        let begins = self.rates.elapsed_ms < BEGINS.as_millis() as u64;
-        match self.behind.map(|by| by.as_secs_f64().round() as u64) {
-            Some(seconds @ 2..) => Some(with(t().behind, &seconds.to_string())),
-            Some(_) => Some(t().behind_one.to_owned()),
-            // It is not known yet, nor is there a picture.
-            None if begins && self.to.is_behind(self.what.kind()) => {
-                Some(with(t().picture_soon, &self.to.name))
-            }
-            None => None,
+        let by = self.behind.filter(|_| self.what.kind() == Kind::Screen)?;
+        Some(match by.as_secs_f64().round() as u64 {
+            seconds @ 2.. => with(t().behind, &seconds.to_string()),
+            _ => t().behind_one.to_owned(),
+        })
+    }
+
+    /// How far a file is that is sent as a picture, there where it is seen.
+    fn seen(&self) -> Option<Duration> {
+        let sent = self.rates.position?;
+        Some(sent.saturating_sub(self.behind.unwrap_or_default()))
+    }
+
+    /// How far the file is, or how long the screen is shared; `None` before
+    /// anything is to be seen.
+    pub fn clock(&self) -> Option<String> {
+        if self.is_starting() || self.rates.elapsed_ms == 0 {
+            return None;
         }
+        Some(self.seen().map_or_else(|| self.rates.clock(), clock))
+    }
+
+    /// Where in the file another session can go on; `None`: at the beginning.
+    fn place(&self) -> Option<Duration> {
+        let at = match &self.player {
+            Some(player) => player.place()?,
+            None if self.is_starting() => self.from,
+            None => self.seen().unwrap_or(self.from),
+        };
+        Some(at).filter(|at| *at >= WORTH)
     }
 
     /// Whether the user has to do something, or to know more than that all is
@@ -355,7 +398,7 @@ impl Session {
     pub fn needs_a_look(&self) -> bool {
         match self.phase {
             Phase::Connecting => self.asks || self.may_be_cut_off(),
-            Phase::Playing => self.troubled() || self.delay().is_some(),
+            Phase::Playing => self.is_starting() || self.troubled() || self.delay().is_some(),
             Phase::Reconnecting | Phase::Stopping => self.troubled(),
         }
     }
@@ -377,7 +420,10 @@ impl Session {
     /// Whether the status is something to worry about.
     pub fn troubled(&self) -> bool {
         match self.phase {
-            Phase::Playing => self.player.is_none() && (self.rates.lowered || self.health.slow),
+            Phase::Playing => {
+                let slow = self.rates.lowered || self.health.slow;
+                slow && self.player.is_none() && !self.is_starting()
+            }
             Phase::Reconnecting => true,
             Phase::Connecting | Phase::Stopping => false,
         }
@@ -421,6 +467,8 @@ pub struct Notice {
     pub error: bool,
     pub what: What,
     pub to: Receiver,
+    /// Where in the file it can go on.
+    pub place: Option<Duration>,
     pub details: bool,
 }
 
@@ -872,9 +920,9 @@ impl State {
 
     // Sessions.
 
-    /// Shows a session that sends `what` to `to`; the caller starts it with
-    /// what this returns.
-    pub fn begin(&mut self, what: What, to: Receiver) -> (Job, Options, bool) {
+    /// Shows a session that sends `what` to `to`, a file from there on; the
+    /// caller starts it with what this returns.
+    pub fn begin(&mut self, what: What, to: Receiver, from: Duration) -> (Job, Options, bool) {
         use crabplay_core::Encoder;
 
         self.open(Page::Home);
@@ -883,7 +931,7 @@ impl State {
         self.settings.receiver.clone_from(&to.ids);
         let s = &self.settings;
 
-        let mut options = to.options();
+        let mut options = to.options().start_at(from);
         if !s.hardware_encoding {
             options = options.encoder(Encoder::X264);
         }
@@ -901,7 +949,7 @@ impl State {
         // says so before.
         let sound = s.sound && !screen;
         let job = what.job();
-        self.session = Some(Session::new(what, to));
+        self.session = Some(Session::new(what, to, from));
         (job, options, sound)
     }
 
@@ -917,22 +965,25 @@ impl State {
             error: false,
             what,
             to,
+            place: None,
             details: false,
         });
     }
 
-    /// What was not sent, and the receiver as it is by now.
-    pub fn failed(&self) -> Option<(What, Receiver)> {
+    /// What was not sent, or not to its end, with the receiver as it is by now
+    /// and where to go on.
+    pub fn failed(&self) -> Option<(What, Receiver, Duration)> {
         let notice = self.notice.as_ref()?;
         let mut receivers = self.receivers.iter();
         let latest = receivers.find(|r| r.is_any(&notice.to.ids));
-        Some((notice.what.clone(), latest.unwrap_or(&notice.to).clone()))
+        let to = latest.unwrap_or(&notice.to).clone();
+        Some((notice.what.clone(), to, notice.place.unwrap_or_default()))
     }
 
     /// The kind of file to choose instead of one that failed, and where to:
     /// the user may have chosen another receiver, too.
     pub fn instead(&self) -> Option<(Kind, Receiver)> {
-        let (what, to) = self.failed()?;
+        let (what, to, _) = self.failed()?;
         let chosen = self.ready_for(what.kind()).cloned();
         Some((what.kind(), chosen.unwrap_or(to)))
     }
@@ -962,9 +1013,11 @@ impl State {
                 // Without a word while the dialog was open: too late.
                 let late = matches!(self.prompt, Some(Prompt::Pin { .. }));
                 self.prompt = None;
-                let Some(Session { what, to, .. }) = self.session.take() else {
+                let Some(session) = self.session.take() else {
                     return;
                 };
+                let place = session.place();
+                let Session { what, to, .. } = session;
                 let theirs = [Reason::ReceiverLeft, Reason::Taken];
                 let error = |f: &Failure| !theirs.contains(&f.reason);
                 let error = failure.as_ref().is_none_or(error);
@@ -995,6 +1048,7 @@ impl State {
                     error,
                     what,
                     to,
+                    place,
                     details: false,
                 });
             }
@@ -1021,8 +1075,9 @@ impl State {
                 });
             }
             Msg::Paired => session.answered = false,
+            Msg::Connected(method) => session.method = Some(method),
             // The window says before that there is no sound.
-            Msg::Connected(_) | Msg::NoSound => {}
+            Msg::NoSound => {}
         }
     }
 
@@ -1046,6 +1101,8 @@ pub fn item_width(width: f64, min: f64, gap: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use crabplay_core::{PlayState, Playback};
+
     use super::*;
 
     fn receiver(name: &str) -> Receiver {
@@ -1183,7 +1240,7 @@ mod tests {
         let both = with(&["airplay:TV", "cast:123", "AA:BB"]);
         let mut s = State::new(Settings::default(), Ffmpeg::Ready);
         s.show(vec![both.clone()]);
-        s.begin(What::Video("a.mp4".into()), both.clone());
+        s.begin(What::Video("a.mp4".into()), both.clone(), Duration::ZERO);
         s.handle(Msg::Ended(None));
         // AirPlay was switched off there: in this run, and in the next one.
         s.show(vec![with(&["cast:123"]), receiver("Attic")]);
@@ -1272,7 +1329,11 @@ mod tests {
         let next = State::new(s.settings.clone(), Ffmpeg::Ready);
         assert_eq!(listed(&next), ["Office"]);
         // Discovery finds it, too, and only it is what was used last.
-        s.begin(What::Video("a.mp4".into()), s.chosen.clone().unwrap());
+        s.begin(
+            What::Video("a.mp4".into()),
+            s.chosen.clone().unwrap(),
+            Duration::ZERO,
+        );
         s.handle(Msg::Ended(None));
         assert_eq!(s.settings.receiver, ["10.0.0.7", "id of Office"]);
         let mut next = State::new(s.settings.clone(), Ffmpeg::Ready);
@@ -1329,7 +1390,7 @@ mod tests {
         let mut s = state(&["TV"], None);
         let what = What::Video("/films/Holiday.mp4".into());
         let tv = s.ready().unwrap().clone();
-        let (_, _, sound) = s.begin(what.clone(), tv);
+        let (_, _, sound) = s.begin(what.clone(), tv, Duration::ZERO);
         assert!(sound);
         assert!(s.ready().is_none(), "one at a time");
         assert_eq!(s.settings.receiver, ["id of TV"]);
@@ -1348,9 +1409,9 @@ mod tests {
         let n = s.notice.as_ref().unwrap();
         assert!(n.error && n.detail == "d");
         assert_eq!(n.remedies, [Remedy::Again]);
-        let (again, tv) = s.failed().unwrap();
+        let (again, tv, _) = s.failed().unwrap();
         assert_eq!(again, what);
-        s.begin(again, tv);
+        s.begin(again, tv, Duration::ZERO);
         assert!(s.notice.is_none());
         s.handle(failure(Reason::ReceiverLeft));
         assert!(!s.notice.as_ref().unwrap().error);
@@ -1366,7 +1427,7 @@ mod tests {
     fn a_wrong_pin_is_asked_for_again() {
         let mut s = state(&["TV"], None);
         let tv = s.ready().unwrap().clone();
-        s.begin(What::Video("a.mp4".into()), tv);
+        s.begin(What::Video("a.mp4".into()), tv, Duration::ZERO);
         let again = |s: &State| matches!(s.prompt, Some(Prompt::Pin { again: true, .. }));
 
         let pin = ask(&mut s);
@@ -1395,9 +1456,13 @@ mod tests {
         s.session.as_ref().unwrap().status()
     }
 
+    fn clock(s: &State) -> Option<String> {
+        s.session.as_ref().unwrap().clock()
+    }
+
     fn sent(s: &mut State, what: What) {
         let tv = s.ready().unwrap().clone();
-        s.begin(what, tv);
+        s.begin(what, tv, Duration::ZERO);
     }
 
     #[test]
@@ -1442,11 +1507,13 @@ mod tests {
     fn a_picture_that_is_behind() {
         let mut s = State::new(Settings::default(), Ffmpeg::Ready);
         s.show(vec![reached_by(&[Protocol::AirPlay, Protocol::Dlna])]);
-        s.choose_method("id of TV", Some(Protocol::Dlna));
         let screen = What::Screen(ScreenSource::Display(1), "Entire screen".into());
         sent(&mut s, screen);
+        // The first one did not work.
+        s.handle(Msg::Connected(Protocol::Dlna));
         s.handle(Msg::Playing);
-        assert!(status(&s).contains("until TV shows the picture. If Windows asks"));
+        let starting = "Starting on the TV…\nIf Windows asks, choose Allow.";
+        assert_eq!(status(&s), starting);
         // Some never say how far they are.
         let after = |ms| {
             Msg::Rates(Rates {
@@ -1456,9 +1523,11 @@ mod tests {
             })
         };
         s.handle(after(19_000));
-        assert!(status(&s).contains("until TV shows the picture"));
+        assert_eq!(status(&s), starting);
+        assert_eq!(clock(&s), None);
         s.handle(after(20_000));
         assert_eq!(status(&s), "Running smoothly");
+        assert_eq!(clock(&s).as_deref(), Some("0:20"));
         for (ms, expected) in [
             (3300, "About 3 seconds behind"),
             (1200, "About 1 second behind"),
@@ -1471,7 +1540,6 @@ mod tests {
 
     #[test]
     fn a_file_that_the_receiver_plays() {
-        use crabplay_core::{PlayState, Playback};
         let news = |state| {
             let mut now = Playback::default();
             (now.state, now.seekable) = (state, true);
@@ -1496,7 +1564,7 @@ mod tests {
                 .position()
         };
         s.control(|player, _| player.skip(true));
-        assert_eq!(position(&s), Duration::from_secs(30));
+        assert_eq!(position(&s), Duration::from_secs(10));
         // What the user does now is kept until the connection is back.
         s.handle(Msg::Reconnecting);
         s.control(|player, remote| {
@@ -1505,12 +1573,100 @@ mod tests {
             player.release(remote);
         });
         (0..20).for_each(|_| s.tick());
-        assert_eq!(position(&s), Duration::from_secs(60));
+        assert_eq!(position(&s), Duration::from_secs(20));
         s.handle(Msg::Playing);
         assert_eq!(says(&s), "Playing on TV");
         s.stopping();
         s.control(|player, _| player.skip(true));
-        assert_eq!(position(&s), Duration::from_secs(60));
+        assert_eq!(position(&s), Duration::from_secs(20));
+    }
+
+    /// A film that the receiver plays is there, in seconds.
+    fn plays(state: PlayState, position: u64) -> Msg {
+        let mut now = Playback::default();
+        (now.state, now.seekable) = (state, true);
+        now.position = Duration::from_secs(position);
+        now.duration = Some(Duration::from_secs(6000));
+        Msg::Playback(now)
+    }
+
+    /// A film was sent so far as a picture, in seconds.
+    fn sent_until(position: u64) -> Msg {
+        Msg::Rates(Rates {
+            elapsed_ms: 60_000,
+            fps: 30.0,
+            position: Some(Duration::from_secs(position)),
+            ..Rates::default()
+        })
+    }
+
+    /// Where a film can go on that broke off after these.
+    fn place(s: &mut State, from: u64, msgs: Vec<Msg>) -> Option<u64> {
+        let tv = s.ready().unwrap().clone();
+        s.begin(What::Video("a.mp4".into()), tv, Duration::from_secs(from));
+        msgs.into_iter().for_each(|m| s.handle(m));
+        s.handle(failure(Reason::ConnectionLost));
+        s.notice.as_ref().unwrap().place.map(|at| at.as_secs())
+    }
+
+    #[test]
+    fn a_film_goes_on_where_it_broke_off() {
+        use PlayState::{Ended, Playing, Taken};
+        let mut s = state(&["TV"], None);
+        let mut place = |from, msgs| place(&mut s, from, msgs);
+        assert_eq!(place(0, vec![plays(Playing, 1934)]), Some(1934));
+        // Nobody minds to see that again.
+        assert_eq!(place(0, vec![plays(Playing, 9)]), None);
+        assert_eq!(place(1934, vec![plays(Playing, 9)]), None);
+        assert_eq!(place(0, vec![plays(Ended, 6000)]), None);
+        // The position is one in something else.
+        let taken = vec![plays(Playing, 1934), plays(Taken, 7)];
+        assert_eq!(place(0, taken), Some(1934));
+
+        assert_eq!(place(0, vec![Msg::Playing, sent_until(1934)]), Some(1934));
+        // What was sent is not yet what was seen.
+        let dlna = || Msg::Connected(Protocol::Dlna);
+        let behind = Msg::Behind(Duration::from_secs(4));
+        let late = vec![dlna(), Msg::Playing, behind, sent_until(1934)];
+        assert_eq!(place(0, late), Some(1930));
+        // Nothing was seen at all.
+        assert_eq!(place(1934, vec![]), Some(1934));
+        let mut early = Rates::default();
+        (early.elapsed_ms, early.position) = (5000, Some(Duration::from_secs(1939)));
+        let early = vec![dlna(), Msg::Playing, Msg::Rates(early)];
+        assert_eq!(place(1934, early), Some(1934));
+    }
+
+    #[test]
+    fn a_screen_does_not_go_on_anywhere() {
+        let mut s = state(&["TV"], None);
+        let screen = What::Screen(ScreenSource::Display(1), "Entire screen".into());
+        sent(&mut s, screen);
+        s.handle(Msg::Playing);
+        s.handle(Msg::Rates(Rates {
+            elapsed_ms: 60_000,
+            ..Rates::default()
+        }));
+        assert_eq!(clock(&s).as_deref(), Some("1:00"));
+        s.handle(failure(Reason::ReceiverLeft));
+        assert_eq!(s.notice.unwrap().place, None);
+    }
+
+    #[test]
+    fn a_film_that_is_sent_as_a_picture_shows_how_far_it_is() {
+        let mut s = state(&["TV"], None);
+        sent(&mut s, What::Video("a.mp4".into()));
+        s.handle(Msg::Playing);
+        assert_eq!(clock(&s), None);
+        s.handle(sent_until(1934));
+        assert_eq!(clock(&s).as_deref(), Some("32:14"));
+        s.handle(failure(Reason::NoAnswer));
+        // One that does not get anywhere leaves that as it was.
+        let (what, to, from) = s.failed().unwrap();
+        assert_eq!(from, Duration::from_secs(1934));
+        s.begin(what, to, from);
+        s.handle(failure(Reason::NoAnswer));
+        assert_eq!(s.failed().unwrap().2, from);
     }
 
     #[test]
@@ -1528,8 +1684,8 @@ mod tests {
         assert!(notice.hint.ends_with(advice));
         // The user does that, in one way or the other.
         s.choose_method("id of TV", None);
-        let (what, to) = s.failed().unwrap();
-        s.begin(what, to);
+        let (what, to, _) = s.failed().unwrap();
+        s.begin(what, to, Duration::ZERO);
         s.handle(Msg::Playing);
         assert_eq!(status(&s), "Running smoothly");
         s.handle(failure(Reason::Blocked));
@@ -1582,7 +1738,7 @@ mod tests {
     fn a_pin_that_never_comes_is_explained() {
         let mut s = state(&["TV"], None);
         let tv = s.ready().unwrap().clone();
-        s.begin(What::Video("a.mp4".into()), tv);
+        s.begin(What::Video("a.mp4".into()), tv, Duration::ZERO);
         let _pin = ask(&mut s);
         s.handle(Msg::Ended(None));
         assert!(s.prompt.is_none());
@@ -1594,7 +1750,7 @@ mod tests {
         let mut s = state(&["TV"], None);
         let tv = s.ready().unwrap().clone();
         let screen = What::Screen(ScreenSource::Display(1), "Entire screen".into());
-        let (_, _, sound) = s.begin(screen, tv);
+        let (_, _, sound) = s.begin(screen, tv, Duration::ZERO);
         assert!(!sound, "there is none for screens");
         s.stopping();
         s.handle(Msg::Playing);
@@ -1743,7 +1899,7 @@ mod tests {
     fn a_double_click_does_not_stop_what_it_started() {
         let mut s = state(&["TV"], None);
         let tv = s.ready().unwrap().clone();
-        s.begin(What::Video("a.mp4".into()), tv);
+        s.begin(What::Video("a.mp4".into()), tv, Duration::ZERO);
         let session = s.session.unwrap();
         assert!(session.just_started(Duration::from_secs(60)));
         assert!(!session.just_started(Duration::ZERO));

@@ -1,5 +1,6 @@
 //! Where to, and then what.
 
+use crabplay_client::clock;
 use crabplay_core::{Kind, Protocol};
 use windows_reactor::*;
 
@@ -370,7 +371,7 @@ fn no_ffmpeg(state: &State, links: &Links, send: &Send) -> Option<View> {
                 .expect("a valid address")
                 .content(t().ffmpeg_download);
             let hyperlinks = vec![by_hand.into(), toggle(*details, send).into()];
-            let buttons = to_do(vec![install(t().try_again).into()], hyperlinks);
+            let buttons = to_do(vec![install(t().try_again).into()], hyperlinks, false);
             (t().ffmpeg_failed, t().ffmpeg_by_hand, buttons)
         }
     };
@@ -392,8 +393,15 @@ fn failed(notice: &Notice, look: Look, links: &Links, send: &Send) -> View {
     } else {
         t().start_again
     };
+    let again = match notice.place {
+        Some(place) => with(t().continue_at, &clock(place)),
+        None => again.to_owned(),
+    };
+    // Two that long do not fit beside each other into a narrow window.
+    let stacked = notice.place.is_some() && notice.remedies.len() > 1;
     let button = |label: &str, message: fn() -> Message| {
         Button::new()
+            .horizontal_alignment(HorizontalAlignment::Stretch)
             .on_click(send.callback(move |()| message()))
             .content(label)
     };
@@ -401,7 +409,7 @@ fn failed(notice: &Notice, look: Look, links: &Links, send: &Send) -> View {
         .remedies
         .iter()
         .map(|remedy| match remedy {
-            Remedy::Again => button(again, || Message::Retry),
+            Remedy::Again => button(&again, || Message::Retry),
             Remedy::Automatic => button(t().try_automatic, || Message::TryAutomatic),
             Remedy::AnotherFile => button(t().another_file, || Message::AnotherFile),
         })
@@ -422,7 +430,7 @@ fn failed(notice: &Notice, look: Look, links: &Links, send: &Send) -> View {
     if !notice.detail.is_empty() {
         hyperlinks.push(toggle(notice.details, send).into());
     }
-    let actions = to_do(buttons, hyperlinks);
+    let actions = to_do(buttons, hyperlinks, stacked);
     let tone = if notice.error {
         Tone::Critical
     } else {
@@ -443,12 +451,17 @@ fn failed(notice: &Notice, look: Look, links: &Links, send: &Send) -> View {
 }
 
 /// The buttons of a message, and the links beside or below them: more than two
-/// in a row do not fit into a narrow window.
-fn to_do(mut buttons: Vec<View>, mut hyperlinks: Vec<View>) -> StackPanel {
-    if buttons.len() + hyperlinks.len() <= 2 {
+/// in a row do not fit into a narrow window. `stacked`: the buttons are below
+/// each other, too, as wide as the widest if they stretch.
+fn to_do(mut buttons: Vec<View>, mut hyperlinks: Vec<View>, stacked: bool) -> StackPanel {
+    if !stacked && buttons.len() + hyperlinks.len() <= 2 {
         buttons.append(&mut hyperlinks);
     }
-    let mut lines: Vec<View> = vec![row(8.0, buttons).into()];
+    let buttons = match stacked {
+        true => column(8.0, buttons).horizontal_alignment(HorizontalAlignment::Left),
+        false => row(8.0, buttons),
+    };
+    let mut lines: Vec<View> = vec![buttons.into()];
     if !hyperlinks.is_empty() {
         // Their text begins where the sentence does.
         let left = Thickness::new(-11.0, 0.0, 0.0, 0.0);

@@ -89,8 +89,8 @@ pub const ENGLISH: Texts = Texts {
     connection_lost: "The connection was lost. CrabPlay continues when it's back.",
     behind: "About {} seconds behind",
     behind_one: "About 1 second behind",
-    picture_soon: "It takes some seconds until {} shows the picture. If Windows asks about your \
-                   network, choose Allow.",
+    starting: "Starting on the TV…",
+    starting_allow: "If Windows asks, choose Allow.",
     position: "Position",
     pause: "Pause",
     play: "Play",
@@ -123,6 +123,7 @@ pub const ENGLISH: Texts = Texts {
 
     try_again: "Try again",
     start_again: "Start again",
+    continue_at: "Continue at {}",
     dismiss: "Dismiss",
     copy: "Copy",
     firewall_settings: "Firewall settings",
@@ -147,7 +148,7 @@ pub const ENGLISH: Texts = Texts {
     blocked_hint: "Allow CrabPlay in Windows Firewall for the network you're using, then try \
                    again.",
     taken: "Something else started playing on {}",
-    taken_hint: "Start again to play this there instead.",
+    taken_hint: "You can play this there instead.",
     not_playable: "{} can't play this file",
     not_playable_hint: "Try another file, or another TV.",
     direct_failed: "Can't connect to {}",

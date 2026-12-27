@@ -10,8 +10,9 @@ A WinUI 3 app in Rust ([windows-reactor](https://docs.rs/windows-reactor)) on
   record it on Windows.
 - **Play a video** and **play music**: anything ffmpeg plays. A file can also
   be dropped onto the window. Many TVs and speakers play the file by themselves:
-  then Space pauses it, and the arrow keys go 10 seconds back or 30 forward. The
-  others get a picture of it, and a title card with music.
+  then Space pauses it, and the arrow keys go 10 seconds back or forward. The
+  others get a picture of it, and a title card with music. A file that broke off
+  can go on where it was.
 
 The graphics card encodes the video (NVENC, Quick Sync, AMF, or whatever its
 driver offers Windows) when a short trial shows that it works, else the

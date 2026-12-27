@@ -194,14 +194,15 @@ texts! {
     /// `{}`: a number, from 2.
     behind
     behind_one
-    /// The same before that is known.
-    picture_soon
+    /// The receiver does not show the picture yet.
+    starting
+    /// Below that: it connects to this computer now.
+    starting_allow
     position
     pause
     play
-    /// With the number of seconds in [`BACK`](crate::player::BACK).
+    /// With the number of seconds in [`SKIP`](crate::player::SKIP).
     skip_back
-    /// The same for [`FORWARD`](crate::player::FORWARD).
     skip_forward
     /// `{}`: a time, like `12:34`, and the one of the end.
     of_length
@@ -235,6 +236,8 @@ texts! {
     // Why it is over. `{}`: the name of a receiver.
     try_again
     start_again
+    /// The same for a file that broke off; `{}`: a time, like `12:34`.
+    continue_at
     dismiss
     copy
     firewall_settings
