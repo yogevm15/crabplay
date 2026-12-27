@@ -6,11 +6,13 @@ mod stats;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, OnceLock};
 use std::time::Duration;
 
 use crabplay_core::events::ReceiverState;
-use crabplay_core::{Event, Options, ScreenSource, Session, Stopper};
+use crabplay_core::{
+    pair_with, ErrorKind, Event, Options, PinRequest, ScreenSource, Session, Stopper,
+};
 
 pub use failure::{Failure, Reason};
 pub use stats::{RateMeter, Rates};
@@ -93,15 +95,20 @@ pub fn start(
     let (events, pins) = (send.clone(), send.clone());
     let answered = Arc::new(AtomicBool::new(false));
     let tried = answered.clone();
+    // The later requests come with an address instead of the name.
+    let receiver = Arc::<OnceLock<PinRequest>>::default();
+    let asking = receiver.clone();
+    let ask = move |req: &PinRequest| {
+        let (answer, pin) = mpsc::channel();
+        let name = &asking.get_or_init(|| req.clone()).name;
+        pins(Msg::Pin(name.clone(), answer));
+        let pin = pin.recv_timeout(PIN_WAIT).ok();
+        answered.store(pin.is_some(), Ordering::Relaxed);
+        pin
+    };
     let options = options
         .stopper(stopper.clone())
-        .on_pin(move |req| {
-            let (answer, pin) = mpsc::channel();
-            pins(Msg::Pin(req.name.clone(), answer));
-            let pin = pin.recv_timeout(PIN_WAIT).ok();
-            answered.store(pin.is_some(), Ordering::Relaxed);
-            pin
-        })
+        .on_pin(ask.clone())
         .on_event(move |e| match e {
             Event::Started(s) => {
                 events(Msg::Playing);
@@ -126,19 +133,24 @@ pub fn start(
             let options = options.clone();
             match job.clone() {
                 Job::Video(p) => crabplay_core::play(crabplay_core::Input::path(p), options),
-                Job::Audio(p) => crabplay_core::play_audio(p, options),
+                Job::Audio(p) => {
+                    crabplay_core::play_audio(&p, options).map_err(|e| match e.kind() {
+                        ErrorKind::NotFound if !p.is_file() => e.with_code("input-not-found"),
+                        _ => e,
+                    })
+                }
                 Job::Screen(s) => crabplay_core::screen(s, options),
             }
         };
-        let session = loop {
-            match begin() {
-                // A PIN is easily mistyped: ask for the next one.
-                Err(e)
-                    if e.code() == Some("pairing-rejected")
-                        && tried.swap(false, Ordering::Relaxed) => {}
-                session => break session,
+        let mut session = begin();
+        // A PIN is easily mistyped: ask for the next one. Only that: another
+        // begin could have the desktop ask what to share every time.
+        while let (Err(e), Some(receiver)) = (&session, receiver.get()) {
+            if e.code() != Some("pairing-rejected") || !tried.swap(false, Ordering::Relaxed) {
+                break;
             }
-        };
+            session = pair_with(&receiver.address, &options, &ask).and_then(|_| begin());
+        }
         let failure = match session.and_then(Session::wait) {
             Ok(end) => Failure::of_end(&end),
             Err(e) => Failure::of_error(&e),
@@ -207,14 +219,18 @@ mod tests {
     fn a_failure_is_reported() {
         let job = Job::Video("/does/not/exist.mp4".into());
         let (_, rx) = run(job, Options::new().to("127.0.0.1:9"), true);
-        assert!(end(&rx).unwrap().detail.contains("no such file"));
+        let failure = end(&rx).unwrap();
+        assert_eq!(failure.reason, Reason::FileMissing);
+        assert!(failure.detail.contains("no such file"));
     }
 
     #[test]
     fn audio_files_ignore_the_sound_switch() {
         let job = Job::Audio("/does/not/exist.mp3".into());
         let (_, rx) = run(job, Options::new().to("127.0.0.1:9"), false);
-        assert!(end(&rx).unwrap().detail.contains("no such file"));
+        let failure = end(&rx).unwrap();
+        assert_eq!(failure.reason, Reason::FileMissing);
+        assert!(failure.detail.contains("no such file"));
     }
 
     #[test]
@@ -227,6 +243,86 @@ mod tests {
         let (_connection, _) = tv.accept().unwrap();
         stopper.stop();
         assert_eq!(end(&rx), None);
+    }
+
+    /// Answers requests as a receiver that shows a PIN and takes none.
+    /// Returns whether it was a session that wanted to start.
+    fn refuse(connection: std::net::TcpStream) -> bool {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let mut started = false;
+        let mut answers = connection.try_clone().unwrap();
+        let mut requests = BufReader::new(connection);
+        loop {
+            let (mut path, mut sequence, mut length) = (String::new(), String::new(), 0);
+            loop {
+                let mut line = String::new();
+                if requests.read_line(&mut line).unwrap_or(0) == 0 {
+                    return started;
+                }
+                match line.trim_end().split_once(": ") {
+                    Some(("CSeq", n)) => sequence = n.to_owned(),
+                    Some(("Content-Length", n)) => length = n.parse().unwrap(),
+                    None if line == "\r\n" => break,
+                    None => path = line.split(' ').nth(1).unwrap().to_owned(),
+                    _ => {}
+                }
+            }
+            let mut body = vec![0; length];
+            requests.read_exact(&mut body).unwrap();
+            // TLVs: 0x06 is the state, 0x13 the flags of a pairing without a
+            // PIN, 0x07 the error (2: authentication), 0x02 and 0x03 the salt
+            // and the key.
+            let state = |n: u8| body.windows(3).any(|w| w == [6, 1, n]);
+            let body = if path != "/pair-setup" {
+                vec![]
+            } else if body.windows(2).any(|w| w == [0x13, 1]) {
+                started = true;
+                vec![6, 1, 2, 7, 1, 2]
+            } else if state(1) {
+                let key = [[3, 255].as_slice(), &[5; 255], &[3, 129], &[5; 129]].concat();
+                [[6, 1, 2, 2, 16].as_slice(), &[7; 16], &key].concat()
+            } else {
+                vec![6, 1, 4, 7, 1, 2]
+            };
+            let head = format!(
+                "RTSP/1.0 200 OK\r\nCSeq: {sequence}\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            answers.write_all(head.as_bytes()).unwrap();
+            answers.write_all(&body).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_wrong_pin_repeats_only_the_pairing() {
+        let tv = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = tv.local_addr().unwrap().to_string();
+        let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = starts.clone();
+        std::thread::spawn(move || {
+            for connection in tv.incoming() {
+                let started = refuse(connection.unwrap());
+                counted.fetch_add(started.into(), Ordering::SeqCst);
+            }
+        });
+        let file = std::env::current_exe().unwrap();
+        let (_, rx) = run(Job::Audio(file), Options::new().to(&addr), true);
+        for pin in ["1111", "2222", "3333"] {
+            match rx.recv_timeout(Duration::from_secs(20)) {
+                Ok(Msg::Pin(name, answer)) => {
+                    assert_eq!(name, addr);
+                    answer.send(pin.into()).unwrap();
+                }
+                m => panic!("{m:?}"),
+            }
+        }
+        // Gives up at the fourth.
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(20)),
+            Ok(Msg::Pin(..))
+        ));
+        assert_eq!(end(&rx), None);
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
     }
 
     #[test]

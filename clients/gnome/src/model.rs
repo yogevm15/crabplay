@@ -17,11 +17,25 @@ pub enum Media {
     Music(PathBuf),
 }
 
+/// The MIME types of video files.
+pub const VIDEO_TYPES: [&str; 4] = [
+    "video/*",
+    "application/mxf",
+    "application/vnd.ms-asf",
+    "application/vnd.rn-realmedia",
+];
+
+/// The MIME types of music files. The containers for videos can have nothing
+/// but music in them, too, which their type does not say.
+pub const MUSIC_TYPES: [&str; 4] = ["audio/*", "application/ogg", "video/mp4", "video/webm"];
+
 impl Media {
-    /// `None` if a file of this MIME type is neither.
+    /// For a file of which nobody said what it is; `None` if a file of this
+    /// MIME type is neither.
     pub fn from_file(path: PathBuf, mime: &str) -> Option<Media> {
         match mime.split('/').next()? {
             "video" => Some(Media::Video(path)),
+            _ if VIDEO_TYPES.contains(&mime) => Some(Media::Video(path)),
             "audio" => Some(Media::Music(path)),
             // Both can be in there; players take it for music as well.
             _ if mime == "application/ogg" => Some(Media::Music(path)),
@@ -51,6 +65,18 @@ pub struct Receiver {
 }
 
 impl Receiver {
+    /// `None` if it takes no pictures.
+    pub fn found(device: &Device) -> Option<Receiver> {
+        let airplay = device.airplay.as_ref().filter(|a| a.mirroring)?;
+        // Some announce that they show a PIN as a password.
+        let protected = airplay.pin || airplay.password;
+        Some(Receiver {
+            name: device.name.clone(),
+            needs_pin: protected && airplay.paired != Some(true),
+            address: None,
+        })
+    }
+
     /// What it is chosen, remembered and connected by.
     pub fn id(&self) -> &str {
         self.address.as_deref().unwrap_or(&self.name)
@@ -59,19 +85,7 @@ impl Receiver {
 
 /// The receivers that take pictures, by name, then the `added` ones.
 pub fn receivers(found: &[Device], added: &[Added]) -> Vec<Receiver> {
-    let mut list: Vec<Receiver> = found
-        .iter()
-        .filter_map(|d| {
-            let airplay = d.airplay.as_ref().filter(|a| a.mirroring)?;
-            // Some announce that they show a PIN as a password.
-            let protected = airplay.pin || airplay.password;
-            Some(Receiver {
-                name: d.name.clone(),
-                needs_pin: protected && airplay.paired != Some(true),
-                address: None,
-            })
-        })
-        .collect();
+    let mut list: Vec<Receiver> = found.iter().filter_map(Receiver::found).collect();
     list.sort_by_cached_key(|r| r.name.to_lowercase());
     list.extend(added.iter().map(|a| Receiver {
         name: a.name.as_ref().unwrap_or(&a.address).clone(),
@@ -136,7 +150,9 @@ pub struct Session {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Phase {
     Connecting,
-    /// The receiver wants a PIN, or checks it. `slow`: it does not hurry.
+    /// The receiver wants a PIN, or checks it. `slow`: nothing has come of it
+    /// for a while. The receiver makes the user wait after a wrong one, or it
+    /// was right, and the desktop asks what to share.
     Pairing {
         slow: bool,
     },
@@ -183,6 +199,19 @@ impl Session {
             Health::Lossy
         } else {
             Health::Good
+        }
+    }
+
+    /// What the user may have to know or do now, if anything.
+    pub fn note(&self) -> String {
+        let choose = || gettext("If your desktop asks, choose what to share.");
+        let wait = || gettext("After a wrong PIN, your TV may make you wait a minute.");
+        match (&self.phase, &self.media) {
+            (Phase::Connecting, Media::Screen) => choose(),
+            (Phase::Pairing { slow: true }, Media::Screen) => format!("{}\n{}", choose(), wait()),
+            (Phase::Pairing { slow: true }, _) => wait(),
+            _ if self.silent => gettext("This computer’s sound could not be captured."),
+            _ => String::new(),
         }
     }
 
@@ -357,6 +386,8 @@ mod tests {
         let music = Media::from_file(path(), "audio/flac");
         assert_eq!(music, Some(Media::Music(path())));
         assert_eq!(Media::from_file(path(), "text/plain"), None);
+        let old = Media::from_file(path(), "application/vnd.ms-asf");
+        assert_eq!(old, Some(Media::Video(path())));
     }
 
     fn session() -> Session {
@@ -390,6 +421,16 @@ mod tests {
             second(&mut s, 0);
         }
         assert_eq!(s.health(), Health::Good);
+    }
+
+    #[test]
+    fn a_right_pin_leaves_the_user_to_the_desktops_dialog() {
+        let mut s = session();
+        s.phase = Phase::Pairing { slow: true };
+        assert!(s.note().contains("choose what to share"));
+        // A file needs no such choice.
+        s.media = Media::Video("/films/a.mkv".into());
+        assert!(!s.note().contains("choose what to share"));
     }
 
     #[test]
