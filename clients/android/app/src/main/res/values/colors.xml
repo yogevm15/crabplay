@@ -1,0 +1,10 @@
+<resources>
+    <color name="coral">#EC5540</color>
+    <color name="background">#F4ECEB</color>
+
+    <!-- The title card on the TV while music plays. -->
+    <color name="card">#161312</color>
+    <color name="card_text">#E9E1DF</color>
+    <color name="card_quiet">#CCC5C4</color>
+    <color name="card_track">#4A4645</color>
+</resources>
