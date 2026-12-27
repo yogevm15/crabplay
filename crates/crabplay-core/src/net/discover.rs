@@ -6,7 +6,7 @@ use std::time::Duration;
 use super::device::{self, Device};
 use super::iface;
 use super::mdns::{self, BrowseOptions, Cache};
-use super::receiver::{self, merge, Found, Kind, Need, Receiver};
+use super::receiver::{self, merge, Found, Kind, Miracast, Need, Receiver};
 use crate::airplay::credentials::Store;
 use crate::error::{Error, Result};
 use crate::storage::Memory;
@@ -87,6 +87,7 @@ fn browse(timeout: Duration, mut enough: impl FnMut(Found) -> Option<Duration>) 
 fn found(cache: &Cache) -> Found {
     Found {
         airplay: device::devices(cache),
+        miracast: Miracast::all(cache),
         ..Found::default()
     }
 }

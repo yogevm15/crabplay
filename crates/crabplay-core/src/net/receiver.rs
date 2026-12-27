@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 
 use super::device::{eq_name, Device, Endpoint, Known, MAX_MISSED};
+use super::dns::Name;
+use super::mdns::Cache;
 use crate::airplay::txt::AirPlayTxt;
 use crate::error::{Error, Result};
 use crate::types::Protocol;
@@ -58,6 +60,9 @@ pub struct Dlna {
     pub audio: bool,
 }
 
+/// The service type of Miracast receivers on the network.
+pub const DISPLAY_SERVICE: &str = "_display._tcp.local";
+
 /// A Miracast receiver.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Miracast {
@@ -110,6 +115,19 @@ impl Service for Dlna {
 }
 
 impl Miracast {
+    /// Those that answered on the network.
+    pub fn all(cache: &Cache) -> Vec<Miracast> {
+        let service = Name::parse(DISPLAY_SERVICE);
+        let instances = service.map(|s| cache.instances(&s)).unwrap_or_default();
+        let endpoints = instances.iter().filter_map(Endpoint::from_instance);
+        let receiver = |e: Endpoint| Miracast {
+            name: e.instance.clone(),
+            mac: None,
+            endpoint: Some(e),
+        };
+        endpoints.map(receiver).collect()
+    }
+
     /// One for each way it was found. The network comes first: Wi-Fi Direct is
     /// only searched when the user asks for it.
     fn ids(&self) -> Vec<String> {
@@ -655,6 +673,40 @@ pub(crate) mod tests {
             has.into_iter().flatten().collect()
         };
         all.iter().map(|r| (r.name(), initials(r))).collect()
+    }
+
+    #[test]
+    fn miracast_receivers_answer_on_the_network() {
+        use crate::net::dns::{Message, RData, Record, FLAG_QR};
+        let n = |s: &str| Name::parse(s).unwrap();
+        let instance = n("Meeting Room._display._tcp.local");
+        let srv = RData::Srv {
+            priority: 0,
+            weight: 0,
+            port: 7250,
+            target: n("pc.local"),
+        };
+        let id = b"container_id=5d1b2b0e-6d0f-4a0e-8a7c-0d7f3a1f2b3c".to_vec();
+        let answer = Message {
+            flags: FLAG_QR,
+            answers: vec![
+                Record::new(n(DISPLAY_SERVICE), 120, RData::Ptr(instance.clone())),
+                Record::new(instance.clone(), 120, srv),
+                Record::new(instance, 120, RData::Txt(vec![id])),
+                Record::new(n("pc.local"), 120, RData::A([10, 0, 0, 5].into())),
+            ],
+            ..Message::default()
+        };
+        let mut cache = Cache::new();
+        cache.insert([10, 0, 0, 5].into(), &answer);
+        let all = merge(Found {
+            miracast: Miracast::all(&cache),
+            ..Found::default()
+        });
+        assert_eq!(rows(&all), [("Meeting Room", "M".into())]);
+        let addr = all[0].addr(Protocol::Miracast).unwrap();
+        assert_eq!(addr.to_string(), "10.0.0.5:7250");
+        assert_eq!(all[0].ids(), ["miracast:Meeting Room"]);
     }
 
     #[test]

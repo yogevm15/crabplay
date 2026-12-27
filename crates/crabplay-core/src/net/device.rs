@@ -5,6 +5,7 @@ use std::net::IpAddr;
 
 use super::dns::Name;
 use super::mdns::{Cache, Instance};
+use super::receiver::DISPLAY_SERVICE;
 use crate::airplay::credentials::Query;
 use crate::airplay::txt::{split_raop_name, AirPlayTxt, Source};
 
@@ -13,7 +14,7 @@ pub const RAOP_SERVICE: &str = "_raop._tcp.local";
 
 /// The service types discovery browses.
 pub fn services() -> Vec<Name> {
-    [AIRPLAY_SERVICE, RAOP_SERVICE]
+    [AIRPLAY_SERVICE, RAOP_SERVICE, DISPLAY_SERVICE]
         .iter()
         .filter_map(|s| Name::parse(s).ok())
         .collect()
@@ -31,7 +32,7 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
-    fn from_instance(inst: &Instance) -> Option<Endpoint> {
+    pub(super) fn from_instance(inst: &Instance) -> Option<Endpoint> {
         let port = inst.port?;
         // A link-local IPv6 address is of no use without its interface.
         let mut addrs: Vec<IpAddr> = inst

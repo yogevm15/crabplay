@@ -8,6 +8,7 @@
 //! that the user sees, when none does.
 
 use std::fmt;
+use std::net::SocketAddr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::ctx::Ctx;
@@ -22,6 +23,7 @@ use crate::types::{Player, Protocol, Sink, Wish};
 pub fn connect(t: &Target, wish: &Wish, ctx: &Ctx) -> Result<Box<dyn Sink>> {
     match t.protocol {
         Protocol::AirPlay => crate::airplay::sink::connect_mirror(t, &wish.into(), &ctx.storage),
+        Protocol::Miracast => crate::miracast::connect(t, wish, ctx),
         other => Err(unsupported(other)),
     }
 }
@@ -31,6 +33,9 @@ pub fn connect_player(t: &Target, _: &Ctx) -> Result<Box<dyn Player>> {
     match t.protocol {
         Protocol::AirPlay => Err(Error::unsupported(
             "files are only mirrored to AirPlay receivers",
+        )),
+        Protocol::Miracast => Err(Error::unsupported(
+            "files are only mirrored to Miracast receivers",
         )),
         other => Err(unsupported(other)),
     }
@@ -42,6 +47,7 @@ pub fn check(t: &Target, ctx: &Ctx) -> Result<()> {
     use crate::airplay::{credentials::Store, pair};
     match t.protocol {
         Protocol::AirPlay => pair::check(t, &mut Store::open(&ctx.storage)?),
+        Protocol::Miracast => crate::miracast::check(t, ctx),
         other => Err(unsupported(other)),
     }
 }
@@ -71,6 +77,18 @@ const AIRPLAY: Way = Way {
     protocol: Protocol::AirPlay,
     how: How::Mirrors,
 };
+
+/// To a receiver of which only the address is known: its port says what it
+/// speaks.
+fn way_to(addr: SocketAddr) -> Way {
+    match addr.port() {
+        7250 => Way {
+            protocol: Protocol::Miracast,
+            how: How::Mirrors,
+        },
+        _ => AIRPLAY,
+    }
+}
 
 /// For the log and the [`Memory`].
 impl fmt::Display for Way {
@@ -141,7 +159,7 @@ impl Contact {
     /// about it in `storage`.
     pub fn new(place: Place, kind: Kind, storage: &Storage) -> Contact {
         let ways = match &place {
-            Place::Address(_) => vec![AIRPLAY],
+            Place::Address(addr) => vec![way_to(*addr)],
             Place::Found(receiver) => {
                 let memory = Memory::load(storage);
                 let pairings = stored_pairings(storage);
@@ -307,6 +325,17 @@ mod tests {
         let service = quiet.airplay.as_mut().unwrap().airplay.as_mut().unwrap();
         service.txt = Default::default();
         assert_eq!(choose(&quiet, Kind::Video, None), ["airplay mirrors"]);
+    }
+
+    #[test]
+    fn the_port_of_an_address_says_what_it_speaks() {
+        let ctx = Ctx::new(Storage::memory());
+        let way = |addr: &str| {
+            let place = Place::Address(addr.parse().unwrap());
+            names(&Contact::new(place, Kind::Video, &ctx.storage).ways)
+        };
+        assert_eq!(way("10.0.0.5:7000"), ["airplay mirrors"]);
+        assert_eq!(way("10.0.0.5:7250"), ["miracast mirrors"]);
     }
 
     /// Connects `contact` where `outcome` says how each way ends; returns the

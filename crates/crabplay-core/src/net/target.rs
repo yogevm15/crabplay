@@ -39,7 +39,7 @@ impl fmt::Display for Wanted {
 /// Where a receiver is, whatever is used to talk to it.
 #[derive(Debug, Clone)]
 pub enum Place {
-    /// The user gave the address of an AirPlay receiver.
+    /// The user gave the address. The port says what it speaks.
     Address(SocketAddr),
     /// It was found on the network.
     Found(Box<Receiver>),
@@ -106,6 +106,14 @@ impl Target {
     /// Its AirPlay side.
     pub fn device(&self) -> Option<&Device> {
         self.receiver.as_ref()?.airplay.as_ref()
+    }
+
+    /// Whether `ip` is an address of the receiver. A TV may have several, for
+    /// Ethernet and Wi-Fi, and connect to us from another than it was found
+    /// at.
+    pub fn is_at(&self, ip: IpAddr) -> bool {
+        let found = self.receiver.as_ref();
+        self.addr.ip() == ip || found.is_some_and(|r| r.addrs().contains(&ip))
     }
 
     /// The name to show, else the address.

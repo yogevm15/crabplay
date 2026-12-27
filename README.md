@@ -68,7 +68,8 @@ cargo test --workspace
 Tests that need ffmpeg skip themselves without it.
 
 A screen share can pass every short test and still get worse over minutes. In
-its path (`media/portal.rs`, `media/live.rs`, `airplay/sink.rs` in the core):
+its path (`media/portal.rs`, `media/live.rs`, and `airplay/sink.rs` or
+`miracast/rtp.rs` in the core):
 
 - nothing queues frames without a limit in time: replace or drop them, encoded
   ones only up to the next keyframe;
@@ -76,7 +77,8 @@ its path (`media/portal.rs`, `media/live.rs`, `airplay/sink.rs` in the core):
 - sound and video never wait for each other.
 
 This measures the whole path against a fake receiver, here on a 40 Mbit/s
-network that drops to 6 for ten seconds. Run it before and after a change:
+network that drops to 6 for ten seconds. Run it before and after a change. The
+receiver speaks AirPlay, or Miracast with `SINK=miracast`:
 
 ```sh
 SECS=60 MBIT=40 DIP=6 DIP_FROM=10 DIP_TO=20 LOG=1 \

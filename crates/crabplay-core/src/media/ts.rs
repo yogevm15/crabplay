@@ -45,6 +45,7 @@ pub enum Sound {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pcr {
     /// Into the first packet of each picture, as most streams have it.
+    #[cfg_attr(not(test), expect(dead_code, reason = "DLNA does not stream yet"))]
     WithVideo,
     /// Into packets of its own, as Miracast wants it.
     Alone,

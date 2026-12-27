@@ -11,6 +11,7 @@ mod ctx;
 mod error;
 pub mod events;
 mod media;
+mod miracast;
 mod net;
 mod opts;
 mod session;
