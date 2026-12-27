@@ -6,8 +6,8 @@ import org.junit.Test
 class MeterTest {
     private val meter = Meter()
 
-    private fun next(ms: Long, sent: Long, bytes: Long, dropped: Long, lost: Long = 0) =
-        meter.next(longArrayOf(ms, sent, bytes, dropped, lost, 0), now = ms)
+    private fun next(ms: Long, sent: Long, bytes: Long, dropped: Long, lost: Long = 0, missed: Long = 0) =
+        meter.next(longArrayOf(ms, sent, bytes, dropped, lost, missed, 0), now = ms)
 
     @Test
     fun `shows the last second and not the average`() {
@@ -58,17 +58,20 @@ class MeterTest {
         next(14_000, 360, 0, 60)
         assertEquals(14_000L, meter.seenMs)
         // It shows what was sent some seconds ago.
-        meter.next(longArrayOf(15_000, 390, 0, 60, 0, 4_000), now = 15_000)
+        meter.next(longArrayOf(15_000, 390, 0, 60, 0, 0, 4_000), now = 15_000)
         assertEquals(11_000L, meter.seenMs)
         // A file had waited for it.
-        meter.next(longArrayOf(16_000, 420, 0, 60, 0, 0), now = 16_000, waited = 2_500)
+        meter.next(longArrayOf(16_000, 420, 0, 60, 0, 0, 0), now = 16_000, waited = 2_500)
         assertEquals(13_500L, meter.seenMs)
+        // It has not answered for a while, and will turn out to be gone.
+        next(21_000, 570, 0, 60, missed = 5_000)
+        assertEquals(16_000L, meter.seenMs)
     }
 
     @Test
     fun `a renderer starts some seconds later than the others`() {
         fun health(protocol: Protocol?, ms: Long, lost: Long = 0, behind: Long = 0) =
-            Meter(protocol).next(longArrayOf(ms, 60, 0, 0, lost, behind), now = ms).first
+            Meter(protocol).next(longArrayOf(ms, 60, 0, 0, lost, 0, behind), now = ms).first
         assertEquals(Health.STARTING, health(Protocol.DLNA, 2_000))
         assertEquals(Health.RECONNECTING, health(Protocol.DLNA, 3_000, lost = 1))
         // It has said how far it is behind, or never will.

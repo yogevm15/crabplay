@@ -1310,6 +1310,7 @@ fn stream(
                 video_bytes,
                 input.quality_lowered(),
                 place.as_mut().map(|place| place.after(played, pictures)),
+                fanout.shown(),
                 &sinks,
             )));
         }
@@ -1484,6 +1485,7 @@ fn stats_event(
     video_bytes: u64,
     quality_lowered: bool,
     position: Option<Duration>,
+    shown: Option<Instant>,
     stats: &[(String, SinkStats)],
 ) -> Stats {
     Stats {
@@ -1494,6 +1496,7 @@ fn stats_event(
         video_bytes,
         quality_lowered,
         position,
+        shown,
     }
 }
 

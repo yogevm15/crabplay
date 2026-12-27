@@ -715,9 +715,9 @@ pub extern "system" fn Java_io_github_crabplay_Native_streamStats(
     })
 }
 
-/// Milliseconds, pictures sent, their bytes, pictures dropped, and 1 while
-/// reconnecting; `None` when the session is over.
-fn stats(s: &Stream) -> Option<[jlong; 5]> {
+/// The numbers of `Native.streamStats`, but how far the receiver is behind;
+/// `None` when the session is over.
+fn stats(s: &Stream) -> Option<[jlong; 6]> {
     if s.state() == SessionState::Ended {
         return None;
     }
@@ -725,7 +725,9 @@ fn stats(s: &Stream) -> Option<[jlong; 5]> {
     let (sent, bytes, dropped) = stats.receivers.first().map_or((0, 0, 0), |r| {
         (r.video_sent, r.video_bytes_sent, r.video_dropped)
     });
-    let numbers = [stats.elapsed_ms, sent, bytes, dropped, is_lost(s).into()];
+    let missed = stats.shown.map_or(0, |at| at.elapsed().as_millis() as u64);
+    let lost = is_lost(s).into();
+    let numbers = [stats.elapsed_ms, sent, bytes, dropped, lost, missed];
     Some(numbers.map(|n| n as jlong))
 }
 

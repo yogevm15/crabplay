@@ -166,7 +166,7 @@ abstract class Session(
 
     /**
      * Reports how it goes, and has [encoder] adapt to it, until [done] or the session is over. A file starts at [fromMs],
-     * and has stood still for [waitedMs] since then.
+     * and is [waitedMs] later than without a loss.
      */
     protected fun monitor(
         encoder: Encoder, fromMs: Long = 0, waitedMs: () -> Long = { 0 }, durationMs: Long? = null, silent: Boolean = false,
@@ -189,7 +189,7 @@ abstract class Session(
             report(
                 Phase.Playing(
                     startedAt + waited, if (asks) Health.ASKS else health, rates, durationMs, silent,
-                    behindMs = stats[5], seenMs = fromMs + meter.seenMs,
+                    behindMs = stats[6], seenMs = fromMs + meter.seenMs,
                 ),
             )
         }

@@ -253,8 +253,9 @@ object Native {
     @JvmStatic external fun streamWantsKeyframe(stream: Long): Boolean
     /**
      * Milliseconds streamed, pictures sent, their bytes, pictures dropped, 1
-     * while the connection is being restored, and by how many milliseconds the
-     * receiver is behind (0: not known, or no more than usual); null when the
+     * while the connection is being restored, how many milliseconds ago that
+     * was sent which the receiver has shown for sure (0: not known), and by how
+     * many it is behind (0: not known, or no more than usual); null when the
      * session is over.
      */
     @JvmStatic external fun streamStats(stream: Long): LongArray?

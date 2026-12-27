@@ -217,6 +217,13 @@ fn waits_for(what: &str, input: InputSpec, [before, after]: [Tv; 2]) {
     );
     std::thread::sleep(secs(3));
     assert_eq!(show.position(), place, "{what}");
+    // A program that sends the film itself finds the place by this.
+    let sign = |(_, e): &(Instant, Event)| match e {
+        Event::Stats(s) => s.shown,
+        _ => None,
+    };
+    let sign = show.events().iter().filter_map(sign).next_back();
+    assert!(sign.unwrap() < gone + secs(1), "{what}");
 
     show.back.store(true, Ordering::Release);
     let returned = show.wait_for(ReceiverState::Reconnected);

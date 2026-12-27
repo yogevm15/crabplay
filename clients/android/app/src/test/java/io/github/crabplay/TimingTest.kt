@@ -1,6 +1,7 @@
 package io.github.crabplay
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -8,7 +9,7 @@ class TimingTest {
     @Test
     fun `a file waits for the receiver`() {
         var ready = false
-        val timeline = Timeline(firstUs = 5_000) { ready }
+        val timeline = Timeline(firstUs = 5_000, { ready }, { 0 })
         assertEquals(Long.MAX_VALUE, timeline.timeNs(5_000))
         ready = true
         val before = System.nanoTime()
@@ -22,8 +23,10 @@ class TimingTest {
     @Test
     fun `a file stands still while the receiver is away`() {
         var ready = true
-        val timeline = Timeline(firstUs = 0) { ready }
+        val timeline = Timeline(firstUs = 0, { ready }, { 0 })
         val start = timeline.timeNs(0)
+        // It has begun to play.
+        Thread.sleep(350)
         ready = false
         val lost = System.nanoTime()
         assertEquals(Long.MAX_VALUE, timeline.timeNs(7_000))
@@ -38,6 +41,40 @@ class TimingTest {
         assertTrue("$moved of $waited", moved in 350_000_000..waited + 300_000_000)
         assertEquals(moved / 1_000_000, timeline.waitedMs)
         assertEquals(start + moved + 7_000_000, timeline.timeNs(7_000))
+    }
+
+    @Test
+    fun `a file goes back to what the receiver has shown`() {
+        var ready = true
+        var missedMs = 150L
+        val timeline = Timeline(firstUs = 1_000, { ready }, { missedMs })
+        val start = timeline.timeNs(1_000)
+        fun lose() {
+            ready = false
+            timeline.timeNs(1_000)
+        }
+        // It played for 200 ms.
+        Thread.sleep(500)
+        lose()
+        val lost = System.nanoTime()
+        assertEquals(null, timeline.back)
+        // By then the next one answers.
+        missedMs = 0
+        ready = true
+        val again = timeline.timeNs(1_000)
+        val back = timeline.back!!
+        val shownUs = 1_000 + (lost - start) / 1000 - 150_000
+        assertTrue("${back.us}, $shownUs", back.us in shownUs - 50_000..shownUs)
+        assertEquals(again, timeline.timeNs(1_000))
+        assertTrue(timeline.timeNs(back.us) >= lost + 300_000_000)
+        assertEquals((again - start) / 1_000_000, timeline.waitedMs)
+        // It is lost once more before it shows anything.
+        missedMs = 60_000
+        lose()
+        ready = true
+        timeline.timeNs(1_000)
+        assertNotSame(back, timeline.back)
+        assertEquals(back.us, timeline.back!!.us)
     }
 
     /** When the pictures of [seconds] at 60 fps are shown, each decoded and shown in so many ms: due to shown. */

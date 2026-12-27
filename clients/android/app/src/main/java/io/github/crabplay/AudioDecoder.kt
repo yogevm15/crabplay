@@ -181,6 +181,15 @@ class AudioDecoder(context: Context, uri: Uri, startUs: Long) : AutoCloseable {
         return if (pcm.isEmpty()) null else Chunk(downmix?.stereo(pcm) ?: pcm, info.presentationTimeUs)
     }
 
+    /** Goes on from [us], or shortly before. */
+    fun seekTo(us: Long) {
+        codec!!.flush()
+        extractor.seekTo(us, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+        first = null
+        inputDone = false
+        outputDone = false
+    }
+
     override fun close() {
         codec?.release()
         extractor.release()

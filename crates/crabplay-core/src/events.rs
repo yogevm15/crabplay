@@ -2,7 +2,7 @@
 //! they go out through.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::error::Error;
 use crate::types::{Playback, Protocol};
@@ -282,6 +282,10 @@ pub struct Stats {
     /// last showed it, and this goes back to there: another session can
     /// [start](crate::Options::start_at) there, too.
     pub position: Option<Duration>,
+    /// A receiver has shown what was sent before this, by its last sign of
+    /// life. After a loss, a program that sends a film itself goes back to what
+    /// it sent then. `None`: there was no sign yet.
+    pub shown: Option<Instant>,
     /// Per receiver.
     pub receivers: Vec<ReceiverStats>,
 }
