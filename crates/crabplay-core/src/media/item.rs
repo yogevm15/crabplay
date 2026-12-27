@@ -61,10 +61,6 @@ impl Contents {
     }
 
     /// How the names of such files end.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no protocol that plays files is there yet")
-    )]
     pub(crate) fn extension(&self) -> &'static str {
         match self.mime.as_str() {
             "video/mp4" => "mp4",
@@ -122,10 +118,6 @@ pub struct Item {
     pub(crate) title: String,
     pub(crate) contents: Contents,
     /// The file as it is.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no protocol that plays files is there yet")
-    )]
     pub(crate) file: Arc<dyn Body>,
     /// Makes something else of it, for a receiver that does not play it as it
     /// is.

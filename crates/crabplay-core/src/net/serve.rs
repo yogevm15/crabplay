@@ -189,10 +189,6 @@ impl MediaServer {
     /// Serves `resource` and returns its URL, a new one each time: players
     /// keep what they fetched by URL. It ends in `.extension`, which some
     /// players go by.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no protocol that plays files is there yet")
-    )]
     pub fn add(&self, resource: Resource, extension: &str) -> Result<String> {
         let path = format!("/{}.{extension}", hex::encode(&random_array::<16>()?));
         let url = format!("http://{}{path}", self.shared.addr);
@@ -202,10 +198,6 @@ impl MediaServer {
 
     /// Whether the receiver asked for anything yet. If not, something between
     /// the two, such as a firewall, may be in the way.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no protocol that plays files is there yet")
-    )]
     pub fn asked(&self) -> bool {
         self.shared.asked.load(Ordering::Relaxed)
     }

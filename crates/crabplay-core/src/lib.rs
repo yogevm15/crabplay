@@ -5,6 +5,7 @@ pub mod log;
 
 mod airplay;
 mod api;
+mod cast;
 mod codec;
 mod crypto;
 mod ctx;

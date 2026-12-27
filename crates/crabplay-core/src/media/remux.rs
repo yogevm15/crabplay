@@ -57,6 +57,23 @@ pub struct Recipe {
     pub from: Duration,
 }
 
+/// How long finding the keyframes may take, on a slow disk or network.
+const INDEX_TIMEOUT: Duration = Duration::from_secs(20);
+/// The shortest distance between the places that are looked at, in seconds,
+/// and how many there are at most.
+const INDEX_STEP: f64 = 6.0;
+const MAX_INDEX: f64 = 1200.0;
+
+/// Where the video of a file can be cut without encoding it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Keyframes {
+    /// When they are shown, one about every six seconds of those there are;
+    /// fewer in a long film.
+    pub times: Vec<Duration>,
+    /// How many pictures can come before one that is shown earlier.
+    pub reordered: u32,
+}
+
 /// Converts one file.
 #[derive(Debug, Clone)]
 pub struct Converter {
@@ -84,7 +101,7 @@ impl Converter {
             false => recipe.from,
         };
         let body = Converted {
-            args: self.args(recipe)?,
+            args: self.args(recipe, Duration::ZERO)?,
             ffmpeg: self.ffmpeg.clone(),
         };
         Ok((Arc::new(body), start))
@@ -99,13 +116,43 @@ impl Converter {
             copy_audio: false,
             ..*recipe
         };
-        let out = Output::of(&self.ffmpeg, &self.args(&timed)?)?;
-        let first = Demuxer::new(out)?.next_frame()?;
+        let first = self.frames(&timed, recipe.from)?.next_frame()?;
         let time = first.and_then(|frame| u64::try_from(frame.pts_ns).ok());
         Ok(time.map_or(recipe.from, Duration::from_nanos))
     }
 
-    fn args(&self, recipe: &Recipe) -> Result<Vec<OsString>> {
+    /// The frames of the converted file, whose [`Container`] has to be
+    /// Matroska. Encoded video goes on as a still until `end` when it is over
+    /// earlier.
+    pub fn frames(&self, recipe: &Recipe, end: Duration) -> Result<Demuxer<impl Read>> {
+        let still = end.saturating_sub(recipe.from);
+        Demuxer::new(Output::of(&self.ffmpeg, &self.args(recipe, still)?)?)
+    }
+
+    /// Finds the keyframes of the video, which plays for `length`. ffprobe
+    /// jumps from place to place with the index that the file has; reading
+    /// all of it would take minutes.
+    pub fn keyframes(&self, length: Duration) -> Result<Keyframes> {
+        let ffprobe = ffmpeg::locate_sibling(&self.ffmpeg, "ffprobe")
+            .ok_or_else(|| Error::not_found("ffprobe"))?;
+        let length = length.as_secs_f64();
+        let step = INDEX_STEP.max(length / MAX_INDEX);
+        // The first packet from each place on: that of the keyframe before.
+        let places: Vec<String> = (0..=(length / step) as u32)
+            .map(|n| format!("{:.0}%+#1", f64::from(n) * step))
+            .collect();
+        let mut ffprobe = ffmpeg::command(&ffprobe);
+        ffprobe
+            .args(["-v", "error", "-select_streams", "V:0"])
+            .args(["-read_intervals", &places.join(",")])
+            .args(["-show_entries", INDEXED, "-of", "compact"])
+            .arg(&self.file);
+        let out = ffmpeg::output_within(&mut ffprobe, INDEX_TIMEOUT)?;
+        Ok(parse_keyframes(&out))
+    }
+
+    /// `still`: how much longer encoded video goes on.
+    fn args(&self, recipe: &Recipe, still: Duration) -> Result<Vec<OsString>> {
         let mut a = ArgList::default();
         a.extend(["-hide_banner", "-nostdin", "-nostats"])
             .extend(["-loglevel", "warning"]);
@@ -128,24 +175,26 @@ impl Converter {
         if recipe.copy_video {
             a.extend(["-c:v", "copy"]);
         } else {
-            self.push_encoder(&mut a)?;
+            self.push_encoder(&mut a, still)?;
         }
         if recipe.copy_audio {
             a.extend(["-c:a", "copy"]);
         } else {
             a.extend(["-c:a", "aac", "-ac", "2", "-ar", "48000"])
-                .extend(["-b:a", &format!("{AUDIO_KBPS}k")]);
+                .extend(["-b:a", &format!("{AUDIO_KBPS}k")])
+                // Fills the gaps in the sound of a recording.
+                .extend(["-af", "aresample=async=1"]);
         }
         a.extend(["-f", recipe.container.format(), "pipe:1"]);
         Ok(a.0)
     }
 
-    fn push_encoder(&self, a: &mut ArgList) -> Result<()> {
+    fn push_encoder(&self, a: &mut ArgList, still: Duration) -> Result<()> {
         let name = ffmpeg::encoder_name(self.encoder, VideoCodec::H264)
             .ok_or_else(|| Error::usage("encoder not resolved"))?;
         let kbps = format!("{VIDEO_KBPS}k");
         let buffer = format!("{}k", 2 * VIDEO_KBPS);
-        a.extend(["-c:v", name, "-vf", &filter(self.encoder)])
+        a.extend(["-c:v", name, "-vf", &filter(self.encoder, still)])
             .extend(["-b:v", &kbps, "-maxrate", &kbps, "-bufsize", &buffer])
             // `t` is 0 where the conversion begins.
             .extend(["-bf", "0", "-force_key_frames"])
@@ -159,12 +208,47 @@ impl Converter {
     }
 }
 
+/// What to ask ffprobe for, to find the keyframes.
+const INDEXED: &str = "packet=pts_time,flags:stream=has_b_frames:format=start_time";
+
+/// Reads ffprobe's lines, such as `packet|pts_time=6.006000|flags=K__`. Times
+/// count from the start of the file, as those of a converted one do.
+fn parse_keyframes(text: &str) -> Keyframes {
+    let mut times = Vec::new();
+    let mut reordered = 0;
+    let mut start = 0.0;
+    for line in text.lines() {
+        let field = |name: &str| {
+            let mut fields = line.split('|').filter_map(|f| f.split_once('='));
+            fields.find(|(key, _)| *key == name).map(|(_, v)| v)
+        };
+        let number = |name| field(name).and_then(|n| n.parse::<f64>().ok());
+        if field("flags").is_some_and(|f| f.starts_with('K')) {
+            times.extend(number("pts_time"));
+        }
+        reordered = number("has_b_frames").map_or(reordered, |n| n as u32);
+        start = number("start_time").unwrap_or(start);
+    }
+    let from_start = |t: f64| Duration::try_from_secs_f64((t - start).max(0.0)).ok();
+    let mut times: Vec<Duration> = times.into_iter().filter_map(from_start).collect();
+    times.sort_unstable();
+    times.dedup();
+    Keyframes { times, reordered }
+}
+
 /// Fits the picture into the maximum, in its own shape and no larger than it
 /// is.
-fn filter(encoder: Encoder) -> String {
+fn filter(encoder: Encoder, still: Duration) -> String {
+    let still = match still.is_zero() {
+        true => String::new(),
+        false => {
+            let seconds = still.as_secs_f64();
+            format!("tpad=stop_mode=clone:stop_duration={seconds:.3},")
+        }
+    };
     format!(
         "scale='min({MAX_WIDTH},iw)':'min({MAX_HEIGHT},ih)':force_original_aspect_ratio=decrease:\
-         force_divisible_by=2,fps='min(source_fps,{MAX_FPS})',{}",
+         force_divisible_by=2,fps='min(source_fps,{MAX_FPS})',{still}{}",
         ffmpeg::format_filter(encoder)
     )
 }

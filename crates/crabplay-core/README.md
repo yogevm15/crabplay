@@ -8,6 +8,8 @@ from a synchronous Rust API.
 What it sends:
 
 - **Files and URLs** through an ffmpeg subprocess ([`play`], [`play_audio`]).
+  A Google Cast receiver gets the file itself, or converted by ffmpeg when it
+  does not play it, and plays it on its own.
 - **The screen** natively ([`screen`]): the desktop's ScreenCast portal and
   PipeWire on Wayland (feature `portal`), ffmpeg's x11grab / ddagrab /
   gfxcapture / avfoundation elsewhere.
