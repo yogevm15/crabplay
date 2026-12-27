@@ -22,7 +22,7 @@ pub enum InputSpec {
     /// The program's own frames: the session's
     /// [`Frames`](crate::session::Frames).
     Frames,
-    /// Raw ffmpeg input arguments (screen capture, custom inputs).
+    /// A user's own ffmpeg input arguments.
     FfmpegArgs(Vec<OsString>),
     /// The built-in test pattern.
     TestPattern,

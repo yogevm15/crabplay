@@ -5,7 +5,9 @@ use super::*;
 use crate::airplay::fake_mirror::FakeMirror;
 use crate::cast::fake::FakeCast;
 use crate::dlna::fake;
-use crate::media::portal::{fake::Desktop, PortalSource};
+use crate::media::desktop::{Desktop, DesktopSource, Sound};
+use crate::media::pacer::FramePacer;
+use crate::media::packet::Pool;
 use crate::miracast::fake_sink::FakeSink;
 use crate::opts::{RawAudioSpec, RawVideoSpec};
 use std::sync::Arc;
@@ -50,11 +52,11 @@ fn soak() {
     let bytes = |m: f64| (m * 125_000.) as usize;
     let receiver = receiver();
     receiver.slow_down(bytes(mbit));
-    let (desk, cap) = Desktop::capture(w, h);
+    let desk = Arc::<Desktop>::default();
     let ctx = Ctx::new(crate::storage::Storage::memory());
     let stop = ctx.stop.clone();
     let mut threads = Vec::new();
-    let (video, sound) = (desk.clone(), desk);
+    let (video, sound) = (desk.clone(), desk.clone());
     {
         let (desk, stop) = (video, stop.clone());
         threads.push(std::thread::spawn(move || {
@@ -69,13 +71,16 @@ fn soak() {
                     (noise >> 24) as u8 ^ ((x / 16 + y / 16) * 13) as u8
                 })
                 .collect();
+            let pool = Pool::default();
             let t0 = Instant::now();
             for n in 0u32.. {
                 if stop.requested() {
                     return;
                 }
                 let at = (n as usize * 4 % 480) * row;
-                desk.frame(&base[at..at + row * h as usize]);
+                let mut frame = pool.get(row * h as usize);
+                frame.copy_from_slice(&base[at..][..row * h as usize]);
+                desk.push_frame(Instant::now(), frame);
                 std::thread::sleep(
                     (t0 + Duration::from_secs(1) * n / 60)
                         .saturating_duration_since(Instant::now()),
@@ -89,7 +94,11 @@ fn soak() {
                 if stop.requested() {
                     return;
                 }
-                desk.sound(n as u8, Instant::now() - Duration::from_millis(10));
+                // 10 ms of a constant level.
+                desk.push_sound(Sound {
+                    at: Instant::now() - Duration::from_millis(10),
+                    pcm: [n as u8, 0].repeat(441 * 2),
+                });
                 std::thread::sleep(
                     (t0 + (Duration::from_millis(10) * n).mul_f64(audio_scale))
                         .saturating_duration_since(Instant::now()),
@@ -103,19 +112,21 @@ fn soak() {
         channels: 2,
     });
     let hurry = Arc::<AtomicBool>::default();
-    let source = PortalSource::new(cap, 60, None, hurry.clone(), stop.clone());
+    let fps = Ratio::integer(60);
+    let (pacer, stopped) = (FramePacer::new(fps), stop.clone());
+    let source = DesktopSource::new(desk, (), fps, pacer, hurry.clone(), stopped);
     let opts = PlayOptions {
         size: Some(Size {
             width: 1920,
             height: 1080,
         }),
-        fps: Some(Ratio::integer(60)),
+        fps: Some(fps),
         raw_video: Some(RawVideoSpec {
             size: Size {
                 width: w,
                 height: h,
             },
-            fps: Ratio::integer(60),
+            fps,
             pix_fmt: "bgr0".into(),
         }),
         raw_audio: audio,
