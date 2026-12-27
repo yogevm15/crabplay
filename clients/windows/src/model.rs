@@ -1021,8 +1021,8 @@ impl State {
                 });
             }
             Msg::Paired => session.answered = false,
-            // The window says before that there is none.
-            Msg::NoSound => {}
+            // The window says before that there is no sound.
+            Msg::Connected(_) | Msg::NoSound => {}
         }
     }
 

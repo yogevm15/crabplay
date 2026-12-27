@@ -11,7 +11,8 @@ use std::time::Duration;
 
 use crabplay_core::events::ReceiverState;
 use crabplay_core::{
-    pair_with, Event, Options, PinRequest, Playback, Remote, ScreenSource, Session, Stopper,
+    pair_with, Event, Options, PinRequest, Playback, Protocol, Remote, ScreenSource, Session,
+    Stopper,
 };
 
 pub use failure::{Failure, Reason};
@@ -65,6 +66,9 @@ pub enum Msg {
     Pin(String, mpsc::Sender<String>),
     /// The PIN was right; the job goes on.
     Paired,
+    /// The receiver is connected, in this way: it may not be the one that was
+    /// expected. [`Msg::Playing`] follows.
+    Connected(Protocol),
     /// The receiver plays it now (again, after [`Msg::Reconnecting`]).
     Playing,
     /// The connection was lost and is being restored.
@@ -135,6 +139,10 @@ pub fn start(
         .remote(control.remote.clone())
         .on_pin(ask.clone())
         .on_event(move |e| match e {
+            Event::Connected(c) => c
+                .receivers
+                .iter()
+                .for_each(|r| events(Msg::Connected(r.protocol))),
             Event::Started(s) => {
                 events(Msg::Playing);
                 if screen && sound && s.audio.is_none() {

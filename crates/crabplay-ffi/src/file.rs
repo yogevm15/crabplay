@@ -38,10 +38,14 @@ pub extern "system" fn Java_io_github_crabplay_Native_filePlay(
         };
         let listener = Kotlin::new(env, &listener)?;
         let mut news = News::default();
+        let protocol = live.protocol.clone();
         let options = options_to(receiver.clone())
             .stopper(live.stopper.clone())
             .remote(live.remote.clone())
             .on_event(move |event| {
+                if let Event::Connected(c) = event {
+                    note(&protocol, c);
+                }
                 if let Some(numbers) = news.of(event) {
                     // Whatever the app throws, the file plays on.
                     let _ = listener.call(|env| {

@@ -34,8 +34,8 @@ use std::time::{Duration, Instant};
 use crate::ctx::Ctx;
 use crate::error::{Error, Result};
 use crate::events::{
-    self, AudioStarted, ConnectedEvent, EndInfo, Event, Picture, Progress, ReceiverEnd,
-    ReceiverEndInfo, ReceiverState, ReceiverStats, Started, Stats, Step, VideoStarted,
+    self, AudioStarted, ConnectedEvent, ConnectedReceiver, EndInfo, Event, Picture, Progress,
+    ReceiverEnd, ReceiverEndInfo, ReceiverState, ReceiverStats, Started, Stats, Step, VideoStarted,
 };
 #[cfg(feature = "h264")]
 use crate::media::builtin::{BuiltinInput, BuiltinOptions, VideoOut};
@@ -558,7 +558,7 @@ fn connect_all<T: Send>(
 
 /// A receiver once it is connected.
 enum Opened<'a> {
-    Mirrored(Box<dyn Sink>),
+    Mirrored(Protocol, Box<dyn Sink>),
     Playing(files::Loaded<'a>),
 }
 
@@ -868,12 +868,19 @@ fn play_with(
     let open = |t: &Target, how| match (how, &whole) {
         (How::Plays, Some(item)) => files::load(t, item, connect_player).map(Opened::Playing),
         // The sink reconnects when its receiver drops out.
-        _ => rejoin::wrap(t, connect(t, &wish), rejoin, &wish).map(Opened::Mirrored),
+        _ => rejoin::wrap(t, connect(t, &wish), rejoin, &wish)
+            .map(|sink| Opened::Mirrored(t.protocol, sink)),
     };
-    let mut sinks = Vec::new();
+    let (mut receivers, mut sinks) = (Vec::new(), Vec::new());
     for opened in connect_all(&contacts, &open, ctx)? {
         match opened {
-            Opened::Mirrored(sink) => sinks.push(sink),
+            Opened::Mirrored(protocol, sink) => {
+                receivers.push(ConnectedReceiver {
+                    name: sink.name().to_owned(),
+                    protocol,
+                });
+                sinks.push(sink);
+            }
             Opened::Playing(file) => {
                 let opts = FileOptions {
                     protocol: opts.protocol,
@@ -894,7 +901,7 @@ fn play_with(
         }
     };
     ctx.events.emit(Event::Connected(ConnectedEvent {
-        receivers: sinks.iter().map(|s| s.name().to_owned()).collect(),
+        receivers,
         picture: Some(picture),
     }));
     if stop.requested() {

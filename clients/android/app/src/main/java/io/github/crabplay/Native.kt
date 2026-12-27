@@ -233,6 +233,8 @@ object Native {
     ): IntArray
     /** Whether the receiver is set up, a while after it is connected; what it was sent before is lost. */
     @JvmStatic external fun streamStarted(stream: Long): Boolean
+    /** The [Protocol.id] by which the receiver was reached, also for [filePlay]; null: it is not connected yet. */
+    @JvmStatic external fun streamProtocol(stream: Long): String?
     /** The encoder's SPS and PPS (Annex B). */
     @JvmStatic external fun streamConfig(stream: Long, config: ByteBuffer, offset: Int, size: Int)
     /**

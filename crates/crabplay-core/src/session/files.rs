@@ -11,15 +11,15 @@ use super::{connect_all, receiver_failed, resolve_all, PlayerConnector};
 use crate::ctx::Ctx;
 use crate::error::{Error, ErrorKind, Result};
 use crate::events::{
-    ConnectedEvent, EndInfo, EndReason, Event, ReceiverEnd, ReceiverEndInfo, ReceiverState,
-    ReceiverStats,
+    ConnectedEvent, ConnectedReceiver, EndInfo, EndReason, Event, ReceiverEnd, ReceiverEndInfo,
+    ReceiverState, ReceiverStats,
 };
 use crate::media::item::Item;
 use crate::net::receiver::Kind;
 use crate::net::serve::MediaServer;
 use crate::net::target::{self, Target, Wanted};
 use crate::opts::FileOptions;
-use crate::types::{PlayState, Playback, Player};
+use crate::types::{PlayState, Playback, Player, Protocol};
 
 /// How long a wait for news of the receiver may take: a stop and the user's
 /// wishes wait for its end.
@@ -121,6 +121,7 @@ fn play_item_with(
 /// A receiver that took a file.
 pub(super) struct Loaded<'a> {
     player: Box<dyn Player>,
+    protocol: Protocol,
     /// Where it fetches the file.
     server: MediaServer,
     item: &'a Item,
@@ -146,6 +147,7 @@ pub(super) fn load<'a>(
     }
     Ok(Loaded {
         player,
+        protocol: target.protocol,
         server,
         item,
     })
@@ -155,12 +157,16 @@ pub(super) fn load<'a>(
 pub(super) fn run(loaded: Loaded<'_>, opts: &FileOptions, ctx: &Ctx) -> Result<()> {
     let Loaded {
         mut player,
+        protocol,
         server,
         item,
     } = loaded;
     let name = player.name().to_owned();
     ctx.events.emit(Event::Connected(ConnectedEvent {
-        receivers: vec![name.clone()],
+        receivers: vec![ConnectedReceiver {
+            name: name.clone(),
+            protocol,
+        }],
         picture: None,
     }));
     let result = match play_file(&mut *player, item, &server, opts, ctx) {
@@ -894,6 +900,15 @@ mod tests {
             return;
         };
         assert_eq!(pictures, 0);
+        let protocols = |events: &[Event]| -> Vec<Protocol> {
+            let connected = events.iter().filter_map(|e| match e {
+                Event::Connected(c) => Some(c),
+                _ => None,
+            });
+            let receivers = connected.flat_map(|c| &c.receivers);
+            receivers.map(|r| r.protocol).collect()
+        };
+        assert_eq!(protocols(&events), [Protocol::Cast]);
         let playback = |e: &Event| match e {
             Event::Playback(p) => Some(*p),
             _ => None,
@@ -907,6 +922,7 @@ mod tests {
         let (events, pictures) = play_from_disk("file-mirrored", &tv).unwrap();
         assert!(pictures > 40, "{pictures}");
         assert!(!events.iter().any(|e| playback(e).is_some()));
+        assert_eq!(protocols(&events), [Protocol::AirPlay]);
         // Nobody hears of the refusal.
         let connected = |e: &Event| matches!(e, Event::Connected(c) if c.picture.is_some());
         assert_eq!(events.iter().filter(|e| connected(e)).count(), 1);

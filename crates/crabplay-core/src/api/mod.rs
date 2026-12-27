@@ -529,7 +529,7 @@ mod tests {
                     .with_device(addr));
             }
             ctx.events.emit(Event::Connected(ConnectedEvent {
-                receivers: vec!["TV".into()],
+                receivers: Vec::new(),
                 picture: None,
             }));
             while !ctx.stop.requested() {
@@ -581,7 +581,7 @@ mod tests {
     #[test]
     fn what_works_is_used_where_the_best_does_not() {
         use crate::cast::fake::FakeCast;
-        use crate::events::ReceiverState;
+        use crate::events::{ConnectedReceiver, ReceiverState};
         use crate::net::device::Endpoint;
         use crate::net::receiver::{Kind, Receiver};
         use crate::net::target::UNREACHABLE;
@@ -632,6 +632,16 @@ mod tests {
         let expected = [ReceiverState::Connected, ReceiverState::Stopped];
         let expected = expected.map(|state| (&*tv.name, state, None));
         assert_eq!(states.collect::<Vec<_>>(), expected);
+        // The program is told what it is.
+        let connected = events.iter().filter_map(|e| match e {
+            Event::Connected(c) => Some(&c.receivers),
+            _ => None,
+        });
+        let cast = ConnectedReceiver {
+            name: tv.name.clone(),
+            protocol: Protocol::Cast,
+        };
+        assert_eq!(connected.collect::<Vec<_>>(), [&vec![cast]]);
 
         // The user may insist.
         let e = share(Options::new().protocol(Protocol::AirPlay)).unwrap_err();

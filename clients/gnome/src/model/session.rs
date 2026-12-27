@@ -280,7 +280,7 @@ impl Session {
             },
             Msg::Behind(by) => self.behind = Some(*by),
             Msg::NoSound => self.silent = true,
-            Msg::Ended(_) => {}
+            Msg::Connected(_) | Msg::Ended(_) => {}
         }
     }
 

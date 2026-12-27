@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
-use crabplay_core::events::{EndReason, ReceiverState};
+use crabplay_core::events::{ConnectedEvent, EndReason, ReceiverState};
 use crabplay_core::{
     ConfigFormat, Device, DirectGroup, DirectLink, DirectPeer, Discovery, ErrorKind, Event, Kind,
     Need, Options, Picture, Protocol, Remote, SessionState, Stopper, Storage, Stream, H264,
@@ -26,7 +26,7 @@ use crabplay_core::{
 use jni::objects::{
     GlobalRef, JByteBuffer, JClass, JObject, JObjectArray, JShortArray, JString, JThrowable, JValue,
 };
-use jni::sys::{jboolean, jint, jintArray, jlong, jlongArray, jobject, jobjectArray};
+use jni::sys::{jboolean, jint, jintArray, jlong, jlongArray, jobject, jobjectArray, jstring};
 use jni::{JNIEnv, JavaVM};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -367,6 +367,15 @@ struct Live {
     other: Mutex<Option<Device>>,
     /// How many milliseconds later than others the receiver shows the picture.
     behind: Arc<AtomicI64>,
+    /// How the receiver was reached.
+    protocol: Arc<OnceLock<Protocol>>,
+}
+
+/// Notes in `protocol` how the receiver was reached; there is only one.
+fn note(protocol: &OnceLock<Protocol>, connected: &ConnectedEvent) {
+    if let Some(receiver) = connected.receivers.first() {
+        let _ = protocol.set(receiver.protocol);
+    }
 }
 
 /// Runs `f` on the stream while it is connected.
@@ -432,7 +441,9 @@ pub extern "system" fn Java_io_github_crabplay_Native_streamConnect(
             o.no_audio()
         };
         let stream = crabplay_core::stream(o)?;
-        let picture = stream.picture().ok_or("no picture is wanted")?;
+        let connected = stream.connected().ok_or("it is not connected")?;
+        note(&live.protocol, &connected);
+        let picture = connected.picture.ok_or("no picture is wanted")?;
         *lock(&live.stream) = Some(stream);
         let array = env.new_int_array(5)?;
         env.set_int_array_region(&array, 0, &numbers(&picture))?;
@@ -571,6 +582,22 @@ pub extern "system" fn Java_io_github_crabplay_Native_streamStarted(
     with_stream(id, |s| s.started().is_some())
         .unwrap_or(false)
         .into()
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_crabplay_Native_streamProtocol(
+    mut env: JNIEnv,
+    _: JClass,
+    id: jlong,
+) -> jstring {
+    throwing(&mut env, std::ptr::null_mut(), |env| {
+        let live = STREAMS.get(id);
+        let protocol = live.as_ref().and_then(|live| live.protocol.get());
+        match protocol {
+            Some(protocol) => Ok(env.new_string(protocol.as_str())?.into_raw()),
+            None => Ok(std::ptr::null_mut()),
+        }
+    })
 }
 
 /// The bytes of a direct buffer that `offset` and `size` select.

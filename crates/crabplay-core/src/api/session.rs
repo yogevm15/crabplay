@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 
 use crate::ctx::Ctx;
 use crate::error::{Error, Result};
-use crate::events::{EndInfo, EndReason, Event, Events, Picture, ReceiverState, Started, Stats};
+use crate::events::{
+    ConnectedEvent, EndInfo, EndReason, Event, Events, ReceiverState, Started, Stats,
+};
 use crate::types::Playback;
 use crate::util::stop::Stop;
 
@@ -55,7 +57,7 @@ impl StateHandle {
     /// The receivers are connected and the session still runs.
     pub(crate) fn connected(&self) -> bool {
         let st = self.0.lock();
-        st.connected && !st.finished
+        st.connected.is_some() && !st.finished
     }
 }
 
@@ -71,8 +73,7 @@ struct State {
     started: Option<Started>,
     stats: Option<Stats>,
     playback: Option<Playback>,
-    connected: bool,
-    picture: Option<Picture>,
+    connected: Option<ConnectedEvent>,
     end: Option<EndInfo>,
     /// The session thread returned (with this result, taken by `wait`).
     done: Option<Result<()>>,
@@ -106,10 +107,7 @@ impl Shared {
                     },
                 );
             }
-            Event::Connected(c) => {
-                st.connected = true;
-                st.picture = c.picture;
-            }
+            Event::Connected(c) => st.connected = Some(c.clone()),
             Event::Started(s) => st.started = Some(s.clone()),
             Event::Stats(s) => st.stats = Some(s.clone()),
             Event::Playback(p) => st.playback = Some(*p),
@@ -249,7 +247,7 @@ impl Session {
         let mut stopped = None;
         let mut st = self.shared.lock();
         loop {
-            if st.connected {
+            if st.connected.is_some() {
                 return Ok(());
             }
             if self.stop.requested() {
@@ -350,9 +348,9 @@ impl Session {
         self.shared.lock().started.clone()
     }
 
-    /// What the receivers get, once they are connected.
-    pub(crate) fn picture(&self) -> Option<Picture> {
-        self.shared.lock().picture
+    /// The receivers that are connected, once they are, and what they get.
+    pub fn connected(&self) -> Option<ConnectedEvent> {
+        self.shared.lock().connected.clone()
     }
 
     /// A handle that stops the session from another thread.

@@ -10,6 +10,7 @@ import kotlin.concurrent.thread
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -91,6 +92,7 @@ class CoreTest {
     fun `a stream that never connected has not started`() {
         val stream = Native.streamNew()
         assertFalse(Native.streamStarted(stream))
+        assertNull(Native.streamProtocol(stream))
         Native.streamEnd(stream)
         assertFalse(Native.streamStarted(stream))
     }

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::error::Error;
-use crate::types::Playback;
+use crate::types::{Playback, Protocol};
 
 /// One thing that happened in a session.
 #[derive(Debug, Clone, PartialEq)]
@@ -149,10 +149,21 @@ impl ReceiverEvent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ConnectedEvent {
-    /// The receivers that connected, by name.
-    pub receivers: Vec<String>,
+    /// The receivers that connected.
+    pub receivers: Vec<ConnectedReceiver>,
     /// The picture they get; `None` when a receiver plays the file by itself.
     pub picture: Option<Picture>,
+}
+
+/// A receiver that connected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ConnectedReceiver {
+    /// Its name.
+    pub name: String,
+    /// How it is reached, also after a loss: the first of its protocols that
+    /// worked.
+    pub protocol: Protocol,
 }
 
 /// A picture that every receiver takes, as near as possible to the wanted one.
