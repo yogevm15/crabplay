@@ -45,23 +45,29 @@ use crate::media::ffmpeg::{self, Source};
 #[cfg(feature = "ffmpeg")]
 use crate::media::input::FfmpegInput;
 use crate::media::input::{EncodedInput, EncodedOptions, Input};
+use crate::media::item::Contents;
+#[cfg(feature = "ffmpeg")]
+use crate::media::item::{AudioTrack, VideoTrack};
 #[cfg(feature = "ffmpeg")]
 use crate::media::live::{self, LiveEncoder, LiveInput, LiveOptions};
 use crate::media::packet::{Nothing, PacketSource};
 use crate::net::target::{self, Target, Wanted};
 use crate::opts::{InputSpec, PlayOptions, Size};
 use crate::types::{
-    AudioInfo, Capabilities, Encoder, Protocol, Sink, StreamInfo, TrackKind, VideoCodec, Wish,
+    AudioInfo, Capabilities, Encoder, Player, Protocol, Sink, StreamInfo, TrackKind, VideoCodec,
+    Wish,
 };
 #[cfg(any(feature = "ffmpeg", feature = "h264"))]
 use crate::types::{EncodePlan, Mode, Profile, VideoPlan};
 use crate::util::ratio::Ratio;
 
+mod files;
 mod rejoin;
 mod screen;
 #[cfg(all(test, target_os = "linux", feature = "portal"))]
 mod soak;
 
+pub use files::{play_item, Remote};
 pub use screen::screen;
 
 use rejoin::Rejoin;
@@ -107,9 +113,14 @@ struct InputInfo {
     /// `None`: unknown (ffmpeg maps `0:a:0?`, so a missing track is fine).
     has_audio: Option<bool>,
     has_video: Option<bool>,
-    /// Finite media (a file): paced in real time by default.
-    duration: Option<f64>,
+    contents: Contents,
 }
+
+/// What to ask `ffprobe` for.
+#[cfg(feature = "ffmpeg")]
+const PROBED: &str = "stream=codec_type,codec_name,profile,level,pix_fmt,width,height,\
+     avg_frame_rate,sample_rate,channels:stream_disposition=attached_pic:\
+     format=format_name,duration";
 
 /// Parses `ffprobe -of compact` output (`stream|codec_type=video|width=...`
 /// and `format|duration=...` lines).
@@ -125,26 +136,45 @@ fn parse_ffprobe(text: &str) -> InputInfo {
         let section = fields.next().unwrap_or("");
         let kv: Vec<(&str, &str)> = fields.filter_map(|f| f.split_once('=')).collect();
         let get = |k: &str| kv.iter().find(|(key, _)| *key == k).map(|(_, v)| *v);
-        match section {
-            "stream" => match get("codec_type") {
-                Some("video") if info.has_video != Some(true) => {
+        let text = |k| get(k).unwrap_or_default().to_owned();
+        let number = |k| get(k).and_then(|n| n.parse::<u32>().ok()).unwrap_or(0);
+        let contents = &mut info.contents;
+        match (section, get("codec_type")) {
+            ("stream", Some("video")) => {
+                if info.has_video != Some(true) {
                     // Cover art and the like are "video" with no frame rate.
                     info.has_video = Some(true);
-                    info.width = get("width").and_then(|w| w.parse().ok()).filter(|&w| w > 0);
-                    info.height = get("height")
-                        .and_then(|h| h.parse().ok())
-                        .filter(|&h| h > 0);
+                    info.width = Some(number("width")).filter(|&w| w > 0);
+                    info.height = Some(number("height")).filter(|&h| h > 0);
                     info.fps = get("avg_frame_rate")
                         .and_then(|r| r.parse::<Ratio>().ok())
                         .filter(|r| r.den > 0 && r.num > 0 && r.as_f64() <= 240.0);
                 }
-                Some("audio") => info.has_audio = Some(true),
-                _ => {}
-            },
-            "format" => {
-                info.duration = get("duration")
-                    .and_then(|d| d.parse::<f64>().ok())
-                    .filter(|d| d.is_finite() && *d > 0.0);
+                if get("disposition:attached_pic") != Some("1") {
+                    contents.video.get_or_insert_with(|| VideoTrack {
+                        codec: text("codec_name"),
+                        profile: text("profile"),
+                        level: number("level"),
+                        pixel_format: text("pix_fmt"),
+                        width: number("width"),
+                        height: number("height"),
+                    });
+                }
+            }
+            ("stream", Some("audio")) => {
+                info.has_audio = Some(true);
+                contents.audio.get_or_insert_with(|| AudioTrack {
+                    codec: text("codec_name"),
+                    channels: number("channels").try_into().unwrap_or(u8::MAX),
+                    sample_rate: number("sample_rate"),
+                });
+            }
+            ("format", _) => {
+                contents.mime = contents.mime_of(&text("format_name")).to_owned();
+                contents.duration = get("duration")
+                    .and_then(|d| d.parse().ok())
+                    .and_then(|d| Duration::try_from_secs_f64(d).ok())
+                    .filter(|d| !d.is_zero());
             }
             _ => {}
         }
@@ -177,8 +207,7 @@ fn probe_input(ffmpeg: &Path, url: &OsString) -> InputInfo {
         return InputInfo::default();
     };
     let child = ffmpeg::command(&ffprobe)
-        .args(["-v", "error", "-show_entries"])
-        .arg("stream=codec_type,width,height,avg_frame_rate:format=duration")
+        .args(["-v", "error", "-show_entries", PROBED])
         .args(["-of", "compact"])
         .arg(url)
         .stdin(Stdio::null())
@@ -429,6 +458,15 @@ fn connect_one(t: &Target, wish: &Wish, ctx: &Ctx) -> Result<Box<dyn Sink>> {
         Protocol::AirPlay => crate::airplay::sink::connect_mirror(t, &wish.into(), &ctx.storage),
         other => Err(Error::unsupported(format!("{other} is not supported yet"))),
     }
+}
+
+/// Connects a receiver that plays files by itself (the tests substitute
+/// fakes).
+fn connect_player(t: &Target) -> Result<Box<dyn Player>> {
+    Err(Error::unsupported(match t.protocol {
+        Protocol::AirPlay => "files are only mirrored to AirPlay receivers".into(),
+        other => format!("{other} is not supported yet"),
+    }))
 }
 
 /// Keeps what worked: with several receivers, one that cannot be resolved
@@ -963,7 +1001,7 @@ fn ffmpeg_source(opts: &PlayOptions, input: &InputInfo) -> Result<Source> {
             url: p.clone(),
             realtime: opts
                 .realtime
-                .unwrap_or(input.duration.is_some() || Path::new(p).is_file()),
+                .unwrap_or(input.contents.duration.is_some() || Path::new(p).is_file()),
             looped: opts.looped,
         },
         InputSpec::Audio(p) => Source::Audio(p.clone()),
@@ -1270,6 +1308,48 @@ mod tests {
             bitrate_kbps: 8000,
             latency_ms: None,
         }
+    }
+
+    #[cfg(feature = "ffmpeg")]
+    #[test]
+    fn what_ffprobe_says() {
+        let film = parse_ffprobe(
+            "stream|codec_name=h264|profile=High|codec_type=video|width=1280|height=720|\
+             pix_fmt=yuv420p|level=31|avg_frame_rate=30000/1001|disposition:attached_pic=0\n\
+             stream|codec_name=ac3|profile=unknown|codec_type=audio|sample_rate=48000|channels=6|\
+             avg_frame_rate=0/0|disposition:attached_pic=0\n\
+             stream|codec_name=aac|profile=LC|codec_type=audio|sample_rate=44100|channels=2|\
+             avg_frame_rate=0/0|disposition:attached_pic=0\n\
+             format|format_name=matroska,webm|duration=60.021000\n",
+        );
+        assert_eq!((film.width, film.height), (Some(1280), Some(720)));
+        assert_eq!(film.fps, Some(Ratio::new(30_000, 1001)));
+        assert_eq!((film.has_video, film.has_audio), (Some(true), Some(true)));
+        let Contents {
+            mime,
+            video: Some(video),
+            audio: Some(audio),
+            duration,
+        } = film.contents
+        else {
+            panic!("{:?}", film.contents);
+        };
+        assert_eq!(mime, "video/x-matroska");
+        assert_eq!((video.codec, video.level), ("h264".into(), 31));
+        assert_eq!((audio.codec, audio.channels), ("ac3".into(), 6));
+        assert_eq!(duration, Some(Duration::from_millis(60_021)));
+
+        // The cover of a song is a picture to show, but no video.
+        let song = parse_ffprobe(
+            "stream|codec_name=mp3|codec_type=audio|sample_rate=44100|channels=1\n\
+             stream|codec_name=png|codec_type=video|width=320|height=240|pix_fmt=rgb24|level=-99|\
+             avg_frame_rate=0/0|disposition:attached_pic=1\n\
+             format|format_name=mp3|duration=N/A\n",
+        );
+        assert_eq!((song.has_video, song.width), (Some(true), Some(320)));
+        assert_eq!(song.contents.video, None);
+        assert_eq!(song.contents.mime, "audio/mpeg");
+        assert_eq!(song.contents.duration, None);
     }
 
     #[test]

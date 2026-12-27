@@ -6,6 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::error::Result;
+use crate::media::item::Item;
+use crate::net::serve::MediaServer;
 use crate::util::ratio::Ratio;
 
 /// Video timestamps are always in this clock rate.
@@ -291,4 +293,69 @@ pub trait Sink: Send {
 pub struct StreamInfo {
     pub video: VideoInfo,
     pub audio: Option<AudioInfo>,
+}
+
+/// What a receiver does with the file it plays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum PlayState {
+    /// It loads the file, or waits for more of it.
+    Buffering,
+    /// It plays.
+    Playing,
+    /// It is paused, by us or at the receiver.
+    Paused,
+    /// It played to its end.
+    Ended,
+    /// Someone stopped it there, or something else plays now.
+    Taken,
+}
+
+/// How a file plays that the receiver plays by itself. It is the receiver
+/// that says so, whoever paused it or moved it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Playback {
+    /// What the receiver does.
+    pub state: PlayState,
+    /// How far it is into the file.
+    pub position: Duration,
+    /// How long the file is, if anybody knows.
+    pub duration: Option<Duration>,
+    /// [`Remote::seek`](crate::Remote::seek) works.
+    pub seekable: bool,
+}
+
+/// A receiver that fetches a file and plays it by itself.
+///
+/// Lifecycle: connect (returns the player) → `load()` → `status()` again and
+/// again, with commands in between → `stop()`. Every call gives up soon after
+/// the session is stopped.
+pub trait Player: Send {
+    /// Human-readable receiver name, for logs and events.
+    fn name(&self) -> &str;
+
+    /// Plays `item` from `at` on, from a URL of `server`: the file as it is,
+    /// or converted. [`Unsupported`](crate::ErrorKind::Unsupported): the
+    /// receiver refused every form of it.
+    fn load(&mut self, item: &Item, server: &MediaServer, at: Duration) -> Result<()>;
+
+    fn set_playing(&mut self, on: bool) -> Result<()>;
+
+    /// Goes on from `to`, playing or paused as before. A converted file is
+    /// loaded again from there.
+    fn seek(&mut self, to: Duration) -> Result<()>;
+
+    /// Waits up to `wait` for news, then says how it stands. The position is
+    /// one in the file, also when a converted one began later;
+    /// [`PlayState::Buffering`] is for waits that a viewer would notice.
+    fn status(&mut self, wait: Duration) -> Result<Playback>;
+
+    /// Connects again after a loss; `Ok` once the receiver answers. It goes on
+    /// playing meanwhile.
+    fn reconnect(&mut self) -> Result<()>;
+
+    /// Ends the playback, unless something else plays there by now. Must be
+    /// safe to call more than once.
+    fn stop(&mut self) -> Result<()>;
 }

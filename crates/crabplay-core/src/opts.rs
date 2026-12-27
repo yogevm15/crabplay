@@ -8,6 +8,7 @@ use std::time::Duration;
 #[cfg(feature = "ffmpeg")]
 use crate::error::{Error, Result};
 use crate::net::target::Wanted;
+use crate::session::Remote;
 use crate::types::Encoder;
 use crate::util::ratio::Ratio;
 
@@ -90,6 +91,17 @@ pub struct PlayOptions {
     pub input: InputSpec,
     /// Threads of the built-in encoder (0: automatic).
     pub threads: usize,
+}
+
+/// One session with a receiver that plays a file by itself.
+#[derive(Debug, Clone)]
+pub struct FileOptions {
+    pub to: Vec<Wanted>,
+    /// How long a lost receiver is reconnected (zero: never).
+    pub reconnect: Duration,
+    /// Starts the file over at its end.
+    pub looped: bool,
+    pub remote: Remote,
 }
 
 /// What a screen share captures.

@@ -17,6 +17,7 @@ pub use stream::{AudioWriter, ConfigFormat, Frame, FrameBuffer, Stream, Written,
 
 use crate::error::{Error, Result};
 use crate::events::{Event, Paired, PinRequest, Unpaired};
+use crate::media::item::Item;
 use crate::net::target::{parse_addr, Wanted};
 use crate::opts::{InputSpec, PlayOptions, ScreenTarget};
 use crate::session::Frames;
@@ -301,6 +302,22 @@ pub fn play_audio(path: impl AsRef<std::path::Path>, options: Options) -> Result
     })
 }
 
+/// Has the receiver play `item` by itself: it fetches the file from here, in
+/// its own quality, and can pause and seek ([`Options::remote`]). Blocks until
+/// the receiver is connected. Fails when it can only be sent a picture that is
+/// encoded here, for which there is [`play`].
+pub fn play_item(item: Item, options: Options) -> Result<Session> {
+    let item = Arc::new(item);
+    start_session(&options, |o| {
+        let (item, opts) = (item.clone(), o.file_options());
+        Session::spawn(
+            move |ctx| crate::session::play_item(&item, &opts, ctx),
+            o.ctx(),
+            callback(o),
+        )
+    })
+}
+
 /// What [`screen`] captures.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[non_exhaustive]
@@ -539,6 +556,16 @@ mod tests {
         let r = start_session(&options, |o| unpaired_session(o, &addr, &attempts));
         assert_eq!(r.unwrap_err().code(), Some("stopped"));
         assert_eq!(attempts.into_inner(), 1);
+    }
+
+    #[test]
+    fn files_are_only_mirrored_with_airplay() {
+        let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        let item = Item::new("A film", Default::default(), file).unwrap();
+        let options = Options::new().storage(crate::Storage::memory());
+        let e = play_item(item, options.to("127.0.0.1:9")).unwrap_err();
+        assert_eq!(e.kind(), crate::ErrorKind::Unsupported);
+        assert_eq!(e.device(), Some("127.0.0.1:9"));
     }
 
     #[test]

@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use crate::error::Error;
+use crate::types::Playback;
 
 /// One thing that happened in a session.
 #[derive(Debug, Clone, PartialEq)]
@@ -17,6 +18,10 @@ pub enum Event {
     Started(Started),
     /// Once a second while frames flow.
     Stats(Stats),
+    /// How the file plays that the receiver plays by itself: on every change,
+    /// and about once a second while it moves on. Comes instead of
+    /// [`Started`](Event::Started) and [`Stats`](Event::Stats).
+    Playback(Playback),
     /// Pairing needs the PIN the TV shows.
     PinRequired(PinRequest),
     /// Pairing succeeded and was verified.

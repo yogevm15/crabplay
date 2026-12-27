@@ -61,7 +61,7 @@ impl Backoff {
         max: Duration::from_secs(30),
     };
 
-    fn next(&self, d: Duration) -> Duration {
+    pub fn next(&self, d: Duration) -> Duration {
         (d * 2).min(self.max)
     }
 }

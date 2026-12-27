@@ -25,6 +25,9 @@ use crate::util::ratio::Ratio;
 /// Environment variable naming the ffmpeg binary.
 pub const FFMPEG_ENV: &str = "CRABPLAY_FFMPEG";
 
+/// The graphics card that VA-API encodes on.
+pub const VAAPI_DEVICE: &str = "/dev/dri/renderD128";
+
 /// Finds ffmpeg: an explicit path, then `$CRABPLAY_FFMPEG`, then next to the running program (an app that ships
 /// `ffmpeg.exe` beside itself), then `PATH`.
 pub fn locate(explicit: Option<&Path>) -> Result<PathBuf> {
@@ -377,14 +380,16 @@ pub struct Invocation {
     pub encoder: Encoder,
 }
 
-struct ArgList(Vec<OsString>);
+/// A command line under construction.
+#[derive(Default)]
+pub struct ArgList(pub Vec<OsString>);
 
 impl ArgList {
-    fn push(&mut self, a: impl AsRef<OsStr>) -> &mut Self {
+    pub fn push(&mut self, a: impl AsRef<OsStr>) -> &mut Self {
         self.0.push(a.as_ref().to_owned());
         self
     }
-    fn extend<I: IntoIterator<Item = S>, S: AsRef<OsStr>>(&mut self, it: I) -> &mut Self {
+    pub fn extend<I: IntoIterator<Item = S>, S: AsRef<OsStr>>(&mut self, it: I) -> &mut Self {
         for a in it {
             self.push(a);
         }
@@ -552,12 +557,18 @@ fn video_filter(w: u32, h: u32, fps: Option<Ratio>, encoder: Encoder) -> String 
     if let Some(fps) = fps {
         f.push_str(&format!(",fps={fps}"));
     }
-    match encoder {
-        Encoder::Vaapi => f.push_str(",format=nv12,hwupload"),
-        Encoder::X264 => f.push_str(",format=yuv420p"),
-        _ => f.push_str(",format=nv12"),
-    }
+    f.push(',');
+    f.push_str(format_filter(encoder));
     f
+}
+
+/// The last filters: the pictures as `encoder` takes them.
+pub fn format_filter(encoder: Encoder) -> &'static str {
+    match encoder {
+        Encoder::Vaapi => "format=nv12,hwupload",
+        Encoder::X264 => "format=yuv420p",
+        _ => "format=nv12",
+    }
 }
 
 fn push_video(
@@ -637,7 +648,7 @@ pub fn build(
     probe: &Probe,
     loglevel: &str,
 ) -> Result<Invocation> {
-    let mut a = ArgList(Vec::new());
+    let mut a = ArgList::default();
     a.extend([
         "-hide_banner",
         "-nostdin",
@@ -647,7 +658,7 @@ pub fn build(
     ]);
     let encoder = resolve_encoder(plan.video.encoder, plan.video.codec, probe)?;
     if encoder == Encoder::Vaapi {
-        a.extend(["-vaapi_device", "/dev/dri/renderD128"]);
+        a.extend(["-vaapi_device", VAAPI_DEVICE]);
     }
     let maps = push_inputs(&mut a, source, plan, probe)?;
     push_video(&mut a, plan, encoder, &maps)?;

@@ -254,9 +254,15 @@ impl Response {
         })
     }
 
-    /// The serialized message; `Content-Length` is always present except
-    /// for statuses that cannot have a body.
-    pub fn to_bytes(&self) -> Result<Vec<u8>> {
+    /// The start line and the headers as they are, for a body that is sent
+    /// separately.
+    pub fn head(&self) -> Result<Vec<u8>> {
+        let mut out = self.start_line()?;
+        write_head(&mut out, &self.headers, &[], false)?;
+        Ok(out)
+    }
+
+    fn start_line(&self) -> Result<Vec<u8>> {
         if !(100..1000).contains(&self.status) {
             return Err(Error::malformed(format!(
                 "http: invalid status {}",
@@ -266,7 +272,13 @@ impl Response {
         if self.reason.bytes().any(|b| b == b'\r' || b == b'\n') {
             return Err(Error::malformed("http: invalid reason phrase"));
         }
-        let mut out = format!("{} {} {}\r\n", self.version, self.status, self.reason).into_bytes();
+        Ok(format!("{} {} {}\r\n", self.version, self.status, self.reason).into_bytes())
+    }
+
+    /// The serialized message; `Content-Length` is always present except
+    /// for statuses that cannot have a body.
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        let mut out = self.start_line()?;
         let bodyless = self.status < 200 || self.status == 204 || self.status == 304;
         if bodyless && !self.body.is_empty() {
             return Err(Error::malformed(format!(
@@ -341,7 +353,6 @@ impl<S: Read + Write> Conn<S> {
         &self.stream
     }
 
-    #[cfg(test)]
     pub fn get_mut(&mut self) -> &mut S {
         &mut self.stream
     }

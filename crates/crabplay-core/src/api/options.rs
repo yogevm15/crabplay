@@ -11,7 +11,8 @@ use crate::error::{Error, Result};
 use crate::events::{Event, PinRequest};
 use crate::net::discover::DeviceInfo;
 use crate::net::target::Wanted;
-use crate::opts::{InputSpec, PlayOptions, RawAudioSpec, RawVideoSpec, Size};
+use crate::opts::{FileOptions, InputSpec, PlayOptions, RawAudioSpec, RawVideoSpec, Size};
+use crate::session::Remote;
 use crate::storage::Storage;
 use crate::types::Encoder;
 use crate::util::ratio::Ratio;
@@ -172,6 +173,7 @@ pub struct Options {
     pub(crate) on_pin: Option<Arc<Mutex<PinFn>>>,
     pub(crate) on_event: Option<Arc<Mutex<EventFn>>>,
     pub(crate) stopper: Option<Stopper>,
+    pub(crate) remote: Remote,
 }
 
 impl std::fmt::Debug for Options {
@@ -220,6 +222,7 @@ impl Options {
             on_pin: None,
             on_event: None,
             stopper: None,
+            remote: Remote::new(),
         }
     }
 
@@ -376,6 +379,14 @@ impl Options {
         self
     }
 
+    /// Pauses and moves a file that the receiver plays by itself
+    /// ([`Event::Playback`] tells that it does). Use a new one for each
+    /// session.
+    pub fn remote(mut self, remote: Remote) -> Self {
+        self.remote = remote;
+        self
+    }
+
     // -----------------------------------------------------------------
     // To the internal options
 
@@ -396,6 +407,15 @@ impl Options {
             return Err(Error::usage("the picture size must be positive"));
         }
         Ok(())
+    }
+
+    pub(crate) fn file_options(&self) -> FileOptions {
+        FileOptions {
+            to: self.to.clone(),
+            reconnect: self.reconnect,
+            looped: self.looped,
+            remote: self.remote.clone(),
+        }
     }
 
     pub(crate) fn play_options(&self, input: InputSpec) -> PlayOptions {

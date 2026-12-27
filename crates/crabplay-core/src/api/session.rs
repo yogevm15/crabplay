@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use crate::ctx::Ctx;
 use crate::error::{Error, Result};
 use crate::events::{EndInfo, EndReason, Event, Events, ReceiverState, Started, Stats};
+use crate::types::Playback;
 use crate::util::stop::Stop;
 
 /// Events kept for [`Session::poll_events`]; older ones are dropped.
@@ -26,7 +27,7 @@ const CANCEL_WAIT: Duration = Duration::from_secs(2);
 pub enum SessionState {
     /// Finding and connecting the receivers, opening the input.
     Connecting,
-    /// Frames flow.
+    /// Frames flow, or the receiver plays the file by itself.
     Streaming,
     /// Over (see [`Session::wait`]).
     Ended,
@@ -69,6 +70,7 @@ struct State {
     order: Vec<String>,
     started: Option<Started>,
     stats: Option<Stats>,
+    playback: Option<Playback>,
     connected: bool,
     end: Option<EndInfo>,
     /// The session thread returned (with this result, taken by `wait`).
@@ -106,6 +108,7 @@ impl Shared {
             Event::Connected(_) => st.connected = true,
             Event::Started(s) => st.started = Some(s.clone()),
             Event::Stats(s) => st.stats = Some(s.clone()),
+            Event::Playback(p) => st.playback = Some(*p),
             Event::End(e) => st.end = Some(e.clone()),
             _ => {}
         }
@@ -284,7 +287,7 @@ impl Session {
         let st = self.shared.lock();
         if st.finished || st.end.is_some() {
             SessionState::Ended
-        } else if st.started.is_some() {
+        } else if st.started.is_some() || st.playback.is_some() {
             SessionState::Streaming
         } else {
             SessionState::Connecting
@@ -331,6 +334,11 @@ impl Session {
     /// The latest counters (once a second while frames flow).
     pub fn stats(&self) -> Option<Stats> {
         self.shared.lock().stats.clone()
+    }
+
+    /// How the file plays that the receiver plays by itself.
+    pub fn playback(&self) -> Option<Playback> {
+        self.shared.lock().playback
     }
 
     /// The plan, once streaming started.

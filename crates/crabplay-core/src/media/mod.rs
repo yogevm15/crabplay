@@ -16,6 +16,7 @@ pub mod h264;
 #[cfg(feature = "h264")]
 pub mod h264enc;
 pub mod input;
+pub mod item;
 #[cfg(feature = "ffmpeg")]
 pub mod live;
 #[cfg(feature = "ffmpeg")]
@@ -27,6 +28,12 @@ pub mod packet;
 pub mod pcm;
 #[cfg(all(target_os = "linux", feature = "portal"))]
 pub mod portal;
+#[cfg(feature = "ffmpeg")]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "no protocol that plays files is there yet")
+)]
+pub mod remux;
 #[cfg(feature = "ffmpeg")]
 pub mod screencap;
 #[cfg(feature = "ffmpeg")]

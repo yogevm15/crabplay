@@ -8,4 +8,5 @@ pub mod iface;
 pub mod mdns;
 pub mod receiver;
 pub mod rtsp;
+pub mod serve;
 pub mod target;
