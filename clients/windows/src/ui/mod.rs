@@ -14,9 +14,10 @@ use std::rc::Rc;
 use windows_reactor::*;
 
 use crate::app::Message;
-use crate::model::{Announcement, Page, Prompt, State, TITLE};
+use crate::model::{Announcement, Page, Prompt, Session, State, TITLE};
+use crate::player::Player;
 use crate::settings::Place;
-use crate::text::{t, with};
+use crate::text::{self, t, with};
 use parts::*;
 
 /// The size of the first run, and the smallest one: half of a small screen,
@@ -210,6 +211,7 @@ where
         key,
         state.tiles.is_some(),
         state.notice.is_some(),
+        state.session.as_ref().is_some_and(|s| s.player.is_some()),
         std::mem::discriminant(&state.ffmpeg),
     );
     cx.use_effect("focus", stage, move || {
@@ -256,17 +258,35 @@ where
     let mut root = Border::new()
         .background(Color::transparent())
         .content(content);
-    if back || !state.touched {
-        let (send, ready) = (send.clone(), quietly && state.ready().is_some());
+    // What the first button does has the keyboard from the start.
+    let first = state.first_kind().filter(|_| quietly);
+    let player = state.session.as_ref().and_then(Session::playing);
+    let plays = player.is_some();
+    let seeks = player.is_some_and(Player::seekable);
+    if back || !state.touched || seeks {
+        let touches = !state.touched;
+        let to = send.clone();
         root = root.on_preview_key_down(RoutedCallback::new(move |key: KeyEventInfo| {
-            let _ = send.send(Message::Touched);
-            let page = match key.key {
-                VirtualKey::ESCAPE if back => Page::Home,
-                // What the accent button does has the keyboard from the start.
-                VirtualKey::ENTER if ready => Page::Share,
+            if touches {
+                let _ = to.send(Message::Touched);
+            }
+            let message = match (key.key, first) {
+                (VirtualKey::ESCAPE, _) if back => Message::Go(Page::Home),
+                (VirtualKey::ENTER, Some(kind)) => Message::send(kind),
+                // The slider's own steps are for nobody: a second each.
+                (VirtualKey::LEFT | VirtualKey::RIGHT, _) if seeks => {
+                    Message::Skip((key.key == VirtualKey::RIGHT) != text::right_to_left())
+                }
                 _ => return false,
             };
-            send.send(Message::Go(page))
+            to.send(message)
+        }));
+    }
+    if plays {
+        let to = send.clone();
+        // Buttons keep the key for themselves.
+        root = root.on_key_up(RoutedCallback::new(move |key: KeyEventInfo| {
+            key.key == VirtualKey::SPACE && to.send(Message::PlayOrPause)
         }));
     }
     if let Some(to) = state.ready() {
@@ -327,7 +347,7 @@ fn dialog(prompt: Option<&Prompt>, send: &Send) -> ContentDialog {
         .is_open(prompt.is_some())
         .close_button_text(t().cancel)
         .default_button(ContentDialogButton::Primary)
-        .on_closed(send.callback(|how| Message::Answered(how == ContentDialogResult::Primary)));
+        .on_closed(send.callback(|how| Message::Closed(how == ContentDialogResult::Primary)));
     let Some(prompt) = prompt else { return dialog };
 
     let field = TextBox::new()

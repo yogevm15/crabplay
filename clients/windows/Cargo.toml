@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "CrabPlay for Windows: mirror the screen, play video and audio files to TVs"
+description = "CrabPlay for Windows: show the screen and videos on TVs, and play music on TVs and speakers"
 
 [lib]
 name = "crabplay_windows"

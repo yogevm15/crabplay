@@ -1,22 +1,19 @@
 //! What plays, where, and how it goes.
 
+use crabplay_client::clock;
 use windows_reactor::*;
 
 use super::parts::*;
 use super::{Links, Send};
 use crate::app::Message;
 use crate::model::{Phase, Session, State, What};
+use crate::player::{self, Player};
 use crate::text::{decimal, t, with};
 
 pub fn view(session: &Session, state: &State, links: &Links, send: &Send) -> View {
     let center = |t: TextBlock| t.text_alignment(TextAlignment::Center);
-    let waiting = session.phase != Phase::Playing;
-    // Everything has its place from the start, also what comes later:
-    // nothing may move while it plays.
-    let clock = text(session.rates.clock(), 28.0).opacity(match session.rates.elapsed_ms {
-        0 => 0.0,
-        _ => 1.0,
-    });
+    let loading = session.playing().is_some_and(Player::loading);
+    let waiting = session.phase != Phase::Playing || loading;
     let mut parts: Vec<View> = vec![
         picture(&session.what, waiting),
         center(heading(session.headline(), 20.0))
@@ -27,16 +24,127 @@ pub fn view(session: &Session, state: &State, links: &Links, send: &Send) -> Vie
             .text_trimming(TextTrimming::CharacterEllipsis)
             .margin(above(4.0))
             .tooltip(session.what.title()),
-        center(clock).margin(above(12.0)).into(),
-        status(session, state),
     ];
-    if session.phase != Phase::Connecting {
-        parts.push(details(session, state, send));
+    let status = status(session, state);
+    if let Some(player) = &session.player {
+        parts.push(controls(session, player, state, links, send));
+        parts.push(status);
+    } else {
+        // Everything has its place from the start, also what comes later:
+        // nothing may move while it plays.
+        let clock = text(session.rates.clock(), 28.0).opacity(match session.rates.elapsed_ms {
+            0 => 0.0,
+            _ => 1.0,
+        });
+        parts.push(center(clock).margin(above(12.0)).into());
+        parts.push(status);
+        if session.phase != Phase::Connecting {
+            parts.push(details(session, state, send));
+        }
     }
     let parts = StackPanel::new()
         .children(parts)
         .margin(above(space_above(state.size.1)));
     page_with_buttons(parts, stop(session, links, send), state, links)
+}
+
+/// What controls a file that the receiver plays by itself.
+fn controls(session: &Session, player: &Player, state: &State, links: &Links, send: &Send) -> View {
+    /// As high as a slider, so that a bar takes its place.
+    const HEIGHT: f64 = 32.0;
+    let listens = session.playing().is_some();
+    let (position, length) = (player.position(), player.length());
+    let end = length.unwrap_or_default().as_secs_f64();
+    let now = clock(position);
+    let spoken = match length {
+        Some(length) => with(&with(t().of_length, &now), &clock(length)),
+        None => now.clone(),
+    };
+    let bar: View = if player.seekable() {
+        let slider = Slider::new()
+            .maximum(end)
+            .value(position.as_secs_f64())
+            .is_enabled(listens)
+            .automation_name(t().position)
+            .automation_help_text(spoken)
+            .on_value_changed(send.callback(Message::Drag));
+        // A slider does not say that it was released, but lets go of the
+        // pointer then.
+        Border::new()
+            .on_pointer_capture_lost(send.callback(|()| Message::Release))
+            .content(slider)
+            .into()
+    } else {
+        let part = if end > 0.0 {
+            position.as_secs_f64() / end
+        } else {
+            0.0
+        };
+        ProgressBar::new()
+            .value(100.0 * part)
+            .automation_name(t().position)
+            .automation_help_text(spoken)
+            .vertical_alignment(VerticalAlignment::Center)
+            .into()
+    };
+    let time = |time: String| quiet(time, 12.0, state.look);
+    let mut times: Vec<View> = vec![time(now).into()];
+    if let Some(length) = length {
+        let length = time(clock(length)).text_alignment(TextAlignment::Right);
+        times.push(length.grid_column(1).into());
+    }
+
+    let (icon, label) = match player.paused() {
+        true => (PLAY, t().play),
+        false => (PAUSE, t().pause),
+    };
+    let pause = Button::new()
+        .element_ref(&links.start.control)
+        .style(ButtonStyle::Accent)
+        .resource_overrides(ResourceOverrides::new().set("ControlCornerRadius", round(48.0)))
+        .width(48.0)
+        .height(48.0)
+        .padding(0.0)
+        .is_enabled(listens)
+        .automation_name(label)
+        .on_click(send.callback(|()| Message::PlayOrPause))
+        .content(glyph(icon, 20.0))
+        .tooltip(label);
+    let skip = |forward| {
+        let (icon, label, by) = match forward {
+            true => (FORWARD, t().skip_forward, player::FORWARD),
+            false => (BACK, t().skip_back, player::BACK),
+        };
+        let label = with(label, &by.as_secs().to_string());
+        Button::new()
+            .style(ButtonStyle::Subtle)
+            .width(40.0)
+            .height(40.0)
+            .padding(0.0)
+            .is_enabled(listens)
+            .automation_name(&label)
+            .on_click(send.callback(move |()| Message::Skip(forward)))
+            .content(glyph(icon, 20.0))
+            .tooltip(label)
+    };
+    let buttons: Vec<View> = match player.seekable() {
+        true => vec![skip(false), pause, skip(true)],
+        false => vec![pause],
+    };
+    column(
+        0.0,
+        (
+            Grid::new().height(HEIGHT).children((bar,)),
+            Grid::new()
+                .columns([GridLength::STAR, GridLength::Auto])
+                .children(times),
+            row(12.0, buttons)
+                .margin(above(8.0))
+                .horizontal_alignment(HorizontalAlignment::Center),
+        ),
+    )
+    .margin(above(24.0))
+    .into()
 }
 
 /// Puts the content a little above the middle of a high window. Not aligned:
@@ -78,7 +186,7 @@ fn status(session: &Session, state: &State) -> View {
     const GAP: f64 = 8.0;
     let words = session.status();
     let look = state.look;
-    let text = if session.troubled() {
+    let text = if session.needs_a_look() {
         body(&words)
     } else {
         quiet(&words, 14.0, look)
@@ -88,10 +196,12 @@ fn status(session: &Session, state: &State) -> View {
         .max_width(item_width(state, f64::INFINITY) - ICON - GAP)
         .text_alignment(TextAlignment::Center)
         .into()];
-    if session.phase == Phase::Playing {
-        let (icon, tone) = match session.troubled() {
-            true => (WARNING, Tone::Caution),
-            false => (DONE, Tone::Plain),
+    let playing = session.phase == Phase::Playing;
+    if !words.is_empty() && (playing || session.needs_a_look()) {
+        let (icon, tone) = match (session.needs_a_look(), session.troubled()) {
+            (_, true) => (WARNING, Tone::Caution),
+            (true, _) => (INFO, Tone::Plain),
+            _ => (DONE, Tone::Plain),
         };
         let icon = glyph(icon, ICON)
             .foreground(tone_color(tone, look))
@@ -107,12 +217,17 @@ fn status(session: &Session, state: &State) -> View {
 }
 
 fn stop(session: &Session, links: &Links, send: &Send) -> Button {
-    let button = match session.phase {
-        Phase::Connecting => Button::new().content(t().cancel),
-        _ => action(STOP, t().stop).style(ButtonStyle::Accent),
+    let button = match (session.phase, &session.player) {
+        (Phase::Connecting, _) => Button::new().content(t().cancel),
+        (_, None) => action(STOP, t().stop).style(ButtonStyle::Accent),
+        // There is more to do.
+        (_, Some(_)) => action(STOP, t().stop),
+    };
+    let button = match session.player {
+        None => button.element_ref(&links.start.control),
+        Some(_) => button,
     };
     button
-        .element_ref(&links.start.control)
         .is_enabled(session.phase != Phase::Stopping)
         .min_height(48.0)
         .horizontal_alignment(HorizontalAlignment::Stretch)

@@ -56,8 +56,9 @@ pub struct Added {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
-    /// The [id](crate::model::Receiver::id) of the receiver used last.
-    pub receiver: Option<String>,
+    /// What the receiver used last was known by, its
+    /// [id](crate::model::Receiver::id) first.
+    pub receiver: Vec<String>,
     pub added: Vec<Added>,
     pub resolution: Option<(u32, u32)>,
     pub frame_rate: u32,
@@ -70,7 +71,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Settings {
         Settings {
-            receiver: None,
+            receiver: Vec::new(),
             added: Vec::new(),
             resolution: None,
             frame_rate: 60,
@@ -113,7 +114,7 @@ impl Settings {
         let mut s = Settings::default();
         for (key, value) in text.lines().filter_map(|l| l.split_once('=')) {
             match key {
-                "receiver" => s.receiver = Some(value.to_owned()),
+                "receiver" => s.receiver.push(value.to_owned()),
                 "address" => s.added.push(match value.split_once(' ') {
                     Some((address, name)) => Added {
                         address: address.to_owned(),
@@ -147,7 +148,9 @@ impl Settings {
                 text += &format!("{key}={value}\n");
             }
         };
-        line("receiver", self.receiver.clone());
+        for id in &self.receiver {
+            line("receiver", Some(id.clone()));
+        }
         for a in &self.added {
             let name = a.name.iter().map(String::as_str);
             let parts: Vec<&str> = [a.address.as_str()].into_iter().chain(name).collect();
@@ -206,7 +209,7 @@ mod tests {
     #[test]
     fn survive_the_file() {
         let s = Settings {
-            receiver: Some("Tom's TV = näh".into()),
+            receiver: vec!["Tom's TV = näh".into(), "cast:12".into()],
             added: vec![
                 Added {
                     address: "192.168.1.20:7000".into(),
@@ -249,7 +252,7 @@ mod tests {
     #[test]
     fn a_name_cannot_add_lines() {
         let s = Settings {
-            receiver: Some("TV\nsound=false".into()),
+            receiver: vec!["TV\nsound=false".into()],
             ..Settings::default()
         };
         assert!(Settings::parse(&s.to_text()).sound);

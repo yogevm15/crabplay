@@ -1,5 +1,6 @@
 //! Which screen or window to share.
 
+use crabplay_core::Kind;
 use windows_reactor::*;
 
 use super::parts::*;
@@ -37,7 +38,7 @@ pub fn view(state: &State, links: &Links, send: &Send) -> View {
     let share = action(SCREEN, &label)
         .element_ref(&links.start.control)
         .style(ButtonStyle::Accent)
-        .is_enabled(state.chosen_tile.is_some() && state.ready().is_some())
+        .is_enabled(state.chosen_tile.is_some() && state.ready_for(Kind::Screen).is_some())
         .horizontal_alignment(HorizontalAlignment::Stretch)
         .min_height(48.0)
         .on_click(send.callback(|()| Message::Share));

@@ -1,17 +1,22 @@
 //! Where to, and then what.
 
+use crabplay_core::{Kind, Protocol};
 use windows_reactor::*;
 
 use super::parts::*;
 use super::{Links, Send};
 use crate::app::Message;
-use crate::model::{Ffmpeg, Look, Note, Notice, Page, Receiver, State};
+use crate::model::{Ffmpeg, Look, Note, Notice, Receiver, State};
 use crate::text::{t, with};
 
 const FFMPEG: &str = "https://ffmpeg.org/download.html#build-windows";
+/// The page of Windows' own security settings with the firewall.
+const FIREWALL: &str = "windowsdefender://network/";
 
-/// The height of a receiver in the list.
-const ROW: f64 = 48.0;
+/// The height of a receiver in the list: a name with a note below it.
+fn row_height(look: Look) -> f64 {
+    look.line(14.0) + look.line(12.0) + 21.0
+}
 
 pub fn view(state: &State, links: &Links, send: &Send) -> View {
     // Keyed: the list stays the same one when something appears above it.
@@ -37,6 +42,7 @@ pub fn view(state: &State, links: &Links, send: &Send) -> View {
     } else if state.is_searching() {
         parts.push(keyed("searching", searching(state.receivers.is_empty())));
     }
+    parts.push(keyed("nearby", nearby(state, send)));
     let parts = StackPanel::new().spacing(12.0).keyed_children(parts);
     page_with_buttons(parts, actions(state, links, send), state, links)
 }
@@ -50,7 +56,7 @@ pub fn chosen_ends(state: &State) -> Option<f64> {
     const BETWEEN: f64 = 6.0;
     let free = state.notice.is_none() && state.ffmpeg == Ffmpeg::Ready;
     let index = state.chosen_index().filter(|_| free)?;
-    Some(ABOVE + (index + 1) as f64 * (ROW + BETWEEN))
+    Some(ABOVE + (index + 1) as f64 * (row_height(state.look) + BETWEEN))
 }
 
 /// What on the page the keyboard starts at.
@@ -58,7 +64,7 @@ pub fn chosen_ends(state: &State) -> Option<f64> {
 enum Start {
     Notice,
     Ffmpeg,
-    Share,
+    Send(Kind),
     Address,
 }
 
@@ -67,8 +73,8 @@ fn start(state: &State) -> Start {
         Start::Notice
     } else if matches!(state.ffmpeg, Ffmpeg::Missing | Ffmpeg::Failed { .. }) {
         Start::Ffmpeg
-    } else if state.ready().is_some() {
-        Start::Share
+    } else if let Some(kind) = state.first_kind() {
+        Start::Send(kind)
     } else {
         Start::Address
     }
@@ -107,12 +113,13 @@ fn receivers(state: &State, send: &Send) -> View {
     let width = item_width(state, f64::INFINITY);
     let items = state.receivers.iter().map(|r| {
         let note = r.note.as_ref().map(Note::text);
-        let spoken = [Some(r.name.as_str()), note].into_iter().flatten();
+        let spoken = [Some(r.name.clone()), note].into_iter().flatten();
         keyed(
             r.id(),
             GridViewItem::new()
                 .automation_name(spoken.collect::<Vec<_>>().join(", "))
-                .is_enabled(r.usable())
+                // The way back from a method that does not work stays open.
+                .is_enabled(r.usable() || several(r))
                 .content(receiver(r, state.look, width, send)),
         )
     });
@@ -130,20 +137,30 @@ fn receivers(state: &State, send: &Send) -> View {
         .into()
 }
 
-/// All in one line: the rows of a grid view are as high as the first one.
+/// Whether there is a choice of how to reach it.
+fn several(r: &Receiver) -> bool {
+    r.methods.len() > 1
+}
+
+/// Every row has room for a note: those of a grid view are as high as the first
+/// one.
 fn receiver(r: &Receiver, look: Look, width: f64, send: &Send) -> View {
-    let mut parts: Vec<View> = vec![
-        glyph(SCREEN, 20.0).into(),
-        line(body(&r.name)).grid_column(1).tooltip(&*r.name),
-    ];
+    let icon = match r.takes(Kind::Screen) || r.takes(Kind::Video) {
+        true => SCREEN,
+        false => SPEAKER,
+    };
+    let mut words: Vec<View> = vec![line(body(&r.name)).tooltip(&*r.name)];
     if let Some(note) = &r.note {
-        parts.push(line(quiet(note.text(), 12.0, look)).grid_column(2).into());
+        words.push(line(quiet(note.text(), 12.0, look)).into());
     }
-    if r.note == Some(Note::Added) {
+    let mut buttons: Vec<View> = Vec::new();
+    if several(r) {
+        buttons.push(options(r, look, send));
+    }
+    if r.added {
         let id = r.id().to_owned();
-        parts.push(
+        buttons.push(
             Button::new()
-                .grid_column(3)
                 .style(ButtonStyle::Subtle)
                 .automation_name(with(t().remove_named, &r.name))
                 .on_click(send.callback(move |()| Message::Forget(id.clone())))
@@ -151,22 +168,95 @@ fn receiver(r: &Receiver, look: Look, width: f64, send: &Send) -> View {
                 .tooltip(t().remove),
         );
     }
+    let center = VerticalAlignment::Center;
     card(
         Grid::new()
-            .columns([
-                GridLength::Auto,
-                GridLength::STAR,
-                GridLength::Auto,
-                GridLength::Auto,
-            ])
+            .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
             .column_spacing(12.0)
             .margin(Thickness::new(16.0, 0.0, 8.0, 0.0))
-            .min_height(ROW)
-            .children(parts),
+            .min_height(row_height(look))
+            .children((
+                glyph(icon, 20.0),
+                column(1.0, words).grid_column(1).vertical_alignment(center),
+                row(0.0, buttons).grid_column(2).vertical_alignment(center),
+            )),
     )
     .opacity(if r.usable() { 1.0 } else { 0.6 })
     .width(width)
     .into()
+}
+
+/// The button for how to reach a receiver.
+fn options(r: &Receiver, look: Look, send: &Send) -> View {
+    let ask = with(t().how_to_connect, &r.name);
+    let choice = |method: Option<Protocol>| {
+        let (name, about) = match method {
+            None => (t().automatic_best.to_owned(), t().automatic_about),
+            Some(p) => (p.to_string(), trade_off(p)),
+        };
+        let (id, send) = (r.id().to_owned(), send.clone());
+        RadioButton::new()
+            .group_name(r.id())
+            .is_checked(r.method == method)
+            .automation_name(format!("{name}. {about}"))
+            .on_checked(move |_: Option<bool>| {
+                let _ = send.send(Message::ChooseMethod(id.clone(), method));
+            })
+            .content(column(1.0, (body(&name), quiet(about, 12.0, look))))
+            .into()
+    };
+    let methods = r.methods.iter().map(|m| choice(Some(*m)));
+    let choices: Vec<View> = [choice(None)].into_iter().chain(methods).collect();
+    let choices = column(12.0, (strong(&ask), column(8.0, choices))).max_width(300.0);
+    Button::new()
+        .style(ButtonStyle::Subtle)
+        .automation_name(ask)
+        .content(glyph(MORE, 16.0))
+        .tooltip(t().more_options)
+        .flyout_with(
+            // Styled for the direction of the text.
+            Flyout::rich(Border::new().content(choices))
+                .placement(FlyoutPlacement::BottomEdgeAlignedRight),
+        )
+}
+
+/// What speaks for a method, and against it.
+fn trade_off(method: Protocol) -> &'static str {
+    match method {
+        Protocol::AirPlay => t().airplay_about,
+        Protocol::Cast => t().cast_about,
+        Protocol::Miracast => t().miracast_about,
+        Protocol::Dlna => t().dlna_about,
+    }
+}
+
+/// The way to Windows' own wireless displays: it lets no program send to those
+/// that are not on the network.
+fn nearby(state: &State, send: &Send) -> View {
+    let (about, text) = match state.nearby_failed {
+        true => (t().nearby_failed, strong(t().nearby_failed).font_size(12.0)),
+        false => (t().nearby_about, quiet(t().nearby_about, 12.0, state.look)),
+    };
+    let center = VerticalAlignment::Center;
+    Button::new()
+        .style(ButtonStyle::Subtle)
+        .automation_name(format!("{}. {about}", t().nearby))
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .horizontal_content_alignment(HorizontalAlignment::Stretch)
+        // Its icon is in line with those of the list.
+        .padding(Thickness::new(16.0, 8.0, 16.0, 8.0))
+        .on_click(send.callback(|()| Message::Nearby))
+        .content(
+            Grid::new()
+                .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
+                .column_spacing(12.0)
+                .children((
+                    glyph(NEARBY, 20.0).vertical_alignment(center),
+                    column(1.0, (body(t().nearby), text)).grid_column(1),
+                    glyph(LEAVE, 14.0).grid_column(2).vertical_alignment(center),
+                )),
+        )
+        .into()
 }
 
 fn searching(alone: bool) -> View {
@@ -225,35 +315,42 @@ fn cannot_search(error: &str, look: Look) -> View {
 }
 
 /// What to send. Always in the same place, whatever is above.
-fn actions(state: &State, links: &Links, send: &Send) -> Grid {
-    let button = |icon, label, height| {
-        action(icon, label)
-            .is_enabled(state.ready().is_some())
+fn actions(state: &State, links: &Links, send: &Send) -> StackPanel {
+    let button = |kind, height| {
+        let (icon, label) = match kind {
+            Kind::Screen => (SCREEN, t().share_screen),
+            Kind::Video => (VIDEO, t().play_video),
+            Kind::Audio => (MUSIC, t().play_music),
+        };
+        let button = action(icon, label)
+            .is_enabled(state.ready_for(kind).is_some())
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .min_height(height)
+            .on_click(send.callback(move |()| Message::send(kind)));
+        match start(state) == Start::Send(kind) {
+            true => button.element_ref(&links.start.control),
+            false => button,
+        }
     };
-    let mut share = button(SCREEN, t().share_screen, 48.0)
-        .grid_column_span(2)
-        .style(ButtonStyle::Accent)
-        .on_click(send.callback(|()| Message::Go(Page::Share)));
-    if start(state) == Start::Share {
-        share = share.element_ref(&links.start.control);
-    }
-    Grid::new()
+    let buttons = Grid::new()
         .columns([GridLength::STAR, GridLength::STAR])
         .rows([GridLength::Auto, GridLength::Auto])
         .column_spacing(8.0)
         .row_spacing(8.0)
         .children((
-            share,
-            button(VIDEO, t().play_video, 40.0)
-                .grid_row(1)
-                .on_click(send.callback(|()| Message::PlayVideo)),
-            button(MUSIC, t().play_music, 40.0)
-                .grid_row(1)
-                .grid_column(1)
-                .on_click(send.callback(|()| Message::PlayMusic)),
-        ))
+            button(Kind::Screen, 48.0)
+                .grid_column_span(2)
+                .style(ButtonStyle::Accent),
+            button(Kind::Video, 40.0).grid_row(1),
+            button(Kind::Audio, 40.0).grid_row(1).grid_column(1),
+        ));
+    let mut parts: Vec<View> = Vec::new();
+    if let Some(why) = state.limit() {
+        let why = quiet(why, 12.0, state.look).text_alignment(TextAlignment::Center);
+        parts.push(why.into());
+    }
+    parts.push(buttons.into());
+    column(12.0, parts)
 }
 
 fn no_ffmpeg(state: &State, links: &Links, send: &Send) -> Option<View> {
@@ -308,11 +405,23 @@ fn failed(notice: &Notice, look: Look, links: &Links, send: &Send) -> View {
     } else {
         t().start_again
     };
-    let again = Button::new()
-        .element_ref(&links.start.control)
-        .on_click(send.callback(|()| Message::Retry))
-        .content(again);
-    let mut buttons: Vec<View> = vec![again.into()];
+    let first = Button::new().element_ref(&links.start.control);
+    let first = match notice.can_retry() {
+        true => first
+            .on_click(send.callback(|()| Message::Retry))
+            .content(again),
+        false => first
+            .on_click(send.callback(|()| Message::Dismiss))
+            .content(t().dismiss),
+    };
+    let mut buttons: Vec<View> = vec![first.into()];
+    if notice.blocked {
+        let settings = HyperlinkButton::new()
+            .navigate_uri(FIREWALL)
+            .expect("a valid address")
+            .content(t().firewall_settings);
+        buttons.push(settings.into());
+    }
     if !notice.detail.is_empty() {
         buttons.push(toggle(notice.details, send).into());
     }
@@ -325,7 +434,7 @@ fn failed(notice: &Notice, look: Look, links: &Links, send: &Send) -> View {
         tone,
         look,
         &notice.title,
-        notice.hint,
+        &notice.hint,
         Some(row(8.0, buttons)),
         Some(send),
     )];

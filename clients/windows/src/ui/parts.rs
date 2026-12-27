@@ -8,9 +8,17 @@ use crate::model::{self, Look, State};
 // Glyphs of Segoe Fluent Icons, which Windows 10 has as Segoe MDL2 Assets.
 pub const SCREEN: &str = "\u{E7F4}";
 pub const VIDEO: &str = "\u{E714}";
+pub const SPEAKER: &str = "\u{E7F5}";
 pub const MUSIC: &str = "\u{E8D6}";
 pub const SETTINGS: &str = "\u{E713}";
 pub const STOP: &str = "\u{EE95}";
+pub const PLAY: &str = "\u{E768}";
+pub const PAUSE: &str = "\u{E769}";
+pub const BACK: &str = "\u{ED3C}";
+pub const FORWARD: &str = "\u{ED3D}";
+pub const MORE: &str = "\u{E712}";
+pub const NEARBY: &str = "\u{EC15}";
+pub const LEAVE: &str = "\u{E8A7}";
 pub const CLOSE: &str = "\u{E711}";
 pub const ERROR: &str = "\u{E783}";
 pub const WARNING: &str = "\u{E7BA}";
@@ -114,6 +122,11 @@ pub fn card(content: impl Into<View>) -> Border {
         .border_thickness(1.0)
         .corner_radius(4.0)
         .content(content)
+}
+
+/// The corners of something `size` wide and high that make it a circle.
+pub fn round(size: f64) -> CornerRadius {
+    CornerRadius::uniform(size / 2.0)
 }
 
 /// How serious something is.

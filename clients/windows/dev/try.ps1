@@ -75,6 +75,18 @@ function Test-Focus([string]$Name) {
     throw "The keyboard is at '$focused' and not at '$Name'"
 }
 
+# Whether the Tab key gets there.
+function Test-Tab([string]$Name) {
+    $passed = foreach ($i in 1..12) {
+        [System.Windows.Forms.SendKeys]::SendWait("{TAB}")
+        Start-Sleep -Milliseconds 200
+        $focused = $ui::FocusedElement.Current.Name
+        if ($focused -eq $Name) { return }
+        $focused
+    }
+    throw "The Tab key does not get to '$Name', but: $($passed -join ' | ')"
+}
+
 function Stop-App {
     [void]$app.CloseMainWindow()
     if (-not $app.WaitForExit(10000)) { throw "The app does not end" }
@@ -113,6 +125,10 @@ Press "Connect by address"
 [void](Find "IP address")
 Stop-App
 Start-App
+# What belongs to one in the list, and the end of the page.
+Use-Keyboard
+Test-Tab "Remove $off"
+Test-Tab "Look for Miracast devices nearby. For TVs that aren't on your network. Opens screen casting in Windows."
 Press "Settings"
 (Find "Send the sound of videos" ([System.Windows.Automation.TogglePattern])).Toggle()
 Stop-App
