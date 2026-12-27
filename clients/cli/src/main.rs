@@ -1,5 +1,5 @@
-//! `crabplay`: play video and audio files to an AirPlay
-//! receiver from the command line. A thin front end on `crabplay-core`.
+//! `crabplay`: play video and audio files on a TV or a
+//! speaker from the command line. A thin front end on `crabplay-core`.
 
 mod signals;
 
@@ -10,17 +10,19 @@ use std::time::{Duration, Instant};
 
 use crabplay_client::RateMeter;
 use crabplay_core::events::ReceiverState;
-use crabplay_core::{Device, Event, Kind, Need, Options, Protocol, Session, Stopper};
+use crabplay_core::{
+    Device, Event, Kind, Need, Options, PlayState, Playback, Protocol, Session, Stopper,
+};
 
 const USAGE: &str = "\
 Usage: crabplay <command> [options]
 
 Commands:
-  discover                 List the AirPlay receivers on the network
+  discover                 List the TVs and speakers on the network
   pair <receiver>          Pair with a receiver that shows a PIN
   unpair <receiver>        Forget the pairing with a receiver
   video <file|url>         Play a video (anything ffmpeg plays)
-  audio <file|url>         Play audio (shown on the TV as a title card)
+  audio <file|url>         Play audio
 
 Options:
   --to <receiver>          Receiver name (or part of it) or address;
@@ -195,28 +197,31 @@ fn run(args: Args) -> crabplay_core::Result<()> {
             Ok(())
         }
         Command::Video(ref path) => {
-            let options = session_options(&args)?;
+            let options = session_options(&args, Kind::Video)?;
             stream(options, |o| {
                 crabplay_core::play(crabplay_core::Input::path(path), o)
             })
         }
         Command::Audio(ref path) => {
-            let options = session_options(&args)?;
+            let options = session_options(&args, Kind::Audio)?;
             stream(options, |o| crabplay_core::play_audio(path, o))
         }
     }
 }
 
 fn discover(timeout: Duration) -> crabplay_core::Result<()> {
-    let devices = airplay_devices(timeout)?;
+    let devices = crabplay_core::discover(timeout)?;
     if devices.is_empty() {
-        println!("No AirPlay receivers found");
+        println!("No TVs or speakers found");
     }
     for d in devices {
-        let mut notes = Vec::new();
-        if let Some(model) = &d.model {
-            notes.push(model.clone());
-        }
+        use Protocol::*;
+        let protocols = [AirPlay, Cast, Miracast, Dlna].into_iter();
+        let mut notes: Vec<String> = protocols
+            .filter(|p| d.has(*p))
+            .map(|p| p.to_string())
+            .collect();
+        notes.extend(d.model.clone());
         if d.paired() == Some(true) {
             notes.push("paired".into());
         } else if d.needs(Kind::Video) == Some(Need::Pin) {
@@ -230,28 +235,26 @@ fn discover(timeout: Duration) -> crabplay_core::Result<()> {
     Ok(())
 }
 
-fn airplay_devices(timeout: Duration) -> crabplay_core::Result<Vec<Device>> {
-    let mut devices: Vec<Device> = crabplay_core::discover(timeout)?
-        .into_iter()
-        .filter(|d| d.has(Protocol::AirPlay))
-        .collect();
-    devices.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(devices)
+/// The receivers that may take `kind`; not every AirPlay receiver says so.
+fn receivers(kind: Kind, timeout: Duration) -> crabplay_core::Result<Vec<Device>> {
+    let takes = |d: &Device| d.has(Protocol::AirPlay) || !d.protocols(kind).is_empty();
+    let devices = crabplay_core::discover(timeout)?;
+    Ok(devices.into_iter().filter(takes).collect())
 }
 
 /// The options of a session: the receiver (the only one found, without
 /// `--to`), the picture, PIN prompts, and live stats on stderr.
-fn session_options(args: &Args) -> crabplay_core::Result<Options> {
+fn session_options(args: &Args, kind: Kind) -> crabplay_core::Result<Options> {
     let mut options = match &args.to {
         Some(to) => Options::new().to(to.clone()),
         None => {
-            let devices = airplay_devices(args.timeout)?;
+            let devices = receivers(kind, args.timeout)?;
             match devices.as_slice() {
                 [d] => {
                     eprintln!("Sending to {}", d.name);
                     Options::new().to_device(d)
                 }
-                [] => return Err(crabplay_core::Error::usage("no AirPlay receiver found")),
+                [] => return Err(crabplay_core::Error::usage("no TV or speaker found")),
                 _ => {
                     let names: Vec<&str> = devices.iter().map(|d| d.name.as_str()).collect();
                     return Err(crabplay_core::Error::usage(format!(
@@ -284,12 +287,34 @@ fn session_options(args: &Args) -> crabplay_core::Result<Options> {
                 let line = meter.next(s).to_string();
                 status(lost.as_deref().unwrap_or(&line));
             }
+            Event::Playback(p) => status(&playback(p)),
             Event::Receiver(r) => {
                 lost = (r.state == ReceiverState::Lost)
                     .then(|| format!("Reconnecting to {}…", r.name));
             }
             _ => {}
         }))
+}
+
+/// How a file plays that the receiver plays by itself: `1:23 of 45:00, paused`.
+fn playback(p: &Playback) -> String {
+    let time = |d: Duration| {
+        let secs = d.as_secs();
+        match (secs / 3600, secs / 60 % 60, secs % 60) {
+            (0, m, s) => format!("{m}:{s:02}"),
+            (h, m, s) => format!("{h}:{m:02}:{s:02}"),
+        }
+    };
+    let mut line = time(p.position);
+    if let Some(duration) = p.duration {
+        line += &format!(" of {}", time(duration));
+    }
+    line += match p.state {
+        PlayState::Buffering => ", loading",
+        PlayState::Paused => ", paused",
+        _ => "",
+    };
+    line
 }
 
 /// Replaces the status line.
