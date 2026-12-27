@@ -492,7 +492,8 @@ impl Player for CastPlayer {
             };
             match outcome {
                 Outcome::Plays => {
-                    if refused_as_it_is {
+                    // What all receivers play was not refused for its kind.
+                    if refused_as_it_is && plays(contents) == Plays::Some {
                         self.remember_refused(contents);
                     }
                     return Ok(());
@@ -919,18 +920,24 @@ mod tests {
         let tv = FakeCast::default();
         tv.refuse();
         let ctx = ctx();
-        let types = || {
+        let types = |item| {
             let mut player = tv.connect(&ctx).unwrap();
             let server = MediaServer::start(&tv.target()).unwrap();
-            player.load(&item, &server, Duration::from_secs(7)).unwrap();
+            player.load(item, &server, Duration::from_secs(7)).unwrap();
             assert!(wait(&mut *player, PlayState::Playing).position.as_secs() >= 7);
             player.stop().unwrap();
             let loaded = std::mem::take(&mut tv.state().loaded);
             let types = loaded.iter().map(|m| m["contentType"].as_str().unwrap());
             types.map(str::to_owned).collect::<Vec<_>>()
         };
-        assert_eq!(types(), ["video/mp4", hls::PLAYLIST]);
-        assert_eq!(types(), [hls::PLAYLIST]);
+        assert_eq!(types(&item), ["video/mp4", hls::PLAYLIST]);
+        assert_eq!(types(&item), [hls::PLAYLIST]);
+        // It was the file or the network if it was one that they all play.
+        let mut common = item.clone();
+        common.contents.video.as_mut().unwrap().codec = "h264".into();
+        for _ in 0..2 {
+            assert_eq!(types(&common), ["video/mp4", hls::PLAYLIST]);
+        }
         std::fs::remove_dir_all(&dir).unwrap();
 
         // Nothing is left to try.

@@ -8,7 +8,7 @@
 //! that the user sees, when none does.
 
 use std::fmt;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use crate::ctx::Ctx;
 use crate::error::{Error, ErrorKind, Result};
@@ -17,6 +17,7 @@ use crate::net::receiver::{Kind, Receiver};
 use crate::net::target::{protocol_at, Place, Target};
 use crate::storage::{Memory, Storage};
 use crate::types::{Player, Protocol, Sink, Wish};
+use crate::util::time::since_1970;
 
 /// Connects a receiver that a picture is sent to.
 pub fn connect(t: &Target, wish: &Wish, ctx: &Ctx) -> Result<Box<dyn Sink>> {
@@ -135,12 +136,6 @@ fn worked_key(kind: Kind) -> &'static str {
         Kind::Video => "worked.video",
         Kind::Audio => "worked.audio",
     }
-}
-
-fn since_1970() -> Duration {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
 }
 
 /// A receiver to connect, and every way to do that.
