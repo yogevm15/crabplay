@@ -214,6 +214,11 @@ fn stream_with_stall(
 }
 
 #[test]
+fn keeps_the_contract() {
+    crate::session::contract::sink(FakeMirror::tv);
+}
+
+#[test]
 fn an_explicit_resolution_may_use_the_decoder_maximum() {
     // The fake is the dev Apple TV: 1280x720 nominal, 3840x2160 max.
     let fake = FakeMirror::start(Behaviour::default());

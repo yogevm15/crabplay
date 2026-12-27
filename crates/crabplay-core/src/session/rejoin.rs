@@ -33,6 +33,7 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use super::ways;
 use crate::ctx::Ctx;
 use crate::error::{Error, ErrorKind, Result};
 use crate::events::{Events, ReceiverState};
@@ -45,7 +46,7 @@ use crate::types::{
 
 /// Looks a receiver up again.
 pub(super) type LookUp = Arc<dyn Fn(&Target) -> Target + Send + Sync>;
-/// Connects a target (like [`super::connect_one`]).
+/// Connects a target (like [`ways::connect`]).
 pub(super) type Connect = Arc<dyn Fn(&Target, &Wish) -> Result<Box<dyn Sink>> + Send + Sync>;
 
 /// Retry delays: `first`, doubled up to `max`.
@@ -87,7 +88,7 @@ impl Rejoin {
             backoff: Backoff::DEFAULT,
             look_up: Arc::new(target::look_up),
             events: ctx.events.clone(),
-            connect: Arc::new(move |t, w| super::connect_one(t, w, &ctx)),
+            connect: Arc::new(move |t, w| ways::connect(t, w, &ctx)),
         }
     }
 }

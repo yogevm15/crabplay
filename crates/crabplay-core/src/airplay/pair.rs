@@ -21,6 +21,7 @@ use crate::net::device::Device;
 use crate::net::http::Conn;
 use crate::net::rtsp::RtspClient;
 use crate::net::target::{parse_addr, reach, resolve, Target, Wanted, UNREACHABLE};
+use crate::types::Protocol;
 use crate::util::stop::Stop;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -61,7 +62,7 @@ impl Target {
     pub fn query(&self) -> Query<'_> {
         Query {
             addr: Some(self.addr.ip()),
-            ..self.device.as_ref().map(Device::query).unwrap_or_default()
+            ..self.device().map(Device::query).unwrap_or_default()
         }
     }
 
@@ -72,7 +73,7 @@ impl Target {
 
     /// What it advertises, if discovery found it.
     pub fn txt(&self) -> Option<&AirPlayTxt> {
-        self.device.as_ref()?.service().map(|s| &s.txt)
+        self.device()?.service().map(|s| &s.txt)
     }
 }
 
@@ -257,8 +258,7 @@ pub fn pair_with(
         }
     }
     let name = target
-        .device
-        .as_ref()
+        .device()
         .map(|d| d.name.clone())
         .or_else(|| plain_info.as_ref().and_then(|i| i.name.clone()))
         .unwrap_or_else(|| target.addr.ip().to_string());
@@ -278,6 +278,11 @@ pub fn pair_with(
     Ok(record)
 }
 
+/// Finds the AirPlay side of a receiver.
+fn find(wanted: &Wanted) -> Result<Target> {
+    resolve(wanted)?.target(Protocol::AirPlay)
+}
+
 /// The `pair` command body. `get_pin` is asked for the PIN the TV shows,
 /// after a `pin-required` event.
 pub fn pair(
@@ -288,7 +293,7 @@ pub fn pair(
 ) -> Result<Paired> {
     ctx.events
         .progress(Progress::Begin(Step::Find(target.to_string())));
-    let found = resolve(target);
+    let found = find(target);
     ctx.events.progress(match &found {
         Ok(_) => Progress::Done(Step::Find(target.to_string()), None),
         Err(e) => Progress::Failed(Step::Find(target.to_string()), e.to_string()),
@@ -334,7 +339,7 @@ pub fn pair(
 pub fn unpair(target: &str, ctx: &Ctx) -> Result<Vec<Unpaired>> {
     let mut store = Store::open(&ctx.storage)?;
     let removed = forget(&mut store, target, |name| {
-        resolve(&Wanted::Name(name.to_owned()))
+        find(&Wanted::Name(name.to_owned()))
     })?;
     Ok(removed
         .iter()
@@ -721,11 +726,10 @@ mod tests {
     #[test]
     fn pairs_again_after_a_receiver_reset() {
         let device = |fake: &FakeReceiver| {
-            let mut t = target(fake);
-            t.device = crate::net::device::tests::lan_devices()
+            let tv = crate::net::device::tests::lan_devices()
                 .into_iter()
                 .find(|d| d.name == "Livingroom (2)");
-            t
+            Target::airplay(fake.addr, tv)
         };
         let mut store = Store::open(&Storage::memory()).unwrap();
         let old = FakeReceiver::start(Config {

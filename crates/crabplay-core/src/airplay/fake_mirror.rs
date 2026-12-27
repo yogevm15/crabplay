@@ -18,13 +18,21 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::airplay::audio::SAMPLE_RATE;
 use crate::airplay::keys;
+use crate::airplay::options::ALAC_FRAME_SAMPLES;
 use crate::airplay::secure::SecureStream;
+use crate::airplay::sink::connect_with;
+use crate::airplay::timing::ntp_clock;
 use crate::codec::bplist::Plist;
 use crate::crypto::modes::Aes;
 use crate::crypto::modes::{cbc_decrypt, Ctr};
 use crate::crypto::ring::{nonce_counter, ChaCha20Poly1305};
+use crate::error::Result;
 use crate::net::http::{Conn, Request, Response};
+use crate::net::rtsp::RtspClient;
+use crate::session::contract::{Arrival, Screen};
+use crate::types::{Sink, Wish};
 use aes::cipher::KeyInit;
 
 /// The Apple TV's features without FairPlay (the fake cannot do it).
@@ -222,6 +230,20 @@ impl FakeMirror {
         }
     }
 
+    /// A TV for `session::contract`, on a network that can get slow.
+    pub fn tv() -> FakeMirror {
+        FakeMirror::start(Behaviour {
+            data_rate: Some(Arc::default()),
+            no_timing_headers: true,
+            display: Display {
+                size: (1920, 1080),
+                max: (3840, 2160),
+                max_fps: 60,
+            },
+            ..Behaviour::default()
+        })
+    }
+
     /// The sessions so far go dark (see the module docs).
     pub fn vanish(&self) {
         self.ctx.generation.fetch_add(1, Ordering::AcqRel);
@@ -229,6 +251,52 @@ impl FakeMirror {
 
     pub fn rec(&self) -> std::sync::MutexGuard<'_, Recorded> {
         self.rec.lock().unwrap()
+    }
+}
+
+impl Screen for FakeMirror {
+    fn connect(&self, wish: &Wish) -> Result<Box<dyn Sink>> {
+        let sink = connect_with("fake".into(), &wish.into(), |_| {
+            let client = RtspClient::new(TcpStream::connect(self.addr)?);
+            Ok((client, self.addr, self.secret.clone(), true))
+        })?;
+        Ok(Box::new(sink))
+    }
+
+    fn slow_down(&self, rate: usize) {
+        let limit = self.ctx.behaviour.data_rate.as_ref();
+        limit.unwrap().store(rate, Ordering::Relaxed);
+    }
+
+    fn vanish(&self) {
+        FakeMirror::vanish(self);
+    }
+
+    fn leave(&self) {
+        self.ctx.close_data.store(true, Ordering::Release);
+    }
+
+    fn pictures(&self) -> Vec<Arrival> {
+        let packets = std::mem::take(&mut self.rec().video);
+        let arrival = |p: VideoPacket| {
+            let ahead = p.ts as i64 - ntp_clock(p.arrived) as i64;
+            let by = Duration::from_secs_f64(ahead.unsigned_abs() as f64 / (1u64 << 32) as f64);
+            Arrival {
+                at: p.arrived,
+                due: match ahead {
+                    0.. => p.arrived + by,
+                    _ => p.arrived - by,
+                },
+                bytes: p.payload.len(),
+            }
+        };
+        let frames = packets.into_iter().filter(|p| p.kind == 0);
+        frames.map(arrival).collect()
+    }
+
+    fn sound(&self) -> Duration {
+        let samples = self.rec().audio.len() * ALAC_FRAME_SAMPLES as usize;
+        Duration::from_secs_f64(samples as f64 / f64::from(SAMPLE_RATE))
     }
 }
 
@@ -284,7 +352,7 @@ fn info(display: Option<Display>, fairplay: bool) -> Plist {
     p
 }
 
-fn serve(stream: TcpStream, ctx: &Arc<Ctx>) -> crate::error::Result<()> {
+fn serve(stream: TcpStream, ctx: &Arc<Ctx>) -> Result<()> {
     let generation = ctx.generation.load(Ordering::Acquire);
     let mut conn = Conn::new(stream);
     loop {

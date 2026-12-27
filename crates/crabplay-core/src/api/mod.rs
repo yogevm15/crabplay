@@ -265,7 +265,9 @@ fn spawn(options: &Options, opts: PlayOptions, frames: Frames) -> Result<Session
 }
 
 /// Plays a file, a URL or an ffmpeg input to the receivers; blocks until
-/// they are connected.
+/// they are connected. A receiver that plays files by itself gets the file as
+/// it is, if it is the only one, and [`Event::Playback`] tells how it goes; the
+/// others, or one that refuses it, get a picture encoded here.
 pub fn play(input: Input, options: Options) -> Result<Session> {
     start_session(&options, |o| {
         spawn(o, o.play_options(input.spec()), Frames::none())
@@ -281,7 +283,8 @@ pub fn test_pattern(options: Options) -> Result<Session> {
     })
 }
 
-/// Plays an audio file or URL with a generated title card until the audio ends.
+/// Plays an audio file or URL until it ends: as [`play`] does, but the picture
+/// is a generated title card.
 pub fn play_audio(path: impl AsRef<std::path::Path>, options: Options) -> Result<Session> {
     let path = path.as_ref();
     if options.no_audio {
@@ -309,9 +312,9 @@ pub fn play_audio(path: impl AsRef<std::path::Path>, options: Options) -> Result
 pub fn play_item(item: Item, options: Options) -> Result<Session> {
     let item = Arc::new(item);
     start_session(&options, |o| {
-        let (item, opts) = (item.clone(), o.file_options());
+        let (item, to, opts) = (item.clone(), o.to.clone(), o.file_options());
         Session::spawn(
-            move |ctx| crate::session::play_item(&item, &opts, ctx),
+            move |ctx| crate::session::play_item(&item, &to, &opts, ctx),
             o.ctx(),
             callback(o),
         )

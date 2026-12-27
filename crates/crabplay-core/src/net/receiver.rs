@@ -242,6 +242,25 @@ impl Receiver {
         out
     }
 
+    /// Where it answers to `protocol`, if it speaks that.
+    pub fn addr(&self, protocol: Protocol) -> Option<SocketAddr> {
+        let endpoint = match protocol {
+            Protocol::AirPlay => &self.airplay.as_ref()?.service()?.endpoint,
+            Protocol::Cast => &self.cast.as_ref()?.endpoint,
+            Protocol::Miracast => self.miracast.as_ref()?.endpoint.as_ref()?,
+            Protocol::Dlna => {
+                let dlna = self.dlna.as_ref()?;
+                // `http://192.168.1.20:9197/dmr`
+                let host = dlna.location.split('/').nth(2)?;
+                let port = host
+                    .rsplit_once(':')
+                    .and_then(|(_, port)| port.parse().ok());
+                return Some(SocketAddr::new(dlna.addr, port.unwrap_or(80)));
+            }
+        };
+        Some(SocketAddr::new(endpoint.addr(), endpoint.port))
+    }
+
     /// Whether `address`, with a port or without, is one of its own.
     pub fn is_at(&self, address: &str) -> bool {
         if let Ok(ip) = address.parse() {
@@ -450,7 +469,7 @@ fn plain(mut mac: [u8; 6]) -> [u8; 6] {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::net::device::tests::lan_devices;
 
@@ -466,7 +485,7 @@ mod tests {
         }
     }
 
-    fn cast(name: &str, ip: &str) -> Cast {
+    pub(crate) fn cast(name: &str, ip: &str) -> Cast {
         Cast {
             endpoint: endpoint(ip, 8009),
             id: format!("id of {name}"),
@@ -477,7 +496,7 @@ mod tests {
         }
     }
 
-    fn dlna(name: &str, ip: &str) -> Dlna {
+    pub(crate) fn dlna(name: &str, ip: &str) -> Dlna {
         Dlna {
             location: format!("http://{ip}:9197/dmr"),
             addr: ip.parse().unwrap(),
@@ -687,6 +706,23 @@ mod tests {
         for other in ["192.168.1.35", "192.168.1.34:80", "192.168.1.35:7000", "TV"] {
             assert!(!tv.is_at(other), "{other}");
         }
+    }
+
+    #[test]
+    fn each_protocol_has_its_own_port() {
+        let all = lan(
+            vec![cast("T", TV)],
+            vec![dlna("T", TV)],
+            vec![display("T", TV)],
+        );
+        use Protocol::*;
+        let ports = [AirPlay, Cast, Dlna, Miracast].map(|p| tv(&all).addr(p));
+        let expected = [7000, 8009, 9197, 7250].map(|port| format!("{TV}:{port}").parse().ok());
+        assert_eq!(ports, expected);
+        let direct = direct("T", "0a:00:00:00:00:01");
+        let far = lan(vec![], vec![], vec![direct]);
+        let far = far.iter().find(|r| r.name() == "T").unwrap();
+        assert_eq!((far.addr(Miracast), far.addr(AirPlay)), (None, None));
     }
 
     #[test]

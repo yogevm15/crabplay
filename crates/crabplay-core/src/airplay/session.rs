@@ -1131,8 +1131,8 @@ mod fairplay_tests {
             eprintln!("CRABPLAY_TEST_RECEIVER not set; skipping");
             return;
         };
-        let target =
-            crate::net::target::resolve(&crate::net::target::Wanted::Name(target)).unwrap();
+        let place = crate::net::target::resolve(&crate::net::target::Wanted::Name(target)).unwrap();
+        let target = place.target(crate::types::Protocol::AirPlay).unwrap();
         let store = Store::open(&crate::storage::Storage::default()).unwrap();
         let control = pair::connect(&target, &store).unwrap();
         let secret = control.shared.secret().to_vec();

@@ -1,13 +1,10 @@
 //! Long-running screen shares against a simulated weak network: what the
 //! receiver could show on time, second by second.
+use super::contract::Screen;
 use super::*;
-use crate::airplay::fake_mirror::{Behaviour, Display, FakeMirror};
-use crate::airplay::sink::connect_with;
-use crate::airplay::timing::ntp_clock;
+use crate::airplay::fake_mirror::FakeMirror;
 use crate::media::portal::{fake::Desktop, PortalSource};
-use crate::net::rtsp::RtspClient;
 use crate::opts::{RawAudioSpec, RawVideoSpec};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 fn var(name: &str, default: f64) -> f64 {
@@ -15,6 +12,14 @@ fn var(name: &str, default: f64) -> f64 {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(default)
+}
+
+/// The fake receiver of the protocol in `$SINK`.
+fn receiver() -> Arc<dyn Screen + Send + Sync> {
+    match std::env::var("SINK").as_deref() {
+        Err(_) | Ok("airplay") => Arc::new(FakeMirror::tv()),
+        Ok(other) => panic!("no fake receiver for {other}"),
+    }
 }
 
 #[test]
@@ -34,17 +39,8 @@ fn soak() {
     );
     let audio_scale = var("AUDIO_SCALE", 1.0);
     let bytes = |m: f64| (m * 125_000.) as usize;
-    let rate = Arc::new(AtomicUsize::new(bytes(mbit)));
-    let fake = FakeMirror::start(Behaviour {
-        data_rate: Some(rate.clone()),
-        no_timing_headers: true,
-        display: Display {
-            size: (1920, 1080),
-            max: (3840, 2160),
-            max_fps: 60,
-        },
-        ..Behaviour::default()
-    });
+    let receiver = receiver();
+    receiver.slow_down(bytes(mbit));
     let (desk, cap) = Desktop::capture(w, h);
     let ctx = Ctx::new(crate::storage::Storage::memory());
     let stop = ctx.stop.clone();
@@ -116,21 +112,12 @@ fn soak() {
         raw_audio: audio,
         no_audio: !with_audio,
         ..crate::Options::new()
-            .to(fake.addr.to_string())
+            .to("127.0.0.1")
             .play_options(InputSpec::Frames)
     };
-    let (addr, secret) = (fake.addr, fake.secret.clone());
+    let tv = receiver.clone();
     let session = std::thread::spawn(move || {
-        let connect = move |_: &Target, wish: &Wish| -> Result<Box<dyn Sink>> {
-            Ok(Box::new(connect_with("fake".into(), &wish.into(), |_| {
-                Ok((
-                    RtspClient::new(std::net::TcpStream::connect(addr)?),
-                    addr,
-                    secret.clone(),
-                    true,
-                ))
-            })?))
-        };
+        let connect = |_: &Target, wish: &Wish| tv.connect(wish);
         let rejoin = Rejoin::system(Duration::ZERO, &ctx);
         play_with(
             opts,
@@ -139,41 +126,40 @@ fn soak() {
                 keyframe: hurry,
             },
             &connect,
+            &ways::connect_player,
             &ctx,
             &rejoin,
         )
     });
-    let mut seen = (0, 0);
-    let fp = |v: i128| ((v * 1000) >> 32) as i64;
-    let mut last_shown = 0u64;
+    let mut heard = Duration::ZERO;
+    let mut last_shown: Option<Instant> = None;
     for s in 0..secs {
-        rate.store(
-            bytes(if (from..to).contains(&s) { dip } else { mbit }),
-            Ordering::Relaxed,
-        );
+        let slow = (from..to).contains(&s);
+        receiver.slow_down(bytes(if slow { dip } else { mbit }));
         std::thread::sleep(Duration::from_secs(1));
-        let mut r = fake.rec();
-        let v: Vec<_> = r.video[seen.0..].iter().filter(|p| p.kind == 0).collect();
-        let head: Vec<i64> = v
-            .iter()
-            .map(|p| fp(p.ts as i128 - ntp_clock(p.arrived) as i128))
-            .collect();
-        let on_time = head.iter().filter(|h| **h >= 0).count();
-        let gap = v
-            .iter()
-            .map(|p| {
-                let g = p.ts.saturating_sub(last_shown);
-                last_shown = p.ts;
-                fp(g as i128)
-            })
-            .max()
-            .unwrap_or(0);
-        let kbit = v.iter().map(|p| p.payload.len()).sum::<usize>() / 125;
-        println!("{s:3}s video {:3} on time {on_time:3} headroom {:5}..{:5} ms, max ts gap {gap:5} ms, {kbit:6} kbit; audio {}", v.len(),
-            head.iter().min().unwrap_or(&0), head.iter().max().unwrap_or(&0), r.audio.len() - seen.1);
-        seen.1 = r.audio.len();
-        r.video.clear();
-        seen.0 = 0;
+        let pictures = receiver.pictures();
+        let on_time = pictures.iter().filter(|p| p.due >= p.at).count();
+        // One of the two is zero.
+        let headroom = pictures.iter().map(|p| {
+            p.due.saturating_duration_since(p.at).as_millis() as i64
+                - p.at.saturating_duration_since(p.due).as_millis() as i64
+        });
+        let gap = pictures.iter().map(|p| {
+            let last = last_shown.replace(p.due).unwrap_or(p.due);
+            p.due.saturating_duration_since(last).as_millis()
+        });
+        let gap = gap.max().unwrap_or(0);
+        let kbit = pictures.iter().map(|p| p.bytes).sum::<usize>() / 125;
+        let sound = receiver.sound();
+        println!(
+            "{s:3}s video {:3} on time {on_time:3} headroom {:5}..{:5} ms, max ts gap {gap:5} ms, \
+             {kbit:6} kbit; audio {:4} ms",
+            pictures.len(),
+            headroom.clone().min().unwrap_or(0),
+            headroom.max().unwrap_or(0),
+            (sound - heard).as_millis()
+        );
+        heard = sound;
     }
     stop.request();
     println!("{:?}", session.join().unwrap());

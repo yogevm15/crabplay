@@ -2,21 +2,22 @@
 //! file from here (`net::serve`) and has the say about pause and position:
 //! its own remote control works, too.
 
-use std::net::IpAddr;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use super::rejoin::{is_loss, Backoff};
-use super::{connect_player, receiver_failed, resolve_all};
+use super::ways::{self, How};
+use super::{connect_all, receiver_failed, resolve_all, PlayerConnector};
 use crate::ctx::Ctx;
 use crate::error::{Error, ErrorKind, Result};
 use crate::events::{
-    ConnectedEvent, EndInfo, EndReason, Event, Progress, ReceiverEnd, ReceiverEndInfo,
-    ReceiverState, ReceiverStats, Step,
+    ConnectedEvent, EndInfo, EndReason, Event, ReceiverEnd, ReceiverEndInfo, ReceiverState,
+    ReceiverStats,
 };
 use crate::media::item::Item;
+use crate::net::receiver::Kind;
 use crate::net::serve::MediaServer;
-use crate::net::target::{self, Target};
+use crate::net::target::{self, Target, Wanted};
 use crate::opts::FileOptions;
 use crate::types::{PlayState, Playback, Player};
 
@@ -82,68 +83,88 @@ impl Remote {
     }
 }
 
-/// Has the receiver of `opts` play `item`, until it ends.
-pub fn play_item(item: &Item, opts: &FileOptions, ctx: &Ctx) -> Result<()> {
-    play_item_with(item, opts, &connect_player, ctx)
+/// Has the receiver `to` play `item`, until it ends.
+pub fn play_item(item: &Item, to: &[Wanted], opts: &FileOptions, ctx: &Ctx) -> Result<()> {
+    play_item_with(item, to, opts, &ways::connect_player, ctx)
 }
 
 /// [`play_item`] with the connector given: the tests use fakes.
 fn play_item_with(
     item: &Item,
+    to: &[Wanted],
     opts: &FileOptions,
-    connect: &dyn Fn(&Target) -> Result<Box<dyn Player>>,
+    connect: PlayerConnector<'_>,
     ctx: &Ctx,
 ) -> Result<()> {
-    if opts.to.len() != 1 {
+    if to.len() != 1 {
         return Err(Error::usage("a file plays by itself on one receiver"));
     }
-    let targets = resolve_all(&opts.to, &ctx.events);
+    let kind = match item.contents.video {
+        Some(_) => Kind::Video,
+        None => Kind::Audio,
+    };
+    let contacts = resolve_all(to, kind, ctx);
     if ctx.stop.requested() {
         return Ok(());
     }
-    let (player, addr) = connect_to(&targets?[0], connect, ctx)?;
-    if ctx.stop.requested() {
+    let mut contacts = contacts?;
+    contacts.iter_mut().for_each(|c| c.only(How::Plays));
+    let loaded = connect_all(&contacts, &|t, _| load(t, item, connect), ctx);
+    if ctx.stop.requested() && loaded.is_err() {
         return Ok(());
     }
-    run(player, addr, item, opts, ctx)
+    loaded?
+        .into_iter()
+        .try_for_each(|loaded| run(loaded, opts, ctx))
 }
 
-/// Connects the receiver; returns it with its address, which it may have
-/// changed.
-fn connect_to(
+/// A receiver that took a file.
+pub(super) struct Loaded<'a> {
+    player: Box<dyn Player>,
+    /// Where it fetches the file.
+    server: MediaServer,
+    item: &'a Item,
+}
+
+/// Connects the receiver and has it begin to play `item`.
+pub(super) fn load<'a>(
     target: &Target,
-    connect: &dyn Fn(&Target) -> Result<Box<dyn Player>>,
-    ctx: &Ctx,
-) -> Result<(Box<dyn Player>, IpAddr)> {
-    let name = target.label();
-    ctx.events
-        .progress(Progress::Begin(Step::Connect(name.clone())));
-    let connected = target::reach(target, |t| Ok((connect(t)?, t.addr.ip())));
-    match connected {
-        Ok((player, addr)) => {
-            ctx.events.receiver(&name, ReceiverState::Connected, None);
-            ctx.events.emit(Event::Connected(ConnectedEvent {
-                receivers: vec![player.name().to_owned()],
-            }));
-            Ok((player, addr))
-        }
-        Err(e) => {
-            ctx.events.receiver(&name, ReceiverState::Failed, Some(&e));
-            Err(e.with_device(name))
-        }
+    item: &'a Item,
+    connect: PlayerConnector<'_>,
+) -> Result<Loaded<'a>> {
+    let (mut player, addr) = target::reach(target, |t| Ok((connect(t)?, t.addr.ip())))?;
+    let server = MediaServer::start(addr)?;
+    let Err(e) = player.load(item, &server, Duration::ZERO) else {
+        return Ok(Loaded {
+            player,
+            server,
+            item,
+        });
+    };
+    if let Err(e) = player.stop() {
+        debug!("{}: stop: {e}", player.name());
     }
+    // Before it refuses a file, it looks at it.
+    if e.kind() == ErrorKind::Unsupported && !server.asked() {
+        let blocked = format!("{} cannot reach this computer", player.name());
+        return Err(Error::unsupported(blocked)
+            .with_code("blocked")
+            .with_source(e));
+    }
+    Err(e)
 }
 
-/// Plays `item` on the connected `player` at `addr`, and says how it ended.
-fn run(
-    mut player: Box<dyn Player>,
-    addr: IpAddr,
-    item: &Item,
-    opts: &FileOptions,
-    ctx: &Ctx,
-) -> Result<()> {
+/// Lets the file play, and says how it ended.
+pub(super) fn run(loaded: Loaded<'_>, opts: &FileOptions, ctx: &Ctx) -> Result<()> {
+    let Loaded {
+        mut player,
+        server,
+        item,
+    } = loaded;
     let name = player.name().to_owned();
-    let server = MediaServer::start(addr)?;
+    ctx.events.emit(Event::Connected(ConnectedEvent {
+        receivers: vec![name.clone()],
+    }));
     let result = match play_file(&mut *player, item, &server, opts, ctx) {
         Err(e) if ctx.stop.requested() => {
             debug!("{name}: after the stop request: {e}");
@@ -178,8 +199,8 @@ fn run(
     result.map(drop).map_err(|e| receiver_failed(name, e))
 }
 
-/// Plays `item` until it ends, somebody stops it, or the receiver is lost for
-/// good.
+/// Follows the playback of `item` until it ends, somebody stops it, or the
+/// receiver is lost for good.
 fn play_file(
     player: &mut dyn Player,
     item: &Item,
@@ -187,16 +208,6 @@ fn play_file(
     opts: &FileOptions,
     ctx: &Ctx,
 ) -> Result<EndReason> {
-    if let Err(e) = player.load(item, server, Duration::ZERO) {
-        // Before it refuses a file, it looks at it.
-        if e.kind() == ErrorKind::Unsupported && !server.asked() {
-            let blocked = format!("{} cannot reach this computer", player.name());
-            return Err(Error::unsupported(blocked)
-                .with_code("blocked")
-                .with_source(e));
-        }
-        return Err(e);
-    }
     let mut last: Option<Playback> = None;
     let mut over = false;
     while !ctx.stop.requested() {
@@ -277,15 +288,13 @@ fn reconnect(player: &mut dyn Player, loss: Error, window: Duration, ctx: &Ctx) 
 mod tests {
     use super::*;
     use crate::events::Events;
-    use crate::media::item::Contents;
     use crate::net::http::{Conn, Headers, Request, Version};
-    use crate::net::serve::{Body, Resource};
-    use crate::net::target::Wanted;
+    use crate::net::receiver::{self, tests::cast};
+    use crate::net::serve::Resource;
+    use crate::session::contract::{self, film, Renderer, LENGTH};
     use crate::storage::Storage;
-    use std::io::Read;
+    use crate::util::stop::Stop;
     use std::net::TcpStream;
-
-    const LENGTH: Duration = Duration::from_secs(60);
 
     fn secs(n: u64) -> Duration {
         Duration::from_secs(n)
@@ -299,20 +308,48 @@ mod tests {
     struct Receiver {
         state: PlayState,
         position: Duration,
-        /// Attempts to connect that fail after a loss.
+        /// Attempts to reach it that fail.
         unreachable: u32,
-        log: Arc<Mutex<Vec<String>>>,
+        /// It plays no file.
+        refuses: bool,
+        /// It loads until it is stopped.
+        hesitates: bool,
+        /// The commands it got.
+        log: Vec<String>,
     }
 
+    impl Default for Receiver {
+        fn default() -> Receiver {
+            Receiver {
+                state: PlayState::Buffering,
+                position: Duration::ZERO,
+                unreachable: 0,
+                refuses: false,
+                hesitates: false,
+                log: Vec::new(),
+            }
+        }
+    }
+
+    type Tv = Arc<Mutex<Receiver>>;
+
     struct Fake {
-        receiver: Receiver,
+        tv: Tv,
         looks: u32,
         script: Script,
+        stop: Stop,
     }
 
     impl Fake {
-        fn log(&self, what: impl Into<String>) {
-            self.receiver.log.lock().unwrap().push(what.into());
+        /// Reaches the receiver, for a command.
+        fn command(&self, what: impl Into<String>) -> Result<MutexGuard<'_, Receiver>> {
+            let mut tv = self.tv.lock().unwrap();
+            if tv.unreachable > 0 {
+                tv.unreachable -= 1;
+                return Err(Error::closed("gone"));
+            }
+            tv.log.push(what.into());
+            Ok(tv)
         }
     }
 
@@ -340,15 +377,25 @@ mod tests {
             let body = item.file.clone();
             let url = server.add(Resource { body, headers }, item.contents.extension())?;
             assert!(url.ends_with(".mp4"), "{url}");
-            assert_eq!(fetch(&url), b"film");
-            self.log(format!("load {}", at.as_secs()));
-            (self.receiver.state, self.receiver.position) = (PlayState::Playing, at);
+            let mut start = [0; 4];
+            item.file.open(0)?.read_exact(&mut start)?;
+            assert_eq!(fetch(&url), start);
+            let mut tv = self.command(format!("load {}", at.as_secs()))?;
+            if tv.refuses {
+                return Err(Error::unsupported("no player for it"));
+            }
+            if tv.hesitates {
+                while !self.stop.requested() {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                return Err(Error::closed("stopped"));
+            }
+            (tv.state, tv.position) = (PlayState::Playing, at);
             Ok(())
         }
 
         fn set_playing(&mut self, on: bool) -> Result<()> {
-            self.log(if on { "play" } else { "pause" });
-            self.receiver.state = match on {
+            self.command(if on { "play" } else { "pause" })?.state = match on {
                 true => PlayState::Playing,
                 false => PlayState::Paused,
             };
@@ -356,77 +403,107 @@ mod tests {
         }
 
         fn seek(&mut self, to: Duration) -> Result<()> {
-            self.log(format!("seek {}", to.as_secs()));
+            let mut tv = self.command(format!("seek {}", to.as_secs()))?;
             if to > LENGTH {
                 return Err(Error::protocol("no such place"));
             }
-            self.receiver.position = to;
+            tv.position = to;
             Ok(())
         }
 
         fn status(&mut self, _: Duration) -> Result<Playback> {
             self.looks += 1;
-            (self.script)(self.looks, &mut self.receiver)?;
-            let r = &mut self.receiver;
-            if r.state == PlayState::Playing {
-                r.position += secs(1);
-                if r.position >= LENGTH {
-                    r.state = PlayState::Ended;
+            let mut tv = self.tv.lock().unwrap();
+            (self.script)(self.looks, &mut tv)?;
+            if tv.state == PlayState::Playing {
+                tv.position += secs(1);
+                if tv.position >= LENGTH {
+                    tv.state = PlayState::Ended;
                 }
             }
             Ok(Playback {
-                state: r.state,
-                position: r.position,
+                state: tv.state,
+                position: tv.position,
                 duration: None,
                 seekable: true,
             })
         }
 
         fn reconnect(&mut self) -> Result<()> {
-            if self.receiver.unreachable > 0 {
-                self.receiver.unreachable -= 1;
-                return Err(Error::timeout("still gone"));
-            }
-            self.log("reconnect");
-            Ok(())
+            self.command("reconnect").map(drop)
         }
 
         fn stop(&mut self) -> Result<()> {
-            self.log("stop");
+            let mut tv = self.command("stop")?;
+            if tv.state != PlayState::Taken {
+                tv.state = PlayState::Ended;
+            }
             Ok(())
         }
     }
 
-    /// The contents of a file as a [`Body`].
-    struct Film;
-
-    impl Body for Film {
-        fn size(&self) -> Option<u64> {
-            Some(4)
+    impl Renderer for Tv {
+        fn connect(&self, ctx: &Ctx) -> Result<Box<dyn Player>> {
+            Ok(Box::new(Fake {
+                tv: self.clone(),
+                looks: 0,
+                script: Box::new(|_, tv| {
+                    // No news in between.
+                    std::thread::sleep(Duration::from_millis(50));
+                    match tv.unreachable {
+                        0 => Ok(()),
+                        _ => Err(Error::closed("gone")),
+                    }
+                }),
+                stop: ctx.stop.clone(),
+            }))
         }
 
-        fn open(&self, from: u64) -> Result<Box<dyn Read + Send>> {
-            Ok(Box::new(&b"film"[from as usize..]))
+        fn is_playing(&self) -> bool {
+            let state = self.lock().unwrap().state;
+            matches!(state, PlayState::Playing | PlayState::Taken)
+        }
+
+        fn finish(&self) {
+            self.lock().unwrap().position = LENGTH;
+        }
+
+        fn take(&self) {
+            self.lock().unwrap().state = PlayState::Taken;
+        }
+
+        fn vanish(&self) {
+            self.lock().unwrap().unreachable = u32::MAX;
+        }
+
+        fn come_back(&self) {
+            self.lock().unwrap().unreachable = 0;
+        }
+
+        fn refuse(&self) {
+            self.lock().unwrap().refuses = true;
+        }
+
+        fn hesitate(&self) {
+            self.lock().unwrap().hesitates = true;
         }
     }
 
-    fn film() -> Item {
-        Item {
-            title: "A film".into(),
-            contents: Contents {
-                mime: "video/mp4".into(),
-                duration: Some(LENGTH),
-                ..Contents::default()
-            },
-            file: Arc::new(Film),
-            #[cfg(feature = "ffmpeg")]
-            converter: None,
-        }
+    #[test]
+    fn the_fake_keeps_the_contract() {
+        contract::player(Tv::default);
+    }
+
+    /// A receiver that plays files, as discovery finds it.
+    fn tv() -> Wanted {
+        Wanted::Device(Box::new(receiver::Receiver {
+            cast: Some(cast("Fake TV", "127.0.0.1")),
+            ..Default::default()
+        }))
     }
 
     fn options() -> FileOptions {
         FileOptions {
-            to: vec![Wanted::Name("127.0.0.1".into())],
             reconnect: secs(20),
             looped: false,
             remote: Remote::new(),
@@ -472,20 +549,16 @@ mod tests {
         ctx: Ctx,
         script: impl FnMut(u32, &mut Receiver) -> Result<()> + Send + 'static,
     ) -> Played {
-        let log = Arc::<Mutex<Vec<String>>>::default();
+        let tv = Tv::default();
         let fake = Mutex::new(Some(Fake {
-            receiver: Receiver {
-                state: PlayState::Buffering,
-                position: Duration::ZERO,
-                unreachable: 0,
-                log: log.clone(),
-            },
+            tv: tv.clone(),
             looks: 0,
             script: Box::new(script),
+            stop: ctx.stop.clone(),
         }));
         let connect = |_: &Target| Ok(Box::new(fake.lock().unwrap().take().unwrap()) as _);
         let (result, events) = play_on(opts, ctx, &connect);
-        let log = std::mem::take(&mut *log.lock().unwrap());
+        let log = std::mem::take(&mut tv.lock().unwrap().log);
         Played {
             result,
             log,
@@ -496,12 +569,12 @@ mod tests {
     fn play_on(
         opts: &FileOptions,
         mut ctx: Ctx,
-        connect: &dyn Fn(&Target) -> Result<Box<dyn Player>>,
+        connect: PlayerConnector<'_>,
     ) -> (Result<()>, Vec<Event>) {
         let events = Arc::<Mutex<Vec<Event>>>::default();
         let sent = events.clone();
         ctx.events = Events::to(move |e| sent.lock().unwrap().push(e));
-        let result = play_item_with(&film(), opts, connect, &ctx);
+        let result = play_item_with(&film(), &[tv()], opts, connect, &ctx);
         let events = std::mem::take(&mut *events.lock().unwrap());
         (result, events)
     }
@@ -721,17 +794,97 @@ mod tests {
         };
         let (result, events) = play_on(&options(), ctx, &connect);
         result.unwrap();
-        let Some(Event::End(end)) = events.last() else {
-            panic!("{events:?}");
+        let connected = |e: &Event| matches!(e, Event::Connected(_));
+        assert!(!events.iter().any(connected), "{events:?}");
+    }
+
+    /// Plays a film of two seconds from disk to a TV with AirPlay that `tv`
+    /// stands for, too. Returns what happened and the pictures it was sent.
+    /// `None` without ffmpeg.
+    #[cfg(feature = "ffmpeg")]
+    fn play_from_disk(name: &str, tv: &Tv) -> Option<(Vec<Event>, usize)> {
+        use crate::airplay::fake_mirror::FakeMirror;
+        use crate::media::ffmpeg;
+        use crate::opts::InputSpec;
+        use crate::session::{play_with, rejoin::Rejoin, Frames};
+        use crate::types::Wish;
+
+        let (bin, _) = ffmpeg::tests::real_ffmpeg()?;
+        let dir = crate::storage::tests::temp_dir(name);
+        let film = dir.join("film.mp4");
+        let made = ffmpeg::command(&bin)
+            .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:d=2"])
+            .args(["-c:v", "libx264", "-preset", "ultrafast"])
+            .arg(&film)
+            .status()
+            .unwrap();
+        assert!(made.success());
+
+        let mut airplay = crate::net::device::tests::lan_devices().remove(0);
+        let service = airplay.airplay.as_mut().unwrap();
+        service.txt.features = Some(1 << 7);
+        let receiver = receiver::Receiver {
+            airplay: Some(airplay),
+            cast: Some(cast("TV", "127.0.0.1")),
+            ..Default::default()
         };
-        assert_eq!(end.reason, EndReason::Stopped);
+        let mut opts = crate::Options::new()
+            .ffmpeg_path(bin)
+            .play_options(InputSpec::Path(film.into()));
+        opts.to = vec![Wanted::Device(Box::new(receiver))];
+
+        let events = Arc::<Mutex<Vec<Event>>>::default();
+        let (mut ctx, sent) = (ctx(), events.clone());
+        ctx.events = Events::to(move |e| sent.lock().unwrap().push(e));
+        let screen = FakeMirror::tv();
+        play_with(
+            opts,
+            Frames::none(),
+            &|_: &Target, wish: &Wish| contract::Screen::connect(&screen, wish),
+            &|_| tv.connect(&ctx),
+            &ctx,
+            &Rejoin::system(Duration::ZERO, &ctx),
+        )
+        .unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let events = std::mem::take(&mut *events.lock().unwrap());
+        Some((events, contract::Screen::pictures(&screen).len()))
+    }
+
+    #[cfg(feature = "ffmpeg")]
+    #[test]
+    fn a_file_plays_by_itself_or_is_mirrored() {
+        let tv = Tv::default();
+        let Some((events, pictures)) = play_from_disk("file-plays", &tv) else {
+            return;
+        };
+        assert_eq!(pictures, 0);
+        let playback = |e: &Event| match e {
+            Event::Playback(p) => Some(*p),
+            _ => None,
+        };
+        let last = events.iter().filter_map(playback).next_back().unwrap();
+        // What ffprobe said.
+        assert_eq!(last.duration, Some(secs(2)));
+
+        let tv = Tv::default();
+        tv.refuse();
+        let (events, pictures) = play_from_disk("file-mirrored", &tv).unwrap();
+        assert!(pictures > 40, "{pictures}");
+        assert!(!events.iter().any(|e| playback(e).is_some()));
+        // Nobody hears of the refusal.
+        let started = |e: &&Event| matches!(e, Event::Connected(_) | Event::Started(_));
+        assert_eq!(events.iter().filter(started).count(), 2);
+        let failed =
+            |e: &Event| matches!(e, Event::Receiver(r) if r.state == ReceiverState::Failed);
+        assert!(!events.iter().any(failed), "{events:?}");
     }
 
     #[test]
     fn a_receiver_that_does_not_connect_is_named() {
         let connect = |_: &Target| Err(Error::closed("no answer"));
         let (result, events) = play_on(&options(), ctx(), &connect);
-        assert_eq!(result.unwrap_err().device(), Some("127.0.0.1:7000"));
+        assert_eq!(result.unwrap_err().device(), Some("Fake TV"));
         let failed =
             |e: &Event| matches!(e, Event::Receiver(r) if r.state == ReceiverState::Failed);
         assert!(events.iter().any(failed), "{events:?}");

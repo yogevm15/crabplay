@@ -6,7 +6,8 @@
 //!    touched.
 //! 2. Resolve every receiver (discovery for names; addresses skip it) and
 //!    connect all of them before the input starts, so their capabilities
-//!    are known.
+//!    are known: with whatever protocol works (`ways`). A receiver that
+//!    plays the file by itself needs none of the rest (`files`).
 //! 3. Choose the route: H.264 the program encoded itself is sent as it is
 //!    (`EncodedInput`); raw frames and the test pattern go through the
 //!    built-in encoder (`media::builtin`) when asked or when ffmpeg is
@@ -24,6 +25,8 @@
 #[cfg(any(feature = "ffmpeg", feature = "h264"))]
 use std::cmp::Reverse;
 use std::ffi::OsString;
+#[cfg(feature = "ffmpeg")]
+use std::fs::File;
 use std::path::Path;
 #[cfg(feature = "ffmpeg")]
 use std::process::{Command as StdCommand, Stdio};
@@ -34,8 +37,8 @@ use std::time::{Duration, Instant};
 use crate::ctx::Ctx;
 use crate::error::{Error, Result};
 use crate::events::{
-    self, AudioStarted, ConnectedEvent, EndInfo, Event, Events, Progress, ReceiverEnd,
-    ReceiverEndInfo, ReceiverState, ReceiverStats, Started, Stats, Step, VideoStarted,
+    self, AudioStarted, ConnectedEvent, EndInfo, Event, Progress, ReceiverEnd, ReceiverEndInfo,
+    ReceiverState, ReceiverStats, Started, Stats, Step, VideoStarted,
 };
 #[cfg(feature = "h264")]
 use crate::media::builtin::{BuiltinInput, BuiltinOptions, VideoOut};
@@ -45,32 +48,36 @@ use crate::media::ffmpeg::{self, Source};
 #[cfg(feature = "ffmpeg")]
 use crate::media::input::FfmpegInput;
 use crate::media::input::{EncodedInput, EncodedOptions, Input};
-use crate::media::item::Contents;
 #[cfg(feature = "ffmpeg")]
 use crate::media::item::{AudioTrack, VideoTrack};
+use crate::media::item::{Contents, Item};
 #[cfg(feature = "ffmpeg")]
 use crate::media::live::{self, LiveEncoder, LiveInput, LiveOptions};
 use crate::media::packet::{Nothing, PacketSource};
+use crate::net::receiver::Kind;
 use crate::net::target::{self, Target, Wanted};
-use crate::opts::{InputSpec, PlayOptions, Size};
+use crate::opts::{FileOptions, InputSpec, PlayOptions, Size};
 use crate::types::{
-    AudioInfo, Capabilities, Encoder, Player, Protocol, Sink, StreamInfo, TrackKind, VideoCodec,
-    Wish,
+    AudioInfo, Capabilities, Encoder, Player, Sink, StreamInfo, TrackKind, VideoCodec, Wish,
 };
 #[cfg(any(feature = "ffmpeg", feature = "h264"))]
 use crate::types::{EncodePlan, Mode, Profile, VideoPlan};
 use crate::util::ratio::Ratio;
 
+#[cfg(test)]
+pub mod contract;
 mod files;
 mod rejoin;
 mod screen;
 #[cfg(all(test, target_os = "linux", feature = "portal"))]
 mod soak;
+mod ways;
 
 pub use files::{play_item, Remote};
 pub use screen::screen;
 
 use rejoin::Rejoin;
+use ways::{Contact, How};
 
 /// Largest default output (an input larger than this is scaled down).
 const DEFAULT_MAX_SIZE: Size = Size {
@@ -452,22 +459,8 @@ fn latency(d: &Desired, caps: &[&Capabilities]) -> u32 {
 
 /// Connects one receiver (the tests substitute fakes).
 type Connector<'a> = &'a (dyn Fn(&Target, &Wish) -> Result<Box<dyn Sink>> + Sync);
-
-fn connect_one(t: &Target, wish: &Wish, ctx: &Ctx) -> Result<Box<dyn Sink>> {
-    match t.protocol {
-        Protocol::AirPlay => crate::airplay::sink::connect_mirror(t, &wish.into(), &ctx.storage),
-        other => Err(Error::unsupported(format!("{other} is not supported yet"))),
-    }
-}
-
-/// Connects a receiver that plays files by itself (the tests substitute
-/// fakes).
-fn connect_player(t: &Target) -> Result<Box<dyn Player>> {
-    Err(Error::unsupported(match t.protocol {
-        Protocol::AirPlay => "files are only mirrored to AirPlay receivers".into(),
-        other => format!("{other} is not supported yet"),
-    }))
-}
+/// Connects one that plays files by itself.
+type PlayerConnector<'a> = &'a (dyn Fn(&Target) -> Result<Box<dyn Player>> + Sync);
 
 /// Keeps what worked: with several receivers, one that cannot be resolved
 /// or connected is logged and left out, and the session goes on with the
@@ -507,8 +500,10 @@ fn by_name(wanted: &Wanted) -> bool {
     matches!(wanted, Wanted::Name(n) if target::parse_addr(n).is_none())
 }
 
-/// Resolves every receiver in parallel (discovery browses for names).
-fn resolve_all(queries: &[Wanted], events: &Events) -> Result<Vec<Target>> {
+/// Resolves every receiver in parallel (discovery browses for names), to
+/// send it `kind`.
+fn resolve_all(queries: &[Wanted], kind: Kind, ctx: &Ctx) -> Result<Vec<Contact>> {
+    let events = &ctx.events;
     let results = std::thread::scope(|s| {
         let handles: Vec<_> = queries
             .iter()
@@ -516,7 +511,7 @@ fn resolve_all(queries: &[Wanted], events: &Events) -> Result<Vec<Target>> {
                 if by_name(q) {
                     events.progress(Progress::Begin(Step::Find(q.to_string())));
                 }
-                s.spawn(move || target::resolve(q))
+                s.spawn(move || Ok(Contact::new(target::resolve(q)?, kind, &ctx.storage)))
             })
             .collect();
         queries
@@ -540,31 +535,29 @@ fn resolve_all(queries: &[Wanted], events: &Events) -> Result<Vec<Target>> {
     keep_working("resolved", results)
 }
 
-/// Connects every target in parallel; the sinks reconnect when their
-/// receiver drops out (`session::rejoin`).
-fn connect_all(
-    targets: &[Target],
-    connect: Connector<'_>,
-    wish: &Wish,
-    rejoin: &Rejoin,
-    events: &Events,
-) -> Result<Vec<Box<dyn Sink>>> {
-    let results: Vec<(String, Result<Box<dyn Sink>>)> = std::thread::scope(|s| {
-        let handles: Vec<_> = targets
+/// Connects every receiver in parallel, each in the first way that works.
+fn connect_all<T: Send>(
+    contacts: &[Contact],
+    open: &(dyn Fn(&Target, How) -> Result<T> + Sync),
+    ctx: &Ctx,
+) -> Result<Vec<T>> {
+    let events = &ctx.events;
+    let results: Vec<(String, Result<T>)> = std::thread::scope(|s| {
+        let handles: Vec<_> = contacts
             .iter()
-            .map(|t| {
-                events.progress(Progress::Begin(Step::Connect(t.label())));
-                s.spawn(move || rejoin::wrap(t, connect(t, wish), rejoin, wish))
+            .map(|c| {
+                events.progress(Progress::Begin(Step::Connect(c.label())));
+                s.spawn(move || c.connect(open, ctx))
             })
             .collect();
-        targets
+        contacts
             .iter()
             .zip(handles)
-            .map(|(t, h)| {
+            .map(|(c, h)| {
                 let r = h
                     .join()
                     .unwrap_or_else(|_| Err(Error::process("connect thread panicked")));
-                let name = t.label();
+                let name = c.label();
                 match &r {
                     Ok(_) => events.receiver(&name, ReceiverState::Connected, None),
                     Err(e) => events.receiver(&name, ReceiverState::Failed, Some(e)),
@@ -573,11 +566,54 @@ fn connect_all(
             })
             .collect()
     });
-    let sinks = keep_working("connected", results)?;
-    events.emit(Event::Connected(ConnectedEvent {
-        receivers: sinks.iter().map(|s| s.name().to_owned()).collect(),
-    }));
-    Ok(sinks)
+    keep_working("connected", results)
+}
+
+/// A receiver once it is connected.
+enum Opened<'a> {
+    Mirrored(Box<dyn Sink>),
+    Playing(files::Loaded<'a>),
+}
+
+/// What a session sends, to choose the ways by. Several receivers stay in
+/// step, for which their pictures have to come from here.
+fn kind(opts: &PlayOptions) -> Kind {
+    match opts.input {
+        _ if opts.to.len() > 1 => Kind::Screen,
+        InputSpec::Path(_) => Kind::Video,
+        InputSpec::Audio(_) => Kind::Audio,
+        _ => Kind::Screen,
+    }
+}
+
+/// The input as a file that a receiver can play by itself; `None` when it is
+/// none. Without the sound, a file has to be mirrored.
+#[cfg(feature = "ffmpeg")]
+fn item(opts: &PlayOptions, input: &InputInfo, tools: &mut Tools<'_>) -> Result<Option<Item>> {
+    use crate::media::remux::Converter;
+    let (InputSpec::Path(path) | InputSpec::Audio(path)) = &opts.input else {
+        return Ok(None);
+    };
+    let file = Path::new(path);
+    if opts.no_audio || !file.is_file() {
+        return Ok(None);
+    }
+    let contents = match opts.input {
+        InputSpec::Audio(_) => probe_with_ffmpeg(tools, path).contents,
+        _ => input.contents.clone(),
+    };
+    let title = file.file_stem().unwrap_or_default().to_string_lossy();
+    let mut item = Item::new(title, contents, File::open(file)?)?;
+    let (bin, probe) = tools.get()?;
+    let encoder = ffmpeg::resolve_encoder(opts.encoder, VideoCodec::H264, probe)?;
+    item.converter = Some(Converter::new(bin.to_owned(), encoder, file.to_owned()));
+    Ok(Some(item))
+}
+
+/// What is in a file, only ffmpeg knows.
+#[cfg(not(feature = "ffmpeg"))]
+fn item(_: &PlayOptions, _: &InputInfo, _: &mut Tools<'_>) -> Result<Option<Item>> {
+    Ok(None)
 }
 
 fn stop_all(sinks: Vec<Box<dyn Sink>>) {
@@ -737,16 +773,17 @@ impl Frames {
 /// `opts.reconnect`.
 pub fn play(opts: PlayOptions, frames: Frames, ctx: &Ctx) -> Result<()> {
     let rejoin = Rejoin::system(opts.reconnect, ctx);
-    let connect = |t: &Target, w: &Wish| target::reach(t, |t| connect_one(t, w, ctx));
-    play_with(opts, frames, &connect, ctx, &rejoin)
+    let connect = |t: &Target, w: &Wish| target::reach(t, |t| ways::connect(t, w, ctx));
+    play_with(opts, frames, &connect, &ways::connect_player, ctx, &rejoin)
 }
 
-/// [`play`] with the connector and the reconnect hooks given: the tests
+/// [`play`] with the connectors and the reconnect hooks given: the tests
 /// use fakes.
 fn play_with(
     opts: PlayOptions,
     frames: Frames,
     connect: Connector<'_>,
+    connect_player: PlayerConnector<'_>,
     ctx: &Ctx,
     rejoin: &Rejoin,
 ) -> Result<()> {
@@ -799,21 +836,52 @@ fn play_with(
     let d = desired(&opts, &input);
 
     // 2. Receivers, before ffmpeg.
-    let targets = resolve_all(&opts.to, &ctx.events);
+    let contacts = resolve_all(&opts.to, kind(&opts), ctx);
     if stop.requested() {
         return Ok(());
     }
-    let targets = targets?;
+    let mut contacts = contacts?;
+    let mut whole = None;
+    if contacts.iter().any(Contact::plays) {
+        whole = item(&opts, &input, &mut tools).unwrap_or_else(|e| {
+            warn!("the receiver cannot play the file by itself: {e}");
+            None
+        });
+    }
+    if whole.is_none() {
+        contacts.iter_mut().for_each(|c| c.only(How::Mirrors));
+    }
     let wish = Wish {
         latency_ms: opts.latency_ms,
         audio,
         explicit_size: opts.size.is_some(),
         again: false,
     };
-    if targets.len() > 1 {
-        info!("{} receivers on one timeline", targets.len());
+    if contacts.len() > 1 {
+        info!("{} receivers on one timeline", contacts.len());
     }
-    let sinks = connect_all(&targets, connect, &wish, rejoin, &ctx.events)?;
+    let open = |t: &Target, how| match (how, &whole) {
+        (How::Plays, Some(item)) => files::load(t, item, connect_player).map(Opened::Playing),
+        // The sink reconnects when its receiver drops out.
+        _ => rejoin::wrap(t, connect(t, &wish), rejoin, &wish).map(Opened::Mirrored),
+    };
+    let mut sinks = Vec::new();
+    for opened in connect_all(&contacts, &open, ctx)? {
+        match opened {
+            Opened::Mirrored(sink) => sinks.push(sink),
+            Opened::Playing(file) => {
+                let opts = FileOptions {
+                    reconnect: opts.reconnect,
+                    looped: opts.looped,
+                    remote: opts.remote,
+                };
+                return files::run(file, &opts, ctx);
+            }
+        }
+    }
+    ctx.events.emit(Event::Connected(ConnectedEvent {
+        receivers: sinks.iter().map(|s| s.name().to_owned()).collect(),
+    }));
     if stop.requested() {
         stop_all(sinks);
         return Ok(());

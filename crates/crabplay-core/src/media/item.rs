@@ -130,7 +130,6 @@ pub struct Item {
     /// Makes something else of it, for a receiver that does not play it as it
     /// is.
     #[cfg(feature = "ffmpeg")]
-    #[expect(dead_code, reason = "no protocol that plays files is there yet")]
     pub(crate) converter: Option<Converter>,
 }
 

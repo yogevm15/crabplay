@@ -411,7 +411,6 @@ impl Options {
 
     pub(crate) fn file_options(&self) -> FileOptions {
         FileOptions {
-            to: self.to.clone(),
             reconnect: self.reconnect,
             looped: self.looped,
             remote: self.remote.clone(),
@@ -448,8 +447,8 @@ impl Options {
             bitrate_kbps: self.bitrate_kbps,
             encoder: self.encoder,
             no_audio: self.no_audio || (input == InputSpec::Frames && self.audio.is_none()),
-            #[cfg(feature = "ffmpeg")]
             looped: self.looped,
+            remote: self.remote.clone(),
             #[cfg(feature = "ffmpeg")]
             realtime: self.realtime,
             raw_video,

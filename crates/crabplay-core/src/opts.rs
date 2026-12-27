@@ -80,8 +80,9 @@ pub struct PlayOptions {
     pub bitrate_kbps: Option<u32>,
     pub encoder: Encoder,
     pub no_audio: bool,
-    #[cfg(feature = "ffmpeg")]
     pub looped: bool,
+    /// For a file that the receiver plays by itself.
+    pub remote: Remote,
     /// `None` means: decide from the input (files yes, live no).
     #[cfg(feature = "ffmpeg")]
     pub realtime: Option<bool>,
@@ -96,7 +97,6 @@ pub struct PlayOptions {
 /// One session with a receiver that plays a file by itself.
 #[derive(Debug, Clone)]
 pub struct FileOptions {
-    pub to: Vec<Wanted>,
     /// How long a lost receiver is reconnected (zero: never).
     pub reconnect: Duration,
     /// Starts the file over at its end.

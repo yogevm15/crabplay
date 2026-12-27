@@ -170,7 +170,7 @@ fn raw_setup_and_verify(target: &Target, store: &mut Store) -> Result<Connected>
         warn!("{}: has a new key since the last time", target.label());
     }
     let mut record = record;
-    if target.device.is_none() {
+    if target.receiver.is_none() {
         // An address says less than what is known from finding it.
         let known = |r: &&Receiver| r.raw && r.public_key == key;
         if let Some(old) = store.receivers.iter().find(known) {

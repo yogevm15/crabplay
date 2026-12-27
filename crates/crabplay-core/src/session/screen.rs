@@ -11,8 +11,6 @@
 //!   captures the sound, too.
 
 use super::*;
-#[cfg(all(target_os = "linux", feature = "portal"))]
-use crate::airplay::pair;
 use crate::opts::ScreenTarget;
 
 /// Highest capture rate asked of the desktop.
@@ -47,13 +45,13 @@ fn capture_fps(fps: Ratio) -> u32 {
 /// nothing when the receiver is off, and once more after pairing with it.
 #[cfg(all(target_os = "linux", feature = "portal"))]
 fn check_receivers(to: &[Wanted], ctx: &Ctx) -> Result<()> {
-    use crate::airplay::credentials::Store;
-    let mut store = Store::open(&ctx.storage)?;
-    let mut check = |to: &Wanted| {
-        let r = target::resolve(to).and_then(|t| target::reach(&t, |t| pair::check(t, &mut store)));
-        (to.to_string(), r)
+    let check = |to: &Wanted| {
+        let contact = Contact::new(target::resolve(to)?, Kind::Screen, &ctx.storage);
+        // What works is remembered: the session begins with it.
+        contact.connect(|t, _| target::reach(t, |t| ways::check(t, ctx)), ctx)
     };
-    keep_working("reachable", to.iter().map(&mut check).collect()).map(drop)
+    let results = to.iter().map(|to| (to.to_string(), check(to))).collect();
+    keep_working("reachable", results).map(drop)
 }
 
 /// The portal engine: frames from the desktop's ScreenCast portal over
@@ -227,9 +225,8 @@ fn screen_ffmpeg(target: ScreenTarget, opts: PlayOptions, ctx: &Ctx) -> Result<(
 mod tests {
     use super::*;
     use crate::airplay::fake_mirror::{Behaviour, FakeMirror};
-    use crate::airplay::sink::connect_with;
     use crate::media::capture::tests::still;
-    use crate::net::rtsp::RtspClient;
+    use crate::session::contract::Screen;
 
     /// Nothing moves in the shared window, then the receiver is switched
     /// off.
@@ -238,7 +235,7 @@ mod tests {
         let Some((source, video, keyframe)) = still(600) else {
             return;
         };
-        let fake = FakeMirror::start(Behaviour::default());
+        let fake = Arc::new(FakeMirror::start(Behaviour::default()));
         let opts = PlayOptions {
             size: Some(video.size),
             fps: Some(video.fps),
@@ -252,19 +249,14 @@ mod tests {
         let ctx = Ctx::new(crate::storage::Storage::memory());
         let mut rejoin = Rejoin::system(Duration::from_millis(500), &ctx);
         rejoin.connect = Arc::new(|_, _| Err(Error::timeout("no answer")));
-        let (addr, secret) = (fake.addr, fake.secret.clone());
+        let tv = fake.clone();
         let session = std::thread::spawn(move || {
-            let connect = move |_: &Target, wish: &Wish| -> Result<Box<dyn Sink>> {
-                Ok(Box::new(connect_with("fake".into(), &wish.into(), |_| {
-                    let socket = std::net::TcpStream::connect(addr)?;
-                    Ok((RtspClient::new(socket), addr, secret.clone(), true))
-                })?))
-            };
+            let connect = |_: &Target, wish: &Wish| tv.connect(wish);
             let frames = Frames {
                 source: Box::new(source),
                 keyframe,
             };
-            play_with(opts, frames, &connect, &ctx, &rejoin)
+            play_with(opts, frames, &connect, &ways::connect_player, &ctx, &rejoin)
         });
         let t0 = Instant::now();
         while fake.rec().video.len() < 10 {
