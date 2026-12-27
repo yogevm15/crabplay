@@ -118,7 +118,7 @@ fn soak() {
         raw_audio: audio,
         no_audio: !with_audio,
         ..crate::Options::new()
-            .to("127.0.0.1")
+            .to("127.0.0.1:7000")
             .play_options(InputSpec::Frames)
     };
     let tv = receiver.clone();
