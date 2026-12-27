@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 #[cfg(feature = "ffmpeg")]
 use super::hls::{self, Hls};
 use super::proto::namespace;
-use super::session::{Said, Session, STEP};
+use super::session::{taken, Said, Session, STEP};
 use crate::ctx::Ctx;
 use crate::error::{Error, Result};
 use crate::media::item::{AudioTrack, Contents, Item, Refused, VideoTrack};
@@ -252,6 +252,8 @@ enum Outcome {
     TooSlow,
     /// Its player is gone.
     Closed,
+    /// Somebody else has it play something.
+    Taken,
 }
 
 pub fn blocked() -> Error {
@@ -361,6 +363,11 @@ impl CastPlayer {
                 continue;
             };
             if said.is(namespace::MEDIA, load) {
+                if said.kind() == "LOAD_CANCELLED" {
+                    // Another sender loaded something after us.
+                    self.media.insert(Media::new(0)).state = PlayState::Taken;
+                    return Ok(Outcome::Taken);
+                }
                 if said.kind() != "MEDIA_STATUS" {
                     let code = &said.payload["detailedErrorCode"];
                     return refused(format!("{} {code}", said.kind()));
@@ -378,7 +385,10 @@ impl CastPlayer {
                 return Ok(Outcome::Plays);
             }
         }
-        Ok(Outcome::Closed)
+        Ok(match self.session.is_idle() {
+            true => Outcome::Closed,
+            false => Outcome::Taken,
+        })
     }
 
     /// Takes in what the player says. An error: it cannot play the file.
@@ -496,10 +506,11 @@ impl Player for CastPlayer {
                     info!("{} takes too long with {form:?}", self.name);
                     i += 1;
                 }
-                Outcome::Closed if launches < LAUNCHES && self.session.is_idle() => {}
+                Outcome::Closed if launches < LAUNCHES => {}
                 Outcome::Closed => {
-                    return Err(Error::closed("something else was started on the receiver"))
+                    return Err(Error::closed("the receiver's player closes at once"))
                 }
+                Outcome::Taken => return Err(taken()),
             }
         }
         Err(Error::unsupported("the receiver does not play this file"))
@@ -750,6 +761,23 @@ mod tests {
             let (mut player, server, _) = connect(&tv);
             let result = player.load(&film(), &server, Duration::ZERO);
             assert_eq!(result.is_ok(), works, "{result:?}");
+            // Nobody else has it, so another protocol may do better.
+            assert_eq!(result.err().and_then(|e| e.code().map(str::to_owned)), None);
+        }
+    }
+
+    /// What somebody else starts meanwhile goes on.
+    #[test]
+    fn it_does_not_take_over_what_began_later() {
+        for app in ["SOMETHING-ELSE", DEFAULT_MEDIA_RECEIVER] {
+            let tv = FakeCast::default();
+            tv.state().taken_by = Some(app);
+            let (mut player, server, _) = connect(&tv);
+            let e = player.load(&film(), &server, Duration::ZERO).unwrap_err();
+            assert_eq!(e.code(), Some("taken"));
+            player.stop().unwrap();
+            assert_eq!(tv.state().runs(), Some(app));
+            assert_eq!(tv.state().log, ["LAUNCH CC1AD845", "LOAD 0.0"]);
         }
     }
 
@@ -830,6 +858,27 @@ mod tests {
             [Connected, Lost, Reconnected, Stopped]
         );
         assert_eq!(tv.state().log, ["LAUNCH CC1AD845", "LOAD 0.0", "STOP"]);
+    }
+
+    /// The file starts over just when somebody starts something else.
+    #[test]
+    fn a_looped_file_gives_way() {
+        let tv = Arc::new(FakeCast::default());
+        let mut ctx = ctx();
+        let receiver = tv.clone();
+        ctx.events = Events::to(move |e| match e {
+            Event::Playback(now) if now.state == PlayState::Playing => {
+                receiver.state().taken_by = Some("SOMETHING-ELSE");
+                receiver.finish();
+            }
+            Event::Receiver(r) => assert_ne!(r.state, ReceiverState::Lost),
+            _ => {}
+        });
+        let mut opts = options();
+        opts.looped = true;
+        play(&tv, &film(), &ctx, &opts).unwrap();
+        assert_eq!(tv.state().runs(), Some("SOMETHING-ELSE"));
+        assert_eq!(tv.state().log, ["LAUNCH CC1AD845", "LOAD 0.0", "LOAD 0.0"]);
     }
 
     /// A film with a codec that not every receiver plays.

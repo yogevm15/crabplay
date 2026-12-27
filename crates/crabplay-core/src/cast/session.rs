@@ -85,6 +85,11 @@ pub struct Session {
     standby: bool,
 }
 
+/// Somebody uses the receiver for something else by now.
+pub fn taken() -> Error {
+    Error::closed("something else was started on the receiver").with_code("taken")
+}
+
 /// The runs of apps that this program launched, by their numbers, the newest
 /// first: after the connection was lost, they tell what is left of a session
 /// from what somebody else started. They stay when an app was told to end: it

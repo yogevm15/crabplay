@@ -33,7 +33,7 @@ use super::offer::{self, Answer, Stream};
 use super::proto::namespace;
 use super::rtcp;
 use super::rtp::Packetizer;
-use super::session::{Session, STEP};
+use super::session::{taken, Session, STEP};
 use super::sound::{self, Timeline};
 use crate::crypto::ring::random_array;
 use crate::ctx::Ctx;
@@ -123,7 +123,7 @@ fn agree(session: &mut Session, sound: bool, delay_ms: u32) -> Result<(Answer, V
             return Ok(agreed);
         }
         if !session.is_idle() {
-            return Err(Error::closed("something else was started on the receiver"));
+            return Err(taken());
         }
         debug!("cast: the app closed at once");
     }
@@ -1012,6 +1012,17 @@ mod tests {
         );
         show.sink.stop().unwrap();
         assert_eq!(tv.state().runs(), Some(MIRRORING));
+    }
+
+    /// While it agrees with ours on the picture.
+    #[test]
+    fn somebody_may_start_something_else_at_the_same_time() {
+        let tv = FakeCast::default();
+        tv.state().taken_by = Some("SOMETHING-ELSE");
+        let e = tv.connect(&wish()).err().unwrap();
+        assert_eq!(e.code(), Some("taken"));
+        assert_eq!(tv.state().runs(), Some("SOMETHING-ELSE"));
+        assert_eq!(tv.state().log, ["LAUNCH 0F5096E8"]);
     }
 
     #[test]

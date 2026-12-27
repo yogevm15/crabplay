@@ -236,6 +236,7 @@ fn play_file(
             Ok(playback) => playback,
             // What gives up then has not lost the receiver.
             Err(_) if ctx.stop.requested() => break,
+            Err(e) if e.code() == Some("taken") => return Ok(EndReason::ReceiversGone),
             Err(e) if is_loss(&e) && !opts.reconnect.is_zero() => {
                 reconnect(player, e, opts.reconnect, ctx)?;
                 continue;

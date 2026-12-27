@@ -255,12 +255,19 @@ fn worked(memory: &Memory, receiver: &Receiver, kind: Kind) -> Option<String> {
 /// Whether the receiver may take it in another way after `e`. Not when
 /// somebody has a say in it: a PIN is wanted (the picture is better with
 /// AirPlay and a PIN than seconds late without), or somebody said no at the
-/// receiver. And not when it is this computer that cannot go on. A receiver
+/// receiver, or started something else there. And not when it is this computer that cannot go on. A receiver
 /// that answers 403 or 404 only does not do it this way.
 fn another_may_work(e: &Error) -> bool {
     let decided = matches!(
         e.code(),
-        Some("stopped" | "refused" | "pairing-required" | "pairing-rejected" | "pin-missing")
+        Some(
+            "stopped"
+                | "refused"
+                | "taken"
+                | "pairing-required"
+                | "pairing-rejected"
+                | "pin-missing"
+        )
     );
     let ours = matches!(e.kind(), ErrorKind::Process | ErrorKind::Usage);
     !decided && !ours
@@ -422,11 +429,13 @@ mod tests {
             assert_eq!(got.unwrap().kind(), kind);
         }
 
-        // Somebody has to decide: the user types a PIN, or was refused.
+        // Somebody has to decide: the user types a PIN, or was refused. Or
+        // somebody has: the receiver does something else.
         for e in [
             Error::auth("a PIN").with_code("pairing-required"),
             Error::auth("not that one").with_code("pairing-rejected"),
             Error::closed("no").with_code("refused"),
+            Error::closed("something else runs").with_code("taken"),
             Error::process("no ffmpeg"),
         ] {
             let decided = |_: &str| Err(e.clone_lossy());
