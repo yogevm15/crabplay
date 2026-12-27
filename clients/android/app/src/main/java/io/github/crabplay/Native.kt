@@ -5,6 +5,25 @@ import androidx.annotation.Keep
 import java.nio.ByteBuffer
 import kotlinx.parcelize.Parcelize
 
+/** A way to talk to a receiver; [id] is what the core calls it. */
+enum class Protocol(val id: String) {
+    AIRPLAY("airplay"), CAST("cast"), MIRACAST("miracast"), DLNA("dlna");
+
+    companion object {
+        fun of(id: String) = entries.find { it.id == id }
+    }
+}
+
+/** What a receiver asks for first. */
+enum class Need(val id: String) {
+    /** The TV will show a PIN: it is not paired yet. */
+    PIN("pin"),
+    /** The core cannot give one. */
+    PASSWORD("password"),
+    /** It is not on the network: only [WifiDirect] gets there. */
+    WIFI_DIRECT("wifi-direct"),
+}
+
 /** A receiver on the network. */
 @Keep
 @Parcelize
@@ -12,17 +31,36 @@ data class Receiver(
     /** Stays the same as long as its name does, unless a better one becomes known. */
     val id: String,
     val name: String,
-    /** The TV will show a PIN: it is not paired yet. */
-    val needsPin: Boolean = false,
-    /** It asks for a password, which the core cannot give. */
-    val needsPassword: Boolean = false,
-    /** It is not on the network: only [WifiDirect] gets there. */
-    val needsWifiDirect: Boolean = false,
+    /** What each kind can be sent with, the best first; nothing where it cannot do that. */
+    val protocols: Map<Kind, List<Protocol>> = emptyMap(),
+    /** What it asks for before each kind; nothing where it goes on at once. */
+    val needs: Map<Kind, Need> = emptyMap(),
+    /** The user's choice by [Native.choose]; null: automatic. */
+    val chosen: Protocol? = null,
     /** What may have been saved for it before [id] was known, or by an older version. */
     val otherIds: List<String> = emptyList(),
 ) : Parcelable {
     /** Whether [saved] is, or once was, its [id]. */
     fun matches(saved: String?) = saved == id || saved in otherIds
+
+    companion object {
+        /** Called by the core. [protocols], separated by commas, and [needs] are those of each [Kind]. */
+        @Keep
+        @JvmStatic
+        fun of(
+            id: String, name: String, otherIds: Array<String>,
+            protocols: Array<String>, needs: Array<String>, chosen: String,
+        ) = Receiver(
+            id, name,
+            Kind.entries.associateWith { kind -> protocols[kind.ordinal].split(",").mapNotNull(Protocol::of) }
+                .filterValues { it.isNotEmpty() },
+            Kind.entries.mapNotNull { kind ->
+                Need.entries.find { it.id == needs[kind.ordinal] }?.let { kind to it }
+            }.toMap(),
+            Protocol.of(chosen),
+            otherIds.asList(),
+        )
+    }
 }
 
 /** What to encode for the receiver, by the numbers of [Native.streamConnect]: it may take less than it was offered. */
@@ -36,6 +74,48 @@ class Picture(numbers: IntArray) {
     val maxKbps = numbers[4].takeIf { it > 0 }
 }
 
+/** What is in a file, as `MediaExtractor` and `MediaFormat` have it. 0 and empty: not known, or not there. */
+@Keep
+class FileContents(
+    /** The type of the file by its contents, like `video/mp4`. */
+    val mime: String,
+    val durationMs: Int = 0,
+    val videoMime: String = "",
+    /** Of `MediaCodecInfo.CodecProfileLevel`, as [level]. */
+    val profile: Int = 0,
+    val level: Int = 0,
+    val width: Int = 0,
+    val height: Int = 0,
+    val audioMime: String = "",
+    val channels: Int = 0,
+    val sampleRate: Int = 0,
+)
+
+/** How a file goes that the receiver plays by itself, by the numbers of [PlaybackListener]. */
+class Playback(numbers: LongArray) {
+    /** In the order of `crabplay-ffi`. */
+    enum class State {
+        LOADING, PLAYING, PAUSED,
+        /** The connection was lost; the receiver plays on meanwhile. */
+        RECONNECTING,
+        /** The TV asks its viewer whether to allow this. */
+        ASKS,
+    }
+
+    val state = State.entries[numbers[0].toInt()]
+    val positionMs = numbers[1]
+    /** Null: not known. */
+    val durationMs = numbers[2].takeIf { it >= 0 }
+    /** Whether [Native.fileSeek] works. */
+    val seekable = numbers[3] != 0L
+}
+
+/** Hears how a file goes: on every change, and about every second while it plays. */
+fun interface PlaybackListener {
+    /** The numbers of a [Playback]; on a thread of the core. */
+    @Keep fun onPlayback(numbers: LongArray)
+}
+
 /** A failure the app has words for: [code] says which, the message is technical. */
 @Keep
 class CodedException(val code: String, message: String) : RuntimeException(message)
@@ -44,6 +124,8 @@ class CodedException(val code: String, message: String) : RuntimeException(messa
 fun interface PinSource {
     /** Waits for the user; null: gave up. */
     @Keep fun ask(): String?
+    /** The TV asks its viewer whether to allow this; it goes on when somebody does. On a thread of the core. */
+    @Keep fun asks() {}
 }
 
 /** The phone's side of a connection by Wi-Fi Direct. */
@@ -87,8 +169,13 @@ object Native {
     @JvmStatic external fun forgetReceivers()
     /** All Miracast receivers that Wi-Fi Direct finds now, instead of the last ones: their names and addresses. */
     @JvmStatic external fun directPeers(names: Array<String>, macs: Array<String>)
-    /** The receivers found so far that take pictures; also while paused. */
+    /** The receivers found so far that take anything; also while paused. */
     @JvmStatic external fun receivers(): Array<Receiver>
+    /**
+     * Always uses the [Protocol.id] [protocol] for the [Receiver.id] [receiver], or again what suits best (null).
+     * [Receiver.chosen] says so after the next round of the search.
+     */
+    @JvmStatic external fun choose(receiver: String, protocol: String?)
 
     /** A stream that is not connected yet; [streamEnd] frees it. */
     @JvmStatic external fun streamNew(): Long
@@ -118,10 +205,26 @@ object Native {
     /** Whether a receiver asked for a keyframe since the last call. */
     @JvmStatic external fun streamWantsKeyframe(stream: Long): Boolean
     /**
-     * Milliseconds streamed, pictures sent, their bytes, pictures dropped, and
-     * 1 while the connection is being restored; null when the session is over.
+     * Milliseconds streamed, pictures sent, their bytes, pictures dropped, 1
+     * while the connection is being restored, and by how many milliseconds the
+     * receiver is behind (0: not known, or no more than usual); null when the
+     * session is over.
      */
     @JvmStatic external fun streamStats(stream: Long): LongArray?
+    /**
+     * Has the receiver play the file by itself, in its own quality; blocks until
+     * that is over. Takes [fd] over, which is from `detachFd()`. False: the
+     * receiver plays no files, not this one, or it cannot be read more than
+     * once; [streamConnect] may still work on this [stream]. [receiver] is as
+     * there. [streamStop] and [streamEnd] end it as they end others.
+     */
+    @JvmStatic external fun filePlay(
+        stream: Long, receiver: String, fd: Int, title: String, contents: FileContents, listener: PlaybackListener,
+    ): Boolean
+    /** Plays that file on, or pauses it; any thread, does not block. */
+    @JvmStatic external fun filePlaying(stream: Long, on: Boolean)
+    /** Goes on from there; any thread, does not block. The newest wish wins. */
+    @JvmStatic external fun fileSeek(stream: Long, ms: Long)
     /** Asks the session to stop at once; any thread, any time, does not block. */
     @JvmStatic external fun streamStop(stream: Long)
     /**

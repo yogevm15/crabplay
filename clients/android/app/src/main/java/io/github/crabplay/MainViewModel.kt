@@ -83,9 +83,11 @@ class MainViewModel(app: Application, private val saved: SavedStateHandle) : And
     }.distinctUntilChanged()
 
     val home: StateFlow<Home> = combine(found, chosen, typed, media, played) { found, chosen, typed, media, played ->
-        val around = found.receivers.map { if (played.any(it::matches)) it.copy(needsPin = false) else it }
+        val around = found.receivers.map { 
+            if (played.any(it::matches)) it.copy(needs = it.needs.filterValues { need -> need != Need.PIN }) else it
+        }
         val receivers = around + listOfNotNull(typed?.let { Receiver(id = it, name = it) })
-        val usable = receivers.filterNot { it.needsPassword }
+        val usable = receivers.filterNot { it.needs[Kind.VIDEO] == Need.PASSWORD }
         val lastUsed = preferences.receiver
         Home(
             receivers = receivers,
@@ -136,7 +138,8 @@ class MainViewModel(app: Application, private val saved: SavedStateHandle) : And
                 since = SystemClock.elapsedRealtime()
             }
             Native.discover(true)
-            emit(Found(Native.receivers().asList(), SystemClock.elapsedRealtime() - since > HELP_AFTER_MS))
+            val screens = Native.receivers().filter { Kind.VIDEO in it.protocols }
+            emit(Found(screens, SystemClock.elapsedRealtime() - since > HELP_AFTER_MS))
             delay(POLL_MS)
         }
     }

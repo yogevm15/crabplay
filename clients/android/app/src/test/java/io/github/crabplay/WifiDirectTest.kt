@@ -211,7 +211,11 @@ class WifiDirectTest {
         try {
             Native.directPeers(arrayOf("Beamer", "Nonsense"), arrayOf(MAC, "no address"))
             val beamer = Native.receivers().single { it.name == "Beamer" }
-            assertTrue(beamer.needsWifiDirect)
+            assertEquals(Need.WIFI_DIRECT, beamer.needs[Kind.SCREEN])
+            assertEquals(listOf(Protocol.MIRACAST), beamer.protocols[Kind.VIDEO])
+            Native.choose(beamer.id, Protocol.MIRACAST.id)
+            Native.choose(beamer.id, null)
+            assertEquals("other", code { Native.choose("miracast:gone", null) })
             assertEquals("miracast:$MAC", beamer.id)
             assertEquals("needs-shizuku", code { connect(beamer.id) })
             assertEquals("unsupported", code { connect(beamer.id) })

@@ -243,7 +243,7 @@ class AppTest {
 
     private companion object {
         val TV = Receiver("tv", "Living Room")
-        val BED = Receiver("bed", "Bedroom", needsPin = true)
+        val BED = Receiver("bed", "Bedroom", needs = Kind.entries.associateWith { Need.PIN })
         val SCREEN = Job(Media(Kind.SCREEN), TV)
     }
 }

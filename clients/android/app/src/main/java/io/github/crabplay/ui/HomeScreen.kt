@@ -58,6 +58,7 @@ import io.github.crabplay.Home
 import io.github.crabplay.Job
 import io.github.crabplay.Kind
 import io.github.crabplay.Media
+import io.github.crabplay.Need
 import io.github.crabplay.R
 import io.github.crabplay.Receiver
 
@@ -234,13 +235,14 @@ private fun ReceiverItem(
     val padding = PaddingValues(horizontal = 16.dp, vertical = 16.dp)
     val icon = @Composable { Icon(painterResource(R.drawable.ic_tv), null) }
     val name = @Composable { Text(receiver.name, maxLines = 2, overflow = TextOverflow.Ellipsis) }
+    val need = receiver.needs[Kind.VIDEO]
     val note = when {
-        receiver.needsPassword -> R.string.needs_password
-        receiver.needsPin -> R.string.needs_pin
+        need == Need.PASSWORD -> R.string.needs_password
+        need == Need.PIN -> R.string.needs_pin
         lastUsed -> R.string.last_used
         else -> null
     }?.let<Int, @Composable () -> Unit> { { Text(stringResource(it)) } }
-    val enabled = !receiver.needsPassword
+    val enabled = need != Need.PASSWORD
     if (selected == null) {
         SegmentedListItem(
             onClick, shapes, modifier, enabled,

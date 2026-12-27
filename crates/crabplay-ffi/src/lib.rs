@@ -9,17 +9,19 @@
 //! stream is gone (a thread that ends late) does nothing. Failures throw
 //! `CodedException` with a stable code, which the app has words for.
 
+mod file;
+
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use crabplay_core::events::{EndReason, ReceiverState};
 use crabplay_core::{
-    ConfigFormat, Device, DirectGroup, DirectLink, DirectPeer, Discovery, ErrorKind, Kind, Need,
-    Options, Picture, SessionState, Stopper, Storage, Stream, H264,
+    ConfigFormat, Device, DirectGroup, DirectLink, DirectPeer, Discovery, ErrorKind, Event, Kind,
+    Need, Options, Picture, Protocol, Remote, SessionState, Stopper, Storage, Stream, H264,
 };
 use jni::objects::{
     GlobalRef, JByteBuffer, JClass, JObject, JObjectArray, JShortArray, JString, JThrowable, JValue,
@@ -218,45 +220,61 @@ pub extern "system" fn Java_io_github_crabplay_Native_directPeers(
     });
 }
 
-/// The receivers found so far that take pictures.
-fn screens() -> Vec<Device> {
-    let mut found = lock(&DISCOVERY)
+fn devices() -> Vec<Device> {
+    let discovery = lock(&DISCOVERY);
+    discovery
         .as_ref()
         .map(Discovery::devices)
-        .unwrap_or_default();
-    found.retain(|d| !d.protocols(Kind::Video).is_empty());
-    found
+        .unwrap_or_default()
 }
+
+/// In the order of Kotlin's `Kind`.
+const KINDS: [Kind; 3] = [Kind::Screen, Kind::Video, Kind::Audio];
 
 /// A Kotlin `Receiver`.
 fn receiver<'local>(env: &mut JNIEnv<'local>, d: &Device) -> Result<JObject<'local>> {
+    let protocols = KINDS.map(|kind| {
+        let names = d.protocols(kind).into_iter().map(Protocol::as_str);
+        names.collect::<Vec<_>>().join(",")
+    });
+    let needs = KINDS.map(|kind| match d.needs(kind) {
+        Some(Need::Pin) => "pin",
+        Some(Need::Password) => "password",
+        Some(Need::WifiDirect) => "wifi-direct",
+        None => "",
+    });
     let (id, name) = (env.new_string(d.id())?, env.new_string(&d.name)?);
-    let ids = d.ids();
-    let others = env.new_object_array(ids.len() as i32 - 1, "java/lang/String", JObject::null())?;
-    for (i, id) in ids.iter().skip(1).enumerate() {
-        let id = env.new_string(id)?;
-        env.set_object_array_element(&others, i as i32, id)?;
-    }
-    let others = env.call_static_method(
-        "java/util/Arrays",
-        "asList",
-        "([Ljava/lang/Object;)Ljava/util/List;",
-        &[JValue::Object(&others)],
-    )?;
-    let need = d.needs(Kind::Video);
-    let receiver = env.new_object(
+    let others = strings(env, &d.ids()[1..])?;
+    let (protocols, needs) = (strings(env, &protocols)?, strings(env, &needs)?);
+    let chosen = env.new_string(d.chosen().map_or("", Protocol::as_str))?;
+    let receiver = env.call_static_method(
         "io/github/crabplay/Receiver",
-        "(Ljava/lang/String;Ljava/lang/String;ZZZLjava/util/List;)V",
+        "of",
+        "(Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;\
+         [Ljava/lang/String;Ljava/lang/String;)Lio/github/crabplay/Receiver;",
         &[
             JValue::Object(&id),
             JValue::Object(&name),
-            (need == Some(Need::Pin)).into(),
-            (need == Some(Need::Password)).into(),
-            (need == Some(Need::WifiDirect)).into(),
-            others.borrow(),
+            JValue::Object(&others),
+            JValue::Object(&protocols),
+            JValue::Object(&needs),
+            JValue::Object(&chosen),
         ],
     )?;
-    Ok(receiver)
+    Ok(receiver.l()?)
+}
+
+/// A Java array of `texts`.
+fn strings<'local>(
+    env: &mut JNIEnv<'local>,
+    texts: &[impl AsRef<str>],
+) -> Result<JObjectArray<'local>> {
+    let array = env.new_object_array(texts.len() as i32, "java/lang/String", JObject::null())?;
+    for (i, text) in texts.iter().enumerate() {
+        let text = env.new_string(text)?;
+        env.set_object_array_element(&array, i as i32, text)?;
+    }
+    Ok(array)
 }
 
 #[no_mangle]
@@ -265,12 +283,13 @@ pub extern "system" fn Java_io_github_crabplay_Native_receivers(
     _: JClass,
 ) -> jobjectArray {
     throwing(&mut env, std::ptr::null_mut(), |env| {
-        let found = screens();
+        let mut found = devices();
+        found.retain(|d| KINDS.iter().any(|kind| !d.protocols(*kind).is_empty()));
         let class = "io/github/crabplay/Receiver";
         let array = env.new_object_array(found.len() as i32, class, JObject::null())?;
         for (i, d) in found.iter().enumerate() {
             // Frees what it makes for each.
-            env.with_local_frame(16, |env| -> Result<()> {
+            env.with_local_frame(32, |env| -> Result<()> {
                 let receiver = receiver(env, d)?;
                 Ok(env.set_object_array_element(&array, i as i32, receiver)?)
             })?;
@@ -279,9 +298,33 @@ pub extern "system" fn Java_io_github_crabplay_Native_receivers(
     })
 }
 
+#[no_mangle]
+pub extern "system" fn Java_io_github_crabplay_Native_choose(
+    mut env: JNIEnv,
+    _: JClass,
+    receiver: JString,
+    protocol: JString,
+) {
+    throwing(&mut env, (), |env| {
+        let id: String = env.get_string(&receiver)?.into();
+        let protocol = match protocol.is_null() {
+            true => None,
+            false => {
+                let name: String = env.get_string(&protocol)?.into();
+                Some(Protocol::from_name(&name).ok_or("an unknown protocol")?)
+            }
+        };
+        let devices = devices();
+        let device = devices.iter().find(|d| d.is(&id));
+        let device = device.ok_or("the receiver is gone")?;
+        crabplay_core::choose_protocol(device, protocol, &options())?;
+        Ok(())
+    });
+}
+
 /// The options to reach the receiver with this id, or at this address.
 fn options_to(receiver: String) -> Options {
-    match screens().iter().find(|d| d.is(&receiver)) {
+    match devices().iter().find(|d| d.is(&receiver)) {
         Some(d) => options().to_device(d),
         None => options().to(receiver),
     }
@@ -297,6 +340,12 @@ struct Live {
     stream: Mutex<Option<Stream>>,
     /// Stops it at any time, also while it connects or plays out its end.
     stopper: Stopper,
+    /// For a file that the receiver plays by itself.
+    remote: Remote,
+    /// The receiver ended such a file.
+    left: AtomicBool,
+    /// How many milliseconds later than others the receiver shows the picture.
+    behind: Arc<AtomicI64>,
 }
 
 /// Runs `f` on the stream while it is connected.
@@ -329,11 +378,9 @@ pub extern "system" fn Java_io_github_crabplay_Native_streamConnect(
 ) -> jintArray {
     throwing(&mut env, std::ptr::null_mut(), |env| {
         let live = STREAMS.get(id).ok_or("the stream has ended")?;
-        let (vm, pin) = (env.get_java_vm()?, env.new_global_ref(pin)?);
-        let link = Link {
-            vm: env.get_java_vm()?,
-            link: env.new_global_ref(link)?,
-        };
+        let (pin, tv) = (Kotlin::new(env, &pin)?, Kotlin::new(env, &pin)?);
+        let link = Kotlin::new(env, &link)?;
+        let behind = live.behind.clone();
         let (width, height) = (u32::try_from(width)?, u32::try_from(height)?);
         let mut o = options_to(env.get_string(&receiver)?.into())
             .h264(width, height, u32::try_from(fps)?)
@@ -342,7 +389,15 @@ pub extern "system" fn Java_io_github_crabplay_Native_streamConnect(
             .stopper(live.stopper.clone())
             .direct(link)
             // What Kotlin throws there reaches the caller of this method.
-            .on_pin(move |_| ask_pin(&vm, &pin).unwrap_or_default());
+            .on_pin(move |_| ask_pin(&pin).unwrap_or_default())
+            .on_event(move |event| match event {
+                Event::Behind(b) => behind.store(b.by.as_millis() as i64, Ordering::Relaxed),
+                Event::Receiver(r) if r.state == ReceiverState::Asks => {
+                    let _ =
+                        tv.call(|env| Ok(env.call_method(&tv.object, "asks", "()V", &[])?.v()?));
+                }
+                _ => {}
+            });
         if latency_ms > 0 {
             o = o.latency(Duration::from_millis(latency_ms as u64));
         }
@@ -368,10 +423,10 @@ fn numbers(p: &Picture) -> [jint; 5] {
 }
 
 /// Calls Kotlin's `PinSource.ask()`, which waits for the user; `None`: gave up.
-fn ask_pin(vm: &JavaVM, source: &GlobalRef) -> Result<Option<String>> {
-    let mut env = vm.attach_current_thread()?;
+fn ask_pin(source: &Kotlin) -> Result<Option<String>> {
+    let mut env = source.vm.attach_current_thread()?;
     let pin = env
-        .call_method(source, "ask", "()Ljava/lang/String;", &[])?
+        .call_method(&source.object, "ask", "()Ljava/lang/String;", &[])?
         .l()?;
     if pin.is_null() {
         return Ok(None);
@@ -379,10 +434,10 @@ fn ask_pin(vm: &JavaVM, source: &GlobalRef) -> Result<Option<String>> {
     Ok(Some(env.get_string(&JString::from(pin))?.into()))
 }
 
-/// Kotlin's `DirectLink`.
-struct Link {
+/// An object of the app that the core calls.
+struct Kotlin {
     vm: JavaVM,
-    link: GlobalRef,
+    object: GlobalRef,
 }
 
 /// The codes of the exceptions that `DirectLink.open` throws.
@@ -397,7 +452,7 @@ const LINK_CODES: [&str; 8] = [
     "direct-failed",
 ];
 
-impl DirectLink for Link {
+impl DirectLink for Kotlin {
     fn open(
         &self,
         mac: &str,
@@ -409,7 +464,7 @@ impl DirectLink for Link {
             let mac = env.new_string(mac)?;
             let arguments = [JValue::Object(&mac), JValue::Int(port.into())];
             let signature = "(Ljava/lang/String;I)Lio/github/crabplay/DirectGroup;";
-            let group = env.call_method(&self.link, "open", signature, &arguments)?;
+            let group = env.call_method(&self.object, "open", signature, &arguments)?;
             let group = group.l()?;
             let address = text(env, &group, "getAddress")?;
             let mhz = env.call_method(&group, "getMhz", "()I", &[])?.i()?;
@@ -422,11 +477,18 @@ impl DirectLink for Link {
 
     fn close(&self) {
         // Whatever Kotlin throws, there is nothing left to do.
-        let _ = self.call(|env| Ok(env.call_method(&self.link, "close", "()V", &[])?.v()?));
+        let _ = self.call(|env| Ok(env.call_method(&self.object, "close", "()V", &[])?.v()?));
     }
 }
 
-impl Link {
+impl Kotlin {
+    fn new(env: &JNIEnv, object: &JObject) -> Result<Kotlin> {
+        Ok(Kotlin {
+            vm: env.get_java_vm()?,
+            object: env.new_global_ref(object)?,
+        })
+    }
+
     /// Runs `f`, on a thread of the core. What Kotlin throws there becomes the
     /// error.
     fn call<T>(&self, f: impl FnOnce(&mut JNIEnv) -> Result<T>) -> crabplay_core::Result<T> {
@@ -580,11 +642,16 @@ pub extern "system" fn Java_io_github_crabplay_Native_streamStats(
     id: jlong,
 ) -> jlongArray {
     throwing(&mut env, std::ptr::null_mut(), |env| {
-        let Some(stats) = with_stream(id, |s| stats(s)).flatten() else {
+        let Some(live) = STREAMS.get(id) else {
             return Ok(std::ptr::null_mut());
         };
-        let array = env.new_long_array(stats.len() as i32)?;
+        let Some(stats) = lock(&live.stream).as_ref().and_then(stats) else {
+            return Ok(std::ptr::null_mut());
+        };
+        let behind = live.behind.load(Ordering::Relaxed);
+        let array = env.new_long_array(stats.len() as i32 + 1)?;
         env.set_long_array_region(&array, 0, &stats)?;
+        env.set_long_array_region(&array, stats.len() as i32, &[behind])?;
         Ok(array.into_raw())
     })
 }
@@ -625,7 +692,8 @@ pub extern "system" fn Java_io_github_crabplay_Native_streamEnd(
         let stream = lock(&live.stream).take();
         let end = stream.map(Stream::finish).transpose();
         STREAMS.remove(id);
-        let gone = end?.is_some_and(|e| e.reason == EndReason::ReceiversGone);
+        let gone = end?.is_some_and(|e| e.reason == EndReason::ReceiversGone)
+            || live.left.load(Ordering::Relaxed);
         Ok(gone.into())
     })
 }

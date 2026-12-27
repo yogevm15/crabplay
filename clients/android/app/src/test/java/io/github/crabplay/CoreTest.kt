@@ -2,6 +2,8 @@ package io.github.crabplay
 
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
+import java.io.File
+import java.io.FileInputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import kotlin.concurrent.thread
@@ -24,6 +26,17 @@ class CoreTest {
         Session(context, Job(Media(Kind.SCREEN), Receiver(address, "TV")), Options()) {
         override fun play() {
             connect(1280, 720, 30, 44_100, 2)
+        }
+    }
+
+    private companion object {
+        /** Kept, because Java would close once more what the core has closed. */
+        val opened = mutableListOf<FileInputStream>()
+
+        /** What `detachFd()` returns on a phone; Robolectric lacks it. */
+        fun detached(file: File): Int {
+            opened += file.inputStream()
+            return File("/proc/self/fd").listFiles()!!.last { it.canonicalPath == file.canonicalPath }.name.toInt()
         }
     }
 
@@ -80,6 +93,18 @@ class CoreTest {
         assertFalse(Native.streamStarted(stream))
         Native.streamEnd(stream)
         assertFalse(Native.streamStarted(stream))
+    }
+
+    @Test
+    fun `a file that the receiver does not play by itself is left to the phone`() {
+        val file = File(context.filesDir, "film.mp4").apply { writeText("a film") }
+        val stream = Native.streamNew()
+        val contents = FileContents("video/mp4", 60_000, "video/avc", audioMime = "audio/mp4a-latm")
+        // Only an address, so an AirPlay receiver.
+        assertFalse(Native.filePlay(stream, "127.0.0.1:9", detached(file), "A film", contents) {})
+        Native.filePlaying(stream, false)
+        Native.fileSeek(stream, 1000)
+        assertFalse(Native.streamEnd(stream))
     }
 
     @Test
