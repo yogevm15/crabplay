@@ -5,7 +5,7 @@ use std::net::IpAddr;
 
 use super::dns::Name;
 use super::mdns::{Cache, Instance};
-use super::receiver::CAST_SERVICE;
+use super::receiver::{CAST_SERVICE, DISPLAY_SERVICE};
 use crate::airplay::credentials::Query;
 use crate::airplay::txt::{split_raop_name, AirPlayTxt, Source};
 
@@ -14,7 +14,7 @@ pub const RAOP_SERVICE: &str = "_raop._tcp.local";
 
 /// The service types discovery browses.
 pub fn services() -> Vec<Name> {
-    [AIRPLAY_SERVICE, RAOP_SERVICE, CAST_SERVICE]
+    [AIRPLAY_SERVICE, RAOP_SERVICE, CAST_SERVICE, DISPLAY_SERVICE]
         .iter()
         .filter_map(|s| Name::parse(s).ok())
         .collect()

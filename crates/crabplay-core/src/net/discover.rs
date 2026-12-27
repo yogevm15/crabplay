@@ -6,7 +6,7 @@ use std::time::Duration;
 use super::device::{self, Device};
 use super::iface;
 use super::mdns::{self, BrowseOptions, Cache};
-use super::receiver::{self, merge, Found, Kind, Need, Receiver};
+use super::receiver::{self, merge, Found, Kind, Miracast, Need, Receiver};
 use super::ssdp::{Renderers, Search, SSDP};
 use crate::airplay::credentials::Store;
 use crate::error::{Error, Result};
@@ -99,6 +99,7 @@ fn found(cache: &Cache) -> Found {
     Found {
         airplay: device::devices(cache),
         cast: receiver::casts(cache),
+        miracast: Miracast::all(cache),
         ..Found::default()
     }
 }

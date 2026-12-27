@@ -153,9 +153,11 @@ impl Receiver {
         Some(Receiver {
             ids: device.ids(),
             name: device.name.clone(),
-            note: device.needs(Kind::Video).map(|need| match need {
-                Need::Pin => Note::NeedsPin,
-                Need::Password => Note::NeedsPassword,
+            note: device.needs(Kind::Video).and_then(|need| match need {
+                Need::Pin => Some(Note::NeedsPin),
+                Need::Password => Some(Note::NeedsPassword),
+                // Windows has its own Miracast for these.
+                Need::WifiDirect => None,
             }),
             device: Some(Box::new(device)),
         })

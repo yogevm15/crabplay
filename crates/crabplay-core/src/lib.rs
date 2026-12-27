@@ -13,6 +13,7 @@ mod dlna;
 mod error;
 pub mod events;
 mod media;
+mod miracast;
 mod net;
 mod opts;
 mod session;
@@ -32,7 +33,10 @@ pub use api::{pair, pair_with, receiver_name, unpair, Pairing};
 pub use error::{Error, ErrorKind, Result};
 pub use events::{Behind, EndInfo, Event, Paired, Picture, PinRequest, Started, Stats};
 pub use media::item::{AudioTrack, Contents, Item, VideoTrack};
+pub use net::direct::{DirectGroup, DirectLink, DirectPeer};
 pub use net::discover::DeviceInfo as Device;
+#[cfg(all(target_os = "linux", feature = "portal"))]
+pub use net::network_manager::{Search, WifiDirect};
 pub use net::receiver::{Kind, Need};
 pub use session::Remote;
 pub use storage::Storage;

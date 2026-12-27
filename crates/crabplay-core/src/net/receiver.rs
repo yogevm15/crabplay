@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 
 use super::device::{eq_name, Device, Endpoint, Known, MAX_MISSED};
+use super::direct::{format_mac, parse_mac, DirectPeer};
 use super::dns::Name;
 use super::mdns::{Cache, Instance};
 use crate::airplay::txt::AirPlayTxt;
@@ -31,6 +32,9 @@ pub enum Need {
     /// A password, which cannot be given yet. Some receivers announce their
     /// PIN this way.
     Password,
+    /// A connection by Wi-Fi Direct, which the program has to bring
+    /// ([`Options::direct`](crate::Options::direct)): it is not on the network.
+    WifiDirect,
 }
 
 /// A Google Cast receiver (`_googlecast._tcp`).
@@ -98,6 +102,9 @@ pub struct Dlna {
     pub audio: bool,
 }
 
+/// The service type of Miracast receivers on the network.
+pub const DISPLAY_SERVICE: &str = "_display._tcp.local";
+
 /// A Miracast receiver.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Miracast {
@@ -162,12 +169,32 @@ impl Service for Dlna {
 }
 
 impl Miracast {
+    /// Those that answered on the network.
+    pub fn all(cache: &Cache) -> Vec<Miracast> {
+        let service = Name::parse(DISPLAY_SERVICE);
+        let instances = service.map(|s| cache.instances(&s)).unwrap_or_default();
+        let endpoints = instances.iter().filter_map(Endpoint::from_instance);
+        let receiver = |e: Endpoint| Miracast {
+            name: e.instance.clone(),
+            mac: None,
+            endpoint: Some(e),
+        };
+        endpoints.map(receiver).collect()
+    }
+
+    /// One that Wi-Fi Direct found.
+    fn direct(peer: &DirectPeer) -> Miracast {
+        Miracast {
+            name: peer.name.clone(),
+            mac: Some(peer.mac),
+            endpoint: None,
+        }
+    }
+
     /// One for each way it was found. The network comes first: Wi-Fi Direct is
     /// only searched when the user asks for it.
     fn ids(&self) -> Vec<String> {
-        let mac = self
-            .mac
-            .map(|mac| mac.map(|b| format!("{b:02x}")).join(":"));
+        let mac = self.mac.map(format_mac);
         let on_network = self.endpoint.is_some() || mac.is_none();
         let name = on_network.then(|| self.name.clone());
         name.into_iter().chain(mac).collect()
@@ -238,6 +265,8 @@ pub struct Around {
     cast: Kept<Cast>,
     dlna: Kept<Dlna>,
     miracast: Kept<Miracast>,
+    /// Whoever looks for these knows how long they stay.
+    direct: Vec<DirectPeer>,
 }
 
 impl Around {
@@ -249,13 +278,22 @@ impl Around {
         self.miracast.round(found.miracast, MAX_MISSED);
     }
 
+    /// Takes all that Wi-Fi Direct finds now; false if nothing changed.
+    pub fn set_direct(&mut self, peers: Vec<DirectPeer>) -> bool {
+        let changed = self.direct != peers;
+        self.direct = peers;
+        changed
+    }
+
     /// Every receiver, by name.
     pub fn receivers(&self) -> Vec<Receiver> {
+        let mut miracast = self.miracast.services();
+        miracast.extend(self.direct.iter().map(Miracast::direct));
         merge(Found {
             airplay: self.airplay.devices(),
             cast: self.cast.services(),
             dlna: self.dlna.services(),
-            miracast: self.miracast.services(),
+            miracast,
         })
     }
 }
@@ -328,6 +366,11 @@ impl Receiver {
             }
         };
         Some(SocketAddr::new(endpoint.addr(), endpoint.port))
+    }
+
+    /// Whether its Miracast side is not on the network.
+    pub fn only_direct(&self) -> bool {
+        self.miracast.as_ref().is_some_and(|m| m.endpoint.is_none())
     }
 
     /// Whether `address`, with a port or without, is one of its own.
@@ -475,21 +518,15 @@ impl Receiver {
     /// What it asks for with `protocol`. A PIN is only needed until it is
     /// `paired`.
     pub fn needs(&self, protocol: Protocol, paired: bool) -> Option<Need> {
+        if protocol == Protocol::Miracast {
+            return self.only_direct().then_some(Need::WifiDirect);
+        }
         match self.mirroring()? {
             _ if paired || protocol != Protocol::AirPlay => None,
             txt if txt.pin_required() => Some(Need::Pin),
             txt => txt.password_required().then_some(Need::Password),
         }
     }
-}
-
-/// `AA:BB:CC:DD:EE:FF`.
-fn parse_mac(s: &str) -> Option<[u8; 6]> {
-    let bytes: Option<Vec<u8>> = s
-        .split(':')
-        .map(|part| u8::from_str_radix(part, 16).ok())
-        .collect();
-    bytes?.try_into().ok()
 }
 
 /// Puts the services of each physical receiver together, by name.
@@ -714,6 +751,40 @@ pub(crate) mod tests {
             has.into_iter().flatten().collect()
         };
         all.iter().map(|r| (r.name(), initials(r))).collect()
+    }
+
+    #[test]
+    fn miracast_receivers_answer_on_the_network() {
+        use crate::net::dns::{Message, RData, Record, FLAG_QR};
+        let n = |s: &str| Name::parse(s).unwrap();
+        let instance = n("Meeting Room._display._tcp.local");
+        let srv = RData::Srv {
+            priority: 0,
+            weight: 0,
+            port: 7250,
+            target: n("pc.local"),
+        };
+        let id = b"container_id=5d1b2b0e-6d0f-4a0e-8a7c-0d7f3a1f2b3c".to_vec();
+        let answer = Message {
+            flags: FLAG_QR,
+            answers: vec![
+                Record::new(n(DISPLAY_SERVICE), 120, RData::Ptr(instance.clone())),
+                Record::new(instance.clone(), 120, srv),
+                Record::new(instance, 120, RData::Txt(vec![id])),
+                Record::new(n("pc.local"), 120, RData::A([10, 0, 0, 5].into())),
+            ],
+            ..Message::default()
+        };
+        let mut cache = Cache::new();
+        cache.insert([10, 0, 0, 5].into(), &answer);
+        let all = merge(Found {
+            miracast: Miracast::all(&cache),
+            ..Found::default()
+        });
+        assert_eq!(rows(&all), [("Meeting Room", "M".into())]);
+        let addr = all[0].addr(Protocol::Miracast).unwrap();
+        assert_eq!(addr.to_string(), "10.0.0.5:7250");
+        assert_eq!(all[0].ids(), ["miracast:Meeting Room"]);
     }
 
     #[test]

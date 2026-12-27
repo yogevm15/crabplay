@@ -20,9 +20,10 @@ h264 = []
 # default). Needed by receivers on the legacy profile (Apple TV 3rd gen,
 # UxPlay); HAP receivers (current Apple TVs, LG, Samsung) do without.
 fairplay = ["dep:crabplay-fairplay"]
-# Screen capture through the desktop's ScreenCast portal and PipeWire
-# (Linux / Wayland). Links libpipewire-0.3.
-portal = ["ffmpeg", "dep:ashpd", "dep:pipewire", "dep:rustix", "dep:tokio"]
+# What a Linux desktop offers over D-Bus: screen capture through its
+# ScreenCast portal and PipeWire (Wayland), and Wi-Fi Direct through
+# NetworkManager. Links libpipewire-0.3.
+portal = ["ffmpeg", "dep:ashpd", "dep:pipewire", "dep:rustix", "dep:tokio", "dep:zbus"]
 
 [dependencies]
 aes = "0.8"
@@ -46,6 +47,8 @@ ashpd = { version = "0.14.1", default-features = false, features = ["tokio", "sc
 pipewire = { version = "0.10.1", optional = true }
 rustix = { version = "1", features = ["pipe"], optional = true }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "time"], optional = true }
+# The one of ashpd. "p2p" lets the tests be the bus.
+zbus = { version = "6.5", default-features = false, features = ["tokio", "p2p"], optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.101", features = [

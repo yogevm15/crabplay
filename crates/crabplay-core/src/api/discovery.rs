@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use super::Options;
 use crate::error::{Error, Result};
+use crate::net::direct::DirectPeer;
 use crate::net::discover::{self, DeviceInfo, CHOSEN};
 use crate::net::receiver::{merge, Around, Found, Receiver};
 use crate::net::ssdp::Renderers;
@@ -57,8 +58,9 @@ pub struct Discovery {
     shared: Arc<Shared>,
 }
 
-#[derive(Default)]
 struct Shared {
+    /// What is known about the devices.
+    storage: Storage,
     state: Mutex<State>,
     /// Signalled when `mode` changes.
     changed: Condvar,
@@ -66,6 +68,8 @@ struct Shared {
 
 #[derive(Default)]
 struct State {
+    around: Around,
+    /// Those of `around`.
     devices: Vec<DeviceInfo>,
     mode: Mode,
 }
@@ -94,9 +98,16 @@ impl Shared {
         self.changed.notify_all();
     }
 
+    /// Lists the devices anew after `change`, if that returns true.
+    fn update(&self, change: impl FnOnce(&mut Around) -> bool) {
+        let mut state = self.lock();
+        if change(&mut state.around) {
+            state.devices = infos(state.around.receivers(), &self.storage);
+        }
+    }
+
     /// Browses until stopped.
-    fn run(&self, storage: &Storage, pause: Duration, browse: impl Fn() -> Result<Found>) {
-        let mut around = Around::default();
+    fn run(&self, pause: Duration, browse: impl Fn() -> Result<Found>) {
         loop {
             let paused = |s: &mut State| s.mode == Mode::Paused;
             let state = self.changed.wait_while(self.lock(), paused);
@@ -104,11 +115,10 @@ impl Shared {
                 return;
             }
             match browse() {
-                Ok(found) => {
+                Ok(found) => self.update(|around| {
                     around.round(found);
-                    let devices = infos(around.receivers(), storage);
-                    self.lock().devices = devices;
-                }
+                    true
+                }),
                 // Nothing was heard because nothing was asked: not a round.
                 Err(e) => debug!("discovery: {e}"),
             }
@@ -133,11 +143,15 @@ impl Discovery {
         pause: Duration,
         browse: impl Fn() -> Result<Found> + Send + 'static,
     ) -> Result<Discovery> {
-        let shared = Arc::new(Shared::default());
+        let shared = Arc::new(Shared {
+            storage,
+            state: Mutex::default(),
+            changed: Condvar::new(),
+        });
         let s = shared.clone();
         std::thread::Builder::new()
             .name("crabplay-discovery".into())
-            .spawn(move || s.run(&storage, pause, browse))
+            .spawn(move || s.run(pause, browse))
             .map_err(|e| Error::io("spawn the discovery thread", e))?;
         Ok(Discovery { shared })
     }
@@ -147,6 +161,14 @@ impl Discovery {
     /// Cast receivers after two minutes.
     pub fn devices(&self) -> Vec<DeviceInfo> {
         self.shared.lock().devices.clone()
+    }
+
+    /// Adds the Miracast receivers that Wi-Fi Direct finds, instead of those
+    /// given before, at once and also while paused. The program looks for
+    /// them by itself, and brings a [`DirectLink`](crate::DirectLink) to
+    /// reach them.
+    pub fn set_direct(&self, peers: Vec<DirectPeer>) {
+        self.shared.update(|around| around.set_direct(peers));
     }
 
     /// Stops browsing, e.g. while a session streams over the same Wi-Fi.
@@ -171,6 +193,7 @@ impl Drop for Discovery {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::net::receiver::{Kind, Need};
     use std::sync::mpsc;
 
     /// Rounds are handed to the browser one by one, so the test decides
@@ -211,6 +234,18 @@ mod tests {
             answer.send(Err(Error::not_found("no network"))).unwrap();
             asked.recv_timeout(wait).unwrap();
         }
+        assert_eq!(d.devices().len(), devices.len());
+
+        // Wi-Fi Direct has rounds of its own.
+        d.pause();
+        let peer = DirectPeer::new("Beamer", "02:00:00:00:00:01").unwrap();
+        d.set_direct(vec![peer]);
+        let found = d.devices();
+        assert_eq!(found.len(), devices.len() + 1);
+        let beamer = found.iter().find(|d| d.name == "Beamer").unwrap();
+        assert_eq!(beamer.id(), "miracast:02:00:00:00:00:01");
+        assert_eq!(beamer.needs(Kind::Screen), Some(Need::WifiDirect));
+        d.set_direct(Vec::new());
         assert_eq!(d.devices().len(), devices.len());
 
         // Dropping ends the thread, which drops its channel end.

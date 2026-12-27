@@ -2,6 +2,7 @@ package io.github.crabplay
 
 import android.Manifest.permission.POST_NOTIFICATIONS
 import android.Manifest.permission.RECORD_AUDIO
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
@@ -9,6 +10,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -25,6 +27,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.IntentCompat
+import androidx.core.net.toUri
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.crabplay.ui.App
@@ -38,6 +41,7 @@ import io.github.crabplay.ui.CrabPlayTheme
 class MainActivity : ComponentActivity() {
 
     private val model: MainViewModel by viewModels()
+    private val wifiDirect by lazy { WifiDirect.of(this) }
     private var hearsApps by mutableStateOf(false)
 
     private val permissions = registerForActivityResult(RequestMultiplePermissions()) { answers ->
@@ -86,6 +90,7 @@ class MainActivity : ComponentActivity() {
 
     private fun updatePermissions() {
         hearsApps = isGranted(RECORD_AUDIO)
+        wifiDirect.refresh()
     }
 
     private fun isGranted(permission: String) = checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
@@ -155,14 +160,46 @@ class MainActivity : ComponentActivity() {
         override fun dismiss() = Controller.dismiss()
         override fun setOptions(options: Options) = model.setOptions(options)
 
-        override fun allowSound() {
-            // Refused for good; only Android's settings help then.
-            if (RECORD_AUDIO in model.asked && !shouldShowRequestPermissionRationale(RECORD_AUDIO)) {
-                startActivity(
-                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)),
-                )
-            } else {
-                permissions.launch(arrayOf(RECORD_AUDIO))
+        override fun allowSound() = allow(RECORD_AUDIO)
+
+        override fun lookNearby(on: Boolean) {
+            wifiDirect.want(on)
+            if (on && wifiDirect.state.value.findObstacle == Obstacle.NOT_PERMITTED) remove(Obstacle.NOT_PERMITTED)
+        }
+
+        override fun remove(obstacle: Obstacle) = when (obstacle) {
+            Obstacle.NOT_PERMITTED -> allow(*SystemRadio.PERMISSIONS)
+            Obstacle.WIFI_OFF -> open(Intent(Settings.Panel.ACTION_WIFI))
+            Obstacle.LOCATION_OFF -> open(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))
+            Obstacle.SHIZUKU_MISSING -> open(
+                Intent(Intent.ACTION_VIEW, "market://details?id=${ShizukuShell.APP}".toUri()),
+                Intent(Intent.ACTION_VIEW, "https://shizuku.rikka.app/download/".toUri()),
+            )
+            Obstacle.SHIZUKU_STOPPED, Obstacle.SHIZUKU_OUTDATED -> wifiDirect.shell.open()
+            Obstacle.SHIZUKU_NOT_ALLOWED -> wifiDirect.shell.request()
+            Obstacle.ANDROID_TOO_OLD -> {}
+        }
+
+        override fun openBuiltIn() = open(Intent(Settings.ACTION_CAST_SETTINGS), Intent(Settings.ACTION_WIRELESS_SETTINGS))
+    }
+
+    /** Asks for [wanted] together; the first one is what counts. */
+    private fun allow(vararg wanted: String) {
+        // Refused for good; only Android's settings help then.
+        if (wanted[0] in model.asked && !shouldShowRequestPermissionRationale(wanted[0])) {
+            open(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)))
+        } else {
+            permissions.launch(arrayOf(*wanted))
+        }
+    }
+
+    /** Opens the first of [screens] that this phone has. */
+    private fun open(vararg screens: Intent) {
+        for (screen in screens) {
+            try {
+                return startActivity(screen)
+            } catch (e: ActivityNotFoundException) {
+                Log.w(Session.TAG, "the phone has no such screen", e)
             }
         }
     }

@@ -3,6 +3,7 @@
 //! running several sessions gives each its own.
 
 use crate::events::Events;
+use crate::net::direct::Direct;
 use crate::storage::Storage;
 use crate::util::stop::Stop;
 
@@ -16,6 +17,8 @@ pub struct Ctx {
     pub events: Events,
     /// Pairings.
     pub storage: Storage,
+    /// How to reach receivers that are not on the network, if the program can.
+    pub direct: Option<Direct>,
 }
 
 impl Ctx {
@@ -25,6 +28,7 @@ impl Ctx {
             stop: Stop::new(),
             events: Events::none(),
             storage,
+            direct: None,
         }
     }
 }

@@ -75,7 +75,7 @@ Tests that need ffmpeg skip themselves without it.
 
 A screen share can pass every short test and still get worse over minutes. In
 its path (`media/portal.rs`, `media/live.rs`, `airplay/sink.rs`,
-`cast/mirror.rs`, `dlna/live.rs` in the core):
+`cast/mirror.rs`, `dlna/live.rs`, `miracast/rtp.rs` in the core):
 
 - nothing queues frames without a limit in time: replace or drop them, encoded
   ones only up to the next keyframe;
@@ -83,16 +83,17 @@ its path (`media/portal.rs`, `media/live.rs`, `airplay/sink.rs`,
 - sound and video never wait for each other.
 
 This measures the whole path against a fake receiver, here on a 40 Mbit/s
-network that drops to 6 for ten seconds. Run it before and after a change:
+network that drops to 6 for ten seconds. Run it before and after a change. The
+receiver speaks AirPlay, or Miracast with `SINK=miracast`:
 
 ```sh
 SECS=60 MBIT=40 DIP=6 DIP_FROM=10 DIP_TO=20 LOG=1 \
   cargo test --release -p crabplay-core --features portal soak -- --ignored --nocapture
 ```
 
-The receiver is an AirPlay one; `SINK=cast` and `SINK=dlna` choose the others.
-The DLNA renderer keeps two seconds of the picture in its memory: after the slow
-time it has to come back to that.
+The receiver is an AirPlay one; `SINK=cast`, `SINK=dlna` and `SINK=miracast` choose
+the others. The DLNA renderer keeps two seconds of the picture in its memory:
+after the slow time it has to come back to that.
 
 Google Cast receivers play files with the code of Chrome, so desktop Chrome
 shows whether it takes what they get. This prints a URL for it that works for

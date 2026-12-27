@@ -87,6 +87,7 @@ pub struct Wish {
 /// The H.264 profiles that receivers are told apart by, the lesser first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Profile {
+    /// For the simplest decoders: also with a single slice in each picture.
     ConstrainedBaseline,
     High,
 }

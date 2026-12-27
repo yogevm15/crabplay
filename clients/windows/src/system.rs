@@ -1,6 +1,6 @@
 //! What the window library does not offer: the file dialog, the clipboard,
-//! the window's icon and place in the task bar, the user's preferences, and
-//! installing ffmpeg.
+//! the window's icon and place in the task bar, the user's preferences,
+//! Windows' own wireless displays, and installing ffmpeg.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -29,13 +29,13 @@ use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, SIGDN_FILESYSPATH,
+    FileOpenDialog, IFileOpenDialog, ShellExecuteW, FOS_FORCEFILESYSTEM, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     FlashWindowEx, GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, LoadImageW,
     SendMessageW, SetWindowLongPtrW, SystemParametersInfoW, FLASHWINFO, FLASHW_TIMERNOFG,
     FLASHW_TRAY, GWL_EXSTYLE, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, SM_CXICON,
-    SM_CXSMICON, SPI_GETHIGHCONTRAST, WM_SETICON, WS_EX_LAYOUTRTL,
+    SM_CXSMICON, SPI_GETHIGHCONTRAST, SW_SHOWNORMAL, WM_SETICON, WS_EX_LAYOUTRTL,
 };
 use windows::UI::ViewManagement::UISettings;
 
@@ -249,6 +249,19 @@ fn high_contrast() -> bool {
         SystemParametersInfoW(SPI_GETHIGHCONTRAST, size, to, Default::default())
     };
     got.is_ok() && info.dwFlags.contains(HCF_HIGHCONTRASTON)
+}
+
+/// Opens Windows' own panel for wireless displays, as Win+K does. It mirrors
+/// the whole screen to Miracast receivers that are not on the network, to
+/// which Windows lets no other program send. False if it does not open: tell
+/// the user the keys.
+pub fn open_wireless_displays() -> bool {
+    // Not documented, but Windows' own settings use it.
+    const PANEL: PCWSTR = w!("ms-settings-connectabledevices:devicediscovery");
+    // SAFETY: the strings are constants.
+    let result = unsafe { ShellExecuteW(None, w!("open"), PANEL, None, None, SW_SHOWNORMAL) };
+    // Up to 32 are errors.
+    result.0 as usize > 32
 }
 
 /// Adds the directories to this program's `PATH` that were added to the

@@ -140,17 +140,14 @@ struct Shared {
 }
 
 impl Shared {
-    /// Whether `from` is the receiver, or belongs to it. A TV may have several
-    /// addresses, for Ethernet and Wi-Fi, and not use the one it was found
-    /// at. The speakers of a Google Cast group may fetch on their own; nobody
-    /// says which they are, only that they are on the same network.
+    /// Whether `from` is the receiver, or belongs to it. The speakers of a
+    /// Google Cast group may fetch on their own; nobody says which they are,
+    /// only that they are on the same network.
     fn knows(&self, from: IpAddr) -> bool {
         let found = self.receiver.receiver.as_ref();
         let group = self.receiver.protocol == Protocol::Cast
             && found.is_some_and(|r| r.cast.as_ref().is_some_and(|c| c.group));
-        from == self.receiver.addr.ip()
-            || found.is_some_and(|r| r.addrs().contains(&from))
-            || group && iface::is_neighbour(self.addr.ip(), from)
+        self.receiver.is_at(from) || group && iface::is_neighbour(self.addr.ip(), from)
     }
 
     fn resources(&self) -> MutexGuard<'_, HashMap<String, Arc<Resource>>> {

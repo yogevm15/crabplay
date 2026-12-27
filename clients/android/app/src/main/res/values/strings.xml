@@ -110,6 +110,21 @@
     <string name="error_locked_text">Android doesn’t allow sharing a locked phone. The screen stays on by itself while you share it.</string>
     <string name="error_not_captured">Your screen can’t be shared</string>
     <string name="error_not_captured_text">Try again, and allow it when Android asks.</string>
+    <!-- Of a Miracast receiver that is not on the network, but reached by Wi-Fi Direct. -->
+    <string name="error_wifi_off">Wi-Fi is off</string>
+    <string name="error_wifi_off_text">Turn it on to reach %1$s, then try again.</string>
+    <string name="error_not_permitted">CrabPlay can’t look for nearby devices</string>
+    <string name="error_not_permitted_text">Allow it in Android’s settings for this app, then try again.</string>
+    <string name="error_location_off">Location is off</string>
+    <string name="error_location_off_text">This Android version only finds nearby devices while it’s on. Turn it on, then try again.</string>
+    <string name="error_shizuku">%1$s needs Shizuku</string>
+    <string name="error_shizuku_text">Android doesn’t let apps connect to Miracast receivers that aren’t on your network. The free app Shizuku can allow it: install it, start it, and allow CrabPlay there. It has to be started again after the phone restarts.</string>
+    <string name="error_android">This phone can’t reach %1$s</string>
+    <string name="error_android_text">Miracast without a network needs Android 14 or later. Connect the receiver to your Wi-Fi network, or use another one.</string>
+    <string name="error_direct_busy">Wi-Fi Direct is in use</string>
+    <string name="error_direct_busy_text">This phone is connected to another device that way. Disconnect it in the Wi-Fi settings, then try again.</string>
+    <string name="error_direct">Couldn’t connect to %1$s</string>
+    <string name="error_direct_text">If it asks, allow this phone there. If it doesn’t, turn it off and on, then try again.</string>
     <string name="error_other">Something went wrong</string>
     <string name="error_other_text">Try again. If it keeps happening, see the details.</string>
 

@@ -130,11 +130,13 @@ impl BuiltinInput {
     }
 
     /// The generated test pattern at the plan's size and rate, with a
-    /// beep at `sample_rate` (stereo) when `audio`.
+    /// beep at `sample_rate` (stereo) when `audio`. `threads`: as in
+    /// [`BuiltinOptions`].
     pub fn test_pattern(
         video_out: VideoOut,
         sample_rate: u32,
         audio: bool,
+        threads: u32,
         stop: Stop,
     ) -> Result<Self> {
         let pattern = TestPattern::new(video_out.size, video_out.fps, sample_rate, stop.clone())?;
@@ -149,7 +151,7 @@ impl BuiltinInput {
                 sample_rate,
                 channels: 2,
             }),
-            threads: 0,
+            threads,
         };
         BuiltinInput::start(pattern, opts, "test pattern", stop)
     }
@@ -1016,7 +1018,7 @@ pub(crate) mod tests {
             bitrate_kbps: 500,
             gop: 30,
         };
-        let input = BuiltinInput::test_pattern(out, 48_000, false, never()).unwrap();
+        let input = BuiltinInput::test_pattern(out, 48_000, false, 0, never()).unwrap();
         // The first frame is number 0, or a later one on a machine that
         // is slow to start.
         let c = assert_on_schedule(input, 15, None, None);
@@ -1070,7 +1072,7 @@ pub(crate) mod tests {
             bitrate_kbps: 500,
             gop: 30,
         };
-        let mut input = BuiltinInput::test_pattern(out, 44_100, true, soon.clone()).unwrap();
+        let mut input = BuiltinInput::test_pattern(out, 44_100, true, 0, soon.clone()).unwrap();
         // Pull until the frame at media time 0.5 s (45000 ticks) arrives.
         let t0 = Instant::now();
         let mut video = Vec::new();
@@ -1142,7 +1144,7 @@ pub(crate) mod tests {
             bitrate_kbps: 100,
             gop: 0,
         };
-        let input = BuiltinInput::test_pattern(out, 48_000, true, never()).unwrap();
+        let input = BuiltinInput::test_pattern(out, 48_000, true, 0, never()).unwrap();
         let counters = Arc::downgrade(&input.counters);
         drop(input);
         let until = Instant::now() + Duration::from_secs(20);

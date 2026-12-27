@@ -9,6 +9,7 @@ use super::Stopper;
 use crate::ctx::Ctx;
 use crate::error::{Error, Result};
 use crate::events::{Event, PinRequest};
+use crate::net::direct::{Direct, DirectLink};
 use crate::net::discover::DeviceInfo;
 use crate::net::target::Wanted;
 use crate::opts::{FileOptions, InputSpec, PlayOptions, RawAudioSpec, RawVideoSpec, Size};
@@ -174,6 +175,7 @@ pub struct Options {
     pub(crate) on_event: Option<Arc<Mutex<EventFn>>>,
     pub(crate) stopper: Option<Stopper>,
     pub(crate) remote: Remote,
+    pub(crate) direct: Option<Direct>,
 }
 
 impl std::fmt::Debug for Options {
@@ -223,6 +225,7 @@ impl Options {
             on_event: None,
             stopper: None,
             remote: Remote::new(),
+            direct: None,
         }
     }
 
@@ -388,6 +391,13 @@ impl Options {
         self
     }
 
+    /// Lets the session join Miracast receivers by Wi-Fi Direct, which is the
+    /// only way to those from [`Discovery::set_direct`](crate::Discovery::set_direct).
+    pub fn direct(mut self, link: impl DirectLink + 'static) -> Self {
+        self.direct = Some(Direct::new(link));
+        self
+    }
+
     // -----------------------------------------------------------------
     // To the internal options
 
@@ -396,6 +406,7 @@ impl Options {
         if let Some(s) = &self.stopper {
             ctx.stop = s.0.clone();
         }
+        ctx.direct = self.direct.clone();
         ctx
     }
 

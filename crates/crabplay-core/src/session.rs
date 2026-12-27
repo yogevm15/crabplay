@@ -964,8 +964,13 @@ fn open_input(
                 bitrate_kbps: plan.video.bitrate_kbps,
                 gop: plan.video.gop,
             };
+            // Each thread makes a slice.
+            let threads = match plan.video.profile {
+                Profile::ConstrainedBaseline => 1,
+                Profile::High => opts.threads.min(u32::MAX as usize) as u32,
+            };
             let i = if opts.input == InputSpec::TestPattern {
-                BuiltinInput::test_pattern(out, 44_100, sound.is_some(), stop.clone())?
+                BuiltinInput::test_pattern(out, 44_100, sound.is_some(), threads, stop.clone())?
             } else {
                 let video_in = opts
                     .raw_video
@@ -977,7 +982,7 @@ fn open_input(
                         video_in,
                         video_out: out,
                         audio: program_sound(),
-                        threads: opts.threads.min(u32::MAX as usize) as u32,
+                        threads,
                     },
                     stop.clone(),
                 )?

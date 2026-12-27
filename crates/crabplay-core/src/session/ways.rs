@@ -8,6 +8,7 @@
 //! that the user sees, when none does.
 
 use std::fmt;
+use std::net::SocketAddr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::ctx::Ctx;
@@ -24,7 +25,7 @@ pub fn connect(t: &Target, wish: &Wish, ctx: &Ctx) -> Result<Box<dyn Sink>> {
         Protocol::AirPlay => crate::airplay::sink::connect_mirror(t, &wish.into(), &ctx.storage),
         Protocol::Cast => crate::cast::connect(t, wish, ctx),
         Protocol::Dlna => crate::dlna::connect(t, wish, ctx),
-        other => Err(unsupported(other)),
+        Protocol::Miracast => crate::miracast::connect(t, wish, ctx),
     }
 }
 
@@ -36,7 +37,9 @@ pub fn connect_player(t: &Target, ctx: &Ctx) -> Result<Box<dyn Player>> {
         )),
         Protocol::Cast => crate::cast::connect_player(t, ctx),
         Protocol::Dlna => crate::dlna::connect_player(t, ctx),
-        other => Err(unsupported(other)),
+        Protocol::Miracast => Err(Error::unsupported(
+            "files are only mirrored to Miracast receivers",
+        )),
     }
 }
 
@@ -48,12 +51,8 @@ pub fn check(t: &Target, ctx: &Ctx) -> Result<()> {
         Protocol::AirPlay => pair::check(t, &mut Store::open(&ctx.storage)?),
         Protocol::Cast => crate::cast::check(t, ctx),
         Protocol::Dlna => crate::dlna::check(t, ctx),
-        other => Err(unsupported(other)),
+        Protocol::Miracast => crate::miracast::check(t, ctx),
     }
-}
-
-fn unsupported(protocol: Protocol) -> Error {
-    Error::unsupported(format!("{protocol} is not supported yet"))
 }
 
 /// What a receiver gets.
@@ -78,8 +77,20 @@ const AIRPLAY: Way = Way {
     how: How::Mirrors,
 };
 
-/// Where Google Cast receivers listen, all but groups.
-const CAST_PORT: u16 = 8009;
+/// What a receiver speaks of which only the address is known: AirPlay, unless
+/// the port is that of Google Cast (all but groups) or Miracast.
+fn protocol_at(addr: &SocketAddr) -> Protocol {
+    match addr.port() {
+        8009 => Protocol::Cast,
+        7250 => Protocol::Miracast,
+        _ => Protocol::AirPlay,
+    }
+}
+
+/// Whether receivers with `protocol` play files by themselves.
+fn plays(protocol: &Protocol) -> bool {
+    matches!(protocol, Protocol::Cast | Protocol::Dlna)
+}
 
 /// For the log and the [`Memory`].
 impl fmt::Display for Way {
@@ -95,7 +106,6 @@ impl fmt::Display for Way {
 /// Every way to send `kind` to `receiver`, the best first. `paired`: with
 /// AirPlay; `chosen`: the only protocol the user wants, if it can do that.
 fn ways(receiver: &Receiver, kind: Kind, paired: bool, chosen: Option<Protocol>) -> Vec<Way> {
-    let plays = |p: &Protocol| matches!(p, Protocol::Cast | Protocol::Dlna);
     let by = |how| move |protocol| Way { protocol, how };
     let mut protocols = receiver.protocols(kind, paired);
     let mut ways: Vec<Way> = Vec::new();
@@ -150,15 +160,13 @@ impl Contact {
     /// about it in `storage`.
     pub fn new(place: Place, kind: Kind, storage: &Storage) -> Contact {
         let ways = match &place {
-            Place::Address(addr) if addr.port() == CAST_PORT => {
-                let protocol = Protocol::Cast;
-                let by = |how| Way { protocol, how };
-                match kind {
-                    Kind::Screen => vec![by(How::Mirrors)],
-                    Kind::Video | Kind::Audio => vec![by(How::Plays), by(How::Mirrors)],
-                }
+            Place::Address(addr) => {
+                let protocol = protocol_at(addr);
+                let file = kind != Kind::Screen && plays(&protocol);
+                let file = file.then_some(How::Plays);
+                let hows = file.into_iter().chain([How::Mirrors]);
+                hows.map(|how| Way { protocol, how }).collect()
             }
-            Place::Address(_) => vec![AIRPLAY],
             Place::Found(receiver) => {
                 let memory = Memory::load(storage);
                 let pairings = stored_pairings(storage);
@@ -336,6 +344,7 @@ mod tests {
         let file = ["cast plays", "cast mirrors"];
         assert_eq!(ways("10.0.0.5:8009", Kind::Video), file);
         assert_eq!(ways("10.0.0.5:8009", Kind::Screen), ["cast mirrors"]);
+        assert_eq!(ways("10.0.0.5:7250", Kind::Video), ["miracast mirrors"]);
         assert_eq!(ways("10.0.0.5:7000", Kind::Video), ["airplay mirrors"]);
     }
 

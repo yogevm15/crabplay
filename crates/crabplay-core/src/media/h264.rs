@@ -162,6 +162,52 @@ pub fn unescape_rbsp(nal: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Puts the emulation prevention bytes back that [`unescape_rbsp`] removed.
+fn escape_rbsp(rbsp: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rbsp.len());
+    let mut zeros = 0;
+    for &b in rbsp {
+        if zeros >= 2 && b <= 3 {
+            out.push(3);
+            zeros = 0;
+        }
+        zeros = if b == 0 { zeros + 1 } else { 0 };
+        out.push(b);
+    }
+    out
+}
+
+/// MSB-first bit writer, for what is only a few bytes long.
+struct Bits(Vec<bool>);
+
+impl Bits {
+    /// The first `n` bits of `data`.
+    fn of(data: &[u8], n: usize) -> Bits {
+        let bits = data.iter().flat_map(|b| (0..8).rev().map(move |i| b >> i));
+        Bits(bits.take(n).map(|b| b & 1 == 1).collect())
+    }
+
+    fn u(&mut self, v: u64, n: u32) -> &mut Self {
+        self.0.extend((0..n).rev().map(|i| (v >> i) & 1 == 1));
+        self
+    }
+
+    fn ue(&mut self, v: u64) -> &mut Self {
+        let len = 64 - (v + 1).leading_zeros();
+        self.u(0, len - 1).u(v + 1, len)
+    }
+
+    /// With the trailing bits of an RBSP.
+    fn bytes(&self) -> Vec<u8> {
+        let mut bits = self.0.clone();
+        bits.push(true);
+        bits.resize(bits.len().next_multiple_of(8), false);
+        bits.chunks(8)
+            .map(|c| c.iter().fold(0u8, |a, &b| (a << 1) | b as u8))
+            .collect()
+    }
+}
+
 /// MSB-first bit reader with Exp-Golomb codes (H.264 §7.2, §9.1).
 struct BitReader<'a> {
     data: &'a [u8],
@@ -233,6 +279,7 @@ pub struct Sps {
     pub separate_colour_plane: bool,
     pub bit_depth_luma: u32,
     pub bit_depth_chroma: u32,
+    pub max_num_ref_frames: u32,
     pub frame_mbs_only: bool,
     /// Display width after cropping.
     pub width: u32,
@@ -255,6 +302,9 @@ pub struct Sps {
     /// `vui_parameters_present_flag`: everything a decoder needs to read
     /// slices. See [`same_decoding`].
     pub bits_before_vui: usize,
+    /// The same before `bitstream_restriction_flag`, the last part of the
+    /// VUI. `None` when there is no VUI, or it does not parse up to there.
+    pub bits_before_restriction: Option<usize>,
 }
 
 /// Profiles whose SPS carries chroma format / bit depth / scaling lists
@@ -354,7 +404,7 @@ pub fn parse_sps(nal: &[u8]) -> Result<Sps> {
             ))
         }
     }
-    let _max_num_ref_frames = br.ue()?;
+    let max_num_ref_frames = br.ue()?;
     let _gaps_in_frame_num_allowed = br.flag()?;
     let width_mbs = br.ue()? as u64 + 1;
     let height_map_units = br.ue()? as u64 + 1;
@@ -396,11 +446,13 @@ pub fn parse_sps(nal: &[u8]) -> Result<Sps> {
         .map_err(|_| Error::malformed("h264 sps: height too large"))?;
     let mut sar = None;
     let bits_before_vui = br.bit;
+    let mut bits_before_restriction = None;
     let (fps, restriction) = if br.flag()? {
         let fps = parse_vui_fps(&mut br, &mut sar)?;
         // The rest of the VUI only adds information; a stream whose tail
         // we cannot read keeps its size and rate.
-        (fps.0, parse_vui_tail(&mut br, fps.1).ok().flatten())
+        let tail = parse_vui_tail(&mut br, fps.1, &mut bits_before_restriction);
+        (fps.0, tail.ok().flatten())
     } else {
         (None, None)
     };
@@ -413,6 +465,7 @@ pub fn parse_sps(nal: &[u8]) -> Result<Sps> {
         separate_colour_plane,
         bit_depth_luma,
         bit_depth_chroma,
+        max_num_ref_frames,
         frame_mbs_only,
         width,
         height,
@@ -421,7 +474,46 @@ pub fn parse_sps(nal: &[u8]) -> Result<Sps> {
         max_dec_frame_buffering: restriction.map(|r| r.1),
         sar,
         bits_before_vui,
+        bits_before_restriction,
     })
+}
+
+/// The SPS `nal` with `level_idc`, and with a VUI that says that no picture
+/// waits for a later one: without it, many decoders hold back as many as they
+/// could store at that level. For streams without B-frames.
+pub fn sps_without_delay(nal: &[u8], level_idc: u8) -> Result<Vec<u8>> {
+    let sps = parse_sps(nal)?;
+    let mut rbsp = unescape_rbsp(nal);
+    // The positions count from behind the NAL header.
+    let header = 8;
+    if sps.max_num_reorder_frames != Some(0) {
+        let has_vui = Bits::of(&rbsp, header + sps.bits_before_vui + 1).0.pop();
+        let mut bits = match (has_vui, sps.bits_before_restriction) {
+            (_, Some(n)) => Bits::of(&rbsp, header + n),
+            // One with nothing in it.
+            (Some(false), _) => {
+                let mut bits = Bits::of(&rbsp, header + sps.bits_before_vui);
+                bits.u(1, 1).u(0, 8);
+                bits
+            }
+            // Nobody knows where it would go.
+            _ => Bits(Vec::new()),
+        };
+        if !bits.0.is_empty() {
+            // The flag, no limits for the motion vectors and sizes, no
+            // reordering, and as many stored pictures as are referred to.
+            bits.u(1, 1).u(1, 1).ue(0).ue(0).ue(15).ue(15).ue(0);
+            bits.ue(sps.max_num_ref_frames.max(1).into());
+            rbsp = bits.bytes();
+        }
+    }
+    if sps.profile_idc == 66 {
+        // What sets Baseline apart from Constrained Baseline, no encoder has
+        // used for years, but not every one says so.
+        rbsp[2] |= 0xc0;
+    }
+    rbsp[3] = level_idc;
+    Ok(escape_rbsp(&rbsp))
 }
 
 /// Whether two SPS NAL units differ at most in their VUI (video
@@ -535,8 +627,12 @@ fn skip_hrd(br: &mut BitReader<'_>) -> Result<()> {
 
 /// Reads the VUI after the timing info: `(max_num_reorder_frames,
 /// max_dec_frame_buffering)` when bitstream_restriction_flag is set
-/// (H.264 E.1.1).
-fn parse_vui_tail(br: &mut BitReader<'_>, at_tail: bool) -> Result<Option<(u32, u32)>> {
+/// (H.264 E.1.1). `flag_at` gets the position of that flag.
+fn parse_vui_tail(
+    br: &mut BitReader<'_>,
+    at_tail: bool,
+    flag_at: &mut Option<usize>,
+) -> Result<Option<(u32, u32)>> {
     if !at_tail {
         return Ok(None);
     }
@@ -552,6 +648,7 @@ fn parse_vui_tail(br: &mut BitReader<'_>, at_tail: bool) -> Result<Option<(u32, 
         br.flag()?; // low_delay_hrd_flag
     }
     br.flag()?; // pic_struct_present_flag
+    *flag_at = Some(br.bit);
     if !br.flag()? {
         return Ok(None);
     }
@@ -836,6 +933,47 @@ mod tests {
     }
 
     #[test]
+    fn a_decoder_need_not_wait_for_later_pictures() {
+        let mut unchanged = 0;
+        for file in ["h264/sps.txt", "h264/reorder.txt"] {
+            for b in vectors::load(file) {
+                let (name, nal) = (b.name(), b.hex("sps"));
+                let before = parse_sps(&nal).unwrap();
+                let level = before.level_idc;
+                let new = sps_without_delay(&nal, level).unwrap();
+                let after = parse_sps(&new).unwrap();
+                assert_eq!(after.max_num_reorder_frames, Some(0), "{name}");
+                assert!(after.max_dec_frame_buffering >= Some(after.max_num_ref_frames));
+                // The rest is as it was.
+                let rest = |sps: &Sps| (sps.width, sps.height, sps.fps, sps.sar);
+                assert_eq!(rest(&after), rest(&before), "{name}");
+                assert_eq!(after.bits_before_vui, before.bits_before_vui);
+                if before.profile_idc != 66 {
+                    assert!(same_decoding(&nal, &new), "{name}");
+                }
+                unchanged += u32::from(nal == new);
+                let other = parse_sps(&sps_without_delay(&nal, 42).unwrap()).unwrap();
+                assert_eq!((other.level_idc, rest(&other)), (42, rest(&before)));
+            }
+        }
+        assert!(unchanged > 0);
+
+        // Baseline without a VUI: 1280x720, two reference frames.
+        let mut b = Bits(Vec::new());
+        b.u(0x67, 8).u(66, 8).u(0, 8).u(31, 8).ue(0);
+        b.ue(0).ue(2).ue(2).u(0, 1).ue(79).ue(44).u(1, 1).u(1, 1);
+        b.u(0, 1).u(0, 1);
+        let sps = parse_sps(&sps_without_delay(&b.bytes(), 32).unwrap()).unwrap();
+        assert_eq!((sps.width, sps.height), (1280, 720));
+        assert_eq!((sps.level_idc, sps.constraint_flags), (32, 0xc0));
+        assert_eq!(sps.max_num_reorder_frames, Some(0));
+        assert_eq!(sps.max_dec_frame_buffering, Some(2));
+        for n in 0..b.bytes().len() {
+            let _ = sps_without_delay(&b.bytes()[..n], 32);
+        }
+    }
+
+    #[test]
     fn avcc_truncated_never_panics() {
         let raw = vectors::load("h264/sps.txt")[0].hex("avcc");
         for n in 0..raw.len() {
@@ -894,38 +1032,18 @@ mod tests {
             unescape_rbsp(&[0, 0, 3, 1, 0, 0, 3, 0, 0, 3]),
             [0, 0, 1, 0, 0, 0, 0]
         );
+        let plain = [0, 0, 1, 0, 0, 0, 0, 0, 3, 5];
+        assert_eq!(escape_rbsp(&plain), [0, 0, 3, 1, 0, 0, 3, 0, 0, 3, 0, 3, 5]);
+        assert_eq!(unescape_rbsp(&escape_rbsp(&plain)), plain);
     }
 
-    /// MSB-first bit writer for synthetic SPS tests.
-    struct Bits(Vec<bool>);
-
     impl Bits {
-        fn u(&mut self, v: u64, n: u32) -> &mut Self {
-            for i in (0..n).rev() {
-                self.0.push((v >> i) & 1 == 1);
-            }
-            self
-        }
-        fn ue(&mut self, v: u64) -> &mut Self {
-            let len = 64 - (v + 1).leading_zeros();
-            self.u(0, len - 1).u(v + 1, len)
-        }
         fn se(&mut self, v: i64) -> &mut Self {
             self.ue(if v > 0 {
                 2 * v as u64 - 1
             } else {
                 (-2 * v) as u64
             })
-        }
-        fn bytes(&self) -> Vec<u8> {
-            let mut bits = self.0.clone();
-            bits.push(true);
-            while !bits.len().is_multiple_of(8) {
-                bits.push(false);
-            }
-            bits.chunks(8)
-                .map(|c| c.iter().fold(0u8, |a, &b| (a << 1) | b as u8))
-                .collect()
         }
     }
 

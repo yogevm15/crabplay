@@ -38,7 +38,6 @@ pub enum Sound {
     /// An AAC-LC frame with its ADTS header.
     Aac,
     /// Miracast's LPCM: 480 stereo samples at 48 kHz, 16 bits, big-endian.
-    #[cfg_attr(not(test), expect(dead_code, reason = "Miracast is not there yet"))]
     Lpcm,
 }
 
@@ -48,7 +47,6 @@ pub enum Pcr {
     /// Into the first packet of each picture, as most streams have it.
     WithVideo,
     /// Into packets of its own, as Miracast wants it.
-    #[cfg_attr(not(test), expect(dead_code, reason = "Miracast is not there yet"))]
     Alone,
 }
 

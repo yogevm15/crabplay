@@ -53,6 +53,11 @@ class Preferences(context: Context) {
         get() = store.getString("address", null)
         set(value) = store.edit { putString("address", value) }
 
+    /** The Wi-Fi Direct addresses of receivers that only join a group of the phone's own. */
+    var groupOwners: Set<String>
+        get() = store.getStringSet("groupOwners", null).orEmpty()
+        set(value) = store.edit { putStringSet("groupOwners", value) }
+
     /** Permissions the user knows the reason for. */
     var explained: Set<String>
         get() = store.getStringSet("explained", null).orEmpty()

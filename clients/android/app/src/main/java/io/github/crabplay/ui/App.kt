@@ -15,6 +15,8 @@ import androidx.navigation3.ui.NavDisplay
 import io.github.crabplay.Home
 import io.github.crabplay.Job
 import io.github.crabplay.Media
+import io.github.crabplay.Nearby
+import io.github.crabplay.Obstacle
 import io.github.crabplay.Options
 import io.github.crabplay.Receiver
 import io.github.crabplay.State
@@ -36,6 +38,12 @@ interface AppActions {
     fun dismiss()
     fun setOptions(options: Options)
     fun allowSound()
+    /** Also looks for Miracast receivers that are not on the network ([Home.nearby]), or no longer. */
+    fun lookNearby(on: Boolean)
+    /** Takes the user to where [obstacle] can be removed. */
+    fun remove(obstacle: Obstacle)
+    /** Opens the phone's own screen mirroring ([Nearby.builtIn]). */
+    fun openBuiltIn()
 }
 
 private enum class Screen { HOME, PICKER, SETTINGS, SESSION }
