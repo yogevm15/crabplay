@@ -1,12 +1,12 @@
 [Desktop Entry]
 Name=CrabPlay
-GenericName=AirPlay Sender
-Comment=Share your screen and play videos and music on a TV
+GenericName=Screen Sharing
+Comment=Share your screen and play videos and music on TVs and speakers
 Exec=crabplay-gnome %f
 Icon=io.github.crabplay.Gnome
 Terminal=false
 Type=Application
 Categories=AudioVideo;Video;GTK;GNOME;
-Keywords=airplay;mirror;cast;tv;screen;share;stream;
+Keywords=airplay;chromecast;google cast;miracast;dlna;mirror;cast;tv;speaker;screen;share;stream;
 MimeType=video/mp4;video/x-matroska;video/webm;video/quicktime;video/x-msvideo;video/mpeg;video/mp2t;video/ogg;video/x-flv;video/x-ms-wmv;video/3gpp;audio/mpeg;audio/mp4;audio/flac;audio/ogg;audio/x-vorbis+ogg;audio/x-opus+ogg;audio/x-wav;audio/vnd.wave;audio/aac;audio/x-aiff;audio/x-ms-wma;application/ogg;application/mxf;application/vnd.ms-asf;application/vnd.rn-realmedia;
 StartupNotify=true

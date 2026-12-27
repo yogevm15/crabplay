@@ -37,9 +37,9 @@ pub struct Added {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
-    /// The [id](crate::model::Receiver::id) of the receiver used last. It
-    /// used to be the name.
-    pub receiver: Option<String>,
+    /// The [ids](crate::model::Receiver::ids) of the receiver used last. Once
+    /// there was only one, before that the name.
+    pub receiver: Vec<String>,
     pub added: Vec<Added>,
     /// One of [`SIZES`]; `None` leaves it to the input and the receiver.
     pub size: Option<(u32, u32)>,
@@ -58,7 +58,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Settings {
         Settings {
-            receiver: None,
+            receiver: Vec::new(),
             added: Vec::new(),
             size: None,
             fps: 60,
@@ -110,7 +110,10 @@ impl Settings {
         let size = text("resolution");
         let names = text("address-names").unwrap_or_default();
         Settings {
-            receiver: text("receiver"),
+            receiver: text("receiver")
+                .iter()
+                .flat_map(|ids| ids.split('\n').map(str::to_owned))
+                .collect(),
             added: text("addresses")
                 .unwrap_or_default()
                 .split_whitespace()
@@ -142,8 +145,8 @@ impl Settings {
 
     fn to_keys(&self) -> glib::KeyFile {
         let keys = glib::KeyFile::new();
-        if let Some(r) = &self.receiver {
-            keys.set_string(OPTIONS, "receiver", r);
+        if !self.receiver.is_empty() {
+            keys.set_string(OPTIONS, "receiver", &self.receiver.join("\n"));
         }
         if !self.added.is_empty() {
             let addresses: Vec<&str> = self.added.iter().map(|a| a.address.as_str()).collect();
@@ -188,7 +191,10 @@ mod tests {
     #[test]
     fn survive_the_file() {
         let s = Settings {
-            receiver: Some("Tom's TV; [2] = \"näh\"\n ".into()),
+            receiver: vec![
+                "airplay:Tom's TV; [2] = \"näh\" ".into(),
+                "AA:BB:CC:00:00:01".into(),
+            ],
             added: vec![
                 Added {
                     address: "192.168.1.20".into(),
@@ -226,7 +232,7 @@ mod tests {
              sound=false\nask-what-to-share=true\nhardware-encoding=false\n",
         );
         let expected = Settings {
-            receiver: Some("Bedroom".into()),
+            receiver: vec!["Bedroom".into()],
             added: vec![Added {
                 address: "10.0.0.7".into(),
                 name: None,

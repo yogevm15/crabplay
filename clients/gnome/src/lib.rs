@@ -1,5 +1,5 @@
 //! CrabPlay for GNOME: share the screen (through the desktop's
-//! screen-sharing portal), play videos and music on an AirPlay receiver.
+//! screen-sharing portal), play videos and music on TVs and speakers.
 //! GTK 4 + libadwaita on top of `crabplay-core`.
 //!
 //! [`model`] says what there is to show, [`ui`] shows it and turns clicks
@@ -12,6 +12,7 @@
 pub mod app;
 mod i18n;
 pub mod model;
+mod mpris;
 pub mod settings;
 pub mod ui;
 

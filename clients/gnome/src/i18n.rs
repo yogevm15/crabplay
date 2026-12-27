@@ -21,3 +21,8 @@ pub fn init() {
 pub fn gettext_with(template: &str, value: &str) -> String {
     gettext(template).replacen("{}", value, 1)
 }
+
+/// The translation for `n`, with that for its `{}`.
+pub fn ngettext_with(one: &str, several: &str, n: u32) -> String {
+    gettextrs::ngettext(one, several, n).replacen("{}", &n.to_string(), 1)
+}

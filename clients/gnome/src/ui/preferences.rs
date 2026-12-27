@@ -30,6 +30,7 @@ pub fn preferences(settings: &Shared) -> adw::PreferencesDialog {
         |s, size| s.size = size,
     );
 
+    size.set_subtitle(&gettext("Automatic keeps the full quality of files"));
     let names = LATENCIES.map(|ms| match ms {
         0 => gettext("Automatic"),
         100 => gettext("Shortest (0.1 s)"),

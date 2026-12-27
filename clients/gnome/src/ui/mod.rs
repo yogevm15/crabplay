@@ -3,6 +3,7 @@
 
 pub mod dialogs;
 mod home;
+mod player;
 mod preferences;
 mod session;
 
@@ -19,15 +20,19 @@ use session::SessionView;
 pub use preferences::preferences;
 
 /// What the views' buttons, the menu and the shortcuts do, with the keys for
-/// it. `win.receiver` (stateful) and `win.remove-address` take a name, so
-/// they are not here.
-pub const ACTIONS: [(&str, &str); 12] = [
+/// it. Not here: `win.receiver` (stateful), `win.choose-method` and
+/// `win.remove-address`, which take a receiver, `win.seek`, which takes a time
+/// in seconds, and the switch `win.look-nearby`.
+pub const ACTIONS: [(&str, &str); 15] = [
     ("win.share-screen", "<Control>s"),
     ("win.play-video", "<Control>o"),
     ("win.play-music", "<Control>m"),
     ("win.play-file", ""),
     ("win.discard-file", ""),
     ("win.add-address", "<Control>l"),
+    ("win.play-pause", "space"),
+    ("win.skip-back", "Left"),
+    ("win.skip-forward", "Right"),
     ("win.stop", "<Control>period"),
     ("win.try-again", "<Control>r"),
     ("win.copy-details", ""),
@@ -98,12 +103,12 @@ impl Window {
     /// Draws the state: the session if there is one, else home.
     pub fn show(&self, home: &Home, session: Option<&Session>) {
         self.home.show(home);
-        self.drop_page.set_title(&if home.selected().is_some() {
+        self.drop_page.set_title(&if home.chosen.is_some() {
             gettext("Drop to Play")
         } else {
             gettext("Drop to Choose Where to Play")
         });
-        let shown = self.shows_session();
+        let (shown, had_player) = (self.shows_session(), self.session.has_player());
         match session {
             Some(session) => {
                 let was_over = self.session.page.can_pop();
@@ -112,7 +117,9 @@ impl Window {
                     self.dismiss_toast();
                     self.navigation.push(&self.session.page);
                 }
-                if !shown || was_over != session.is_over() {
+                let changed =
+                    was_over != session.is_over() || had_player != self.session.has_player();
+                if !shown || changed {
                     self.session.focus(session);
                 }
             }

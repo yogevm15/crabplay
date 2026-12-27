@@ -4,23 +4,35 @@
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>Apache-2.0 AND LGPL-3.0-or-later</project_license>
   <name>CrabPlay</name>
-  <summary>Play your screen and files on a TV</summary>
+  <summary>Play your screen and files on TVs and speakers</summary>
   <developer id="io.github.crabplay">
     <name>The CrabPlay contributors</name>
   </developer>
   <description>
     <p>
-      Share your screen, watch a video or listen to music on a TV that
-      supports AirPlay. TVs on your network appear by themselves: choose one,
-      then what to play.
+      Share your screen and watch videos on a TV, or listen to music on a
+      speaker. The TVs and speakers on your network appear by themselves: choose
+      one, then what to play. CrabPlay finds out how to talk to it.
     </p>
     <ul>
       <li>Shares a screen or a window, with its sound</li>
-      <li>Plays most video and music files</li>
+      <li>Plays most video and music files, with pause and seek on most TVs</li>
       <li>Keeps a shared screen smooth when the network gets slow</li>
       <li>Pairs with TVs that ask for a PIN</li>
+      <li>Finds TVs nearby that are not on your network, if your Wi-Fi card can</li>
     </ul>
+    <p>
+      It works with TVs, dongles and speakers that support AirPlay, Google Cast,
+      Miracast or DLNA.
+    </p>
   </description>
+  <keywords>
+    <keyword>AirPlay</keyword>
+    <keyword>Chromecast</keyword>
+    <keyword>Google Cast</keyword>
+    <keyword>Miracast</keyword>
+    <keyword>DLNA</keyword>
+  </keywords>
   <branding>
     <color type="primary" scheme_preference="light">#ffb39a</color>
     <color type="primary" scheme_preference="dark">#8f2530</color>

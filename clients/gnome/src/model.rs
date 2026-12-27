@@ -1,13 +1,17 @@
 //! What the window shows, without GTK and without a network: the views only
 //! draw it, so every state can be tested and looked at.
 
+mod session;
+
+use std::collections::HashMap;
 use std::path::PathBuf;
 
-use crabplay_client::{Failure, Msg, Rates, Reason};
-use crabplay_core::{Device, Kind};
+use crabplay_core::{Device, Kind, Need, Protocol};
 
 use crate::i18n::{gettext, gettext_with};
 use crate::settings::Added;
+
+pub use session::{explain, Health, Phase, Session};
 
 /// What to send to a receiver.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +47,14 @@ impl Media {
         }
     }
 
+    pub fn kind(&self) -> Kind {
+        match self {
+            Media::Screen => Kind::Screen,
+            Media::Video(_) => Kind::Video,
+            Media::Music(_) => Kind::Audio,
+        }
+    }
+
     pub fn title(&self) -> String {
         match self {
             Media::Screen => gettext("Sharing Your Screen"),
@@ -54,352 +66,391 @@ impl Media {
     }
 }
 
+/// How a receiver takes one [`Kind`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Way {
+    /// The protocols it has for it, the best first.
+    pub protocols: Vec<Protocol>,
+    /// What it asks for before.
+    pub need: Option<Need>,
+}
+
 /// One the user can choose.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Receiver {
     /// What it is known by, on the network and in the settings: the
     /// [`id`](Receiver::id) and what else may have been remembered.
     pub ids: Vec<String>,
     pub name: String,
-    /// It has a PIN, and is not paired yet.
-    pub needs_pin: bool,
+    pub screen: Way,
+    pub video: Way,
+    pub music: Way,
+    /// The protocol the user wants for it.
+    pub chosen: Option<Protocol>,
     /// Not found on the network, but added by the user.
     pub address: Option<String>,
+    /// It does not answer now.
+    pub away: bool,
 }
 
 impl Receiver {
-    /// `None` if it takes no pictures.
+    /// `None` if it takes nothing.
     pub fn found(device: &Device) -> Option<Receiver> {
-        if device.protocols(Kind::Video).is_empty() {
-            return None;
-        }
-        Some(Receiver {
+        let way = |kind| Way {
+            protocols: device.protocols(kind),
+            need: device.needs(kind),
+        };
+        let receiver = Receiver {
             ids: device.ids(),
             name: device.name.clone(),
-            // Some announce that they show a PIN as a password.
-            needs_pin: device.needs(Kind::Video).is_some(),
-            address: None,
-        })
+            screen: way(Kind::Screen),
+            video: way(Kind::Video),
+            music: way(Kind::Audio),
+            chosen: device.chosen(),
+            ..Receiver::default()
+        };
+        Some(receiver).filter(|r| !r.methods().is_empty())
     }
 
-    /// What it is chosen and remembered by.
+    /// One the user added, with the `answer` from its address: `None` as long
+    /// as nobody asked, `Some(None)` if there was none.
+    fn added(added: &Added, answer: Option<&Option<Device>>) -> Receiver {
+        let device = answer.and_then(Option::as_ref);
+        let found = device.and_then(Receiver::found).unwrap_or_default();
+        let ids = std::iter::once(added.address.clone()).chain(found.ids);
+        Receiver {
+            ids: ids.collect(),
+            name: added.name.as_ref().unwrap_or(&added.address).clone(),
+            address: Some(added.address.clone()),
+            away: answer.is_some_and(Option::is_none),
+            ..found
+        }
+    }
+
+    /// What it is chosen by.
     pub fn id(&self) -> &str {
         &self.ids[0]
     }
 
-    /// Whether `id` is, or once was, its [`id`](Receiver::id).
-    fn is(&self, id: &str) -> bool {
-        self.ids.iter().any(|i| i == id)
+    /// Whether this is the one with the `ids`, maybe with other protocols than
+    /// before. Not any of them will do: two programs on one computer can share
+    /// the later ones, which older versions saved.
+    pub fn is(&self, ids: &[String]) -> bool {
+        ids.first().is_some_and(|id| self.ids.contains(id)) || ids.contains(&self.ids[0])
+    }
+
+    fn way(&self, kind: Kind) -> &Way {
+        match kind {
+            Kind::Screen => &self.screen,
+            Kind::Video => &self.video,
+            Kind::Audio => &self.music,
+        }
+    }
+
+    /// The protocols it has for anything.
+    pub fn methods(&self) -> Vec<Protocol> {
+        let ways = [&self.screen, &self.video, &self.music];
+        let has = |p: &Protocol| ways.iter().any(|way| way.protocols.contains(p));
+        use Protocol::*;
+        [AirPlay, Cast, Miracast, Dlna]
+            .into_iter()
+            .filter(has)
+            .collect()
+    }
+
+    /// Whether it takes `kind`. One that has not said what it speaks may.
+    pub fn takes(&self, kind: Kind) -> bool {
+        !self.way(kind).protocols.is_empty() || self.methods().is_empty()
+    }
+
+    /// The one the user chose, if there is a choice now.
+    pub fn choice(&self) -> Option<Protocol> {
+        let methods = self.methods();
+        self.chosen
+            .filter(|chosen| methods.len() > 1 && methods.contains(chosen))
+    }
+
+    /// The protocol for `kind`, as far as is known before it is tried.
+    pub fn method(&self, kind: Kind) -> Option<Protocol> {
+        let protocols = &self.way(kind).protocols;
+        let chosen = self.chosen.filter(|p| protocols.contains(p));
+        chosen.or(protocols.first().copied())
+    }
+
+    /// The one thing to know before choosing it, for `file` if there is one.
+    pub fn hint(&self, file: Option<&Media>) -> Option<String> {
+        // Some announce that they show a PIN as a password.
+        let pin = |kind| matches!(self.way(kind).need, Some(Need::Pin | Need::Password));
+        let direct = |kind| self.way(kind).need == Some(Need::WifiDirect);
+        let kind = file.map_or(Kind::Screen, Media::kind);
+        if self.away {
+            Some(gettext("Not found right now"))
+        } else if !self.takes(Kind::Screen) && !self.takes(Kind::Video) {
+            Some(gettext("Music only"))
+        } else if pin(kind) && (file.is_some() || pin(Kind::Video)) {
+            Some(gettext("Needs a PIN"))
+        } else if pin(kind) {
+            Some(gettext("Needs a PIN for the screen"))
+        } else if let Some(chosen) = self.choice() {
+            Some(gettext_with("Using {}", &chosen.to_string()))
+        } else if direct(kind) {
+            Some(gettext("Nearby, not on your network"))
+        } else if file.is_none() && self.method(Kind::Screen) == Some(Protocol::Dlna) {
+            Some(gettext("Screen several seconds behind"))
+        } else {
+            None
+        }
+    }
+
+    /// What `method` is good at, and what not.
+    pub fn trade_off(&self, method: Protocol) -> String {
+        match method {
+            _ if !self.takes(Kind::Screen) => gettext("It plays the music by itself."),
+            Protocol::AirPlay => gettext("Smooth. Some TVs ask for a PIN once."),
+            Protocol::Cast => gettext("No PIN. The TV plays files by itself."),
+            Protocol::Miracast => gettext("Little delay. The TV may ask you to allow it."),
+            Protocol::Dlna => {
+                gettext("The TV plays files by itself. The screen is several seconds behind.")
+            }
+        }
     }
 }
 
-/// The receivers that take pictures, by name, then the `added` ones.
-pub fn receivers(found: &[Device], added: &[Added]) -> Vec<Receiver> {
-    let mut list: Vec<Receiver> = found.iter().filter_map(Receiver::found).collect();
-    list.sort_by_cached_key(|r| r.name.to_lowercase());
-    list.extend(added.iter().map(|a| Receiver {
-        ids: vec![a.address.clone()],
-        name: a.name.as_ref().unwrap_or(&a.address).clone(),
-        needs_pin: false,
-        address: Some(a.address.clone()),
-    }));
+/// The receivers that were `found`, by name, then the `added` ones, as far as
+/// these gave `answers`.
+pub fn receivers(
+    found: &[Device],
+    added: &[Added],
+    answers: &HashMap<String, Option<Device>>,
+) -> Vec<Receiver> {
+    let found = found.iter().filter_map(Receiver::found);
+    let added = added
+        .iter()
+        .map(|a| Receiver::added(a, answers.get(&a.address)));
+    let mut list: Vec<Receiver> = found.chain(added).collect();
+    sort(&mut list);
     list
+}
+
+fn sort(receivers: &mut [Receiver]) {
+    receivers.sort_by_cached_key(|r| (r.address.is_some(), r.name.to_lowercase()));
 }
 
 /// Choosing between the three actions, and where they go.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Home {
     pub receivers: Vec<Receiver>,
-    /// The [id](Receiver::id) of the one to play on, which may be away.
-    pub chosen: Option<String>,
+    /// The one to play on, as it was when last seen.
+    pub chosen: Option<Receiver>,
     /// The search takes long enough to say what may be wrong.
     pub help: bool,
+    /// Whether to look for receivers by Wi-Fi Direct, if this computer can.
+    pub nearby: Option<bool>,
     /// A file the user opened: it only needs a receiver.
     pub file: Option<Media>,
 }
 
 impl Home {
-    pub fn selected(&self) -> Option<&Receiver> {
-        let chosen = self.chosen.as_deref()?;
-        self.receivers.iter().find(|r| r.is(chosen))
+    /// Takes the receivers that are there now. The chosen one stays when it
+    /// goes away: another one would show the screen on a TV nobody looked at.
+    pub fn update(&mut self, receivers: Vec<Receiver>) {
+        self.receivers = receivers;
+        let Some(chosen) = &mut self.chosen else {
+            return;
+        };
+        if let Some(now) = self.receivers.iter().find(|r| r.is(&chosen.ids)) {
+            *chosen = now.clone();
+        } else if chosen.address.is_some() {
+            // The user removed it.
+            self.chosen = None;
+        } else {
+            chosen.away = true;
+            self.receivers.push(chosen.clone());
+            sort(&mut self.receivers);
+        }
     }
 
-    /// Chooses for the user where that is clear: the `last` one used, or the
-    /// only one. Never again once there was a choice, even if that receiver
-    /// goes away: the screen would show on a TV nobody looked at.
-    pub fn preselect(&mut self, last: Option<&str>) {
+    /// Chooses for the user where that is clear: the `last` one used, by its
+    /// ids, or the only one. Never again once there was a choice.
+    pub fn preselect(&mut self, last: &[String]) {
         if self.chosen.is_some() {
             return;
         }
-        let known = last.filter(|last| self.receivers.iter().any(|r| r.is(last)));
+        let known = self.receivers.iter().find(|r| r.is(last));
         let chosen = match self.receivers.as_slice() {
             _ if known.is_some() => known,
             // The last one gets some time to answer first.
-            [only] if last.is_none() || self.help => Some(only.id()),
+            [only] if last.is_empty() || self.help => Some(only),
             _ => None,
         };
-        self.chosen = chosen.map(str::to_owned);
-    }
-}
-
-/// From the start of a job until the user leaves its view.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Session {
-    pub media: Media,
-    /// A picture of what plays: a frame of the video, the album's cover.
-    pub artwork: Option<PathBuf>,
-    pub receiver: Receiver,
-    pub phase: Phase,
-    /// It got as far as playing.
-    pub played: bool,
-    pub rates: Option<Rates>,
-    /// The screen is shared, but its sound could not be had.
-    pub silent: bool,
-    network: Network,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Phase {
-    Connecting,
-    /// The receiver wants a PIN, or checks it. `slow`: it has done so for a
-    /// while; a receiver makes the user wait after a wrong one.
-    Pairing {
-        slow: bool,
-    },
-    Playing,
-    Reconnecting,
-    /// The user stopped it; the receiver has to hear about it.
-    Stopping,
-    /// Not because of the user.
-    Over(Failure),
-}
-
-/// How well the network carries it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Health {
-    Good,
-    /// It copes, with a worse picture.
-    Lowered,
-    /// Pictures get lost.
-    Lossy,
-}
-
-impl Session {
-    pub fn new(media: Media, artwork: Option<PathBuf>, receiver: Receiver) -> Session {
-        Session {
-            media,
-            artwork,
-            receiver,
-            phase: Phase::Connecting,
-            played: false,
-            rates: None,
-            silent: false,
-            network: Network::default(),
-        }
+        self.chosen = chosen.cloned();
     }
 
-    pub fn is_over(&self) -> bool {
-        matches!(self.phase, Phase::Over(_))
+    /// Whether the chosen one is there for `kind`.
+    pub fn can_play(&self, kind: Kind) -> bool {
+        // One that did not answer at its address may do so by now.
+        let there = |r: &Receiver| !r.away || r.address.is_some();
+        self.chosen
+            .as_ref()
+            .is_some_and(|r| r.takes(kind) && there(r))
     }
 
-    pub fn health(&self) -> Health {
-        if self.rates.is_some_and(|r| r.lowered) {
-            Health::Lowered
-        } else if self.network.slow {
-            Health::Lossy
-        } else {
-            Health::Good
-        }
-    }
-
-    /// What the user may have to know or do now, if anything.
-    pub fn note(&self) -> String {
-        let choose = || gettext("If your desktop asks, choose what to share.");
-        let wait = || gettext("After a wrong PIN, your TV may make you wait a minute.");
-        match (&self.phase, &self.media) {
-            (Phase::Connecting, Media::Screen) => choose(),
-            (Phase::Pairing { slow: true }, _) => wait(),
-            _ if self.silent => gettext("This computer’s sound could not be captured."),
-            _ => String::new(),
-        }
-    }
-
-    /// Takes in how it goes; the caller deals with [`Msg::Ended`].
-    pub fn update(&mut self, msg: &Msg) {
-        match msg {
-            _ if self.phase == Phase::Stopping => {}
-            Msg::Pin(..) => self.phase = Phase::Pairing { slow: false },
-            Msg::Paired => self.phase = Phase::Connecting,
-            Msg::Playing => {
-                self.phase = Phase::Playing;
-                self.played = true;
-                self.network = Network::default();
-            }
-            Msg::Reconnecting => self.phase = Phase::Reconnecting,
-            Msg::Rates(rates) => {
-                self.rates = Some(*rates);
-                self.network.update(rates);
-            }
-            Msg::NoSound => self.silent = true,
-            Msg::Asks | Msg::Playback(_) | Msg::Behind(_) | Msg::Ended(_) => {}
-        }
-    }
-}
-
-/// Why it ended on `receiver`, and what to do about it.
-pub fn explain(reason: Reason, receiver: &str) -> (String, String) {
-    let title = match reason {
-        Reason::ReceiverLeft => gettext_with("{} Ended the Session", receiver),
-        Reason::NoAnswer => gettext_with("{} Does Not Answer", receiver),
-        Reason::ConnectionLost => gettext("Connection Lost"),
-        Reason::PairingFailed => gettext("Pairing Failed"),
-        Reason::PairingLost => gettext_with("{} Wants to Pair Again", receiver),
-        Reason::Refused => gettext_with("{} Did Not Allow It", receiver),
-        Reason::Blocked => gettext_with("{} Cannot Reach This Computer", receiver),
-        Reason::Taken => gettext_with("{} Plays Something Else", receiver),
-        Reason::NotPlayable => gettext_with("{} Cannot Play This File", receiver),
-        Reason::WifiDirectFailed => gettext_with("Cannot Connect to {}", receiver),
-        Reason::ReceiverUnsupported => gettext_with("{} Cannot Play This", receiver),
-        Reason::ComputerUnsupported => gettext("This Computer Cannot Do This"),
-        Reason::NoCapture => gettext("The Screen Cannot Be Shared"),
-        Reason::CaptureLost => gettext("Screen Sharing Broke Off"),
-        Reason::FfmpegMissing => gettext("FFmpeg Is Missing"),
-        Reason::FileMissing => gettext("The File Is Gone"),
-        Reason::NoVideo => gettext("No Video in This File"),
-        Reason::Other => gettext("Something Went Wrong"),
-    };
-    let hint = match reason {
-        Reason::ReceiverLeft => {
-            gettext("It was stopped there, or something else is playing on it now.")
-        }
-        Reason::NoAnswer => gettext("Check that it is switched on and on the same network."),
-        Reason::ConnectionLost => gettext("Check your network and that the TV is switched on."),
-        Reason::PairingFailed => {
-            gettext("After several wrong PINs, wait a few minutes before you try again.")
-        }
-        Reason::PairingLost => gettext("Try again, and enter the PIN it shows."),
-        Reason::Refused => gettext("Try again, and allow CrabPlay when the TV asks."),
-        Reason::Blocked => {
-            gettext("Allow CrabPlay in the firewall of this computer, then try again.")
-        }
-        Reason::Taken => gettext("Try again to play this there instead."),
-        Reason::NotPlayable => gettext("Try another file, or another receiver."),
-        Reason::WifiDirectFailed => gettext(
-            "Make sure that it is on, near, and shows its screen mirroring page. Allow this computer there if it asks.",
-        ),
-        Reason::ReceiverUnsupported => {
-            gettext("It lacks something that is needed. The details say what.")
-        }
-        Reason::ComputerUnsupported => {
-            gettext("Something that is needed is missing. The details say what.")
-        }
-        Reason::NoCapture => gettext("Your desktop does not allow it. The details say why."),
-        Reason::CaptureLost => gettext("Your desktop stopped sending the picture."),
-        Reason::FfmpegMissing => gettext("Install FFmpeg, then try again."),
-        Reason::FileMissing => gettext("It was moved or deleted. Go back and choose it again."),
-        Reason::NoVideo => gettext("If it is music, go back and choose Play Music."),
-        Reason::Other => gettext("Trying again may help. The details say what happened."),
-    };
-    (title, hint)
-}
-
-/// Whether the network is slow, judged over some seconds: a verdict that
-/// changes with every hiccup helps nobody.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct Network {
-    slow: bool,
-    strain: u8,
-    /// Seconds since it (re)connected. The first ones always lose pictures.
-    seconds: u32,
-}
-
-impl Network {
-    fn update(&mut self, rates: &Rates) {
-        self.seconds += 1;
-        // Fewer are hard to see.
-        let lossy = rates.dropped as f64 > (rates.fps * 0.1).max(2.0);
-        if lossy && self.seconds > 3 {
-            self.strain = (self.strain + 2).min(6);
-        } else {
-            self.strain = self.strain.saturating_sub(1);
-        }
-        self.slow = self.strain >= if self.slow { 1 } else { 4 };
+    /// Why the chosen one cannot do everything that is offered.
+    pub fn obstacle(&self) -> Option<String> {
+        let chosen = self.chosen.as_ref()?;
+        let name = &chosen.name;
+        let kinds = match &self.file {
+            Some(file) => vec![file.kind()],
+            None => vec![Kind::Screen, Kind::Video, Kind::Audio],
+        };
+        let missing: Vec<Kind> = kinds.into_iter().filter(|k| !chosen.takes(*k)).collect();
+        Some(match missing.as_slice() {
+            _ if chosen.away => gettext_with("{} cannot be found right now", name),
+            [] => return None,
+            [Kind::Audio] => gettext_with("{} cannot play music", name),
+            [Kind::Screen] => gettext_with("{} cannot show your screen", name),
+            _ => gettext_with("{} only plays music", name),
+        })
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use Protocol::*;
 
-    fn receiver(name: &str) -> Receiver {
+    /// One that takes everything by `protocols`.
+    pub(crate) fn receiver(name: &str, protocols: &[Protocol]) -> Receiver {
+        let way = Way {
+            protocols: protocols.to_vec(),
+            need: None,
+        };
         Receiver {
             ids: vec![name.into()],
             name: name.into(),
-            needs_pin: false,
-            address: None,
+            screen: way.clone(),
+            video: way.clone(),
+            music: way,
+            ..Receiver::default()
         }
+    }
+
+    fn speaker(name: &str) -> Receiver {
+        Receiver {
+            screen: Way::default(),
+            video: Way::default(),
+            ..receiver(name, &[Cast])
+        }
+    }
+
+    fn all(names: &[&str]) -> Vec<Receiver> {
+        names.iter().map(|n| receiver(n, &[AirPlay])).collect()
     }
 
     fn home(names: &[&str]) -> Home {
         Home {
-            receivers: names.iter().map(|n| receiver(n)).collect(),
+            receivers: all(names),
             ..Home::default()
         }
     }
 
-    fn selected(home: &Home) -> Option<&str> {
-        home.selected().map(Receiver::id)
+    fn chosen(home: &Home) -> Option<&str> {
+        home.chosen.as_ref().map(Receiver::id)
+    }
+
+    fn ids(id: &str) -> Vec<String> {
+        vec![id.to_owned()]
     }
 
     #[test]
     fn preselects_the_last_or_the_only_receiver() {
         let mut several = home(&["Attic", "Bedroom"]);
-        several.preselect(None);
-        assert_eq!(selected(&several), None);
-        several.preselect(Some("Bedroom"));
-        assert_eq!(selected(&several), Some("Bedroom"));
+        several.preselect(&[]);
+        assert_eq!(chosen(&several), None);
+        several.preselect(&ids("Bedroom"));
+        assert_eq!(chosen(&several), Some("Bedroom"));
 
         let mut one = home(&["Attic"]);
-        one.preselect(None);
-        assert_eq!(selected(&one), Some("Attic"));
+        one.preselect(&[]);
+        assert_eq!(chosen(&one), Some("Attic"));
     }
 
     #[test]
     fn waits_for_the_last_receiver_before_it_takes_another() {
         let mut home = home(&["Bedroom"]);
-        home.preselect(Some("Living Room"));
-        assert_eq!(selected(&home), None);
+        let last = ids("Living Room");
+        home.preselect(&last);
+        assert_eq!(chosen(&home), None);
         home.help = true;
-        home.preselect(Some("Living Room"));
-        assert_eq!(selected(&home), Some("Bedroom"));
+        home.preselect(&last);
+        assert_eq!(chosen(&home), Some("Bedroom"));
         // Too late: the user has seen the other one selected.
-        home.receivers.push(receiver("Living Room"));
-        home.preselect(Some("Living Room"));
-        assert_eq!(selected(&home), Some("Bedroom"));
+        home.update(all(&["Bedroom", "Living Room"]));
+        home.preselect(&last);
+        assert_eq!(chosen(&home), Some("Bedroom"));
     }
 
     #[test]
     fn a_choice_waits_for_its_receiver_to_come_back() {
-        let mut home = home(&["Attic", "Bedroom"]);
-        home.chosen = Some("Bedroom".into());
-        home.receivers.pop();
-        home.preselect(Some("Attic"));
-        assert_eq!(selected(&home), None);
-        home.receivers.push(receiver("Bedroom"));
-        assert_eq!(selected(&home), Some("Bedroom"));
+        let mut home = home(&["Attic", "Bedroom", "Cellar"]);
+        home.preselect(&ids("Bedroom"));
+        home.update(all(&["Attic", "Cellar"]));
+        home.preselect(&ids("Attic"));
+        assert_eq!(chosen(&home), Some("Bedroom"));
+        // It keeps its place, but there is nothing to do with it.
+        let bedroom = &home.receivers[1];
+        assert_eq!(bedroom.name, "Bedroom");
+        assert_eq!(bedroom.hint(None).as_deref(), Some("Not found right now"));
+        assert!(!home.can_play(Kind::Video));
+        assert!(home.obstacle().unwrap().contains("cannot be found"));
+
+        home.update(all(&["Attic", "Bedroom", "Cellar"]));
+        assert!(home.can_play(Kind::Video));
+        assert_eq!(home.obstacle(), None);
+
+        // Nobody misses one that is not chosen any more.
+        home.update(all(&["Attic", "Cellar"]));
+        home.chosen = Some(home.receivers[0].clone());
+        home.update(all(&["Attic", "Cellar"]));
+        assert_eq!(home.receivers.len(), 2);
     }
 
     #[test]
     fn a_receiver_is_found_by_what_it_was_remembered_by() {
-        // An older version saved the name.
-        let ids = ["airplay:Bedroom", "cast:123", "Bedroom"];
+        // Older versions saved the name.
+        let known = [
+            "airplay:Bedroom",
+            "cast:123",
+            "Bedroom",
+            "AA:BB:CC:00:00:01",
+        ];
         let mut home = home(&["Attic", "Bedroom"]);
-        home.receivers[1].ids = ids.map(str::to_owned).to_vec();
-        for last in ids {
+        home.receivers[1].ids = known.map(str::to_owned).to_vec();
+        for last in known {
             home.chosen = None;
-            home.preselect(Some(last));
-            assert_eq!(selected(&home), Some("airplay:Bedroom"), "{last}");
+            home.preselect(&ids(last));
+            assert_eq!(chosen(&home), Some("airplay:Bedroom"), "{last}");
         }
+    }
+
+    #[test]
+    fn a_receiver_stays_the_same_with_other_protocols() {
+        let with = |ids: &[&str]| Receiver {
+            ids: ids.iter().map(|id| id.to_string()).collect(),
+            ..receiver("TV", &[Dlna])
+        };
+        let mut home = Home {
+            chosen: Some(with(&["airplay:TV", "dlna:1", "AA:BB:CC:00:00:01"])),
+            ..Home::default()
+        };
+        home.update(vec![with(&["dlna:1"])]);
+        assert_eq!(chosen(&home), Some("dlna:1"));
+        home.update(vec![with(&["cast:7", "dlna:1"])]);
+        assert_eq!(chosen(&home), Some("cast:7"));
+        // Another program on the same computer.
+        let one = with(&["airplay:One", "AA:BB:CC:00:00:01"]);
+        assert!(!one.is(&with(&["airplay:Two", "AA:BB:CC:00:00:01"]).ids));
+        assert!(!one.is(&[]));
     }
 
     #[test]
@@ -408,11 +459,80 @@ mod tests {
             address: "10.0.0.7".into(),
             name: Some("Office".into()),
         };
-        let list = receivers(&[], &[added]);
-        assert_eq!(
-            (list[0].name.as_str(), list[0].id()),
-            ("Office", "10.0.0.7")
-        );
+        let mut answers = HashMap::new();
+        let list = |answers: &HashMap<_, _>| {
+            let mut list = receivers(&[], std::slice::from_ref(&added), answers);
+            list.swap_remove(0)
+        };
+        let office = list(&answers);
+        assert_eq!((office.name.as_str(), office.id()), ("Office", "10.0.0.7"));
+        // Nobody knows yet what it can do.
+        assert_eq!(office.hint(None), None);
+        assert!(office.takes(Kind::Screen));
+
+        answers.insert("10.0.0.7".into(), None);
+        let mut home = Home::default();
+        home.update(vec![list(&answers)]);
+        home.preselect(&ids("10.0.0.7"));
+        assert!(home.receivers[0].away);
+        assert!(home.can_play(Kind::Screen), "it may be on by now");
+        home.update(Vec::new());
+        assert_eq!(home.chosen, None, "the user removed it");
+    }
+
+    #[test]
+    fn a_hint_only_when_it_changes_a_decision() {
+        let film = Media::Video("film.mkv".into());
+        let hints =
+            |r: &Receiver| [r.hint(None), r.hint(Some(&film))].map(|h| h.unwrap_or_default());
+        assert_eq!(hints(&receiver("TV", &[Cast, Dlna])), ["", ""]);
+        assert_eq!(hints(&speaker("Den")), ["Music only"; 2]);
+        let slow = "Screen several seconds behind";
+        assert_eq!(hints(&receiver("TV", &[Dlna])), [slow, ""]);
+
+        // The PIN is only for AirPlay, and files do without.
+        let mut tv = receiver("TV", &[AirPlay]);
+        tv.screen.need = Some(Need::Pin);
+        assert_eq!(hints(&tv), ["Needs a PIN for the screen", ""]);
+        tv.video.need = Some(Need::Password);
+        assert_eq!(hints(&tv), ["Needs a PIN"; 2]);
+
+        let mut tv = receiver("TV", &[AirPlay, Dlna]);
+        tv.chosen = Some(Dlna);
+        assert_eq!(hints(&tv), ["Using DLNA"; 2]);
+        tv.away = true;
+        assert_eq!(hints(&tv), ["Not found right now"; 2]);
+        // It only has this one now, or lost the chosen one.
+        for protocol in [Dlna, AirPlay] {
+            let mut tv = receiver("TV", &[protocol]);
+            tv.chosen = Some(Dlna);
+            assert_eq!(hints(&tv)[1], "");
+        }
+    }
+
+    #[test]
+    fn a_speaker_only_plays_music() {
+        let mut home = Home {
+            chosen: Some(speaker("Den")),
+            ..Home::default()
+        };
+        let can = |home: &Home| [Kind::Screen, Kind::Video, Kind::Audio].map(|k| home.can_play(k));
+        assert_eq!(can(&home), [false, false, true]);
+        assert!(home.obstacle().unwrap().contains("Den only plays music"));
+        home.file = Some(Media::Music("song.flac".into()));
+        assert_eq!(home.obstacle(), None);
+    }
+
+    #[test]
+    fn the_methods_are_those_for_anything() {
+        let tv = Receiver {
+            screen: receiver("TV", &[Miracast, Dlna]).screen,
+            video: receiver("TV", &[Dlna, Miracast]).video,
+            ..speaker("TV")
+        };
+        assert_eq!(tv.methods(), [Cast, Miracast, Dlna]);
+        assert!(tv.trade_off(Dlna).contains("several seconds"));
+        assert!(!speaker("Den").trade_off(Cast).contains("screen"));
     }
 
     #[test]
@@ -426,60 +546,5 @@ mod tests {
         assert_eq!(Media::from_file(path(), "text/plain"), None);
         let old = Media::from_file(path(), "application/vnd.ms-asf");
         assert_eq!(old, Some(Media::Video(path())));
-    }
-
-    fn session() -> Session {
-        Session::new(Media::Screen, None, receiver("TV"))
-    }
-
-    fn second(session: &mut Session, dropped: u64) {
-        session.update(&Msg::Rates(Rates {
-            fps: 60.0,
-            dropped,
-            ..Rates::default()
-        }));
-    }
-
-    #[test]
-    fn the_network_is_slow_only_when_it_stays_so() {
-        let mut s = session();
-        s.update(&Msg::Playing);
-        for _ in 0..3 {
-            second(&mut s, 40); // Starting up.
-        }
-        assert_eq!(s.health(), Health::Good);
-        second(&mut s, 0);
-        second(&mut s, 40);
-        assert_eq!(s.health(), Health::Good, "a hiccup");
-        second(&mut s, 40);
-        assert_eq!(s.health(), Health::Lossy);
-        second(&mut s, 0);
-        assert_eq!(s.health(), Health::Lossy, "still recovering");
-        for _ in 0..3 {
-            second(&mut s, 0);
-        }
-        assert_eq!(s.health(), Health::Good);
-    }
-
-    #[test]
-    fn a_right_pin_leaves_the_user_to_the_desktops_dialog() {
-        let mut s = session();
-        s.phase = Phase::Pairing { slow: true };
-        assert!(s.note().contains("wrong PIN"));
-        s.update(&Msg::Paired);
-        assert!(s.note().contains("choose what to share"));
-        // A file needs no such choice.
-        s.media = Media::Video("/films/a.mkv".into());
-        assert!(!s.note().contains("choose what to share"));
-    }
-
-    #[test]
-    fn a_stopped_session_stays_stopped() {
-        let mut s = session();
-        s.phase = Phase::Stopping;
-        s.update(&Msg::Playing);
-        s.update(&Msg::Reconnecting);
-        assert_eq!(s.phase, Phase::Stopping);
-        assert!(!s.played);
     }
 }
