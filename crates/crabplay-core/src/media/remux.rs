@@ -2,7 +2,7 @@
 
 use std::ffi::OsString;
 use std::io::{self, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ChildStdout;
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,6 +10,7 @@ use std::time::Duration;
 use crate::error::{Error, Result};
 use crate::log::Level;
 use crate::media::ffmpeg::{self, ArgList, Process};
+use crate::media::mkv::Demuxer;
 use crate::net::serve::Body;
 use crate::types::{Encoder, Profile, VideoCodec};
 
@@ -51,7 +52,8 @@ pub struct Recipe {
     pub copy_video: bool,
     /// Takes the sound as it is. Else it becomes stereo AAC at 48 kHz.
     pub copy_audio: bool,
-    /// Where to begin; with copied video, at the last keyframe before.
+    /// Where to begin; with copied video, at the last keyframe before
+    /// ([`Converter::body`] says where that is).
     pub from: Duration,
 }
 
@@ -73,13 +75,34 @@ impl Converter {
         }
     }
 
-    /// The converted file. ffmpeg runs for as long as someone reads it, and
-    /// no faster than they do.
-    pub fn body(&self, recipe: &Recipe) -> Result<Arc<dyn Body>> {
-        Ok(Arc::new(Converted {
+    /// The converted file, and where in the file it begins: with copied video,
+    /// up to a keyframe distance before [`Recipe::from`]. ffmpeg runs for as
+    /// long as someone reads it, and no faster than they do.
+    pub fn body(&self, recipe: &Recipe) -> Result<(Arc<dyn Body>, Duration)> {
+        let start = match recipe.copy_video && !recipe.from.is_zero() {
+            true => self.start(recipe)?,
+            false => recipe.from,
+        };
+        let body = Converted {
             args: self.args(recipe)?,
             ffmpeg: self.ffmpeg.clone(),
-        }))
+        };
+        Ok((Arc::new(body), start))
+    }
+
+    /// Where `recipe` begins. Which keyframe ffmpeg goes to depends on the
+    /// format of the file, so it is asked, for the first frame with the times
+    /// of the file.
+    fn start(&self, recipe: &Recipe) -> Result<Duration> {
+        let timed = Recipe {
+            container: Container::Matroska,
+            copy_audio: false,
+            ..*recipe
+        };
+        let out = Output::of(&self.ffmpeg, &self.args(&timed)?)?;
+        let first = Demuxer::new(out)?.next_frame()?;
+        let time = first.and_then(|frame| u64::try_from(frame.pts_ns).ok());
+        Ok(time.map_or(recipe.from, Duration::from_nanos))
     }
 
     fn args(&self, recipe: &Recipe) -> Result<Vec<OsString>> {
@@ -157,11 +180,7 @@ impl Body for Converted {
     }
 
     fn open(&self, _: u64) -> Result<Box<dyn Read + Send>> {
-        let mut process = Process::spawn_logging(&self.ffmpeg, &self.args, Level::Debug)?;
-        let out = process
-            .take_stdout()
-            .ok_or_else(|| Error::process("ffmpeg stdout not piped"))?;
-        Ok(Box::new(Output { out, process }))
+        Ok(Box::new(Output::of(&self.ffmpeg, &self.args)?))
     }
 }
 
@@ -170,6 +189,16 @@ struct Output {
     // Dropped first: ffmpeg cannot be stuck writing.
     out: ChildStdout,
     process: Process,
+}
+
+impl Output {
+    fn of(ffmpeg: &Path, args: &[OsString]) -> Result<Output> {
+        let mut process = Process::spawn_logging(ffmpeg, args, Level::Debug)?;
+        let out = process
+            .take_stdout()
+            .ok_or_else(|| Error::process("ffmpeg stdout not piped"))?;
+        Ok(Output { out, process })
+    }
 }
 
 impl Read for Output {
@@ -188,12 +217,12 @@ mod tests {
     use super::*;
     use crate::media::ffmpeg::tests::real_ffmpeg;
     use crate::storage::tests::temp_dir;
-    use std::path::Path;
 
     /// Converts 10 s of 1440p at 60 fps, with a keyframe every 3 s and sound
-    /// in AC-3, by `recipe`, and returns what ffprobe says of `streams` and
-    /// the times of the keyframes. `None` without ffmpeg.
-    fn convert(name: &str, recipe: &Recipe, streams: &str) -> Option<(String, Vec<f64>)> {
+    /// in AC-3, by `recipe`. Returns what ffprobe says of `streams`, the times
+    /// of the keyframes, and where in the film it begins. `None` without
+    /// ffmpeg.
+    fn convert(name: &str, recipe: &Recipe, streams: &str) -> Option<(String, Vec<f64>, f64)> {
         let (bin, _) = real_ffmpeg()?;
         let dir = temp_dir(name);
         let film = dir.join("film.mkv");
@@ -208,7 +237,7 @@ mod tests {
             .unwrap();
         assert!(made.success());
         let converter = Converter::new(bin.clone(), Encoder::X264, film);
-        let body = converter.body(recipe).unwrap();
+        let (body, start) = converter.body(recipe).unwrap();
         assert_eq!(body.size(), None);
         let out = dir.join("out");
         let mut file = std::fs::File::create(&out).unwrap();
@@ -224,7 +253,7 @@ mod tests {
             .map(|(time, _)| time.parse().unwrap())
             .collect();
         std::fs::remove_dir_all(&dir).unwrap();
-        Some((said, keyframes))
+        Some((said, keyframes, start.as_secs_f64()))
     }
 
     fn probe(ffprobe: &Path, file: &Path, args: &[&str]) -> String {
@@ -246,13 +275,13 @@ mod tests {
             from: Duration::from_secs(4),
         };
         let streams = "codec_name,width,height,avg_frame_rate,channels";
-        let Some((said, keyframes)) = convert("remux-encode", &recipe, streams) else {
+        let Some((said, keyframes, start)) = convert("remux-encode", &recipe, streams) else {
             return;
         };
         // Smaller and slower, as every receiver takes it.
         assert_eq!(said, "h264,1920,1080,30/1\naac,2,0/0\n");
         // At the times of the file.
-        assert_eq!(keyframes, [4.0, 6.0, 8.0]);
+        assert_eq!((start, keyframes), (4.0, vec![4.0, 6.0, 8.0]));
     }
 
     #[test]
@@ -264,7 +293,7 @@ mod tests {
             from: Duration::from_secs(5),
         };
         let streams = "codec_name,width,start_time";
-        let Some((said, keyframes)) = convert("remux-copy", &recipe, streams) else {
+        let Some((said, keyframes, start)) = convert("remux-copy", &recipe, streams) else {
             return;
         };
         // ffprobe lists the streams of a transport stream twice.
@@ -273,6 +302,7 @@ mod tests {
         let sound = lines.iter().find(|l| l[0] == "aac").unwrap();
         assert_eq!(video[1], "2560");
         // From the one at 3 s on: the next comes 3 s later.
+        assert!((start - 3.0).abs() < 0.1, "{start}");
         assert_eq!(keyframes.len(), 3, "{keyframes:?}");
         assert!((keyframes[1] - keyframes[0] - 3.0).abs() < 0.01);
         // With the sound from the same place.
@@ -292,7 +322,8 @@ mod tests {
             copy_audio: true,
             from: Duration::ZERO,
         };
-        let mut body = converter.body(&recipe).unwrap().open(0).unwrap();
+        let (body, _) = converter.body(&recipe).unwrap();
+        let mut body = body.open(0).unwrap();
         assert!(body.read(&mut [0; 100]).is_err());
     }
 }
