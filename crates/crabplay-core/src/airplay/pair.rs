@@ -6,8 +6,7 @@
 //! it), and switches the connection to the encrypted channel. The
 //! returned [`Control`] carries the RTSP client and the shared secret.
 
-use std::fmt;
-use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
 use crate::airplay::credentials::{Identity, Query, Receiver, Store};
@@ -19,19 +18,13 @@ use crate::ctx::Ctx;
 use crate::error::{Error, ErrorKind, Result};
 use crate::events::{Event, Paired, PinRequest, Progress, Step, Unpaired};
 use crate::net::device::Device;
-use crate::net::discover;
 use crate::net::http::Conn;
 use crate::net::rtsp::RtspClient;
+use crate::net::target::{parse_addr, reach, resolve, Target, Wanted, UNREACHABLE};
 use crate::util::stop::Stop;
 
-/// The AirPlay control port when only an address is given.
-pub const DEFAULT_PORT: u16 = 7000;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
-const DISCOVER_TIMEOUT: Duration = Duration::from_secs(4);
-
-/// The error code when the TCP connection to a receiver fails.
-pub const UNREACHABLE: &str = "unreachable";
 
 /// The encrypted control connection.
 pub type SecureClient = RtspClient<SecureStream<TcpStream>>;
@@ -63,52 +56,7 @@ impl std::fmt::Debug for Control {
     }
 }
 
-/// A receiver as the program names it.
-#[derive(Debug, Clone)]
-pub enum Wanted {
-    /// A name, a part of one, or an address.
-    Name(String),
-    /// One that discovery found.
-    Device(Box<Device>),
-}
-
-impl fmt::Display for Wanted {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Wanted::Name(name) => name,
-            Wanted::Device(d) => &d.name,
-        })
-    }
-}
-
-/// A receiver and the address of its control port.
-#[derive(Debug, Clone)]
-pub struct Target {
-    pub addr: SocketAddr,
-    /// The discovered device, unless an address was given.
-    pub device: Option<Device>,
-}
-
 impl Target {
-    fn of(device: Device) -> Result<Target> {
-        let ep = device
-            .service()
-            .map(|s| &s.endpoint)
-            .ok_or_else(|| Error::unsupported(format!("{} does not speak AirPlay", device.name)))?;
-        Ok(Target {
-            addr: SocketAddr::new(ep.addr(), ep.port),
-            device: Some(device),
-        })
-    }
-
-    /// The device's display name, else the address.
-    pub fn label(&self) -> String {
-        self.device
-            .as_ref()
-            .map(|d| d.name.clone())
-            .unwrap_or_else(|| self.addr.to_string())
-    }
-
     /// What to look for in the stored pairings.
     pub fn query(&self) -> Query<'_> {
         Query {
@@ -125,76 +73,6 @@ impl Target {
     /// What it advertises, if discovery found it.
     pub fn txt(&self) -> Option<&AirPlayTxt> {
         self.device.as_ref()?.service().map(|s| &s.txt)
-    }
-}
-
-/// Parses `ip` or `ip:port` (IPv6 as `[addr]:port`).
-pub fn parse_addr(s: &str) -> Option<SocketAddr> {
-    if let Ok(ip) = s.parse::<IpAddr>() {
-        return Some(SocketAddr::new(ip, DEFAULT_PORT));
-    }
-    s.parse::<SocketAddr>().ok()
-}
-
-/// Finds the address to connect to. Browses for a name, but not for a
-/// device that discovery already knows all about (see [`reach`]).
-pub fn resolve(wanted: &Wanted) -> Result<Target> {
-    let name = match wanted {
-        Wanted::Device(d) => {
-            let known = Target::of((**d).clone())?;
-            return Ok(if d.is_complete() {
-                known
-            } else {
-                look_up(&known)
-            });
-        }
-        Wanted::Name(name) => name,
-    };
-    if let Some(addr) = parse_addr(name) {
-        return Ok(Target { addr, device: None });
-    }
-    let target = Target::of(discover::resolve(name, DISCOVER_TIMEOUT)?)?;
-    debug!("resolved {name:?} to {} at {}", target.label(), target.addr);
-    Ok(target)
-}
-
-/// Looks a receiver up again, which may have a new address by now; the
-/// known one if browsing does not find it.
-pub fn look_up(target: &Target) -> Target {
-    find_again(target).unwrap_or_else(|e| {
-        debug!("{}: {e}", target.label());
-        target.clone()
-    })
-}
-
-fn find_again(target: &Target) -> Result<Target> {
-    match &target.device {
-        Some(d) => Target::of(discover::find_again(d, DISCOVER_TIMEOUT)?),
-        None => Ok(target.clone()),
-    }
-}
-
-/// Runs `connect` with `target`, and once more with the receiver's new
-/// address when nothing answers at the known one.
-pub fn reach<T>(target: &Target, connect: impl FnMut(&Target) -> Result<T>) -> Result<T> {
-    reach_with(target, connect, look_up)
-}
-
-fn reach_with<T>(
-    target: &Target,
-    mut connect: impl FnMut(&Target) -> Result<T>,
-    look_up: impl FnOnce(&Target) -> Target,
-) -> Result<T> {
-    match connect(target) {
-        Err(e) if e.code() == Some(UNREACHABLE) && target.device.is_some() => {
-            let again = look_up(target);
-            if again.addr == target.addr {
-                return Err(e);
-            }
-            info!("{} moved to {}", again.label(), again.addr);
-            connect(&again)
-        }
-        result => result,
     }
 }
 
@@ -504,10 +382,7 @@ mod tests {
     use crate::storage::Storage;
 
     fn target(fake: &FakeReceiver) -> Target {
-        Target {
-            addr: fake.addr,
-            device: None,
-        }
+        Target::airplay(fake.addr, None)
     }
 
     #[test]
@@ -594,10 +469,7 @@ mod tests {
             .find(|d| d.airplay.is_some())
             .unwrap();
         dev.airplay.as_mut().unwrap().txt.flags = Some(0x244);
-        let target = Target {
-            addr: fake.addr,
-            device: Some(dev),
-        };
+        let target = Target::airplay(fake.addr, Some(dev));
         let path = Storage::dir(temp_dir("pair-pin-required"));
         let store = Store::open(&path).unwrap();
         let Err(e) = connect(&target, &store) else {
@@ -617,10 +489,7 @@ mod tests {
             .unwrap();
         dev.airplay.as_mut().unwrap().txt.flags = Some(0x244);
         let device = Some(dev);
-        let tv = Target {
-            addr: fake.addr,
-            device,
-        };
+        let tv = Target::airplay(fake.addr, device);
         // It takes only PIN pairing and there is none yet.
         let e = check(&tv, &mut store).unwrap_err();
         assert_eq!(e.code(), Some("pairing-required"));
@@ -634,7 +503,7 @@ mod tests {
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = closed.local_addr().unwrap();
         drop(closed);
-        assert!(check(&Target { addr, device: None }, &mut store).is_err());
+        assert!(check(&Target::airplay(addr, None), &mut store).is_err());
     }
 
     #[test]
@@ -753,10 +622,7 @@ mod tests {
             .find(|d| d.airplay.is_some())
             .unwrap();
         dev.airplay.as_mut().unwrap().txt.features = Some(1 << 7 | 1 << 26 | 1 << 48);
-        let t = Target {
-            addr: fake.addr,
-            device: Some(dev),
-        };
+        let t = Target::airplay(fake.addr, Some(dev));
         let path = Storage::dir(temp_dir("pair-family"));
         let store = Store::open(&path).unwrap();
         assert!(legacy_preferring(&t));
@@ -905,39 +771,8 @@ mod tests {
             addr: Some(fake.addr.to_string()),
             raw: false,
         });
-        let t = Target {
-            addr: fake.addr,
-            device: Some(dev),
-        };
+        let t = Target::airplay(fake.addr, Some(dev));
         assert_eq!(connect(&t, &store).unwrap().auth, Auth::Transient);
-    }
-
-    #[test]
-    fn a_moved_receiver_is_looked_up_once() {
-        let device = crate::net::device::tests::lan_devices().remove(0);
-        // At first it is taken where discovery found it.
-        let wanted = Wanted::Device(Box::new(device.clone()));
-        let found = resolve(&wanted).unwrap();
-        assert_eq!(found.addr.ip(), device.addrs()[0]);
-        assert_eq!(found.label(), wanted.to_string());
-
-        let at = |port| Target {
-            addr: ([127, 0, 0, 1], port).into(),
-            device: Some(device.clone()),
-        };
-        let connect = |t: &Target| match t.addr.port() {
-            2 => Ok(()),
-            _ => Err(Error::not_found("x").with_code(UNREACHABLE)),
-        };
-        assert!(reach_with(&at(1), connect, |_| at(2)).is_ok());
-        assert!(reach_with(&at(1), connect, |_| at(1)).is_err());
-        assert!(reach_with(&at(1), connect, |_| at(3)).is_err());
-        // Not for other errors, and not for a plain address.
-        let refuse = |_: &Target| Err::<(), _>(Error::auth("x"));
-        assert!(reach_with(&at(1), refuse, |_| panic!()).is_err());
-        let mut plain = at(1);
-        plain.device = None;
-        assert!(reach_with(&plain, connect, |_| panic!()).is_err());
     }
 }
 
@@ -955,7 +790,7 @@ mod hardware {
     fn atv() -> Option<Target> {
         let addr = parse_addr(&std::env::var("CRABPLAY_TEST_RECEIVER").ok()?)?;
         crate::log::to_stderr(crate::log::Level::Trace);
-        Some(Target { addr, device: None })
+        Some(Target::airplay(addr, None))
     }
 
     #[test]

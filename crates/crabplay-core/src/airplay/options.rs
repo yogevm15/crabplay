@@ -2,6 +2,8 @@
 
 use std::time::Duration;
 
+use crate::types::Wish;
+
 /// Options for a mirroring session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MirrorOptions {
@@ -25,6 +27,18 @@ pub struct MirrorOptions {
 /// Default [`MirrorOptions::feedback_timeout`]: three missed `/feedback`
 /// rounds.
 pub const FEEDBACK_TIMEOUT: Duration = Duration::from_secs(7);
+
+impl From<&Wish> for MirrorOptions {
+    fn from(wish: &Wish) -> MirrorOptions {
+        MirrorOptions {
+            latency_ms: wish.latency_ms,
+            audio: wish.audio,
+            // An explicit size may go past the canvas, up to the decoder.
+            decoder_max: wish.explicit_size,
+            ..MirrorOptions::default()
+        }
+    }
+}
 
 impl Default for MirrorOptions {
     fn default() -> MirrorOptions {

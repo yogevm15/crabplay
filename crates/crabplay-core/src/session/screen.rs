@@ -46,11 +46,11 @@ fn capture_fps(fps: Ratio) -> u32 {
 /// the user what to share before the session connects: that would be for
 /// nothing when the receiver is off, and once more after pairing with it.
 #[cfg(all(target_os = "linux", feature = "portal"))]
-fn check_receivers(to: &[pair::Wanted], ctx: &Ctx) -> Result<()> {
+fn check_receivers(to: &[Wanted], ctx: &Ctx) -> Result<()> {
     use crate::airplay::credentials::Store;
     let mut store = Store::open(&ctx.storage)?;
-    let mut check = |to: &pair::Wanted| {
-        let r = pair::resolve(to).and_then(|t| pair::reach(&t, |t| pair::check(t, &mut store)));
+    let mut check = |to: &Wanted| {
+        let r = target::resolve(to).and_then(|t| target::reach(&t, |t| pair::check(t, &mut store)));
         (to.to_string(), r)
     };
     keep_working("reachable", to.iter().map(&mut check).collect()).map(drop)
@@ -254,8 +254,8 @@ mod tests {
         rejoin.connect = Arc::new(|_, _| Err(Error::timeout("no answer")));
         let (addr, secret) = (fake.addr, fake.secret.clone());
         let session = std::thread::spawn(move || {
-            let connect = move |_: &Target, m: &MirrorOptions| -> Result<Box<dyn Sink>> {
-                Ok(Box::new(connect_with("fake".into(), m, |_| {
+            let connect = move |_: &Target, wish: &Wish| -> Result<Box<dyn Sink>> {
+                Ok(Box::new(connect_with("fake".into(), &wish.into(), |_| {
                     let socket = std::net::TcpStream::connect(addr)?;
                     Ok((RtspClient::new(socket), addr, secret.clone(), true))
                 })?))

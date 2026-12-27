@@ -22,12 +22,13 @@ use std::net::{SocketAddr, TcpStream};
 
 use crate::airplay::credentials::{Identity, Receiver, Store};
 use crate::airplay::keys::legacy_pair_verify_key_iv;
-use crate::airplay::pair::{self, Control, Target};
+use crate::airplay::pair::{self, Control};
 use crate::airplay::policy::has;
 use crate::crypto::modes::Ctr;
 use crate::crypto::ring::{ed25519_verify, X25519Ephemeral};
 use crate::error::{Error, ErrorKind, Result};
 use crate::net::rtsp::RtspClient;
+use crate::net::target::{Target, UNREACHABLE};
 
 pub const USER_AGENT: &str = "AirPlay/935.7.1";
 const OCTETS: &str = "application/octet-stream";
@@ -127,7 +128,7 @@ pub fn connect(target: &Target, store: &mut Store) -> Result<Connected> {
     if raw {
         match raw_setup_and_verify(target, store) {
             Ok(c) => return Ok(c),
-            Err(e) if e.kind() == ErrorKind::Auth || e.code() == Some(pair::UNREACHABLE) => {
+            Err(e) if e.kind() == ErrorKind::Auth || e.code() == Some(UNREACHABLE) => {
                 return Err(e)
             }
             Err(e) => debug!("airplay: legacy raw pairing failed ({e}); trying HAP"),
@@ -277,10 +278,7 @@ mod tests {
         });
         let path = crate::storage::Storage::dir(temp_dir("legacy-connect"));
         let mut store = Store::open(&path).unwrap();
-        let target = Target {
-            addr: fake.addr,
-            device: None,
-        };
+        let target = Target::airplay(fake.addr, None);
         for round in 0..2 {
             let Connected::Legacy {
                 client,
@@ -342,10 +340,7 @@ mod tests {
             ..Behaviour::default()
         });
         let mut store = Store::open(&crate::storage::Storage::memory()).unwrap();
-        let target = Target {
-            addr: fake.addr,
-            device: None,
-        };
+        let target = Target::airplay(fake.addr, None);
         connect(&target, &mut store).unwrap();
         store
             .update(|s| {

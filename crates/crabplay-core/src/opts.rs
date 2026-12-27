@@ -5,9 +5,9 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::airplay::pair::Wanted;
 #[cfg(feature = "ffmpeg")]
 use crate::error::{Error, Result};
+use crate::net::target::Wanted;
 use crate::types::Encoder;
 use crate::util::ratio::Ratio;
 
@@ -72,6 +72,7 @@ pub struct PlayOptions {
     pub to: Vec<Wanted>,
     /// How long a lost receiver is reconnected (zero: never).
     pub reconnect: Duration,
+    /// 5 to 2000; `None`: what suits the receivers.
     pub latency_ms: Option<u32>,
     pub size: Option<Size>,
     pub fps: Option<Ratio>,

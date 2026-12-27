@@ -33,22 +33,20 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::airplay::pair::Target;
-use crate::airplay::MirrorOptions;
 use crate::ctx::Ctx;
 use crate::error::{Error, ErrorKind, Result};
 use crate::events::{Events, ReceiverState};
 use crate::media::clock::SessionClock;
+use crate::net::target::{self, Target};
 use crate::types::{
     AudioInfo, Capabilities, EncodedFrame, KeyframeNeed, Mode, Sink, SinkStatus, TrackKind,
-    VideoInfo, VideoProgress,
+    VideoInfo, VideoProgress, Wish,
 };
 
 /// Looks a receiver up again.
 pub(super) type LookUp = Arc<dyn Fn(&Target) -> Target + Send + Sync>;
 /// Connects a target (like [`super::connect_one`]).
-pub(super) type Connect =
-    Arc<dyn Fn(&Target, &MirrorOptions) -> Result<Box<dyn Sink>> + Send + Sync>;
+pub(super) type Connect = Arc<dyn Fn(&Target, &Wish) -> Result<Box<dyn Sink>> + Send + Sync>;
 
 /// Retry delays: `first`, doubled up to `max`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,9 +85,9 @@ impl Rejoin {
         Rejoin {
             window,
             backoff: Backoff::DEFAULT,
-            look_up: Arc::new(crate::airplay::pair::look_up),
+            look_up: Arc::new(target::look_up),
             events: ctx.events.clone(),
-            connect: Arc::new(move |t, m| super::connect_one(t, m, &ctx)),
+            connect: Arc::new(move |t, w| super::connect_one(t, w, &ctx)),
         }
     }
 }
@@ -100,10 +98,10 @@ pub(super) fn wrap(
     target: &Target,
     initial: Result<Box<dyn Sink>>,
     rejoin: &Rejoin,
-    mirror: &MirrorOptions,
+    wish: &Wish,
 ) -> Result<Box<dyn Sink>> {
     let (sink, retry_record) = match initial {
-        Err(e) if e.code() == Some("record-closed") => ((rejoin.connect)(target, mirror)?, false),
+        Err(e) if e.code() == Some("record-closed") => ((rejoin.connect)(target, wish)?, false),
         result => (result?, true),
     };
     Ok(Box::new(Rejoining {
@@ -114,7 +112,7 @@ pub(super) fn wrap(
             name: sink.name().to_owned(),
             target: target.clone(),
             rejoin: rejoin.clone(),
-            mirror: mirror.clone(),
+            wish: *wish,
         }),
         clock: None,
         media: None,
@@ -179,7 +177,7 @@ struct Job {
     name: String,
     target: Target,
     rejoin: Rejoin,
-    mirror: MirrorOptions,
+    wish: Wish,
 }
 
 /// What a reconnect worker reports.
@@ -374,7 +372,7 @@ impl Sink for Rejoining {
             }
             self.retry_record = false;
             let _ = sink.stop();
-            let mut replacement = (self.job.rejoin.connect)(&self.job.target, &self.job.mirror)?;
+            let mut replacement = (self.job.rejoin.connect)(&self.job.target, &self.job.wish)?;
             compatible(replacement.capabilities(), &self.caps, video)?;
             if let Some(clock) = &self.clock {
                 replacement.set_clock(clock.clone());
@@ -532,7 +530,11 @@ impl Worker {
                 job.name, target.addr, job.target.addr
             );
         }
-        let mut sink = match (job.rejoin.connect)(&target, &job.mirror) {
+        let wish = Wish {
+            again: true,
+            ..job.wish
+        };
+        let mut sink = match (job.rejoin.connect)(&target, &wish) {
             Ok(s) => s,
             Err(e) => return Attempt::Failed(e),
         };
@@ -661,6 +663,14 @@ mod tests {
     }
 
     use crate::airplay::fake_mirror::{Behaviour, FakeMirror};
+    use crate::airplay::session::MirrorOptions;
+
+    const WISH: Wish = Wish {
+        latency_ms: None,
+        audio: true,
+        explicit_size: false,
+        again: false,
+    };
 
     /// Connects `fake` (again) without pairing.
     fn rejoin_to(fake: &Arc<FakeMirror>, window: Duration) -> Rejoin {
@@ -668,8 +678,12 @@ mod tests {
         let mut rejoin = Rejoin::system(window, &ctx);
         rejoin.backoff.first = Duration::from_millis(50);
         let fake = fake.clone();
-        rejoin.connect = Arc::new(move |target, opts| {
-            let sink = crate::airplay::sink::connect_with("fake".into(), opts, |_| {
+        rejoin.connect = Arc::new(move |target, wish| {
+            let opts = MirrorOptions {
+                feedback_timeout: Duration::from_millis(2500),
+                ..wish.into()
+            };
+            let sink = crate::airplay::sink::connect_with("fake".into(), &opts, |_| {
                 let socket = std::net::TcpStream::connect(target.addr)?;
                 Ok((
                     crate::net::rtsp::RtspClient::new(socket),
@@ -705,17 +719,16 @@ mod tests {
             nack_after: None,
             ..Behaviour::default()
         }));
-        let target = Target {
-            addr: fake.addr,
-            device: None,
-        };
-        let mirror = MirrorOptions {
-            feedback_timeout: Duration::from_millis(2500),
-            ..MirrorOptions::default()
-        };
-        let rejoin = rejoin_to(&fake, Duration::from_secs(30));
-        let first = (rejoin.connect)(&target, &mirror);
-        let mut sink = wrap(&target, first, &rejoin, &mirror).unwrap();
+        let target = Target::airplay(fake.addr, None);
+        let mut rejoin = rejoin_to(&fake, Duration::from_secs(30));
+        let first = (rejoin.connect)(&target, &WISH);
+        let again = Arc::new(AtomicBool::new(false));
+        let (connect, seen) = (rejoin.connect, again.clone());
+        rejoin.connect = Arc::new(move |target, wish| {
+            seen.store(wish.again, Ordering::Release);
+            connect(target, wish)
+        });
+        let mut sink = wrap(&target, first, &rejoin, &WISH).unwrap();
         sink.start(&video_info(864, 1920), None).unwrap();
         let t0 = Instant::now();
         let mut pts = 0;
@@ -739,6 +752,7 @@ mod tests {
         let before = reach(0);
         fake.vanish();
         assert!(reach(1) >= before);
+        assert!(again.load(Ordering::Acquire));
         sink.stop().unwrap();
         let received = fake.rec().video.iter().filter(|p| p.kind == 0).count();
         assert!(sink.video_progress().sent >= received as u64);
@@ -751,17 +765,11 @@ mod tests {
                 close_first_record: true,
                 ..Behaviour::default()
             }));
-            let target = Target {
-                addr: receiver.addr,
-                device: None,
-            };
-            let mirror = MirrorOptions {
-                audio,
-                ..MirrorOptions::default()
-            };
+            let target = Target::airplay(receiver.addr, None);
+            let wish = Wish { audio, ..WISH };
             let rejoin = rejoin_to(&receiver, Duration::ZERO);
-            let first = (rejoin.connect)(&target, &mirror);
-            let mut sink = wrap(&target, first, &rejoin, &mirror).unwrap();
+            let first = (rejoin.connect)(&target, &wish);
+            let mut sink = wrap(&target, first, &rejoin, &wish).unwrap();
             sink.start(&video_info(320, 180), None).unwrap();
             sink.stop().unwrap();
             assert_eq!(

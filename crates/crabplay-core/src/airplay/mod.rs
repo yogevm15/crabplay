@@ -23,5 +23,3 @@ pub mod setup;
 pub mod sink;
 pub mod timing;
 pub mod txt;
-
-pub use options::MirrorOptions;

@@ -46,6 +46,7 @@ use crate::airplay::timing::{anchor_from_headers, fp_from_duration, Timeline};
 use crate::error::{Error, Result};
 use crate::media::clock::{SessionClock, SinkClock, Tolerance};
 use crate::media::h264::{self, AvcConfig};
+use crate::net::target::Target;
 use crate::types::{
     AudioInfo, Capabilities, EncodedFrame, KeyframeNeed, Profile, Sink, SinkStatus, TrackKind,
     VideoCodec, VideoInfo, VideoProgress, VIDEO_CLOCK_RATE,
@@ -79,7 +80,7 @@ const MAX_BITRATE_KBPS: u32 = 12_000;
 /// PTP to NTP on a fresh connection when PTP fails, and remembers
 /// that in the credential store so the next session uses NTP at once.
 pub fn connect_mirror(
-    target: &pair::Target,
+    target: &Target,
     opts: &MirrorOptions,
     storage: &crate::storage::Storage,
 ) -> Result<Box<dyn Sink>> {

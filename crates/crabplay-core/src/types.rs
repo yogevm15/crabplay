@@ -1,6 +1,7 @@
 //! Types the inputs, the fanout and the sinks share: frames, stream
 //! descriptions, receiver capabilities, the encode plan and [`Sink`].
 
+use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,6 +20,42 @@ pub enum TrackKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum VideoCodec {
     H264,
+}
+
+/// A way to talk to a receiver; many speak several.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[expect(dead_code, reason = "only AirPlay receivers are looked for so far")]
+pub enum Protocol {
+    AirPlay,
+    Cast,
+    Miracast,
+    Dlna,
+}
+
+impl fmt::Display for Protocol {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Protocol::AirPlay => "AirPlay",
+            Protocol::Cast => "Google Cast",
+            Protocol::Miracast => "Miracast",
+            Protocol::Dlna => "DLNA",
+        })
+    }
+}
+
+/// What a session wants of a receiver it connects to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Wish {
+    /// The playout delay the user asked for; `None`: what suits the receiver.
+    pub latency_ms: Option<u32>,
+    /// The session has sound.
+    pub audio: bool,
+    /// The user chose the resolution: all that the receiver decodes will do,
+    /// not only what it asks for.
+    pub explicit_size: bool,
+    /// The receiver was lost and is connected again. It may have been switched
+    /// off or taken over meanwhile, and then it stays that way.
+    pub again: bool,
 }
 
 /// The H.264 profiles that receivers are told apart by, the lesser first.
@@ -91,7 +128,8 @@ pub struct Capabilities {
     /// The PCM rate the sink takes without resampling; `None`: no sound.
     pub audio_rate: Option<u32>,
     pub max_bitrate_kbps: Option<u32>,
-    /// The lowest playout delay the receiver accepts, if it says.
+    /// The lowest playout delay for this receiver, given what the user asked
+    /// for ([`Wish::latency_ms`]); `None`: any.
     pub min_latency_ms: Option<u32>,
 }
 

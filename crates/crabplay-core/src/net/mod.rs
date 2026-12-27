@@ -1,4 +1,4 @@
-//! AirPlay discovery and control transports.
+//! Finding receivers, and the transports to talk to them.
 
 pub mod device;
 pub mod discover;
@@ -7,3 +7,4 @@ pub mod http;
 pub mod iface;
 pub mod mdns;
 pub mod rtsp;
+pub mod target;

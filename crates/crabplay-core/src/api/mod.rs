@@ -15,10 +15,10 @@ pub use options::{Input, Options, PixelFormat};
 pub use session::{ReceiverInfo, Session, SessionState, Stopper};
 pub use stream::{AudioWriter, ConfigFormat, Frame, FrameBuffer, Stream, Written, H264};
 
-use crate::airplay::pair::Wanted;
 use crate::error::{Error, Result};
 use crate::events::{Event, Paired, PinRequest, Unpaired};
 use crate::net::discover::DeviceInfo;
+use crate::net::target::{parse_addr, Wanted};
 use crate::opts::{InputSpec, PlayOptions, ScreenTarget};
 use crate::session::Frames;
 
@@ -109,7 +109,7 @@ pub fn display_limits(device: &DeviceInfo) -> Result<Option<DisplayLimits>> {
 /// a few seconds.
 pub fn receiver_name(address: &str) -> Result<Option<String>> {
     use crate::airplay::{info, pair};
-    let addr = pair::parse_addr(address)
+    let addr = parse_addr(address)
         .ok_or_else(|| Error::usage(format!("{address:?} is not an IP address")))?;
     let name = info::get_info(&mut pair::open(addr)?)?.name;
     Ok(name.filter(|name| !name.trim().is_empty()))

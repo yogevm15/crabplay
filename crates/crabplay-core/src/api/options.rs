@@ -6,11 +6,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::Stopper;
-use crate::airplay::pair::Wanted;
 use crate::ctx::Ctx;
 use crate::error::{Error, Result};
 use crate::events::{Event, PinRequest};
 use crate::net::discover::DeviceInfo;
+use crate::net::target::Wanted;
 use crate::opts::{InputSpec, PlayOptions, RawAudioSpec, RawVideoSpec, Size};
 use crate::storage::Storage;
 use crate::types::Encoder;
@@ -422,9 +422,7 @@ impl Options {
         PlayOptions {
             to: self.to.clone(),
             reconnect: self.reconnect,
-            latency_ms: self
-                .latency
-                .map(|l| l.as_millis().min(u32::MAX as u128) as u32),
+            latency_ms: self.latency.map(|l| l.as_millis().clamp(5, 2000) as u32),
             size: self.size.map(|(width, height)| Size { width, height }),
             fps: self.fps.map(Ratio::integer),
             bitrate_kbps: self.bitrate_kbps,

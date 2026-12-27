@@ -121,8 +121,8 @@ fn soak() {
     };
     let (addr, secret) = (fake.addr, fake.secret.clone());
     let session = std::thread::spawn(move || {
-        let connect = move |_: &Target, m: &MirrorOptions| -> Result<Box<dyn Sink>> {
-            Ok(Box::new(connect_with("fake".into(), m, |_| {
+        let connect = move |_: &Target, wish: &Wish| -> Result<Box<dyn Sink>> {
+            Ok(Box::new(connect_with("fake".into(), &wish.into(), |_| {
                 Ok((
                     RtspClient::new(std::net::TcpStream::connect(addr)?),
                     addr,

@@ -31,8 +31,6 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::airplay::pair::{self, Target, Wanted};
-use crate::airplay::MirrorOptions;
 use crate::ctx::Ctx;
 use crate::error::{Error, Result};
 use crate::events::{
@@ -50,8 +48,11 @@ use crate::media::input::{EncodedInput, EncodedOptions, Input};
 #[cfg(feature = "ffmpeg")]
 use crate::media::live::{self, LiveEncoder, LiveInput, LiveOptions};
 use crate::media::packet::{Nothing, PacketSource};
+use crate::net::target::{self, Target, Wanted};
 use crate::opts::{InputSpec, PlayOptions, Size};
-use crate::types::{AudioInfo, Capabilities, Encoder, Sink, StreamInfo, TrackKind, VideoCodec};
+use crate::types::{
+    AudioInfo, Capabilities, Encoder, Protocol, Sink, StreamInfo, TrackKind, VideoCodec, Wish,
+};
 #[cfg(any(feature = "ffmpeg", feature = "h264"))]
 use crate::types::{EncodePlan, Mode, Profile, VideoPlan};
 use crate::util::ratio::Ratio;
@@ -241,7 +242,8 @@ struct Desired {
     size: Size,
     fps: Ratio,
     bitrate_kbps: u32,
-    latency_ms: u32,
+    /// `None`: what the receivers need.
+    latency_ms: Option<u32>,
 }
 
 /// The largest even size with `w:h`'s aspect ratio that fits `max`.
@@ -282,7 +284,7 @@ fn ratio_min(a: Ratio, b: Ratio) -> Ratio {
     }
 }
 
-fn desired(opts: &PlayOptions, input: &InputInfo, latency_ms: u32) -> Desired {
+fn desired(opts: &PlayOptions, input: &InputInfo) -> Desired {
     let raw = opts.raw_video.as_ref();
     let known = match (raw, input.width, input.height) {
         (Some(r), _, _) => Some((r.size.width, r.size.height)),
@@ -307,7 +309,7 @@ fn desired(opts: &PlayOptions, input: &InputInfo, latency_ms: u32) -> Desired {
         bitrate_kbps: opts
             .bitrate_kbps
             .unwrap_or_else(|| default_bitrate(size, fps)),
-        latency_ms,
+        latency_ms: opts.latency_ms,
     }
 }
 
@@ -413,17 +415,20 @@ fn plan(
 fn latency(d: &Desired, caps: &[&Capabilities]) -> u32 {
     caps.iter()
         .filter_map(|c| c.min_latency_ms)
-        .fold(d.latency_ms, u32::max)
+        .fold(d.latency_ms.unwrap_or(0), u32::max)
 }
 
 // ---------------------------------------------------------------------------
 // Receivers
 
 /// Connects one receiver (the tests substitute fakes).
-type Connector<'a> = &'a (dyn Fn(&Target, &MirrorOptions) -> Result<Box<dyn Sink>> + Sync);
+type Connector<'a> = &'a (dyn Fn(&Target, &Wish) -> Result<Box<dyn Sink>> + Sync);
 
-fn connect_one(t: &Target, mirror: &MirrorOptions, ctx: &Ctx) -> Result<Box<dyn Sink>> {
-    crate::airplay::sink::connect_mirror(t, mirror, &ctx.storage)
+fn connect_one(t: &Target, wish: &Wish, ctx: &Ctx) -> Result<Box<dyn Sink>> {
+    match t.protocol {
+        Protocol::AirPlay => crate::airplay::sink::connect_mirror(t, &wish.into(), &ctx.storage),
+        other => Err(Error::unsupported(format!("{other} is not supported yet"))),
+    }
 }
 
 /// Keeps what worked: with several receivers, one that cannot be resolved
@@ -461,7 +466,7 @@ fn keep_working<T>(what: &str, results: Vec<(String, Result<T>)>) -> Result<Vec<
 /// Whether finding a receiver browses the network (a name, not an address
 /// or a device that discovery found).
 fn by_name(wanted: &Wanted) -> bool {
-    matches!(wanted, Wanted::Name(n) if pair::parse_addr(n).is_none())
+    matches!(wanted, Wanted::Name(n) if target::parse_addr(n).is_none())
 }
 
 /// Resolves every receiver in parallel (discovery browses for names).
@@ -473,7 +478,7 @@ fn resolve_all(queries: &[Wanted], events: &Events) -> Result<Vec<Target>> {
                 if by_name(q) {
                     events.progress(Progress::Begin(Step::Find(q.to_string())));
                 }
-                s.spawn(move || pair::resolve(q))
+                s.spawn(move || target::resolve(q))
             })
             .collect();
         queries
@@ -502,7 +507,7 @@ fn resolve_all(queries: &[Wanted], events: &Events) -> Result<Vec<Target>> {
 fn connect_all(
     targets: &[Target],
     connect: Connector<'_>,
-    mirror: &MirrorOptions,
+    wish: &Wish,
     rejoin: &Rejoin,
     events: &Events,
 ) -> Result<Vec<Box<dyn Sink>>> {
@@ -511,7 +516,7 @@ fn connect_all(
             .iter()
             .map(|t| {
                 events.progress(Progress::Begin(Step::Connect(t.label())));
-                s.spawn(move || rejoin::wrap(t, connect(t, mirror), rejoin, mirror))
+                s.spawn(move || rejoin::wrap(t, connect(t, wish), rejoin, wish))
             })
             .collect();
         targets
@@ -694,7 +699,7 @@ impl Frames {
 /// `opts.reconnect`.
 pub fn play(opts: PlayOptions, frames: Frames, ctx: &Ctx) -> Result<()> {
     let rejoin = Rejoin::system(opts.reconnect, ctx);
-    let connect = |t: &Target, m: &MirrorOptions| pair::reach(t, |t| connect_one(t, m, ctx));
+    let connect = |t: &Target, w: &Wish| target::reach(t, |t| connect_one(t, w, ctx));
     play_with(opts, frames, &connect, ctx, &rejoin)
 }
 
@@ -753,8 +758,7 @@ fn play_with(
     if !opts.no_audio && !audio {
         info!("the input has no audio; streaming video only");
     }
-    let leads = crate::airplay::policy::Leads::new(opts.latency_ms, audio, false);
-    let d = desired(&opts, &input, leads.video_ms);
+    let d = desired(&opts, &input);
 
     // 2. Receivers, before ffmpeg.
     let targets = resolve_all(&opts.to, &ctx.events);
@@ -762,17 +766,16 @@ fn play_with(
         return Ok(());
     }
     let targets = targets?;
-    let mirror = MirrorOptions {
+    let wish = Wish {
         latency_ms: opts.latency_ms,
         audio,
-        // An explicit size may go past the canvas, up to the decoder.
-        decoder_max: opts.size.is_some(),
-        ..Default::default()
+        explicit_size: opts.size.is_some(),
+        again: false,
     };
     if targets.len() > 1 {
         info!("{} receivers on one timeline", targets.len());
     }
-    let sinks = connect_all(&targets, connect, &mirror, rejoin, &ctx.events)?;
+    let sinks = connect_all(&targets, connect, &wish, rejoin, &ctx.events)?;
     if stop.requested() {
         stop_all(sinks);
         return Ok(());
@@ -1265,7 +1268,7 @@ mod tests {
             size: Size { width, height },
             fps,
             bitrate_kbps: 8000,
-            latency_ms: 100,
+            latency_ms: None,
         }
     }
 
@@ -1322,6 +1325,21 @@ mod tests {
         let other = receiver(&MODES[..2]);
         assert_eq!(choose(&MODES, want, &[&other]), Some((1280, 720, 30)));
         assert_eq!(choose(&MODES[2..], want, &[&other]), None);
+    }
+
+    #[test]
+    fn the_slowest_receiver_sets_the_delay() {
+        let needs = |min_latency_ms| Capabilities {
+            min_latency_ms,
+            ..receiver(&[])
+        };
+        let (fast, slow) = (needs(Some(120)), needs(Some(750)));
+        let mut d = wanted(1280, 720, Ratio::integer(30));
+        assert_eq!(latency(&d, &[&fast]), 120);
+        assert_eq!(latency(&d, &[&fast, &slow, &needs(None)]), 750);
+        d.latency_ms = Some(300);
+        assert_eq!(latency(&d, &[&fast]), 300);
+        assert_eq!(latency(&d, &[&fast, &slow]), 750);
     }
 
     #[test]
