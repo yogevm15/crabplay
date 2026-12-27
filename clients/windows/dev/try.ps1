@@ -226,8 +226,8 @@ if ($States) {
     $down, $up = 2, 4
     foreach ($x in 0.6, 0.7, 0.8) {
         [System.Windows.Forms.Cursor]::Position = [System.Drawing.Point]::new([int]($slider.X + $x * $slider.Width), $y)
-        if ($x -eq 0.6) { [Win.Input]::mouse_event($down, 0, 0, 0, 0) }
         Start-Sleep -Milliseconds 300
+        if ($x -eq 0.6) { [Win.Input]::mouse_event($down, 0, 0, 0, 0) }
     }
     Test-Did "drag with the mouse"
     [Win.Input]::mouse_event($up, 0, 0, 0, 0)

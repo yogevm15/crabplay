@@ -80,7 +80,7 @@ foreach ($s in "notes", "twins", "speaker", "share", "player", "player-plain", "
 Set-ItemProperty $access TextScaleFactor 200 -Type DWord
 Shot "methods-large-text" @("methods") $options
 foreach ($s in "notes", "twins", "speaker", "many", "nothing-found", "no-ffmpeg", "share", "allow-long", "pin", "player", "slow",
-    "sharing-soon", "sharing-details", "settings", "method-blocked", "error-details") {
+    "sharing-soon", "sharing-details", "settings", "not-playable", "method-blocked", "error-details") {
     Shot "$s-large-text" @($s)
 }
 Set-ItemProperty $access TextScaleFactor 100 -Type DWord

@@ -413,25 +413,28 @@ fn failed(notice: &Notice, look: Look, links: &Links, send: &Send) -> View {
     }
     let first = buttons.remove(0).element_ref(&links.start.control);
     let mut buttons: Vec<View> = [first].into_iter().chain(buttons).map(Into::into).collect();
-    // The text of a link begins where the sentence does.
-    let below = Thickness::new(-11.0, 0.0, 0.0, 0.0);
-    let mut lines: Vec<View> = Vec::new();
+    let mut hyperlinks: Vec<View> = Vec::new();
     if notice.blocked {
         let settings = HyperlinkButton::new()
             .navigate_uri(FIREWALL)
             .expect("a valid address")
-            .margin(below)
             .content(t().firewall_settings);
-        lines.push(settings.into());
+        hyperlinks.push(settings.into());
     }
-    let mut toggle = (!notice.detail.is_empty()).then(|| toggle(notice.details, send));
-    // Three in a row do not fit into a narrow window.
-    if buttons.len() == 1 {
-        buttons.extend(toggle.take().map(View::from));
+    if !notice.detail.is_empty() {
+        hyperlinks.push(toggle(notice.details, send).into());
     }
-    lines.push(row(8.0, buttons).into());
-    lines.extend(toggle.map(|t| t.margin(below).into()));
-    let actions = column(4.0, lines);
+    // More than two do not fit beside each other into a narrow window.
+    if buttons.len() + hyperlinks.len() <= 2 {
+        buttons.append(&mut hyperlinks);
+    }
+    let mut actions: Vec<View> = vec![row(8.0, buttons).into()];
+    if !hyperlinks.is_empty() {
+        // Their text begins where the sentence does.
+        let hyperlinks = row(0.0, hyperlinks).margin(Thickness::new(-11.0, 0.0, 0.0, 0.0));
+        actions.push(hyperlinks.into());
+    }
+    let actions = column(4.0, actions);
     let tone = if notice.error {
         Tone::Critical
     } else {
@@ -492,7 +495,7 @@ fn message(
         Tone::Caution => WARNING,
         Tone::Critical => ERROR,
     };
-    let mut lines: Vec<View> = vec![strong(title).into(), body(sentence).into()];
+    let mut lines: Vec<View> = vec![body(sentence).into()];
     if let Some(buttons) = buttons {
         lines.push(buttons.margin(above(8.0)).into());
     }
@@ -502,7 +505,14 @@ fn message(
             .margin(above(beside(look)))
             .vertical_alignment(VerticalAlignment::Top)
             .into(),
-        column(4.0, lines).grid_column(1).into(),
+        strong(title).grid_column(1).into(),
+        // Also below the button in the corner: the window may be narrow.
+        column(4.0, lines)
+            .grid_row(1)
+            .grid_column(1)
+            .grid_column_span(2)
+            .margin(above(4.0))
+            .into(),
     ];
     if let Some(send) = closing {
         parts.push(
@@ -510,8 +520,9 @@ fn message(
                 .grid_column(2)
                 .style(ButtonStyle::Subtle)
                 .vertical_alignment(VerticalAlignment::Top)
-                // In the corner, with its icon in line with the title.
-                .margin(Thickness::new(0.0, -6.0, -8.0, 0.0))
+                // In the corner, with its icon in line with the title, whose
+                // row it does not make higher.
+                .margin(Thickness::new(0.0, -6.0, -8.0, -12.0))
                 .automation_name(t().dismiss)
                 .on_click(send.callback(|()| Message::Dismiss))
                 .content(glyph(CLOSE, 12.0))
@@ -521,6 +532,7 @@ fn message(
     card(
         Grid::new()
             .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
+            .rows([GridLength::Auto, GridLength::Auto])
             .column_spacing(12.0)
             .margin(16.0)
             .children(parts),
