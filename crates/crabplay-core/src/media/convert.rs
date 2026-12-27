@@ -1,5 +1,6 @@
 //! Raw picture formats for the built-in encoder: the planar 4:2:0 frame it
-//! takes, conversions from packed RGB/BGR and NV12, and a bilinear scaler.
+//! takes, conversions from packed RGB/BGR and NV12, and a bilinear scaler that
+//! keeps the shape of the picture.
 //!
 //! RGB → Y'CbCr uses the matrix of ITU-R BT.709 in 14-bit fixed point,
 //! limited ("studio", 16-235/240) range. Chroma is the average of each 2x2
@@ -267,8 +268,40 @@ fn scale_plane(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8
     out
 }
 
+/// Scales `src` until it fills `width`x`height` (both even), in the middle of
+/// black bars where that has another shape.
+pub fn fit(src: Yuv420Frame, width: u32, height: u32) -> Result<Yuv420Frame> {
+    let (w, h) = (u64::from(width), u64::from(height));
+    let (sw, sh) = (u64::from(src.width), u64::from(src.height));
+    // As wide as it gets with the full height, and as high with the full width.
+    let (wide, high) = (h * sw / sh, w * sh / sw);
+    // Sizes are rounded to even numbers: that is no other shape.
+    if wide.abs_diff(w) <= 2 || high.abs_diff(h) <= 2 {
+        return scale(src, width, height);
+    }
+    let even = |n: u64| (n & !1).max(2) as u32;
+    let inner = scale(src, even(wide.min(w)), even(high.min(h)))?;
+    let mut out = Yuv420Frame::new(width, height);
+    // At an even place, where the chroma samples are.
+    let left = ((width - inner.width) / 4) as usize;
+    let top = ((height - inner.height) / 4) as usize;
+    let (from, to) = (inner.width as usize, width as usize);
+    paste(&inner.y, from, &mut out.y, to, 2 * left, 2 * top);
+    paste(&inner.u, from / 2, &mut out.u, to / 2, left, top);
+    paste(&inner.v, from / 2, &mut out.v, to / 2, left, top);
+    Ok(out)
+}
+
+/// Copies the plane `src`, `sw` samples wide, into the plane `dst`, `dw`
+/// samples wide.
+fn paste(src: &[u8], sw: usize, dst: &mut [u8], dw: usize, left: usize, top: usize) {
+    for (from, to) in src.chunks(sw).zip(dst.chunks_mut(dw).skip(top)) {
+        to[left..left + sw].copy_from_slice(from);
+    }
+}
+
 /// Bilinear scaler for I420 frames.
-pub fn scale(src: Yuv420Frame, width: u32, height: u32) -> Result<Yuv420Frame> {
+fn scale(src: Yuv420Frame, width: u32, height: u32) -> Result<Yuv420Frame> {
     if width == 0 || height == 0 || width > 16384 || height > 16384 {
         return Err(Error::malformed("convert: invalid scale size"));
     }
@@ -362,6 +395,46 @@ mod tests {
         let odd = scale(f.clone(), 7, 5).unwrap();
         assert_eq!((odd.u.len(), odd.y.len()), (4 * 3, 35));
         assert!(scale(f, 0, 4).is_err());
+    }
+
+    /// Where the picture is in a black frame: left, top, width, height.
+    fn shown(source: (u32, u32), size: (u32, u32)) -> (usize, usize, usize, usize) {
+        let mut white = Yuv420Frame::new(source.0, source.1);
+        white.y.fill(235);
+        white.u.fill(200);
+        let f = fit(white, size.0, size.1).unwrap();
+        assert_eq!((f.width, f.height), size);
+        let place = |plane: &[u8], width: usize, black: u8| {
+            let lit = |i: &usize| plane[*i] != black;
+            let first = (0..plane.len()).find(lit).unwrap();
+            let last = (0..plane.len()).rfind(lit).unwrap();
+            let (left, top) = (first % width, first / width);
+            let (w, h) = (last % width + 1 - left, last / width + 1 - top);
+            // All of it, and nothing else.
+            assert_eq!((0..plane.len()).filter(lit).count(), w * h);
+            (left, top, w, h)
+        };
+        let (left, top, w, h) = place(&f.y, size.0 as usize, 16);
+        let chroma = place(&f.u, size.0 as usize / 2, 128);
+        assert_eq!(chroma, (left / 2, top / 2, w / 2, h / 2));
+        (left, top, w, h)
+    }
+
+    #[test]
+    fn a_picture_of_another_shape_gets_bars() {
+        for (source, size, place) in [
+            ((1440, 1080), (1920, 1080), (240, 0, 1440, 1080)),
+            ((640, 480), (1280, 720), (160, 0, 960, 720)),
+            // A phone held upright, and a wide film.
+            ((1080, 2400), (1280, 720), (478, 0, 324, 720)),
+            ((1920, 800), (1280, 720), (0, 94, 1280, 532)),
+            // As `session::fit` rounds them: no bars.
+            ((1367, 769), (1366, 768), (0, 0, 1366, 768)),
+            ((1920, 101), (1280, 66), (0, 0, 1280, 66)),
+            ((3840, 2160), (1920, 1080), (0, 0, 1920, 1080)),
+        ] {
+            assert_eq!(shown(source, size), place, "{source:?} in {size:?}");
+        }
     }
 }
 

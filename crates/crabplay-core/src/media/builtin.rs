@@ -356,7 +356,7 @@ fn encode_loop(
     while let Ok(job) = jobs.recv() {
         let t0 = Instant::now();
         let r = convert::to_i420(fmt, spec.size.width, spec.size.height, &job.data)
-            .and_then(|f| convert::scale(f, w, h))
+            .and_then(|f| convert::fit(f, w, h))
             .and_then(|f| enc.encode(&f, keyframe.swap(false, Ordering::AcqRel)));
         let au = match r {
             Ok(au) => au,
