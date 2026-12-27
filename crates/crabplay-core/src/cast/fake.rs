@@ -68,6 +68,8 @@ pub struct State {
 
     // What it runs.
     app: Option<App>,
+    /// The sessions of those that are over.
+    past: Vec<String>,
     launching: Option<(String, Instant)>,
     closing: Option<Instant>,
     stopping: Option<Instant>,
@@ -132,12 +134,12 @@ impl State {
     pub fn run(&mut self, id: &str) {
         // They are unique everywhere.
         static SESSIONS: AtomicU32 = AtomicU32::new(1);
+        self.end();
         self.app = Some(App {
             id: id.into(),
             session: format!("session-{}", SESSIONS.fetch_add(1, Ordering::Relaxed)),
         });
         self.media = None;
-        self.receiver_news += 1;
     }
 
     /// The film that has no end begins to play, at this position.
@@ -171,7 +173,8 @@ impl State {
 
     /// Its user ends whatever runs.
     pub fn end(&mut self) {
-        self.app = None;
+        self.past.extend(self.app.take().map(|a| a.session));
+        self.stopping = None;
         self.receiver_news += 1;
     }
 
@@ -237,7 +240,6 @@ impl State {
             self.end();
         }
         if self.stopping.is_some_and(|t| t.elapsed() >= self.stop_time) {
-            self.stopping = None;
             self.media = None;
             self.end();
         }
@@ -643,11 +645,12 @@ impl Connection {
             }
             "STOP" => {
                 state.log.push("STOP".into());
-                let session = state.app.as_ref().map(|a| a.session.clone());
-                if session.as_deref() == payload["sessionId"].as_str() {
+                let session = payload["sessionId"].as_str().unwrap();
+                if state.session().as_deref() == Some(session) {
                     state.stopping.get_or_insert_with(Instant::now);
                     state.tick();
-                } else {
+                } else if !state.past.iter().any(|past| past == session) {
+                    // It may not have heard yet that its own is over.
                     let complaint = format!("STOP of another session: {payload}");
                     state.complaints.push(complaint);
                 }
