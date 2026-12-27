@@ -384,7 +384,12 @@ mod tests {
             let body = item.file.clone();
             let url = server.add(Resource { body, headers }, item.contents.extension())?;
             assert!(url.ends_with(".mp4"), "{url}");
-            // Nothing is left of the times before when it is looped.
+            // Nothing is left of the times before when it is looped, once the
+            // thread that sent it last has ended.
+            let since = Instant::now();
+            while Arc::strong_count(&item.file) > 2 && since.elapsed() < secs(5) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
             assert_eq!(Arc::strong_count(&item.file), 2);
             let mut tv = self.command(format!("load {}", at.as_secs()))?;
             if tv.refuses {
