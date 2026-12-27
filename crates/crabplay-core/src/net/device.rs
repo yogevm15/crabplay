@@ -7,8 +7,6 @@ use super::dns::Name;
 use super::mdns::{Cache, Instance};
 use crate::airplay::credentials::Query;
 use crate::airplay::txt::{split_raop_name, AirPlayTxt, Source};
-use crate::error::{Error, Result};
-use crate::types::Protocol;
 
 pub const AIRPLAY_SERVICE: &str = "_airplay._tcp.local";
 pub const RAOP_SERVICE: &str = "_raop._tcp.local";
@@ -111,18 +109,8 @@ impl Device {
     /// What programs remember it by. The name of its service: no two on a
     /// network have the same, while two programs on one computer share its
     /// device id.
-    pub fn id(&self) -> Option<String> {
-        let service = self.service()?;
-        Some(format!(
-            "{}:{}",
-            Protocol::AirPlay.as_str(),
-            service.endpoint.instance
-        ))
-    }
-
-    /// Whether `query` is one of its names or its id.
-    pub fn is(&self, query: &str) -> bool {
-        self.has_name(query) || self.id().as_deref() == Some(query)
+    pub fn id(&self) -> Option<&str> {
+        Some(&self.service()?.endpoint.instance)
     }
 
     /// What to look for in the stored pairings.
@@ -390,45 +378,11 @@ impl Seen {
     }
 }
 
-/// Finds the receiver for a query: an address, an exact name
-/// (case-insensitive), an id, or a unique case-insensitive part of a name.
-pub fn select<'a>(devices: &'a [Device], query: &str) -> Result<&'a Device> {
-    if let Ok(addr) = query.parse::<IpAddr>() {
-        return devices
-            .iter()
-            .find(|d| d.addrs().contains(&addr))
-            .ok_or_else(|| Error::not_found(format!("no receiver found at {addr}")));
-    }
-    let q = query.to_lowercase();
-    let exact: Vec<&Device> = devices.iter().filter(|d| d.is(query)).collect();
-    let candidates = if exact.is_empty() {
-        devices
-            .iter()
-            .filter(|d| d.names().iter().any(|n| n.to_lowercase().contains(&q)))
-            .collect()
-    } else {
-        exact
-    };
-    match candidates.as_slice() {
-        [one] => Ok(one),
-        [] => Err(Error::not_found(format!("no receiver named {query:?}"))
-            .with_code("no-receiver")
-            .with_device(query)),
-        many => Err(Error::usage(format!(
-            "{query:?} matches several receivers: {}",
-            many.iter()
-                .map(|d| format!("{:?}", d.name))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ))),
-    }
-}
-
 /// A cache from raw response packets (the tests' captured LAN).
 #[cfg(test)]
 pub fn cache_from_packets<'a>(
     packets: impl IntoIterator<Item = (IpAddr, &'a [u8])>,
-) -> Result<Cache> {
+) -> crate::error::Result<Cache> {
     let mut cache = Cache::new();
     for (from, bytes) in packets {
         cache.insert(from, &crate::net::dns::Message::parse(bytes)?);
@@ -467,8 +421,8 @@ pub(crate) mod tests {
                 d.name
             );
         }
-        let tv = select(&devs, "livingroom").unwrap();
-        assert_eq!(tv.name, "Livingroom (2)");
+        let named = |name| devs.iter().find(|d| d.name == name).unwrap();
+        let tv = named("Livingroom (2)");
         assert_eq!(tv.model(), Some("AppleTV6,2"));
         assert!(tv.airplay.as_ref().unwrap().txt.supports_mirroring());
         let ap = tv.airplay.as_ref().unwrap();
@@ -491,7 +445,7 @@ pub(crate) mod tests {
             .instance
             .ends_with("@Livingroom"));
         // The Sonos speakers advertise AirPlay audio but not mirroring.
-        let sonos = select(&devs, "Kitchen").unwrap();
+        let sonos = named("Kitchen");
         assert!(!sonos.airplay.as_ref().unwrap().txt.supports_mirroring());
         assert_eq!(sonos.model(), Some("One"));
         assert!(sonos.addrs()[1..].iter().all(IpAddr::is_ipv6));
@@ -707,35 +661,5 @@ pub(crate) mod tests {
         // One answer got lost.
         known.round(both().into_iter().take(1).collect());
         assert_eq!(names(&known), ["A", "B"]);
-    }
-
-    #[test]
-    fn selection_rules() {
-        let devs = lan_devices();
-        // Exact (case-insensitive) beats a part; unique parts work.
-        assert_eq!(select(&devs, "MARTIN").unwrap().name, "Martin");
-        assert_eq!(select(&devs, "bal").unwrap().name, "Balcony");
-        assert_eq!(select(&devs, "armin’s").unwrap().model(), Some("Mac17,7"));
-        assert_eq!(select(&devs, "airplay:Martin").unwrap().name, "Martin");
-        // RAOP names count too.
-        assert_eq!(select(&devs, "Livingroom").unwrap().name, "Livingroom (2)");
-        assert_eq!(
-            select(&devs, "192.168.1.34").unwrap().name,
-            "Livingroom (2)"
-        );
-        let err = select(&devs, "b").unwrap_err();
-        assert_eq!(err.kind(), crate::error::ErrorKind::Usage);
-        assert!(err.to_string().contains("\"Balcony\""), "{err}");
-        let err = select(&devs, "nope").unwrap_err();
-        assert_eq!(err.kind(), crate::error::ErrorKind::NotFound);
-        // The code and the name, for programs.
-        assert_eq!(
-            (err.code(), err.device()),
-            (Some("no-receiver"), Some("nope"))
-        );
-        assert_eq!(
-            select(&devs, "10.0.0.1").unwrap_err().kind(),
-            crate::error::ErrorKind::NotFound
-        );
     }
 }

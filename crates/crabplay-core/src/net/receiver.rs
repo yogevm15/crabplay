@@ -6,6 +6,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use super::device::{eq_name, Device, Endpoint, Known, MAX_MISSED};
 use crate::airplay::txt::AirPlayTxt;
+use crate::error::{Error, Result};
 use crate::types::Protocol;
 
 /// What is sent to a receiver; the best protocol depends on it.
@@ -108,12 +109,22 @@ impl Service for Dlna {
     }
 }
 
+impl Miracast {
+    /// One for each way it was found. The network comes first: Wi-Fi Direct is
+    /// only searched when the user asks for it.
+    fn ids(&self) -> Vec<String> {
+        let mac = self
+            .mac
+            .map(|mac| mac.map(|b| format!("{b:02x}")).join(":"));
+        let on_network = self.endpoint.is_some() || mac.is_none();
+        let name = on_network.then(|| self.name.clone());
+        name.into_iter().chain(mac).collect()
+    }
+}
+
 impl Service for Miracast {
     fn id(&self) -> String {
-        match self.mac {
-            Some(mac) => mac.map(|b| format!("{b:02x}")).join(":"),
-            None => self.name.clone(),
-        }
+        self.ids().swap_remove(0)
     }
 
     fn name(&self) -> &str {
@@ -280,20 +291,58 @@ impl Receiver {
     /// What it is remembered by: any of these finds it again, also after it
     /// was found with another protocol or no longer is with one.
     pub fn ids(&self) -> Vec<String> {
-        fn id(protocol: Protocol, service: &Option<impl Service>) -> Option<String> {
-            let service = service.as_ref()?;
-            Some(format!("{}:{}", protocol.as_str(), service.id()))
-        }
-        let airplay = self.airplay.as_ref().and_then(Device::id);
-        let others = [
-            id(Protocol::Cast, &self.cast),
-            id(Protocol::Dlna, &self.dlna),
-            id(Protocol::Miracast, &self.miracast),
-        ];
-        airplay
+        use Protocol::*;
+        [AirPlay, Cast, Dlna, Miracast]
             .into_iter()
-            .chain(others.into_iter().flatten())
+            .flat_map(|protocol| self.ids_with(protocol))
             .collect()
+    }
+
+    /// Those that it has with `protocol`.
+    fn ids_with(&self, protocol: Protocol) -> Vec<String> {
+        let ids: Vec<String> = match protocol {
+            Protocol::AirPlay => {
+                let id = self.airplay.as_ref().and_then(Device::id);
+                id.map(str::to_owned).into_iter().collect()
+            }
+            Protocol::Cast => self.cast.iter().map(Service::id).collect(),
+            Protocol::Dlna => self.dlna.iter().map(Service::id).collect(),
+            Protocol::Miracast => self.miracast.iter().flat_map(Miracast::ids).collect(),
+        };
+        let with_protocol = |id| format!("{}:{id}", protocol.as_str());
+        ids.into_iter().map(with_protocol).collect()
+    }
+
+    /// Whether `query` is one of its names or ids.
+    pub fn is(&self, query: &str) -> bool {
+        self.names().iter().any(|name| eq_name(name, query))
+            || self.ids().iter().any(|id| id == query)
+    }
+
+    /// Whether both were found with `protocol` as the same service. AirPlay
+    /// has more to go by ([`Device::same_service`]).
+    pub fn same_service(&self, other: &Receiver, protocol: Protocol) -> bool {
+        match (protocol, &self.airplay, &other.airplay) {
+            (Protocol::AirPlay, Some(a), Some(b)) => a.same_service(b),
+            _ => {
+                let theirs = other.ids_with(protocol);
+                self.ids_with(protocol).iter().any(|id| theirs.contains(id))
+            }
+        }
+    }
+
+    /// This one, and what `before` had that was not found this time.
+    pub fn or(self, before: &Receiver) -> Receiver {
+        let mut now = Receiver {
+            airplay: self.airplay.or_else(|| before.airplay.clone()),
+            cast: self.cast.or_else(|| before.cast.clone()),
+            dlna: self.dlna.or_else(|| before.dlna.clone()),
+            miracast: self.miracast.or_else(|| before.miracast.clone()),
+        };
+        if let (Some(now), Some(before)) = (&mut now.miracast, &before.miracast) {
+            now.mac = now.mac.or(before.mac);
+        }
+        now
     }
 
     /// What the apps remembered it by when they only knew AirPlay: its name
@@ -393,9 +442,19 @@ pub fn merge(found: Found) -> Vec<Receiver> {
     };
     let mut rows: Vec<Receiver> = found.airplay.into_iter().map(airplay).collect();
     let (groups, cast) = found.cast.into_iter().partition(|c| c.group);
-    add(&mut rows, cast, |r| &mut r.cast);
-    add(&mut rows, found.dlna, |r| &mut r.dlna);
-    add(&mut rows, found.miracast, |r| &mut r.miracast);
+    add(&mut rows, cast, |r, c| put(&mut r.cast, c));
+    add(&mut rows, found.dlna, |r, d| put(&mut r.dlna, d));
+    let on_network = |m: &Miracast| m.endpoint.is_some();
+    let (network, direct) = found.miracast.into_iter().partition(on_network);
+    add(&mut rows, network, |r, m| put(&mut r.miracast, m));
+    // A TV that offers both is one receiver with two ways to connect.
+    add(&mut rows, direct, |r, m| match &mut r.miracast {
+        Some(network) if network.mac.is_none() => {
+            network.mac = m.mac;
+            None
+        }
+        slot => put(slot, m),
+    });
     // Last: none of the others is the group, only one of its speakers.
     rows.extend(groups.into_iter().map(|g| Receiver {
         cast: Some(g),
@@ -405,12 +464,23 @@ pub fn merge(found: Found) -> Vec<Receiver> {
     rows
 }
 
-/// Adds the services of one protocol to the rows they belong to. A row takes
-/// one; what is left gets a row of its own.
+/// Fills an empty `slot`; hands `service` back if it is taken.
+fn put<T>(slot: &mut Option<T>, service: T) -> Option<T> {
+    match slot {
+        Some(_) => Some(service),
+        None => {
+            *slot = Some(service);
+            None
+        }
+    }
+}
+
+/// Adds the services of one protocol to the rows they belong to with `put`,
+/// which hands back what a row does not take: that gets a row of its own.
 fn add<T: Service>(
     rows: &mut Vec<Receiver>,
     found: Vec<T>,
-    slot: fn(&mut Receiver) -> &mut Option<T>,
+    put: fn(&mut Receiver, T) -> Option<T>,
 ) {
     let places: Vec<Option<usize>> = (0..found.len())
         .map(|i| {
@@ -419,13 +489,14 @@ fn add<T: Service>(
         })
         .collect();
     for (service, place) in found.into_iter().zip(places) {
-        match place.map(|i| slot(&mut rows[i])).filter(|s| s.is_none()) {
-            Some(free) => *free = Some(service),
-            None => {
-                let mut row = Receiver::default();
-                *slot(&mut row) = Some(service);
-                rows.push(row);
-            }
+        let left = match place {
+            Some(i) => put(&mut rows[i], service),
+            None => Some(service),
+        };
+        if let Some(service) = left {
+            let mut row = Receiver::default();
+            put(&mut row, service);
+            rows.push(row);
         }
     }
 }
@@ -466,6 +537,43 @@ fn only(rows: &[Receiver], is: impl Fn(&Receiver) -> bool) -> Option<usize> {
 fn plain(mut mac: [u8; 6]) -> [u8; 6] {
     mac[0] &= !2;
     mac
+}
+
+/// Finds the receiver for a query: an address, an exact name
+/// (case-insensitive), an id, or a unique case-insensitive part of a name.
+pub fn select<'a>(receivers: &'a [Receiver], query: &str) -> Result<&'a Receiver> {
+    if let Ok(addr) = query.parse::<IpAddr>() {
+        return receivers
+            .iter()
+            .find(|r| r.addrs().contains(&addr))
+            .ok_or_else(|| Error::not_found(format!("no receiver found at {addr}")));
+    }
+    let q = query.to_lowercase();
+    let mut matching: Vec<&Receiver> = receivers.iter().filter(|r| r.is(query)).collect();
+    if matching.is_empty() {
+        let part = |r: &&Receiver| r.names().iter().any(|n| n.to_lowercase().contains(&q));
+        matching = receivers.iter().filter(part).collect();
+    }
+    match matching.as_slice() {
+        [one] => return Ok(one),
+        [] => {
+            return Err(Error::not_found(format!("no receiver named {query:?}"))
+                .with_code("no-receiver")
+                .with_device(query))
+        }
+        _ => {}
+    }
+    // A name that found one AirPlay receiver before others were looked for
+    // still does.
+    let mut airplay = matching.iter().filter(|r| r.airplay.is_some());
+    if let (Some(one), None) = (airplay.next(), airplay.next()) {
+        return Ok(one);
+    }
+    let names: Vec<String> = matching.iter().map(|r| format!("{:?}", r.name())).collect();
+    let names = names.join(", ");
+    Err(Error::usage(format!(
+        "{query:?} matches several receivers: {names}"
+    )))
 }
 
 #[cfg(test)]
@@ -517,7 +625,7 @@ pub(crate) mod tests {
     }
 
     /// A Miracast receiver on the network.
-    fn display(name: &str, ip: &str) -> Miracast {
+    pub(crate) fn display(name: &str, ip: &str) -> Miracast {
         Miracast {
             name: name.into(),
             mac: None,
@@ -567,6 +675,41 @@ pub(crate) mod tests {
             assert_eq!(all.len(), 13);
             assert!(rows(&all).contains(&("Livingroom (2)", "ACDM".into())));
         }
+    }
+
+    #[test]
+    fn both_kinds_of_miracast_are_one_receiver() {
+        // By its name, or by the MAC address that AirPlay announces.
+        for (name, mac) in [
+            ("[tv] model x", "10:20:30:40:50:60"),
+            ("DIRECT-xy", "A8:BB:CC:00:00:0A"),
+        ] {
+            let miracast = vec![direct(name, mac), display("[TV] Model X", TV)];
+            let all = lan(vec![], vec![dlna("[TV] Model X", TV)], miracast);
+            assert_eq!(all.len(), 13);
+            assert!(rows(&all).contains(&("Livingroom (2)", "ADM".into())));
+            let both = tv(&all).miracast.as_ref().unwrap();
+            assert_eq!(
+                (both.mac, both.addrs()),
+                (parse_mac(mac), &[TV.parse().unwrap()][..])
+            );
+        }
+
+        let den = || display("Den", "10.0.0.5");
+        let first = direct("Den", "10:00:00:00:00:01");
+        let merged = |miracast| {
+            merge(Found {
+                miracast,
+                ..Found::default()
+            })
+        };
+        let all = merged(vec![den(), first.clone()]);
+        assert_eq!(all.len(), 1);
+        // Either finds it again when the other is gone.
+        assert_eq!(all[0].ids(), ["miracast:Den", "miracast:10:00:00:00:00:01"]);
+        // Which of these is the one on the network?
+        let second = direct("Den", "10:00:00:00:00:02");
+        assert_eq!(merged(vec![den(), first, second]).len(), 3);
     }
 
     #[test]
@@ -741,5 +884,58 @@ pub(crate) mod tests {
             });
         }
         assert_eq!(rows(&around.receivers()), [("T", "M".into())]);
+    }
+
+    #[test]
+    fn selection_rules() {
+        let devs = lan(vec![], vec![], vec![]);
+        // Exact (case-insensitive) beats a part; unique parts work.
+        assert_eq!(select(&devs, "MARTIN").unwrap().name(), "Martin");
+        assert_eq!(select(&devs, "bal").unwrap().name(), "Balcony");
+        assert_eq!(select(&devs, "armin’s").unwrap().model(), Some("Mac17,7"));
+        assert_eq!(select(&devs, "airplay:Martin").unwrap().name(), "Martin");
+        // RAOP names count too.
+        assert_eq!(
+            select(&devs, "Livingroom").unwrap().name(),
+            "Livingroom (2)"
+        );
+        assert_eq!(
+            select(&devs, "192.168.1.34").unwrap().name(),
+            "Livingroom (2)"
+        );
+        let err = select(&devs, "b").unwrap_err();
+        assert_eq!(err.kind(), crate::error::ErrorKind::Usage);
+        assert!(err.to_string().contains("\"Balcony\""), "{err}");
+        let err = select(&devs, "nope").unwrap_err();
+        assert_eq!(err.kind(), crate::error::ErrorKind::NotFound);
+        // The code and the name, for programs.
+        assert_eq!(
+            (err.code(), err.device()),
+            (Some("no-receiver"), Some("nope"))
+        );
+        assert_eq!(
+            select(&devs, "10.0.0.1").unwrap_err().kind(),
+            crate::error::ErrorKind::NotFound
+        );
+    }
+
+    /// Looking for more than AirPlay does not change what a name stands for.
+    #[test]
+    fn a_name_still_finds_the_same_airplay_receiver() {
+        let all = lan(
+            vec![cast("Living TV", TV), cast("Martin", "10.0.0.5")],
+            vec![dlna("Balcony lamp", "10.0.0.6"), dlna("Den", "10.0.0.7")],
+            vec![display("den", "10.0.0.8")],
+        );
+        for (name, protocols) in [("livingroom", "AC"), ("Martin", "A"), ("balc", "A")] {
+            let found = select(&all, name).unwrap();
+            assert_eq!(rows(std::slice::from_ref(found))[0].1, protocols);
+        }
+        // But it finds the others as well, and so do their ids.
+        assert_eq!(select(&all, "Living TV").unwrap().name(), "Livingroom (2)");
+        assert_eq!(select(&all, "lamp").unwrap().name(), "Balcony lamp");
+        let martin = select(&all, "cast:id of Martin").unwrap();
+        assert!(martin.airplay.is_none());
+        assert!(select(&all, "Den").is_err());
     }
 }

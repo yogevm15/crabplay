@@ -131,53 +131,36 @@ pub fn resolve(wanted: &Wanted) -> Result<Place> {
     let name = match wanted {
         Wanted::Device(r) => {
             let partly = |d: &Device| d.service().is_some() && !d.is_complete();
-            let known = match r.airplay.as_ref().is_some_and(partly) {
-                true => find_again(r).unwrap_or_else(|e| {
-                    debug!("{}: {e}", r.name());
-                    r.clone()
-                }),
-                false => r.clone(),
-            };
-            return Ok(Place::Found(known));
+            if r.airplay.as_ref().is_some_and(partly) {
+                match discover::find_again(r, Protocol::AirPlay, DISCOVER_TIMEOUT) {
+                    Ok(known) => return Ok(Place::Found(Box::new(known))),
+                    Err(e) => debug!("{}: {e}", r.name()),
+                }
+            }
+            return Ok(Place::Found(r.clone()));
         }
         Wanted::Name(name) => name,
     };
     if let Some(addr) = parse_addr(name) {
         return Ok(Place::Address(addr));
     }
-    let device = discover::resolve(name, DISCOVER_TIMEOUT)?;
-    debug!("resolved {name:?} to {}", device.name);
-    Ok(Place::Found(Box::new(Receiver {
-        airplay: Some(device),
-        ..Receiver::default()
-    })))
+    let receiver = discover::resolve(name, DISCOVER_TIMEOUT)?;
+    debug!("resolved {name:?} to {}", receiver.name());
+    Ok(Place::Found(Box::new(receiver)))
 }
 
-/// Looks an AirPlay receiver up again, which may have a new address by now;
-/// the known one if browsing does not find it.
+/// Looks a receiver up again, which may have a new address by now; the known
+/// one if browsing does not find it.
 pub fn look_up(target: &Target) -> Target {
-    let known = target.receiver.as_ref();
-    let Some(known) = known.filter(|_| target.protocol == Protocol::AirPlay) else {
+    let Some(known) = &target.receiver else {
         return target.clone();
     };
-    find_again(known)
-        .and_then(|r| Place::Found(r).target(target.protocol))
+    discover::find_again(known, target.protocol, DISCOVER_TIMEOUT)
+        .and_then(|r| Place::Found(Box::new(r)).target(target.protocol))
         .unwrap_or_else(|e| {
             debug!("{}: {e}", target.label());
             target.clone()
         })
-}
-
-/// `known` with its AirPlay side as it is now.
-fn find_again(known: &Receiver) -> Result<Box<Receiver>> {
-    let device = known
-        .airplay
-        .as_ref()
-        .ok_or_else(|| Error::unsupported(format!("{} does not speak AirPlay", known.name())))?;
-    Ok(Box::new(Receiver {
-        airplay: Some(discover::find_again(device, DISCOVER_TIMEOUT)?),
-        ..known.clone()
-    }))
 }
 
 /// Runs `connect` with `target`, and once more with the receiver's new
