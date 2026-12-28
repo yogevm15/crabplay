@@ -54,6 +54,9 @@ pub struct FanoutConfig {
     pub file: bool,
     /// Where receiver state changes go.
     pub events: Events,
+    /// Whether the session goes on in another way when a sink does not start with
+    /// this error: then it is not told.
+    pub goes_on: fn(&Error) -> bool,
     /// The instant of media time 0, when the input knows it; else the
     /// first frame sets it.
     pub epoch: Option<Instant>,
@@ -68,6 +71,7 @@ impl Default for FanoutConfig {
             max_bytes: 16 << 20,
             file: false,
             events: Events::none(),
+            goes_on: |_| false,
             epoch: None,
         }
     }
@@ -128,6 +132,8 @@ struct State {
     dead: bool,
     /// `start()` returned (successfully or not).
     started: bool,
+    /// It did with an error that is not told ([`FanoutConfig::goes_on`]).
+    refused: bool,
     /// The receiver is out of reach.
     away: bool,
     /// [`Sink::ahead`].
@@ -143,6 +149,7 @@ struct State {
 
 struct Shared {
     max_age: Duration,
+    goes_on: fn(&Error) -> bool,
     state: Mutex<State>,
     cond: Condvar,
 }
@@ -230,6 +237,7 @@ impl Fanout {
             let name = sink.name().to_owned();
             let shared = Arc::new(Shared {
                 max_age: fanout.config.max_age,
+                goes_on: fanout.config.goes_on,
                 state: Mutex::new(State {
                     queue: VecDeque::new(),
                     bytes: 0,
@@ -238,6 +246,7 @@ impl Fanout {
                     abort: false,
                     dead: false,
                     started: false,
+                    refused: false,
                     away: false,
                     ahead: Duration::ZERO,
                     sink_wants_key: false,
@@ -402,6 +411,11 @@ impl Fanout {
             .unwrap_or_default()
     }
 
+    /// Whether a sink did not start, and the session goes on in another way.
+    pub fn refused(&self) -> bool {
+        self.sinks.iter().any(|h| h.shared.lock().refused)
+    }
+
     /// Sinks still running.
     pub fn active(&self) -> usize {
         self.sinks.iter().filter(|h| !h.shared.lock().dead).count()
@@ -522,14 +536,18 @@ fn run_sink(
 ) -> SinkEnd {
     let name = sink.name().to_owned();
     let started = sink.start(video, audio);
+    let refused = matches!(&started, Err(e) if (shared.goes_on)(e));
     let mut st = shared.lock();
     st.started = true;
+    st.refused = refused;
     st.ahead = sink.ahead();
     drop(st);
     shared.cond.notify_all();
     if let Err(e) = started {
-        error!("{name}: start failed: {e}");
-        events.receiver(&name, ReceiverState::Failed, Some(&e));
+        if !refused {
+            error!("{name}: start failed: {e}");
+            events.receiver(&name, ReceiverState::Failed, Some(&e));
+        }
         let _ = sink.stop();
         return SinkEnd::Failed(e);
     }

@@ -458,6 +458,7 @@ fn sound_and_picture_do_not_wait_for_each_other() {
     let ctx = Ctx::new(Storage::memory());
     let input = Box::new(Uneven::new());
     let route = events::Route::Ffmpeg;
+    let never = |_: &Error| false;
     let end = stream(
         input,
         Some(place),
@@ -465,9 +466,10 @@ fn sound_and_picture_do_not_wait_for_each_other() {
         750,
         Duration::ZERO,
         vec![sink],
+        never,
         &ctx,
     );
-    assert_eq!(end.unwrap(), EndReason::Eof);
+    assert_eq!(end.unwrap().unwrap(), EndReason::Eof);
     let pictures = tv.pictures();
     assert_eq!(pictures.len() as u32, Uneven::LENGTH * FPS);
     let gaps = pictures.windows(2).map(|p| p[1].due - p[0].due);

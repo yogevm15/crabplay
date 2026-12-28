@@ -2,7 +2,8 @@
 //! hand to an input: [`Packet`]s from a [`PacketSource`].
 
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 /// What a packet carries.
@@ -67,6 +68,51 @@ impl PacketSource for Box<dyn PacketSource> {
     }
     fn epoch(&self) -> Option<Instant> {
         (**self).epoch()
+    }
+}
+
+/// A source for one input after the other. For whoever had it before, it ends.
+pub struct Reused {
+    source: Arc<Mutex<Box<dyn PacketSource>>>,
+    /// How many had it, and which of them this is.
+    count: Arc<AtomicUsize>,
+    number: usize,
+}
+
+impl Reused {
+    pub fn new(source: Box<dyn PacketSource>) -> Reused {
+        Reused {
+            source: Arc::new(Mutex::new(source)),
+            count: Arc::default(),
+            number: 0,
+        }
+    }
+
+    pub fn next(&self) -> Reused {
+        Reused {
+            source: self.source.clone(),
+            count: self.count.clone(),
+            number: self.count.fetch_add(1, Ordering::AcqRel) + 1,
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Box<dyn PacketSource>> {
+        self.source.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl PacketSource for Reused {
+    fn next_packet(&mut self) -> io::Result<Option<Packet>> {
+        if self.count.load(Ordering::Acquire) != self.number {
+            return Ok(None);
+        }
+        self.lock().next_packet()
+    }
+    fn waits(&self) -> bool {
+        self.lock().waits()
+    }
+    fn epoch(&self) -> Option<Instant> {
+        self.lock().epoch()
     }
 }
 

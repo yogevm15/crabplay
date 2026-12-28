@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
 
+use super::rejoin::is_loss;
 use crate::ctx::Ctx;
 use crate::error::{Error, ErrorKind, Result};
 use crate::net::discover::{stored_pairings, DeviceInfo};
@@ -183,6 +184,11 @@ impl Contact {
         self.ways.iter().any(|way| way.how == How::Plays)
     }
 
+    /// Whether there is any way to connect it.
+    pub fn is_possible(&self) -> bool {
+        !self.ways.is_empty()
+    }
+
     /// Leaves out the other ways.
     pub fn only(&mut self, how: How) {
         self.ways.retain(|way| way.how == how);
@@ -275,10 +281,21 @@ impl Contact {
         Err(first.unwrap_or_else(|| Error::unsupported(format!("{name} cannot play this"))))
     }
 
+    /// The picture was `refused` by `protocol`, which connects: the next sessions
+    /// try that last. Not if the receiver may only have been lost.
+    pub fn refused(&self, protocol: Protocol, refused: &Error, storage: &Storage) {
+        let how = How::Mirrors;
+        let way = Way { protocol, how };
+        info!("{}: {way} does not work: {refused}", self.label());
+        if !is_loss(refused) || refused.code() == Some("record-closed") {
+            self.put_last(&[way], storage);
+        }
+    }
+
     /// Has the next sessions try these ways last. Only for what will be there
     /// again: a receiver that did not answer may do so the next time, and
     /// another file may do better.
-    pub fn put_last(&self, ways: &[Way], storage: &Storage) {
+    fn put_last(&self, ways: &[Way], storage: &Storage) {
         let (Place::Asked(receiver) | Place::Found(receiver)) = &self.place else {
             return;
         };

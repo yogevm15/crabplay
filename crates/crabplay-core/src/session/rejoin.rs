@@ -27,8 +27,9 @@
 //! error). One that was taken over or switched off while it was away has
 //! ended the session, too ([`Wish::again`]).
 //!
-//! A receiver that does not take the stream to begin with is connected in
-//! another way, if there is one ([`Rejoining::or_else`]).
+//! A receiver that does not take a program's own stream to begin with is
+//! connected in another way, if there is one that takes the same picture
+//! ([`Rejoining::or_else`]). For the others the session makes it anew.
 //!
 //! Logs (INFO): "lost X (reason); reconnecting…", "X back after N s",
 //! "gave up on X after N s".
@@ -38,7 +39,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use super::ways::{self, Contact, How, Way};
+use super::ways::{self, Contact};
 use crate::ctx::Ctx;
 use crate::error::{Error, ErrorKind, Result};
 use crate::events::{ConnectedEvent, Event, ReceiverState};
@@ -285,14 +286,7 @@ impl Rejoining {
         let Some((others, mut connected)) = self.others.take().filter(|_| may_work) else {
             return Err(e);
         };
-        let failed = Way {
-            protocol: self.job.target.protocol,
-            how: How::Mirrors,
-        };
-        info!("{}: {failed} does not work: {e}", self.name);
-        if !is_loss(&e) {
-            others.put_last(&[failed], &ctx.storage);
-        }
+        others.refused(self.job.target.protocol, &e, &ctx.storage);
         if let State::Live { sink, .. } = &mut self.state {
             let _ = sink.stop();
         }
