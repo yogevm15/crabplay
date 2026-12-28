@@ -107,6 +107,16 @@ pub const PADDING: [u8; 16] = [
     0, 0, 0, 12, 6, 3, 8, 255, 255, 255, 255, 255, 255, 255, 255, 0x80,
 ];
 
+/// The parameter sets as a part of a frame payload (AVCC).
+pub fn parameter_sets(sps: &[u8], pps: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + sps.len() + pps.len());
+    for nal in [sps, pps] {
+        out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+        out.extend_from_slice(nal);
+    }
+    out
+}
+
 /// Converts an AVCC access unit (`length_size`-byte lengths) to the
 /// payload of a frame packet.
 pub fn frame_payload(au: &[u8], length_size: usize) -> Result<FramePayload> {

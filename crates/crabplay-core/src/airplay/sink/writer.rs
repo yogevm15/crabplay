@@ -16,6 +16,9 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 /// How long a write may make no progress. A stalled Wi-Fi link (roaming, a
 /// scan) comes back within seconds.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(6);
+/// How long a receiver with the legacy profile gets to stop its decoder for a
+/// codec packet. If the next picture comes at once, UxPlay never starts it again.
+const DECODER_STOPS: Duration = Duration::from_millis(20);
 /// After a failed write: how long the writer waits for the reader to see
 /// the receiver closing the connection (which makes it no failure).
 const WRITE_FAILURE_GRACE: Duration = Duration::from_millis(250);
@@ -205,7 +208,11 @@ pub(super) fn run(
             }
             Next::Item(Item::Codec(p)) => {
                 debug!("airplay: codec packet ({} bytes)", p.len());
-                write(&mut sock, &p)
+                let written = write(&mut sock, &p);
+                if matches!(cipher, VideoCipher::AesCtr(_)) {
+                    std::thread::sleep(DECODER_STOPS);
+                }
+                written
             }
             Next::Item(Item::Frame {
                 mut payload,

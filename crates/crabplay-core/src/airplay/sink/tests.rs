@@ -731,10 +731,10 @@ fn legacy_profile_media() {
     });
     let mut sink = MirrorSink::new("legacy".into(), session, &opts);
     sink.start(&video_info(), Some(&audio_info())).unwrap();
-    stream(&mut sink, 20);
+    stream(&mut sink, 32);
     wait_for("media", || {
         let r = fake.rec();
-        r.video.iter().filter(|p| p.kind == 0).count() == 20 && r.audio.len() > 5
+        r.video.iter().filter(|p| p.kind == 0).count() == 32 && r.audio.len() > 5
     });
     sink.stop().unwrap();
     let r = fake.rec();
@@ -743,6 +743,11 @@ fn legacy_profile_media() {
     let padded = |n: &[u8]| [&PADDING[..], &nal(n)].concat();
     assert_eq!(frames[0].payload, padded(&[0x65, 0x88, 0]));
     assert_eq!(frames[19].payload, padded(&[0x41, 0x9a, 19]));
+    // The second keyframe has the parameter sets, in case the first was lost.
+    let (_, sps, pps) = avcc();
+    let again = [nal(&sps), nal(&pps), nal(&[0x65, 0x88, 15])].concat();
+    assert_eq!(frames[15].payload, again);
+    assert_eq!(frames[30].payload, padded(&[0x65, 0x88, 30]));
     assert_eq!(frames[0].timeline, 0);
     let first = (0..20u64)
         .find(|&src| alac_verbatim(&pcm(src)).unwrap() == r.audio[0].2)

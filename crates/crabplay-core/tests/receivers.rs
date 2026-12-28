@@ -75,10 +75,13 @@ fn a_renderer_shows_the_screen() {
 #[test]
 #[ignore = "receivers.sh runs it"]
 fn an_airplay_receiver_shows_the_screen() {
-    play(
-        "AIRPLAY",
-        Protocol::AirPlay,
-        screen,
-        |event| matches!(event, Event::Stats(s) if s.receivers.iter().any(|r| r.video_sent > 60)),
-    );
+    let shown = var("SHOWN");
+    play("AIRPLAY", Protocol::AirPlay, screen, |event| {
+        let Event::Stats(s) = event else {
+            return false;
+        };
+        let sent = s.receivers.iter().any(|r| r.video_sent > 60);
+        // It may take the pictures and show none.
+        sent && std::fs::metadata(&shown).is_ok_and(|file| file.len() > 0)
+    });
 }

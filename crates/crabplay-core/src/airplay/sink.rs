@@ -35,7 +35,9 @@ use std::time::{Duration, Instant};
 use crate::airplay::audio::{AudioCipher, Packetizer, Redundancy, SAMPLE_RATE};
 use crate::airplay::keys;
 use crate::airplay::legacy_pair::{self, Connected};
-use crate::airplay::mirror::{avcc_record, codec_header, frame_payload, VideoCipher};
+use crate::airplay::mirror::{
+    avcc_record, codec_header, frame_payload, parameter_sets, VideoCipher,
+};
 use crate::airplay::pair::{self, SecureClient};
 use crate::airplay::policy::{self, bit};
 use crate::airplay::session::{
@@ -288,6 +290,8 @@ struct VideoState {
     width: u32,
     height: u32,
     need_codec: bool,
+    /// The next keyframe has the parameter sets again.
+    repeat_sets: bool,
     last_ts: Option<u64>,
     /// The timeline's, when `last_ts` was made.
     generation: u32,
@@ -319,6 +323,7 @@ impl VideoState {
             width: video.width,
             height: video.height,
             need_codec: true,
+            repeat_sets: false,
             last_ts: None,
             generation: 0,
             lead: fp_from_duration(Duration::from_millis(lead_ms as u64)),
@@ -654,7 +659,7 @@ impl<S: ControlStream> MirrorSink<S> {
             return Err(Error::protocol("airplay: push before start"));
         };
         let now = Instant::now();
-        let p = frame_payload(&frame.data, m.video.length_size)?;
+        let mut p = frame_payload(&frame.data, m.video.length_size)?;
         if p.idr {
             if let Some(sps) = p.sps.as_ref().filter(|s| **s != m.video.sps) {
                 debug!("airplay: SPS changed");
@@ -680,6 +685,9 @@ impl<S: ControlStream> MirrorSink<S> {
             let mut pkt = codec_header(rec.len(), ts, m.video.width, m.video.height)?.to_vec();
             pkt.extend_from_slice(&rec);
             items.push(Item::Codec(pkt));
+        } else if p.idr && m.video.repeat_sets {
+            let sets = parameter_sets(&m.video.sps, &m.video.pps);
+            p.data.splice(..0, sets);
         }
         items.push(Item::Frame {
             queued: now,
@@ -690,6 +698,9 @@ impl<S: ControlStream> MirrorSink<S> {
         });
         let status = Self::queue_video(&self.shared, items, p.idr);
         if status == SinkStatus::Accepted && p.idr {
+            // UxPlay stops its decoder for a codec packet, and often loses the
+            // picture after it, with the parameter sets.
+            m.video.repeat_sets = m.video.need_codec && !self.session.hap;
             m.video.need_codec = false;
             if self
                 .session
