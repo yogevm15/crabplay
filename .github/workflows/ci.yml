@@ -38,6 +38,16 @@ jobs:
             cargo clippy -p crabplay-core --no-default-features --features "$features" -- -D warnings
           done
       - run: cargo test --workspace
+      # Users have newer ones than Ubuntu, and each writes sound and picture in its own rhythm.
+      - name: With a newer ffmpeg
+        run: |
+          pip download --no-deps -d ffmpeg imageio-ffmpeg==0.8.2
+          unzip -j ffmpeg/*.whl '*/binaries/ffmpeg-*' -d ffmpeg
+          CRABPLAY_FFMPEG=$(realpath ffmpeg/ffmpeg-*)
+          chmod +x "$CRABPLAY_FFMPEG"
+          export CRABPLAY_FFMPEG
+          "$CRABPLAY_FFMPEG" -version
+          cargo test -p crabplay-core --lib -- media session
       # Without a display, some of its tests skip themselves.
       - run: xvfb-run cargo test -p crabplay-gnome
       - name: Receivers that others have written
