@@ -239,9 +239,14 @@ fn ntp_now() -> u64 {
     ntp_clock(Instant::now()).wrapping_add(NTP_EPOCH_OFFSET_FP)
 }
 
+/// How long a receiver has to ask for the time before it is asked.
+const ASKS_ITSELF: Duration = Duration::from_millis(150);
+
 /// Answers timing requests on the timing socket until stopped.
 pub struct NtpResponder {
     stop: Arc<AtomicBool>,
+    /// The receiver has asked for the time, or answered.
+    heard: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -252,6 +257,8 @@ impl NtpResponder {
             .map_err(|e| Error::io("airplay: timing socket", e))?;
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
+        let heard = Arc::new(AtomicBool::new(false));
+        let hears = heard.clone();
         let thread = std::thread::Builder::new()
             .name("airplay-ntp".into())
             .spawn(move || {
@@ -269,21 +276,42 @@ impl NtpResponder {
                         trace!("ntp: timing request from {from}");
                         let _ = sock.send_to(&reply, from);
                     }
+                    hears.store(true, Ordering::Release);
                 }
             })
             .map_err(|e| Error::io("airplay: spawn NTP responder", e))?;
         Ok(NtpResponder {
             stop,
+            heard,
             thread: Some(thread),
         })
     }
 
-    /// Sends three timing requests to `to`, 100 ms apart.
-    pub fn initiate(sock: &UdpSocket, to: SocketAddr) {
-        for seq in 1..=3u16 {
-            let _ = sock.send_to(&ntp_request(seq, ntp_now()), to);
-            std::thread::sleep(Duration::from_millis(100));
+    /// Whether something comes from the receiver within `time`.
+    fn hears_within(&self, time: Duration) -> bool {
+        let until = Instant::now() + time;
+        while !self.heard.load(Ordering::Acquire) {
+            if Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
         }
+        true
+    }
+
+    /// Sends up to three timing requests to `to`, 100 ms apart, if the receiver
+    /// does not ask by itself. Some take a request for the answer to their own:
+    /// then they do not know the time and drop the first pictures.
+    pub fn initiate(&self, sock: &UdpSocket, to: SocketAddr) {
+        let mut wait = ASKS_ITSELF;
+        for seq in 1..=3u16 {
+            if self.hears_within(wait) {
+                return;
+            }
+            let _ = sock.send_to(&ntp_request(seq, ntp_now()), to);
+            wait = Duration::from_millis(100);
+        }
+        self.hears_within(wait);
     }
 }
 
@@ -419,5 +447,49 @@ mod tests {
         assert_eq!(&buf[8..16], &42u64.to_be_bytes());
         let recv = u64::from_be_bytes(buf[16..24].try_into().unwrap());
         assert!(recv >> 32 >= NTP_EPOCH_OFFSET);
+    }
+
+    /// How many requests a receiver gets that asks by itself or not, and how
+    /// long that takes. It answers or not.
+    fn initiate(asks: bool, answers: bool) -> (usize, Duration) {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = sock.local_addr().unwrap();
+        let responder = NtpResponder::start(sock.try_clone().unwrap(), addr.ip()).unwrap();
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let to = receiver.local_addr().unwrap();
+        if asks {
+            receiver.send_to(&ntp_request(1, 42), addr).unwrap();
+        }
+        let thread = std::thread::spawn(move || {
+            let wait = Some(Duration::from_millis(600));
+            receiver.set_read_timeout(wait).unwrap();
+            let (mut buf, mut requests) = ([0; 64], 0);
+            while let Ok((n, from)) = receiver.recv_from(&mut buf) {
+                if let Some(reply) = ntp_reply(&buf[..n], 1, 2) {
+                    requests += 1;
+                    if answers {
+                        receiver.send_to(&reply, from).unwrap();
+                    }
+                }
+            }
+            requests
+        });
+        let begun = Instant::now();
+        responder.initiate(&sock, to);
+        let time = begun.elapsed();
+        (thread.join().unwrap(), time)
+    }
+
+    #[test]
+    fn a_receiver_that_asks_by_itself_is_not_asked() {
+        let (requests, time) = initiate(true, true);
+        assert_eq!(requests, 0);
+        assert!(time < ASKS_ITSELF, "{time:?}");
+        let (requests, time) = initiate(false, true);
+        assert_eq!(requests, 1);
+        assert!(time < ASKS_ITSELF * 2, "{time:?}");
+        let (requests, time) = initiate(false, false);
+        assert_eq!(requests, 3);
+        assert!(time < ASKS_ITSELF * 4, "{time:?}");
     }
 }

@@ -697,8 +697,8 @@ impl<S: ControlStream> Session<S> {
             self.timeline = Timeline::Ptp(c.clone());
         } else {
             self.timeline = Timeline::Ntp;
-            if let Some(p) = sr.timing_port {
-                NtpResponder::initiate(
+            if let (Some(p), Some(ntp)) = (sr.timing_port, &self.ntp) {
+                ntp.initiate(
                     &self.audio.sockets.timing,
                     SocketAddr::new(self.peer.ip(), p),
                 );
