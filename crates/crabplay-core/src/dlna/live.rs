@@ -6,6 +6,9 @@
 //! own, which begins at a keyframe. Older pictures are not sent first: many
 //! renderers would stay behind by that much.
 //!
+//! Until the renderer plays, it gets everything a little late, and then the rest
+//! at once: so there is something in its memory for the first bad moment.
+//!
 //! What waits too long for the network is left out, up to a keyframe, and the
 //! timeline closes over the gap: the renderer gets less to play, not something
 //! to wait for. [`Stream::trim`] does the same on purpose.
@@ -44,6 +47,12 @@ const START: u64 = TICKS;
 const LEAD: u64 = TICKS * 3 / 10;
 /// How long a stream may be silent before its clock is sent again.
 const TICK: Duration = Duration::from_millis(50);
+/// How far a client is behind until the renderer plays. Then it gets the rest at
+/// once, and has that much more in its memory. Some begin with what they have just
+/// got, and stop for many seconds when their output wants more than that.
+pub const HEAD: Duration = Duration::from_millis(400);
+/// One that does not say that it plays gets the rest after this time.
+const HEAD_UNTIL: Duration = Duration::from_secs(3);
 /// How long a client waits for a new keyframe before it gets the last one.
 const FRESH: Duration = Duration::from_millis(600);
 /// How old that one may be.
@@ -72,11 +81,23 @@ pub enum Kind {
 /// A picture, or a frame of AAC with its ADTS header.
 struct Unit {
     kind: Kind,
-    /// When it was captured.
+    /// When it was captured, or is due.
     pts: u64,
+    captured: Instant,
     /// When it got here, or when it is due if that is later.
     at: Instant,
     data: Arc<[u8]>,
+}
+
+impl Unit {
+    fn is_keyframe(&self) -> bool {
+        self.kind == Kind::Picture { keyframe: true }
+    }
+
+    /// When a client can have it that is so much behind.
+    fn due(&self, held: Duration) -> Instant {
+        self.at.max(self.captured + held)
+    }
 }
 
 /// What is left out of a client's stream.
@@ -99,6 +120,9 @@ struct Client {
     /// It gets the sound, too.
     sound: bool,
     opened: Instant,
+    /// How long after its time it gets something, and since when that is so.
+    held: Duration,
+    since: Instant,
     /// When it last asked for more, and when it last got something.
     asked: Instant,
     got: Instant,
@@ -147,7 +171,7 @@ impl Client {
     /// Leaves out what waits for more than `patience`, and what follows up to
     /// the last keyframe. Returns the number of pictures.
     fn drop_late(&mut self, now: Instant, patience: Duration) -> u64 {
-        let late = |u: &Arc<Unit>| now.saturating_duration_since(u.at) > patience;
+        let late = |u: &Arc<Unit>| now.saturating_duration_since(self.due(u)) > patience;
         if !self.queue.front().is_some_and(late) {
             return 0;
         }
@@ -169,9 +193,21 @@ impl Client {
         dropped
     }
 
+    /// From when on it can have `unit`.
+    fn due(&self, unit: &Unit) -> Instant {
+        unit.due(self.held).max(self.since)
+    }
+
+    /// From now on it gets everything at once.
+    fn release(&mut self, now: Instant) {
+        if !self.held.is_zero() {
+            (self.held, self.since) = (Duration::ZERO, now);
+        }
+    }
+
     /// How long the oldest thing waits that it has not got yet.
     fn waits(&self, now: Instant) -> Duration {
-        let queued = || self.queue.front().map(|u| u.at);
+        let queued = || self.queue.front().map(|u| self.due(u));
         let since = self.writing.map(|(at, _)| at).or_else(queued);
         since.map_or(Duration::ZERO, |at| now.saturating_duration_since(at))
     }
@@ -183,7 +219,7 @@ struct State {
     next_id: u64,
     /// In the order in which they came.
     clients: Vec<Client>,
-    /// Everything since the last keyframe that is due.
+    /// Everything since the last keyframe that is old enough to begin with.
     latest: VecDeque<Arc<Unit>>,
     /// The newest picture, and when it is due.
     newest: Option<(u64, Instant)>,
@@ -211,6 +247,24 @@ impl State {
     fn is_ahead(&self) -> bool {
         self.newest
             .is_some_and(|(_, at)| at > Instant::now() + FRESH)
+    }
+
+    /// What a client that came at `opened` begins with, of [`latest`](State::latest):
+    /// with a film, what is due.
+    fn first(&self, opened: Instant, now: Instant) -> Option<usize> {
+        let is_due = |u: &Arc<Unit>| u.is_keyframe() && u.at <= now + HARMLESS;
+        let is_new = |u: &Arc<Unit>| is_due(u) && u.at + HEAD >= opened;
+        let last = self.latest.iter().rposition(is_due);
+        if self.is_ahead() {
+            return last;
+        }
+        let new = self.latest.iter().position(is_new);
+        new.or(last.filter(|_| now - opened > FRESH))
+    }
+
+    /// Whether there is a picture that `client` begins with, or began with.
+    fn begins(&self, client: &Client) -> bool {
+        client.shift.is_some() || self.first(client.opened, Instant::now()).is_some()
     }
 
     /// Forgets who takes nothing while the client that plays does.
@@ -301,12 +355,14 @@ impl Stream {
     /// can be of use: no picture decodes before the first keyframe.
     pub fn push(&self, at: Instant, kind: Kind, pts: u64, data: Arc<[u8]>) -> bool {
         let now = Instant::now();
+        let captured = at;
         let at = at.max(now);
         let mut st = self.lock();
         let st = &mut *st;
         let unit = Arc::new(Unit {
             kind,
             pts,
+            captured,
             at,
             data,
         });
@@ -316,23 +372,23 @@ impl Stream {
             }
             st.newest = Some((pts, at));
         }
-        let keyframe = Kind::Picture { keyframe: true };
-        let is_due = |u: &Arc<Unit>| u.kind == keyframe && u.at <= now + HARMLESS;
-        if is_due(&unit) {
-            st.latest.clear();
-        } else if let Some(last) = st.latest.iter().rposition(is_due) {
+        if !st.latest.is_empty() || unit.is_keyframe() {
+            st.latest.push_back(unit.clone());
+        }
+        let age = |u: &Arc<Unit>| now.saturating_duration_since(u.at);
+        let is_enough = |u: &Arc<Unit>| u.is_keyframe() && age(u) >= HEAD;
+        if let Some(last) = st.latest.iter().rposition(is_enough) {
             st.latest.drain(..last);
         }
-        let first = st.latest.front().unwrap_or(&unit);
-        if now.saturating_duration_since(first.at) > KEPT {
-            st.latest.clear();
-        } else if !st.latest.is_empty() || kind != Kind::Sound {
-            st.latest.push_back(unit.clone());
+        if st.latest.front().is_some_and(|u| age(u) > KEPT) {
+            let next = st.latest.iter().skip(1).position(|u| u.is_keyframe());
+            let old = next.map_or(st.latest.len(), |n| n + 1);
+            st.latest.drain(..old);
         }
         st.clean(now);
         let player = st.player().map(|c| c.id);
         let mut dropped = 0;
-        for client in &mut st.clients {
+        for client in st.clients.iter_mut().filter(|c| c.shift.is_some()) {
             client.queue.push_back(unit.clone());
             let count = client.drop_late(now, st.patience);
             if Some(client.id) == player {
@@ -378,7 +434,13 @@ impl Stream {
         let st = self.lock();
         let newest = st.newest.map_or(0, |(pts, _)| pts);
         let gap = st.player().and_then(|c| c.gap);
-        gap.is_some_and(|gap| gap.until <= newest) || st.clients.iter().any(|c| c.shift.is_none())
+        gap.is_some_and(|gap| gap.until <= newest) || !st.clients.iter().all(|c| st.begins(c))
+    }
+
+    /// Whether some client gets what comes now.
+    pub fn is_heard(&self) -> bool {
+        let st = self.lock();
+        st.clients.iter().any(|c| st.begins(c))
     }
 
     /// How much the renderer got, from its first picture to the newest one that
@@ -441,6 +503,14 @@ impl Stream {
         }
     }
 
+    /// The renderer plays: it gets what was held back from it.
+    pub fn release(&self) {
+        let mut st = self.lock();
+        let now = Instant::now();
+        st.clients.iter_mut().for_each(|c| c.release(now));
+        self.news.notify_all();
+    }
+
     /// How long pictures may wait for the network: as long as the renderer has
     /// others to show.
     pub fn set_patience(&self, patience: Duration) {
@@ -480,13 +550,21 @@ impl Stream {
     fn next(&self, id: u64, bytes: usize) -> Next {
         let mut st = self.lock();
         st.written(id, bytes);
-        let mut waited = false;
+        let until = Instant::now() + TICK;
         loop {
             if st.closed {
                 return Next::End;
             }
-            // There is no need to wait for a keyframe then.
+            let now = Instant::now();
             let ahead = st.is_ahead();
+            let Some(client) = st.clients.iter().find(|c| c.id == id) else {
+                return Next::End;
+            };
+            let first = client.shift.is_none();
+            let from = match first {
+                true => st.first(client.opened, now),
+                false => None,
+            };
             let State {
                 clients,
                 latest,
@@ -496,25 +574,34 @@ impl Stream {
             let Some(client) = clients.iter_mut().find(|c| c.id == id) else {
                 return Next::End;
             };
-            let first = client.shift.is_none();
-            if first && (ahead || client.opened.elapsed() > FRESH) {
-                client.queue = latest.iter().cloned().collect();
+            if let Some(from) = from {
+                client.queue = latest.range(from..).cloned().collect();
+                client.since = now;
             }
+            if ahead || client.opened.elapsed() > HEAD_UNTIL {
+                client.release(now);
+            }
+            let mut wait = until.saturating_duration_since(now);
             while let Some(unit) = client.queue.pop_front() {
+                let early = unit.due(client.held).saturating_duration_since(now);
+                if !client.held.is_zero() && !early.is_zero() {
+                    client.queue.push_front(unit);
+                    wait = wait.min(early);
+                    break;
+                }
                 let Some(pts) = client.place(&unit) else {
                     continue;
                 };
-                client.writing = Some((unit.at, unit.kind));
+                client.writing = Some((client.due(&unit), unit.kind));
                 if first {
                     clients.retain(|c| c.offer == *offer);
                 }
                 return Next::Unit(unit, pts);
             }
-            if waited {
+            if now >= until {
                 return Next::Wait;
             }
-            waited = true;
-            let news = self.news.wait_timeout(st, TICK);
+            let news = self.news.wait_timeout(st, wait);
             st = news.unwrap_or_else(|e| e.into_inner()).0;
         }
     }
@@ -572,6 +659,8 @@ impl Body for Live {
             offer: self.offer,
             sound,
             opened: Instant::now(),
+            held: HEAD,
+            since: Instant::now(),
             asked: Instant::now(),
             got: Instant::now(),
             queue: VecDeque::new(),
@@ -776,25 +865,57 @@ mod tests {
         let stream = Arc::new(Stream::new());
         assert!(!stream.wants_keyframe());
         push(&stream, 0);
+        std::thread::sleep(HEAD + TICK);
         let mut first = open(&stream, true);
         assert!(stream.wants_keyframe());
-        assert_eq!(stream.length(), None);
+        assert_eq!((stream.length(), stream.is_heard()), (None, false));
         push(&stream, 1);
         (10..15).for_each(|n| push(&stream, n));
+        assert!(!stream.wants_keyframe() && stream.is_heard());
+        stream.release();
         let five = Vec::from_iter(0..5);
         assert_eq!(read(&mut *first), (five.clone(), five.clone()));
-        assert!(!stream.wants_keyframe());
         let length = stream.length().unwrap().as_millis();
         assert_eq!(length, 4 * 1000 / 30);
 
         // The first connection was only a look.
         let mut second = open(&stream, false);
-        (20..25).for_each(|n| push(&stream, n));
+        stream.release();
         assert_eq!(read(&mut *second), (five, vec![]));
         assert_eq!(read(&mut *first), (vec![], vec![]));
         assert_eq!(first.read(&mut [0; 9]).unwrap(), 0);
         stream.close();
         assert_eq!(second.read(&mut [0; 9]).unwrap(), 0);
+    }
+
+    /// It is behind by as much as it has to play once the renderer does.
+    #[test]
+    fn holds_something_back_until_the_renderer_plays() {
+        let stream = Arc::new(Stream::new());
+        let begun = Instant::now();
+        (0..3).for_each(|n| push(&stream, n));
+        let mut reader = open(&stream, true);
+        reader.read_exact(&mut [0; ts::PACKET]).unwrap();
+        assert!(begun.elapsed() >= HEAD);
+        (3..6).for_each(|n| push(&stream, n));
+        assert_eq!(read(&mut *reader).0, [0, 1, 2]);
+        assert_eq!(stream.length().unwrap().as_millis(), 5 * 1000 / 30);
+        // That is no trouble with the network.
+        assert_eq!(stream.waits(), Duration::ZERO);
+        stream.release();
+        assert_eq!(read(&mut *reader).0, [3, 4, 5]);
+        assert!(stream.longest_wait() < HUNG);
+        // From now on it gets everything at once.
+        push(&stream, 6);
+        assert_eq!(read(&mut *reader).0, [6]);
+
+        // One that does not say that it plays.
+        let mut silent = open(&stream, true);
+        (10..12).for_each(|n| push(&stream, n));
+        std::thread::sleep(HEAD_UNTIL);
+        assert_eq!(read(&mut *silent).0, [0, 1]);
+        push(&stream, 12);
+        assert_eq!(read(&mut *silent).0, [2]);
     }
 
     /// The screen may stand still.
@@ -838,6 +959,7 @@ mod tests {
     fn time_closes_over_what_is_left_out() {
         let stream = Arc::new(Stream::new());
         let mut reader = open(&stream, true);
+        stream.release();
         (0..3).for_each(|n| push(&stream, n));
         assert_eq!(read(&mut *reader).0, [0, 1, 2]);
         // The network hangs.
@@ -870,6 +992,7 @@ mod tests {
             let offer = stream.offer(forms(true)[0], &video(), Arc::default());
             let offer = offer.unwrap();
             let (mut a, mut b) = (offer.open(0).unwrap(), offer.open(0).unwrap());
+            stream.release();
             (0..3).for_each(|n| push(&stream, n));
             assert_eq!(read(&mut *a).0, [0, 1, 2]);
             assert_eq!(read(&mut *b).0, [0, 1, 2]);

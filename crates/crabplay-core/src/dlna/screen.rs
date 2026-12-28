@@ -182,7 +182,7 @@ impl Show {
             self.sound.push(at, pts, data.into(), &self.stream);
         }
         // Nobody listens before that.
-        Ok(match self.stream.length().is_some() {
+        Ok(match self.stream.is_heard() {
             true => SinkStatus::Accepted,
             false => SinkStatus::AudioPreroll,
         })
@@ -518,6 +518,7 @@ impl Director {
             self.stream.length().is_some_and(|l| l > FLOWS) && !self.stream.is_stuck()
         })?;
         self.begun = true;
+        self.stream.release();
         Ok(())
     }
 
@@ -662,6 +663,7 @@ impl Director {
 #[cfg(test)]
 mod tests {
     use super::super::fake::{FakeRenderer, Habits, Memory, Trouble};
+    use super::super::live::HEAD;
     use super::super::player::tests::target;
     use super::*;
     use crate::media::clock::MediaClock;
@@ -702,7 +704,7 @@ mod tests {
 
     #[test]
     fn keeps_the_contract() {
-        contract::sink(|| FakeRenderer::tv(Duration::ZERO));
+        contract::sink(|| FakeRenderer::tv(Duration::from_millis(60)));
     }
 
     /// A session whose source goes on by itself.
@@ -873,7 +875,7 @@ mod tests {
             panic!("{behind:?}");
         };
         assert!(at - begun < Duration::from_millis(4500), "{:?}", at - begun);
-        let wrong = by.abs_diff(secs(2));
+        let wrong = by.abs_diff(secs(2) + HEAD);
         assert!(wrong < Duration::from_millis(500), "{by:?}");
     }
 
@@ -925,6 +927,28 @@ mod tests {
         let loads = |a: &&String| *a == "SetAVTransportURI";
         assert_eq!(fake.log().iter().filter(loads).count(), 1);
         sink.stop().unwrap();
+    }
+
+    /// One like Kodi: what it has just got is enough to begin with, but not
+    /// for its output, and then it waits for a long time.
+    #[test]
+    fn a_screen_does_not_run_dry() {
+        let habits = Habits {
+            live: Some(Memory {
+                start: Duration::from_millis(300),
+                again: secs(8),
+                output: Duration::from_millis(500),
+                stands: false,
+            }),
+            ..Habits::default()
+        };
+        let session = Session::start(habits, &Storage::memory());
+        std::thread::sleep(secs(8));
+        let position = session.fake.position();
+        assert!(position > secs(6), "{position:?}");
+        let loads = |a: &&String| *a == "SetAVTransportURI";
+        assert_eq!(session.fake.log().iter().filter(loads).count(), 1);
+        session.end().unwrap();
     }
 
     /// One like Kodi: after a hole in the network it would wait for a long

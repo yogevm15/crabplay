@@ -15,6 +15,8 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::time::{Duration, Instant};
 
+use super::live::HEAD;
+
 const fn millis(n: u64) -> Duration {
     Duration::from_millis(n)
 }
@@ -46,9 +48,10 @@ const STANDS_LIKELY: Duration = millis(1900);
 const RELOADS: usize = 3;
 const RELOADS_WITHIN: Duration = Duration::from_secs(600);
 /// Trimming begins above this and ends below [`TRIMMED`]: what a clock says may
-/// be wrong by a second, and to run dry is worse than a delay.
-const LONG: Duration = millis(2250);
-const TRIMMED: Duration = millis(1800);
+/// be wrong by a second, and to run dry is worse than a delay. What it had from
+/// the start is not taken from it.
+const LONG: Duration = millis(2250 + HEAD.as_millis() as u64);
+const TRIMMED: Duration = millis(1800 + HEAD.as_millis() as u64);
 const LEAST_TRIM: Duration = millis(500);
 const MOST_TRIM: Duration = millis(1000);
 /// A trim that worked has this effect.
@@ -500,9 +503,9 @@ mod tests {
     /// Like those with GStreamer.
     #[test]
     fn a_long_delay_is_trimmed() {
-        for (start, secs) in [(2_500, 60), (7_500, 90)] {
+        for (start, secs) in [(2_900, 60), (7_500, 90)] {
             let outcome = Renderer::new(start, None).play(Known::default(), secs, &[]);
-            assert!(outcome.delay <= millis(2000), "{outcome:?}");
+            assert!(outcome.delay <= millis(2000) + HEAD, "{outcome:?}");
             // With some left for a bad moment.
             assert!(outcome.delay >= millis(1000), "{outcome:?}");
             assert_eq!(outcome.stood, Duration::ZERO, "{outcome:?}");

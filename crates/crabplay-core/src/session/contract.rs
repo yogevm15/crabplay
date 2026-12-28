@@ -239,15 +239,16 @@ fn begins_with_a_keyframe(receiver: &impl Screen) {
     let mut session = Session::start(receiver, None);
     let status = session.push(&picture(0, false, 100)).unwrap();
     assert_eq!(status, SinkStatus::Dropped);
-    for (n, keyframe) in [(1, true), (2, false)] {
-        let status = session.push(&picture(n, keyframe, 100)).unwrap();
+    // As many as a receiver has in its memory before it shows them.
+    for n in 1..=4 {
+        let status = session.push(&picture(n, n == 1, 100)).unwrap();
         assert_eq!(status, SinkStatus::Accepted);
         assert_ne!(session.sink.keyframe_need(), KeyframeNeed::Required);
     }
     let mut arrived = Vec::new();
-    wait("both pictures", || {
+    wait("the pictures", || {
         arrived.extend(receiver.pictures());
-        (arrived.len() == 2).then_some(())
+        (arrived.len() == 4).then_some(())
     });
     session.stop().unwrap();
 }
