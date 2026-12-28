@@ -2,6 +2,9 @@ package io.github.crabplay
 
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -61,8 +64,12 @@ class WifiDirectTest {
         @Volatile var group: Group? = null
         @Volatile var searching = false
 
+        /** Android does not say that it stopped. */
+        var silent = false
+
         override suspend fun stopDiscovery() {
             searching = false
+            if (silent) awaitCancellation()
         }
         override suspend fun discover(): Boolean {
             searching = true
@@ -154,6 +161,22 @@ class WifiDirectTest {
         withTimeout(10_000) { while (!radio.searching) delay(20) }
         search.cancelAndJoin()
         assertFalse(radio.searching)
+    }
+
+    @Test
+    fun `goes on when Android does not answer`() = runBlocking {
+        radio.silent = true
+        val wifiDirect = wifiDirect()
+        wifiDirect.want(true)
+        // The test does not wait for this one at its end.
+        val search = CoroutineScope(Dispatchers.Default).launch { wifiDirect.search {} }
+        withTimeout(10_000) {
+            while (!radio.searching) delay(20)
+            search.cancelAndJoin()
+        }
+        val link = wifiDirect.link { false }
+        assertEquals("127.0.0.1", link.open(MAC, 7236).address)
+        link.close()
     }
 
     @Test

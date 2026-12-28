@@ -199,7 +199,7 @@ class WifiDirect(
                     // Android would search on, on the Wi-Fi that a stream may need now. But not while a session,
                     // which announces itself first, may be joining a receiver: that would fail.
                     announcing.withLock {
-                        if (asked != null && announcers.isEmpty()) radio.stopDiscovery()
+                        if (asked != null && announcers.isEmpty()) withTimeoutOrNull(LEAVE) { radio.stopDiscovery() }
                     }
                 }
             }
