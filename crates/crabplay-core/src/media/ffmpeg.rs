@@ -491,9 +491,10 @@ struct InputMaps {
     video_fps: Option<Ratio>,
 }
 
-/// Input options for low decoder delay (apply to the next `-i`). Not
-/// `-fflags +nobuffer`: it makes ffmpeg drop the packets it read while
-/// probing (half the frames of a short file in tests).
+/// Input options for low decoder delay (apply to the next `-i`). Newer versions
+/// decode FLAC and ALAC with a thread for each CPU, and nothing comes until each
+/// has a frame. Not `-fflags +nobuffer`: it makes ffmpeg drop the packets it read
+/// while probing (half the frames of a short file in tests).
 const LOW_DELAY_INPUT: [&str; 2] = ["-flags", "low_delay"];
 /// `-re` for the next input, unless it is held back anyway: then ffmpeg reads
 /// until nobody takes what it writes. A picture that is shown for long is only
@@ -589,7 +590,7 @@ fn push_inputs(
             a.extend(["-f", "lavfi", "-i"]).push(card);
             push_realtime(a, probe, plan.held_back);
             push_span(a, *start, *looped);
-            a.push("-i").push(url);
+            a.extend(LOW_DELAY_INPUT).push("-i").push(url);
             Ok(InputMaps {
                 video: "0:v:0".into(),
                 audio: Some("1:a:0".into()),
@@ -1297,7 +1298,7 @@ pub(crate) mod tests {
         let args = joined(&invocation);
         assert!(args.contains("-map 1:a:0 "));
         assert!(args.contains("-shortest -shortest_buf_duration 0.1 "));
-        assert!(args.contains("-ss 61.500 -i tone.wav "));
+        assert!(args.contains("-ss 61.500 -flags low_delay -i tone.wav "));
     }
 
     #[test]
