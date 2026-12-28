@@ -789,7 +789,8 @@ pub fn build(
         (None, _) => {}
     }
     if matches!(source, Source::Audio { .. }) {
-        a.push("-shortest");
+        // By default some versions keep back 10 s for that.
+        a.extend(["-shortest", "-shortest_buf_duration", "0.1"]);
     }
     // Use the smallest nonzero interleave limit. Zero makes ffmpeg wait
     // for a packet on every track, which batches audio behind sparse video.
@@ -1291,7 +1292,7 @@ pub(crate) mod tests {
         .unwrap();
         let args = joined(&invocation);
         assert!(args.contains("-map 1:a:0 "));
-        assert!(args.contains("-shortest "));
+        assert!(args.contains("-shortest -shortest_buf_duration 0.1 "));
         assert!(args.contains("-ss 61.500 -i tone.wav "));
     }
 
