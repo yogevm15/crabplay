@@ -35,6 +35,7 @@
 
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use super::ways::{self, Contact, How, Way};
@@ -48,11 +49,15 @@ use crate::types::{
     VideoInfo, VideoProgress, Wish,
 };
 use crate::util::stop::Stop;
+use crate::util::thread::join_until;
 
 /// Looks a receiver up again.
 pub(super) type LookUp = Arc<dyn Fn(&Target) -> Target + Send + Sync>;
 /// Connects a target (like [`ways::connect`]).
 pub(super) type Connect = Arc<dyn Fn(&Target, &Wish, &Ctx) -> Result<Box<dyn Sink>> + Send + Sync>;
+
+/// How long the first attempt waits for the lost sink to stop.
+const STOPS: Duration = Duration::from_secs(1);
 
 /// Retry delays: `first`, doubled up to `max`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -322,11 +327,12 @@ impl Rejoining {
     /// The receiver is out of reach: start reconnecting.
     fn lose(&mut self, e: Error) {
         let old = std::mem::replace(&mut self.state, State::Gone);
+        let mut stopping = None;
         if let State::Live { sink, .. } = old {
             self.retire(&*sink);
             // Tell it we are done, if it still listens (a TEARDOWN can
             // take seconds on a receiver that does not answer).
-            stop_detached(sink);
+            stopping = stop_detached(sink);
         }
         let Some((video, audio)) = self.media.clone() else {
             // Lost before it started: nothing to rejoin.
@@ -350,6 +356,7 @@ impl Rejoining {
                 stop: stop.clone(),
                 ..self.job.rejoin.ctx.clone()
             },
+            stopping,
             outcome: tx,
             last: e,
         };
@@ -379,7 +386,7 @@ fn add(a: VideoProgress, b: VideoProgress) -> VideoProgress {
 }
 
 /// Stops a sink on a thread of its own.
-fn stop_detached(mut sink: Box<dyn Sink>) {
+fn stop_detached(mut sink: Box<dyn Sink>) -> Option<JoinHandle<()>> {
     let name = sink.name().to_owned();
     let r = std::thread::Builder::new()
         .name(format!("rejoin-stop-{name}"))
@@ -388,9 +395,8 @@ fn stop_detached(mut sink: Box<dyn Sink>) {
                 debug!("{}: stop after the loss: {e}", sink.name());
             }
         });
-    if let Err(e) = r {
-        debug!("{name}: cannot stop the lost sink: {e}");
-    }
+    r.inspect_err(|e| debug!("{name}: cannot stop the lost sink: {e}"))
+        .ok()
 }
 
 impl Sink for Rejoining {
@@ -574,6 +580,8 @@ struct Worker {
     audio: Option<AudioInfo>,
     /// Its stop ends the attempts.
     ctx: Ctx,
+    /// The lost sink ends there.
+    stopping: Option<JoinHandle<()>>,
     outcome: Sender<Outcome>,
     /// Why the last attempt (or the stream) failed.
     last: Error,
@@ -591,6 +599,10 @@ impl Worker {
         let job = self.job.clone();
         let deadline = Instant::now() + job.rejoin.window;
         let mut delay = job.rejoin.backoff.first;
+        if let Some(stopping) = self.stopping.take() {
+            // It has the port that a firewall lets in.
+            join_until(stopping, Instant::now() + STOPS);
+        }
         loop {
             if self.cancelled() {
                 return;
@@ -864,6 +876,66 @@ mod tests {
         }
     }
 
+    /// Whoever comes back needs what the lost sink had, such as its port.
+    #[test]
+    fn the_lost_sink_ends_before_there_is_another() {
+        struct Lossy(Capabilities, Arc<AtomicBool>);
+        impl Sink for Lossy {
+            fn name(&self) -> &str {
+                "TV"
+            }
+            fn capabilities(&self) -> &Capabilities {
+                &self.0
+            }
+            fn set_clock(&mut self, _: SessionClock) {}
+            fn start(&mut self, _: &VideoInfo, _: Option<&AudioInfo>) -> Result<()> {
+                Ok(())
+            }
+            fn push(&mut self, _: &EncodedFrame) -> Result<SinkStatus> {
+                Err(Error::closed("lost"))
+            }
+            fn keyframe_need(&self) -> KeyframeNeed {
+                KeyframeNeed::None
+            }
+            fn video_progress(&self) -> VideoProgress {
+                VideoProgress::default()
+            }
+            fn stop(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+        impl Drop for Lossy {
+            fn drop(&mut self) {
+                std::thread::sleep(Duration::from_millis(200));
+                self.1.store(true, Ordering::Release);
+            }
+        }
+
+        let fake = Arc::new(FakeMirror::start(Behaviour::default()));
+        let target = Target::airplay(fake.addr, None);
+        let mut rejoin = rejoin_to(&fake, Duration::from_secs(30));
+        let caps = (rejoin.connect)(&target, &WISH, &rejoin.ctx).unwrap();
+        let caps = caps.capabilities().clone();
+        let ended = Arc::new(AtomicBool::new(false));
+        let first = Box::new(Lossy(caps, ended.clone()));
+        rejoin.connect = Arc::new(move |_, _, _| match ended.load(Ordering::Acquire) {
+            true => Err(Error::closed("over").with_code("taken")),
+            false => panic!("too early"),
+        });
+        let mut sink = wrap(&target, Ok(first), &rejoin, &WISH).unwrap();
+        sink.start(&video_info(320, 180), None).unwrap();
+        push_until_finished(&mut sink);
+    }
+
+    /// Pushes keyframes until the session is over.
+    fn push_until_finished(sink: &mut dyn Sink) {
+        let t0 = Instant::now();
+        while sink.push(&keyframe(0)).unwrap() != SinkStatus::Finished {
+            assert!(t0.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// A phone's picture is taller than the TV asks for. The TV takes it
     /// again after it was away, and the counts go on.
     #[test]
@@ -923,11 +995,7 @@ mod tests {
         let mut sink = wrap(&target, first, &rejoin, &WISH).unwrap();
         sink.start(&video_info(320, 180), None).unwrap();
         fake.vanish();
-        let t0 = Instant::now();
-        while sink.push(&keyframe(0)).unwrap() != SinkStatus::Finished {
-            assert!(t0.elapsed() < Duration::from_secs(20));
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        push_until_finished(&mut sink);
         assert_eq!(attempts.load(Ordering::Relaxed), 1);
     }
 
