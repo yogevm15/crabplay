@@ -17,8 +17,8 @@ class Meter(private val protocol: Protocol? = null) {
     var seenMs = 0L
         private set
 
-    /** [now] is any clock in milliseconds. A file has stood still for [waited] of them. */
-    fun next(stats: LongArray, now: Long, waited: Long = 0): Pair<Health, Rates> {
+    /** [now] is any clock in milliseconds. A file has stood still for [waited] of them, and went [back] to there last. */
+    fun next(stats: LongArray, now: Long, waited: Long = 0, back: Long = 0): Pair<Health, Rates> {
         val (ms, sent, bytes, dropped, reconnecting) = stats
         val (missed, behind) = stats.drop(5)
         val interval = ms - last[0]
@@ -32,8 +32,9 @@ class Meter(private val protocol: Protocol? = null) {
                 dropped = dropped,
             )
             last = stats
-            // It takes a while to notice that a receiver is gone.
-            if (sentNow > 0) seenMs = (ms - waited - maxOf(missed, behind)).coerceAtLeast(0)
+            // It takes a while to notice that a receiver is gone. One that is back may have missed more than
+            // was sent since then.
+            if (sentNow > 0) seenMs = (ms - waited - maxOf(missed, behind)).coerceAtLeast(back)
             // Without a connection every picture is dropped; that says nothing about the network.
             // A single lost picture does not either.
             if (reconnecting == 0L) adapt(slow = droppedNow * 20 > sentNow + droppedNow, now)

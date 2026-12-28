@@ -75,6 +75,7 @@ class TimingTest {
         timeline.timeNs(1_000)
         assertNotSame(back, timeline.back)
         assertEquals(back.us, timeline.back!!.us)
+        assertEquals((back.us - 1_000) / 1000, timeline.backMs)
     }
 
     /** When the pictures of [seconds] at 60 fps are shown, each decoded and shown in so many ms: due to shown. */

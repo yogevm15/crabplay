@@ -69,6 +69,19 @@ class MeterTest {
     }
 
     @Test
+    fun `a file that went back does so no further when it is lost again`() {
+        next(10_000, 300, 0, 0)
+        next(11_000, 300, 0, 0, lost = 1)
+        // A renderer that is back has given no sign of life yet: the last one is from before the loss.
+        val stats = longArrayOf(72_000, 330, 0, 60, 0, 62_000, 0)
+        meter.next(stats, now = 72_000, waited = 61_000, back = 9_800)
+        assertEquals(9_800L, meter.seenMs)
+        // Then it has.
+        meter.next(longArrayOf(75_000, 420, 0, 60, 0, 500, 0), now = 75_000, waited = 61_000, back = 9_800)
+        assertEquals(13_500L, meter.seenMs)
+    }
+
+    @Test
     fun `a renderer starts some seconds later than the others`() {
         fun health(protocol: Protocol?, ms: Long, lost: Long = 0, behind: Long = 0) =
             Meter(protocol).next(longArrayOf(ms, 60, 0, 0, lost, 0, behind), now = ms).first

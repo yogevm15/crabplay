@@ -166,10 +166,10 @@ abstract class Session(
 
     /**
      * Reports how it goes, and has [encoder] adapt to it, until [done] or the session is over. A file starts at [fromMs],
-     * and is [waitedMs] later than without a loss.
+     * and plays by [timeline].
      */
     protected fun monitor(
-        encoder: Encoder, fromMs: Long = 0, waitedMs: () -> Long = { 0 }, durationMs: Long? = null, silent: Boolean = false,
+        encoder: Encoder, fromMs: Long = 0, timeline: Timeline? = null, durationMs: Long? = null, silent: Boolean = false,
         done: () -> Boolean = { false },
     ) {
         // Another protocol may turn out to work until it has started.
@@ -182,8 +182,8 @@ abstract class Session(
                 startedAt = SystemClock.elapsedRealtime() - stats[0] - fromMs
                 remember()
             }
-            val waited = waitedMs()
-            val (health, rates) = meter.next(stats, SystemClock.elapsedRealtime(), waited)
+            val (waited, back) = (timeline?.waitedMs ?: 0) to (timeline?.backMs ?: 0)
+            val (health, rates) = meter.next(stats, SystemClock.elapsedRealtime(), waited, back)
             encoder.quality = meter.quality
             if (health != Health.RECONNECTING) asks = false
             report(

@@ -49,6 +49,9 @@ class Timeline(private val firstUs: Long, private val isReady: () -> Boolean, pr
     @Volatile var back: Back? = null
         private set
 
+    /** Where it went on last, from its beginning. */
+    val backMs get() = back?.let { (it.us - firstUs) / 1000 } ?: 0
+
     /** By how much it is later than without a loss. */
     @Volatile var waitedMs = 0L
         private set
@@ -208,7 +211,7 @@ abstract class FileSession(context: Context, job: Job, options: Options) : Sessi
     protected fun playToEnd(threads: List<Thread>, encoder: Encoder, timeline: Timeline, fromUs: Long, durationUs: Long) {
         try {
             val durationMs = (durationUs / 1000).takeIf { it > 0 }
-            monitor(encoder, fromUs / 1000, timeline::waitedMs, durationMs) { threads.none { it.isAlive } }
+            monitor(encoder, fromUs / 1000, timeline, durationMs) { threads.none { it.isAlive } }
         } finally {
             if (threads.any { it.isAlive }) end()
             threads.forEach { it.join() }
