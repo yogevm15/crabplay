@@ -184,6 +184,14 @@ impl Contact {
         self.ways.iter().any(|way| way.how == How::Plays)
     }
 
+    /// Tries the ways that come before the first one with `protocol` last: that
+    /// one works, and they do not right now.
+    #[cfg(all(target_os = "linux", feature = "portal"))]
+    pub fn begin_with(&mut self, protocol: Protocol) {
+        let works = self.ways.iter().position(|w| w.protocol == protocol);
+        self.ways.rotate_left(works.unwrap_or(0));
+    }
+
     /// Whether there is any way to connect it.
     pub fn is_possible(&self) -> bool {
         !self.ways.is_empty()

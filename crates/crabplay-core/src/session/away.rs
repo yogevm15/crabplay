@@ -71,6 +71,7 @@ impl Show {
         let stop = ctx.stop.clone();
         let session = std::thread::spawn(move || {
             play_with(
+                None,
                 opts,
                 Frames::none(),
                 &|t: &Target, wish: &Wish| tv(t, 0).connect(wish),

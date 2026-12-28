@@ -884,15 +884,34 @@ impl Frames {
 /// Runs a session to its end, reconnecting receivers that drop out within
 /// `opts.reconnect`.
 pub fn play(opts: PlayOptions, frames: Frames, ctx: &Ctx) -> Result<()> {
+    play_to(None, opts, frames, ctx)
+}
+
+/// [`play`] to these receivers, if they are known already.
+fn play_to(
+    contacts: Option<Vec<Contact>>,
+    opts: PlayOptions,
+    frames: Frames,
+    ctx: &Ctx,
+) -> Result<()> {
     let rejoin = Rejoin::system(opts.reconnect, ctx);
     let connect = |t: &Target, w: &Wish| ways::connect(t, w, ctx);
     let connect_player = |t: &Target| ways::connect_player(t, ctx);
-    play_with(opts, frames, &connect, &connect_player, ctx, &rejoin)
+    play_with(
+        contacts,
+        opts,
+        frames,
+        &connect,
+        &connect_player,
+        ctx,
+        &rejoin,
+    )
 }
 
-/// [`play`] with the connectors and the reconnect hooks given: the tests
+/// [`play_to`] with the connectors and the reconnect hooks given: the tests
 /// use fakes.
 fn play_with(
+    contacts: Option<Vec<Contact>>,
     opts: PlayOptions,
     frames: Frames,
     connect: Connector<'_>,
@@ -956,7 +975,10 @@ fn play_with(
     let d = desired(&opts, &input);
 
     // 2. Receivers, before ffmpeg.
-    let contacts = resolve_all(&opts.to, kind(&opts), opts.protocol, ctx);
+    let contacts = match contacts {
+        Some(contacts) => Ok(contacts),
+        None => resolve_all(&opts.to, kind(&opts), opts.protocol, ctx),
+    };
     if stop.requested() {
         return Ok(());
     }
@@ -2100,7 +2122,7 @@ mod tests {
             let session = std::thread::spawn(move || {
                 let connect = |t: &Target, wish: &Wish| (rejoin.connect)(t, wish, &ctx);
                 let no_player = |_: &Target| Err(Error::unsupported("no files"));
-                play_with(opts, frames, &connect, &no_player, &ctx, &rejoin)
+                play_with(None, opts, frames, &connect, &no_player, &ctx, &rejoin)
             });
             let since = Instant::now();
             // Pictures of the first round may still arrive in the second.

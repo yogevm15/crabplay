@@ -56,26 +56,30 @@ fn capture_fps(fps: Ratio) -> u32 {
 /// Fails when none of the receivers can take a session. The desktop asks
 /// the user what to share before the session connects: that would be for
 /// nothing when the receiver is off, and once more after pairing with it.
+/// The session begins with what works, and does not wait for the rest again.
 #[cfg(all(target_os = "linux", feature = "portal"))]
-fn check_receivers(opts: &PlayOptions, ctx: &Ctx) -> Result<()> {
-    let check = |to: &Wanted| {
-        let place = target::resolve(to)?;
-        let contact = Contact::new(place, Kind::Screen, opts.protocol, &ctx.storage);
-        contact.connect(|t, _| ways::check(t, ctx), ctx)
+fn check_receivers(opts: &PlayOptions, ctx: &Ctx) -> Result<Vec<Contact>> {
+    let mut contacts = resolve_all(&opts.to, Kind::Screen, opts.protocol, ctx)?;
+    let check = |contact: &mut Contact| {
+        let check = |t: &Target, _| ways::check(t, ctx).map(|()| t.protocol);
+        contact.begin_with(contact.connect(check, ctx)?);
+        Ok(())
     };
-    let results = opts
-        .to
-        .iter()
-        .map(|to| (to.to_string(), check(to)))
+    let results = contacts
+        .iter_mut()
+        .map(|contact| (contact.label(), check(contact)))
         .collect();
-    keep_working("reachable", results).map(drop)
+    keep_working("reachable", results)?;
+    Ok(contacts)
 }
 
 /// Shares what `capture` puts into `desktop`, frames as in `video`, together
-/// with the sound unless `opts` say otherwise. `pacer`: see
-/// [`DesktopSource::new`].
+/// with the sound unless `opts` say otherwise. `contacts`: see [`play_to`];
+/// `pacer`: see [`DesktopSource::new`].
 #[cfg(feature = "ffmpeg")]
+#[allow(clippy::too_many_arguments)]
 fn share(
+    contacts: Option<Vec<Contact>>,
     desktop: Arc<Desktop>,
     capture: impl Send + 'static,
     video: RawVideoSpec,
@@ -94,7 +98,8 @@ fn share(
     let (keyframe, stop) = (Arc::<AtomicBool>::default(), ctx.stop.clone());
     let capture = (capture, audio);
     let source = DesktopSource::new(desktop, capture, video.fps, pacer, keyframe.clone(), stop);
-    play(
+    play_to(
+        contacts,
         PlayOptions {
             no_audio: raw_audio.is_none(),
             looped: false,
@@ -122,7 +127,7 @@ fn screen_portal(target: ScreenTarget, opts: PlayOptions, ctx: &Ctx) -> Result<(
         height: 720,
     };
 
-    check_receivers(&opts, ctx)?;
+    let contacts = check_receivers(&opts, ctx)?;
     let (default_size, default_fps) =
         match live_encoder(opts.encoder, &mut Tools::new(opts.ffmpeg.as_deref())) {
             Ok(()) => (DEFAULT_SIZE, Ratio::integer(60)),
@@ -149,7 +154,8 @@ fn screen_portal(target: ScreenTarget, opts: PlayOptions, ctx: &Ctx) -> Result<(
         ..opts
     };
     // Some desktops send every frame of a faster screen.
-    share(desktop, cap, video, FramePacer::new(rate), opts, ctx)
+    let pacer = FramePacer::new(rate);
+    share(Some(contacts), desktop, cap, video, pacer, opts, ctx)
 }
 
 #[cfg(not(feature = "ffmpeg"))]
@@ -227,10 +233,12 @@ fn screen_ffmpeg(target: ScreenTarget, opts: PlayOptions, ctx: &Ctx) -> Result<(
         no_audio: !input.audio,
         ..opts
     };
-    share(desktop, capture, video, pacer, opts, ctx).map_err(|e| match (e.code(), e.device()) {
-        // Neither the network nor a receiver: ffmpeg could not go on.
-        (None, None) => e.with_code("capture-failed"),
-        _ => e,
+    share(None, desktop, capture, video, pacer, opts, ctx).map_err(|e| {
+        match (e.code(), e.device()) {
+            // Neither the network nor a receiver: ffmpeg could not go on.
+            (None, None) => e.with_code("capture-failed"),
+            _ => e,
+        }
     })
 }
 
@@ -270,7 +278,7 @@ mod tests {
                 keyframe,
             };
             let connect_player = |t: &Target| ways::connect_player(t, &ctx);
-            play_with(opts, frames, &connect, &connect_player, &ctx, &rejoin)
+            play_with(None, opts, frames, &connect, &connect_player, &ctx, &rejoin)
         });
         let t0 = Instant::now();
         while fake.rec().video.len() < 10 {
@@ -286,6 +294,42 @@ mod tests {
             "{e}"
         );
         assert!(rejoin::is_loss(&e));
+    }
+
+    /// Whoever waited for AirPlay before the dialog does not do so after it.
+    #[cfg(all(target_os = "linux", feature = "portal"))]
+    #[test]
+    fn a_session_begins_with_what_was_found_to_work() {
+        use crate::cast::fake::FakeCast;
+        let cast = FakeCast::default();
+        let nobody = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut airplay = crate::net::device::tests::lan_devices().remove(0);
+        let service = airplay.airplay.as_mut().unwrap();
+        (service.txt.features, service.txt.flags) = (Some(1 << 7), None);
+        service.endpoint.addrs = vec!["127.0.0.1".parse().unwrap()];
+        service.endpoint.port = nobody.local_addr().unwrap().port();
+        drop(nobody);
+        let tv = crate::net::receiver::Receiver {
+            airplay: Some(airplay),
+            ..cast.receiver()
+        };
+        let opts = PlayOptions {
+            to: vec![Wanted::Device(Box::new(tv))],
+            ..crate::Options::new().play_options(InputSpec::Frames)
+        };
+        let ctx = Ctx::new(crate::storage::Storage::memory());
+        let contacts = check_receivers(&opts, &ctx).unwrap();
+        let tried = std::cell::RefCell::new(Vec::new());
+        let refuses = |t: &Target, _| {
+            tried.borrow_mut().push(t.protocol);
+            Err::<(), _>(Error::timeout("no answer"))
+        };
+        contacts[0].connect(refuses, &ctx).unwrap_err();
+        assert_eq!(tried.take(), [Protocol::Cast, Protocol::AirPlay]);
+        // Only for this session.
+        let contacts = resolve_all(&opts.to, Kind::Screen, None, &ctx).unwrap();
+        contacts[0].connect(refuses, &ctx).unwrap_err();
+        assert_eq!(tried.take(), [Protocol::AirPlay, Protocol::Cast]);
     }
 
     #[test]

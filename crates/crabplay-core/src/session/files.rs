@@ -966,6 +966,7 @@ mod tests {
         ctx.events = Events::to(move |e| sent.lock().unwrap().push(e));
         let screen = FakeMirror::tv();
         play_with(
+            None,
             opts,
             Frames::none(),
             &|_: &Target, wish: &Wish| contract::Screen::connect(&screen, wish),

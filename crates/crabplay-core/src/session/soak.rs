@@ -140,6 +140,7 @@ fn soak() {
         let connect = |_: &Target, wish: &Wish| tv.connect(wish);
         let rejoin = Rejoin::system(Duration::ZERO, &ctx);
         play_with(
+            None,
             opts,
             Frames {
                 source: Box::new(source),
