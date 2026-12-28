@@ -59,6 +59,21 @@ const OUT_QUEUE: usize = 512;
 const STALLED: Duration = Duration::from_secs(2);
 /// The encoder is judged over windows this long.
 const LOAD_WINDOW: Duration = Duration::from_secs(2);
+/// An encoder that is this much [`overloaded`] is replaced.
+const OVERLOADED: u32 = 6;
+
+/// How overloaded an encoder is after one more window, in which it left out
+/// `missed` of `offered` frames. One bad window may be a program starting. Two
+/// are enough if many frames are missing; a few show only when they always do.
+fn overloaded(before: u32, offered: u32, missed: u32) -> u32 {
+    if offered < 20 || missed * 20 <= offered {
+        0
+    } else if missed * 8 <= offered {
+        before + 1
+    } else {
+        before + OVERLOADED / 2
+    }
+}
 
 /// What a live encode starts from.
 pub struct LiveOptions {
@@ -1108,10 +1123,8 @@ impl Supervisor {
             trace!("live: {offered} frames, {replaced} not encoded, {sent_kbps} kbit/s");
             (st.offered, st.replaced, st.bytes) = (0, 0, 0);
             self.window = now;
-            let behind = offered >= 20 && replaced * 8 > offered;
-            self.overloaded = if behind { self.overloaded + 1 } else { 0 };
-            // Twice in a row: one bad window may be a program starting.
-            if self.overloaded >= 2 {
+            self.overloaded = overloaded(self.overloaded, offered, replaced);
+            if self.overloaded >= OVERLOADED {
                 self.overloaded = 0;
                 if let Some(e) = engine.cheaper() {
                     info!(
@@ -1267,6 +1280,26 @@ mod tests {
         assert_eq!(x264.cheaper(), Some(Engine::X264(1)));
         assert_eq!(Engine::X264(PRESETS.len() - 1).cheaper(), None);
         assert_eq!(vaapi(true).cheaper(), None);
+    }
+
+    /// After how many windows an encoder is replaced that leaves out these many
+    /// of 120 frames, again and again.
+    #[test]
+    fn an_encoder_that_is_a_little_too_slow_is_replaced_later() {
+        let windows = |missed: &[u32]| {
+            let mut score = 0;
+            (1..=100).find(|n| {
+                score = overloaded(score, 120, missed[n % missed.len()]);
+                score >= OVERLOADED
+            })
+        };
+        assert_eq!(windows(&[40]), Some(2));
+        assert_eq!(windows(&[12]), Some(6));
+        assert_eq!(windows(&[6]), None);
+        assert_eq!(windows(&[40, 0]), None);
+        assert_eq!(windows(&[12, 12, 0]), None);
+        // A still screen says nothing.
+        assert_eq!(overloaded(5, 10, 10), 0);
     }
 
     #[test]
