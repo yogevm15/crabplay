@@ -211,8 +211,8 @@ pub struct EncodePlan {
     pub audio: Option<AudioInfo>,
     /// Target playout delay shared by all sinks.
     pub latency_ms: u32,
-    /// How long before its time a file is read.
-    pub ahead: Duration,
+    /// The session holds back what comes before its time.
+    pub held_back: bool,
 }
 
 /// Result of [`Sink::push`].

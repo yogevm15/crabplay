@@ -35,8 +35,9 @@ use crate::types::{
 };
 use crate::util::stop::Stop;
 
-/// How long before its time any sink may get a frame of a file.
-pub const EARLY: Duration = Duration::from_millis(100);
+/// How long before its time any sink gets a frame of a file. Some receivers play
+/// sound as soon as it comes, whatever its time.
+const EARLY: Duration = Duration::from_millis(20);
 /// How often a sink is asked whether its receiver is back.
 const ASK_AGAIN: Duration = Duration::from_millis(50);
 

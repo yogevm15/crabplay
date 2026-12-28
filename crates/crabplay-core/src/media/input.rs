@@ -1040,8 +1040,10 @@ mod ffmpeg_tests {
                 looped: true,
                 mpeg: name.ends_with(".ts"),
             };
-            let mut input =
-                FfmpegInput::start(&bin, &probe, &source, &plan(), Stop::new()).unwrap();
+            // As a session reads it, or as fast as it is played.
+            let mut plan = plan();
+            plan.held_back = at_once;
+            let mut input = FfmpegInput::start(&bin, &probe, &source, &plan, Stop::new()).unwrap();
             let rate = input.info().audio.as_ref().unwrap().sample_rate;
             let mut begin = Duration::ZERO;
             if !at_once {

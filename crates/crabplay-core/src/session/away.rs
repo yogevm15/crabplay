@@ -137,13 +137,18 @@ impl Show {
 }
 
 fn film(name: &str) -> Option<std::path::PathBuf> {
+    film_of(name, "testsrc2=s=320x180:r=25")
+}
+
+/// With these pictures.
+fn film_of(name: &str, pictures: &str) -> Option<std::path::PathBuf> {
     let (bin, _) = ffmpeg::tests::real_ffmpeg()?;
     let film = temp_dir(name).join("film.mp4");
     let length = LENGTH.as_secs().to_string();
     let made = ffmpeg::command(&bin)
         .args(["-v", "error", "-f", "lavfi", "-t", &length])
-        .args(["-i", "testsrc2=s=320x180:r=25", "-f", "lavfi", "-t"])
-        .args([&length, "-i", "sine", "-c:v", "libx264"])
+        .args(["-i", pictures, "-f", "lavfi", "-t"])
+        .args([&length, "-i", "sine", "-c:v", "libx264", "-fps_mode", "vfr"])
         .args(["-preset", "ultrafast", "-c:a", "aac"])
         .arg(&film)
         .status();
@@ -333,7 +338,7 @@ fn freeze(film: &Path, on: bool) {
     assert!(kill.unwrap().success());
 }
 
-/// ffmpeg keeps to the clock, and would rush through what it missed.
+/// What it missed is not made up for.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_film_goes_on_where_it_was_when_the_computer_wakes_up() {
@@ -362,6 +367,31 @@ fn a_film_goes_on_where_it_was_when_the_computer_wakes_up() {
         "{went:?} in {time:?}"
     );
     steady("AirPlay", &tv);
+    show.end();
+    std::fs::remove_dir_all(film.parent().unwrap()).unwrap();
+}
+
+/// A recording of a screen has no pictures while that stands still. The film goes
+/// on meanwhile.
+#[test]
+fn a_still_part_does_not_stop_a_film() {
+    let still = "testsrc2=s=320x180:r=25,select=not(between(t\\,12\\,24))";
+    let Some(film) = film_of("still", still) else {
+        return;
+    };
+    let tv = pair(FakeMirror::tv);
+    let input = InputSpec::Path(film.clone().into());
+    let show = Show::start(input, vec![tv.clone()]);
+    show.wait("the film", |(_, e)| match e {
+        Event::Stats(s) if s.position? >= START + secs(16) => Some(()),
+        _ => None,
+    });
+    let pictures = steady("AirPlay", &tv[0]);
+    let sound = tv[0].sound();
+    assert!(
+        pictures >= secs(15) && sound >= secs(15),
+        "{pictures:?}, {sound:?}"
+    );
     show.end();
     std::fs::remove_dir_all(film.parent().unwrap()).unwrap();
 }

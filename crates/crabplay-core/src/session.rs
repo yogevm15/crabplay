@@ -41,7 +41,7 @@ use crate::events::{
 };
 #[cfg(feature = "h264")]
 use crate::media::builtin::{BuiltinInput, BuiltinOptions, VideoOut};
-use crate::media::fanout::{Fanout, FanoutConfig, SinkEnd, SinkStats, EARLY};
+use crate::media::fanout::{Fanout, FanoutConfig, SinkEnd, SinkStats};
 #[cfg(feature = "ffmpeg")]
 use crate::media::ffmpeg::{self, Source};
 #[cfg(feature = "ffmpeg")]
@@ -250,10 +250,14 @@ const LEFT: Duration = Duration::from_secs(2);
 /// How often a file that waits looks for a receiver.
 const LOOK: Duration = Duration::from_millis(20);
 
+/// How long before its time it is read, besides what the sinks want: the computer
+/// may be busy for a moment.
+const RESERVE: Duration = Duration::from_millis(100);
 /// How much of a file waits for its time in each sink's queue: one track may be
-/// that far ahead of the other.
-const FILE_FRAMES: usize = 4096;
-const FILE_BYTES: usize = 32 << 20;
+/// that far ahead of the other. The file is held back at half of it, which is
+/// more than a minute of either one: the picture may stand still for so long.
+const FILE_FRAMES: usize = 20 << 10;
+const FILE_BYTES: usize = 40 << 20;
 
 /// Where a file of this `length` starts that is wanted from `at` on.
 fn start(at: Duration, length: Option<Duration>) -> Duration {
@@ -531,7 +535,7 @@ fn plan(
         },
         audio,
         latency_ms: latency(d, caps),
-        ahead: Duration::ZERO,
+        held_back: false,
     })
 }
 
@@ -1097,7 +1101,16 @@ fn play_with(
             keyframe: keyframe.clone(),
         };
         let opened = open_input(
-            route, &opts, &d, &input, audio, ahead, &sinks, frames, &mut tools, ctx,
+            route,
+            &opts,
+            &d,
+            &input,
+            audio,
+            place.is_some(),
+            &sinks,
+            frames,
+            &mut tools,
+            ctx,
         );
         let (input, latency_ms, route) = match opened {
             Ok(v) => v,
@@ -1140,7 +1153,7 @@ fn open_input(
     d: &Desired,
     input: &InputInfo,
     audio: bool,
-    ahead: Duration,
+    held_back: bool,
     sinks: &[Box<dyn Sink>],
     frames: Frames,
     tools: &mut Tools<'_>,
@@ -1219,7 +1232,7 @@ fn open_input(
         }
         #[cfg(not(feature = "ffmpeg"))]
         Route::Ffmpeg => {
-            let _ = (input, ahead, tools);
+            let _ = (input, held_back, tools);
             Err(Error::feature("ffmpeg", "this input"))
         }
         #[cfg(feature = "ffmpeg")]
@@ -1263,7 +1276,7 @@ fn open_input(
                             &slower,
                             input,
                             audio,
-                            ahead,
+                            held_back,
                             sinks,
                             frames,
                             tools,
@@ -1279,7 +1292,7 @@ fn open_input(
                 let found = ffmpeg::working(bin, probe, &plan, ffmpeg::hardware());
                 plan.video.encoder = found.unwrap_or(Encoder::Auto);
             }
-            plan.ahead = ahead;
+            plan.held_back = held_back;
             let source = ffmpeg_source(opts, input)?;
             let i = FfmpegInput::start(bin, probe, &source, &plan, stop.clone())?;
             Ok((Box::new(i), plan.latency_ms, events::Route::Ffmpeg))
@@ -1433,11 +1446,11 @@ fn stream(
                 newest = [now; 2];
                 input.next_frame()
             }),
-            // Where it could not go on for a while, as the computer slept, ffmpeg
-            // would make up for that. But sound and picture can be far apart when
-            // they leave it: neither of them has to wait for the other one.
+            // ffmpeg writes as fast as this takes it. But sound and picture can be
+            // far apart when they leave it: neither of them has to wait for the
+            // other one.
             Some(_) => {
-                let early = |due: &&Instant| **due > now + EARLY + ahead;
+                let early = |due: &&Instant| **due > now + RESERVE + ahead;
                 let tracks = &newest[..=newest_sound];
                 let count = tracks.iter().filter(early).count();
                 if count == tracks.len() || count > 0 && fanout.is_filled() {
