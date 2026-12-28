@@ -3,7 +3,7 @@
 use std::sync::atomic::Ordering;
 use std::sync::{Mutex, MutexGuard};
 
-use super::contract::Screen;
+use super::contract::{picture, video, Screen, FPS};
 use super::rejoin::Backoff;
 use super::*;
 use crate::airplay::fake_mirror::FakeMirror;
@@ -12,6 +12,7 @@ use crate::dlna::fake::{FakeRenderer, Habits, Memory};
 use crate::events::Events;
 use crate::miracast::fake_sink::FakeSink;
 use crate::storage::{tests::temp_dir, Storage};
+use crate::types::{EncodedFrame, PCM_FRAME};
 use crate::util::stop::Stop;
 
 type Tv = Arc<dyn Screen + Send + Sync>;
@@ -362,4 +363,117 @@ fn a_film_goes_on_where_it_was_when_the_computer_wakes_up() {
     steady("AirPlay", &tv);
     show.end();
     std::fs::remove_dir_all(film.parent().unwrap()).unwrap();
+}
+
+/// ffmpeg writes sound before the picture of the same time, and makes up for a
+/// still part of a recording when that is over. When nobody reads that, it waits.
+struct Uneven {
+    info: StreamInfo,
+    /// In the order in which they are written, and when that is.
+    frames: std::vec::IntoIter<(Duration, EncodedFrame)>,
+    began: Option<Instant>,
+}
+
+impl Uneven {
+    /// The time by which the sound comes first.
+    const SOONER: Duration = Duration::from_millis(230);
+    const LENGTH: u32 = 10;
+
+    fn new() -> Uneven {
+        let audio = AudioInfo {
+            sample_rate: 48_000,
+            channels: 2,
+        };
+        let mut frames = Vec::new();
+        for n in 0..Self::LENGTH * FPS {
+            let time = secs(1) * n / FPS;
+            // Two seconds of every five are still.
+            let still = Duration::from_millis(time.as_millis() as u64 % 5000);
+            let more = secs(3).saturating_sub(still);
+            let more = if still < secs(1) {
+                Duration::ZERO
+            } else {
+                more
+            };
+            let picture = picture(n, n.is_multiple_of(FPS / 2), 1000);
+            frames.push((time + more + Self::SOONER, picture));
+        }
+        for n in 0..Self::LENGTH * audio.sample_rate / PCM_FRAME {
+            let sound = EncodedFrame {
+                track: TrackKind::Audio,
+                pts: (n * PCM_FRAME).into(),
+                keyframe: true,
+                data: vec![1; PCM_FRAME as usize * 4].into(),
+            };
+            let time = secs((n * PCM_FRAME).into()) / audio.sample_rate;
+            frames.push((time, sound));
+        }
+        frames.sort_by_key(|(at, _)| *at);
+        Uneven {
+            info: StreamInfo {
+                video: video(),
+                audio: Some(audio),
+            },
+            frames: frames.into_iter(),
+            began: None,
+        }
+    }
+}
+
+impl Input for Uneven {
+    fn info(&self) -> &StreamInfo {
+        &self.info
+    }
+
+    fn next_frame(&mut self) -> Result<Option<EncodedFrame>> {
+        let began = *self.began.get_or_insert_with(Instant::now);
+        Ok(self.frames.next().map(|(at, frame)| {
+            std::thread::sleep((began + at).saturating_duration_since(Instant::now()));
+            frame
+        }))
+    }
+
+    fn describe(&self) -> String {
+        "uneven".into()
+    }
+
+    fn finish(self: Box<Self>, _: bool) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// However far apart sound and picture leave ffmpeg, the film keeps its speed.
+#[test]
+fn sound_and_picture_do_not_wait_for_each_other() {
+    let tv = FakeMirror::tv();
+    let wish = Wish {
+        latency_ms: None,
+        audio: true,
+        explicit_size: false,
+        again: false,
+    };
+    let sink = tv.connect(&wish).unwrap();
+    let length = secs(Uneven::LENGTH.into());
+    let place = Place::new(Duration::ZERO, length, false);
+    let ctx = Ctx::new(Storage::memory());
+    let input = Box::new(Uneven::new());
+    let route = events::Route::Ffmpeg;
+    let end = stream(
+        input,
+        Some(place),
+        route,
+        750,
+        Duration::ZERO,
+        vec![sink],
+        &ctx,
+    );
+    assert_eq!(end.unwrap(), EndReason::Eof);
+    let pictures = tv.pictures();
+    assert_eq!(pictures.len() as u32, Uneven::LENGTH * FPS);
+    let gaps = pictures.windows(2).map(|p| p[1].due - p[0].due);
+    let stops: Vec<_> = gaps.filter(|gap| *gap > secs(1) / 5).collect();
+    // The first still part comes as a surprise. After that, there is time.
+    assert!(stops.len() == 1 && stops[0] < secs(5) / 2, "{stops:?}");
+    let sound = tv.sound();
+    assert!(sound + secs(1) / 2 > length, "{sound:?}");
 }

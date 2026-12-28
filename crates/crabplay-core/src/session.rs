@@ -250,6 +250,11 @@ const LEFT: Duration = Duration::from_secs(2);
 /// How often a file that waits looks for a receiver.
 const LOOK: Duration = Duration::from_millis(20);
 
+/// How much of a file waits for its time in each sink's queue: one track may be
+/// that far ahead of the other.
+const FILE_FRAMES: usize = 4096;
+const FILE_BYTES: usize = 32 << 20;
+
 /// Where a file of this `length` starts that is wanted from `at` on.
 fn start(at: Duration, length: Option<Duration>) -> Duration {
     match length {
@@ -1270,18 +1275,20 @@ fn stream(
             .collect::<String>()
     );
     // On failure the sinks are dropped, which stops them.
-    let usual = FanoutConfig::default();
-    let config = FanoutConfig {
+    let mut config = FanoutConfig {
         events: ctx.events.clone(),
         // At the minimum playout lead, tolerate one frame of scheduling jitter.
         // Losing a delta frame would blank the receiver until the next IDR.
         max_age: Duration::from_millis(u64::from(latency_ms))
             .max(Duration::from_secs_f64(1.0 / v.fps.as_f64().max(1.0))),
         epoch: input.epoch().map(|t| t + LIVE_ENCODE),
-        ahead,
-        max_frames: usual.max_frames * (1 + 2 * ahead.as_secs() as usize),
-        ..usual
+        file: place.is_some(),
+        ..FanoutConfig::default()
     };
+    if place.is_some() {
+        config.max_frames = FILE_FRAMES;
+        config.max_bytes = FILE_BYTES;
+    }
     let mut fanout = match Fanout::new(sinks, &info, config) {
         Ok(f) => f,
         Err(e) => {
@@ -1309,8 +1316,10 @@ fn stream(
     let t0 = Instant::now();
     let mut frames = [0u64; 2];
     let mut video_bytes = 0u64;
-    // The newest picture, and when it is due.
-    let mut newest = (Duration::ZERO, t0);
+    let mut played = Duration::ZERO;
+    // When the newest picture and the newest sound are due.
+    let mut newest = [t0; 2];
+    let newest_sound = usize::from(info.audio.is_some());
     let mut input_error = None;
     let mut next_stats = t0 + STATS_INTERVAL;
     let end = loop {
@@ -1326,8 +1335,7 @@ fn stream(
             next_stats = now + STATS_INTERVAL;
             let sinks = fanout.stats();
             let pictures = sinks.iter().map(|(_, st)| st.video_sent).sum();
-            let (played, due) = newest;
-            let played = played.saturating_sub(due.saturating_duration_since(now));
+            let played = played.saturating_sub(newest[0].saturating_duration_since(now));
             ctx.events.emit(Event::Stats(stats_event(
                 t0.elapsed(),
                 frames,
@@ -1350,8 +1358,23 @@ fn stream(
             }
             Some(place) if place.waits => input.restart(place.start).and_then(|begin| {
                 place.go_on(begin);
+                fanout.start_over();
+                newest = [now; 2];
                 input.next_frame()
             }),
+            // Where it could not go on for a while, as the computer slept, ffmpeg
+            // would make up for that. But sound and picture can be far apart when
+            // they leave it: neither of them has to wait for the other one.
+            Some(_) => {
+                let early = |due: &&Instant| **due > now + EARLY + ahead;
+                let tracks = &newest[..=newest_sound];
+                let count = tracks.iter().filter(early).count();
+                if count == tracks.len() || count > 0 && fanout.is_filled() {
+                    std::thread::sleep(LOOK);
+                    continue;
+                }
+                input.next_frame()
+            }
             _ => input.next_frame(),
         };
         match next {
@@ -1360,25 +1383,20 @@ fn stream(
                 if f.track == TrackKind::Video {
                     frames[0] += 1;
                     video_bytes += f.data.len() as u64;
-                    let played = ticks_to_duration(f.pts, VIDEO_CLOCK_RATE);
-                    newest = (played, due);
+                    played = ticks_to_duration(f.pts, VIDEO_CLOCK_RATE);
+                    newest[0] = due;
                     if let Some(place) = place.as_mut().filter(|_| f.keyframe) {
                         place.made(played, due, fanout.shown());
                     }
                 } else {
                     frames[1] += 1;
+                    newest[1] = due;
                 }
                 input.want_keyframe(fanout.keyframe_wanted());
                 input.network_wait(fanout.backlog());
-                // Where it could not go on for a while, as the computer slept,
-                // ffmpeg would make up for that.
-                let early = || due > Instant::now() + EARLY + ahead;
-                while place.is_some() && early() && !stop.requested() {
-                    std::thread::sleep(LOOK);
-                }
             }
             Ok(None) if stop.requested() => break EndReason::Interrupted,
-            Ok(None) if newest.1 > Instant::now() => {
+            Ok(None) if newest.iter().any(|due| *due > Instant::now()) => {
                 if let Some(place) = &mut place {
                     // They have got every picture, and it still goes on.
                     place.seen.0 = 0;

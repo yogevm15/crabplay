@@ -35,8 +35,7 @@ use crate::types::{
 };
 use crate::util::stop::Stop;
 
-/// How long before its time any sink may get a frame of a file: more than sound
-/// and picture are apart when they leave ffmpeg.
+/// How long before its time any sink may get a frame of a file.
 pub const EARLY: Duration = Duration::from_millis(100);
 /// How often a sink is asked whether its receiver is back.
 const ASK_AGAIN: Duration = Duration::from_millis(50);
@@ -49,9 +48,10 @@ pub struct FanoutConfig {
     pub max_bytes: usize,
     /// Time a frame can wait behind a slow sink.
     pub max_age: Duration,
-    /// How long before its time the input gives a frame of a file, for the sinks
-    /// that [want that](Sink::ahead). The others get it when it is due.
-    pub ahead: Duration,
+    /// The frames are of a file, and may come long before their time. No sink
+    /// gets them more than [`EARLY`] before that, unless it
+    /// [wants to](Sink::ahead).
+    pub file: bool,
     /// Where receiver state changes go.
     pub events: Events,
     /// The instant of media time 0, when the input knows it; else the
@@ -66,7 +66,7 @@ impl Default for FanoutConfig {
             max_frames: 96,
             max_age: Duration::from_millis(300),
             max_bytes: 16 << 20,
-            ahead: Duration::ZERO,
+            file: false,
             events: Events::none(),
             epoch: None,
         }
@@ -282,10 +282,9 @@ impl Fanout {
             TrackKind::Audio => self.audio_rate,
         };
         let now = Instant::now();
-        let ahead = self.config.ahead;
-        let tolerance = Tolerance {
-            early: Tolerance::DEFAULT.early + ahead,
-            ..Tolerance::DEFAULT
+        let tolerance = match self.config.file {
+            true => Tolerance::FILE,
+            false => Tolerance::DEFAULT,
         };
         let at = rate.map(|rate| (rate, self.clock.schedule(frame.pts, rate, now, tolerance)));
         for h in &self.sinks {
@@ -317,16 +316,33 @@ impl Fanout {
             }
             st.bytes += frame.data.len();
             let from = at.and_then(|(_, at)| at.checked_sub(EARLY + st.ahead));
-            let from = from.filter(|_| !ahead.is_zero());
-            st.queue.push_back(Queued {
-                since: from.map_or(now, |from| from.max(now)),
+            let from = from.filter(|_| self.config.file);
+            let since = from.map_or(now, |from| from.max(now));
+            // Sound and picture do not wait for each other.
+            let place = st.queue.partition_point(|q| q.since <= since);
+            let queued = Queued {
+                since,
                 frame: frame.clone(),
                 at,
-            });
+            };
+            st.queue.insert(place, queued);
             drop(st);
             h.shared.cond.notify_one();
         }
         at.map(|(_, at)| at)
+    }
+
+    /// The input goes on somewhere else; no sink has a receiver.
+    pub fn start_over(&self) {
+        self.clock.start_over();
+    }
+
+    /// Whether some sink has as much in its queue as it should have.
+    pub fn is_filled(&self) -> bool {
+        self.sinks.iter().any(|h| {
+            let st = h.shared.lock();
+            st.queue.len() >= self.config.max_frames / 2 || st.bytes >= self.config.max_bytes / 2
+        })
     }
 
     /// Whether every sink's `start()` returned.
@@ -861,7 +877,7 @@ mod tests {
         a.ahead = ahead;
         let (c, clog, _) = mock("c");
         let config = FanoutConfig {
-            ahead,
+            file: true,
             ..FanoutConfig::default()
         };
         let mut f = Fanout::new(vec![Box::new(a), Box::new(c)], &info(), config).unwrap();
@@ -878,6 +894,26 @@ mod tests {
         f.close(true);
         assert_eq!(videos(&clog).len(), 12);
         assert_eq!(f.stats()[1].1.dropped_stale, 0);
+    }
+
+    #[test]
+    fn a_picture_passes_sound_that_is_not_due() {
+        let (sink, log, _) = mock("a");
+        let config = FanoutConfig {
+            file: true,
+            ..FanoutConfig::default()
+        };
+        let mut f = Fanout::new(vec![Box::new(sink)], &info(), config).unwrap();
+        for frame in [audio(0), audio(48_000), video(0, true), video(3_000, false)] {
+            f.push(&frame);
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(videos(&log), [0, 3_000]);
+        f.close(true);
+        assert_eq!(
+            log.frames.lock().unwrap()[3],
+            (TrackKind::Audio, 48_000, true)
+        );
     }
 
     #[test]

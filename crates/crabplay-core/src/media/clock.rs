@@ -41,6 +41,12 @@ impl Tolerance {
         late: Duration::from_millis(100),
         early: Duration::from_secs(1),
     };
+    /// For a file, which may be read long before its time, and has no delay
+    /// to take back.
+    pub const FILE: Tolerance = Tolerance {
+        late: Tolerance::DEFAULT.late,
+        early: Duration::MAX,
+    };
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -140,7 +146,9 @@ impl MediaClock {
         let late = now.saturating_duration_since(due);
         let early = due.saturating_duration_since(now);
         if late <= tol.late && early <= tol.early {
-            st.relax(now, early);
+            if tol != Tolerance::FILE {
+                st.relax(now, early);
+            }
             return due;
         }
         debug!(
@@ -157,6 +165,12 @@ impl MediaClock {
         st.window = None;
         st.anchor = Some(Anchor { at: now, media });
         now
+    }
+
+    /// The next frame anchors it again: what comes has nothing to do with what
+    /// there was.
+    pub fn start_over(&self) {
+        *self.lock() = State::default();
     }
 
     /// The instant at which media time `pts / rate` happens (before any
@@ -321,6 +335,23 @@ mod tests {
         assert_eq!(c.schedule(36_000 + 900_000, 90_000, t, tol), t);
         // Audio on the same timeline.
         assert_eq!(c.instant_for(499_200 + 4_800, 48_000), Some(t + ms(100)));
+    }
+
+    /// It may be read long before its time, and nobody sees how late it is.
+    #[test]
+    fn a_file_has_no_delay_to_take_back() {
+        let c = MediaClock::new();
+        let t0 = Instant::now();
+        let schedule = |s: u64, now| c.schedule(s * 90_000, 90_000, now, Tolerance::FILE);
+        schedule(0, t0);
+        // It stood still.
+        let anchor = t0 + ms(5000);
+        assert_eq!(schedule(1, anchor), anchor);
+        for s in 1..60 {
+            assert_eq!(schedule(1 + s, anchor), anchor + ms(1000) * s as u32);
+        }
+        c.start_over();
+        assert_eq!(schedule(30, anchor), anchor);
     }
 
     /// 30 frames/s that arrive on time but for a stall of `stall`, whose
