@@ -42,6 +42,10 @@ const ASK_AGAIN: Duration = Duration::from_secs(5);
 const STALLED: Duration = Duration::from_secs(5);
 /// How close to its end a file is over that nobody says anything about.
 const NEAR_END: Duration = Duration::from_secs(5);
+/// How long a film goes on without us, at the least: what receivers have in their
+/// memory. One that breaks off a little later is only loaded once too often, but
+/// one that was over would lose its end.
+const ALONE: Duration = Duration::from_secs(30);
 /// How often the player may close before anything played. On some TVs it does
 /// so when it is the first thing to run.
 const LAUNCHES: u32 = 3;
@@ -98,6 +102,8 @@ pub struct Media {
     at: Instant,
     duration: Option<Duration>,
     seekable: bool,
+    /// How long it may go on without us.
+    alone: Duration,
 }
 
 impl Media {
@@ -111,6 +117,7 @@ impl Media {
             at: Instant::now(),
             duration: None,
             seekable: false,
+            alone: ALONE,
         }
     }
 
@@ -160,7 +167,7 @@ impl Media {
     pub fn playback(&self) -> Playback {
         let moves = self.state == PlayState::Playing && self.waits.is_none();
         let since = if moves {
-            self.at.elapsed()
+            self.at.elapsed().min(self.alone)
         } else {
             Duration::ZERO
         };
@@ -505,6 +512,10 @@ impl Player for CastPlayer {
                 Outcome::Plays => {
                     if let Some(media) = &mut self.media {
                         media.duration = media.duration.or(contents.duration);
+                        if contents.video.is_none() {
+                            // It has the whole song.
+                            media.alone = Duration::MAX;
+                        }
                     }
                     // What all receivers play was not refused for its kind.
                     if refused_as_it_is && plays(contents) == Plays::Some {
@@ -950,6 +961,31 @@ mod tests {
             for at in loads.map(|at| at.parse::<f64>().unwrap()) {
                 let begin = opts.start_at.as_secs_f64();
                 assert!((begin..begin + 15.0).contains(&at), "{log:?}");
+            }
+        }
+    }
+
+    /// Its receiver has forgotten the film after a long time without a network.
+    #[test]
+    fn a_film_does_not_end_while_nobody_listens() {
+        for (left, away, over) in [(240, 270, false), (240, 100, false), (20, 270, true)] {
+            let secs = Duration::from_secs;
+            let mut film = Media::new(1);
+            let status = json!({
+                "playerState": "PLAYING",
+                "currentTime": 3600 - left,
+                "media": {"duration": 3600},
+            });
+            film.update(&status);
+            film.at = Instant::now().checked_sub(secs(away)).unwrap();
+            let song = Media {
+                alone: Duration::MAX,
+                ..film
+            };
+            for (mut media, over) in [(film, over), (song, away >= left)] {
+                media.is_over(media.playback());
+                let ended = media.state == PlayState::Ended;
+                assert_eq!((ended, media.broke_off), (over, !over), "{left} {away}");
             }
         }
     }
