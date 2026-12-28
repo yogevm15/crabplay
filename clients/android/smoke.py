@@ -74,6 +74,9 @@ def main(apk, receiver, pictures):
 
     Path(pictures).mkdir(parents=True, exist_ok=True)
     adb("install", "-r", apk)
+    # A launcher that hangs would come back with its message again and again. If the
+    # app itself does, its texts are missing.
+    shell("settings put global hide_error_dialogs 1")
     # The tree of texts is only read once nothing moves.
     shell("settings put global animator_duration_scale 0")
     shell(f"am start -W -n {APP}/.MainActivity")
