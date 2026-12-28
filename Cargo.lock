@@ -312,7 +312,7 @@ dependencies = [
 
 [[package]]
 name = "crabplay-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "crabplay-client",
  "crabplay-core",
@@ -320,14 +320,14 @@ dependencies = [
 
 [[package]]
 name = "crabplay-client"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "crabplay-core",
 ]
 
 [[package]]
 name = "crabplay-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes",
  "ashpd",
@@ -352,7 +352,7 @@ dependencies = [
 
 [[package]]
 name = "crabplay-fairplay"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes",
  "ring",
@@ -360,7 +360,7 @@ dependencies = [
 
 [[package]]
 name = "crabplay-ffi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "crabplay-core",
  "jni",
@@ -368,7 +368,7 @@ dependencies = [
 
 [[package]]
 name = "crabplay-gnome"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-channel",
  "crabplay-client",
@@ -381,7 +381,7 @@ dependencies = [
 
 [[package]]
 name = "crabplay-windows"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "crabplay-client",
  "crabplay-core",

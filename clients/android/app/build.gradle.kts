@@ -16,7 +16,7 @@ android {
         applicationId = "io.github.crabplay"
         minSdk = 29
         targetSdk = 36
-        versionName = "0.1.0"
+        versionName = "0.2.0"
         // 1.2.3 is 10203: Android only installs what is newer.
         versionCode = versionName!!.split(".").fold(0) { code, part -> code * 100 + part.toInt() }
         ndk {
