@@ -35,6 +35,9 @@ use crate::types::{
 };
 use crate::util::stop::Stop;
 
+/// How long before its time any sink may get a frame of a file: more than sound
+/// and picture are apart when they leave ffmpeg.
+pub const EARLY: Duration = Duration::from_millis(100);
 /// How often a sink is asked whether its receiver is back.
 const ASK_AGAIN: Duration = Duration::from_millis(50);
 
@@ -46,6 +49,9 @@ pub struct FanoutConfig {
     pub max_bytes: usize,
     /// Time a frame can wait behind a slow sink.
     pub max_age: Duration,
+    /// How long before its time the input gives a frame of a file, for the sinks
+    /// that [want that](Sink::ahead). The others get it when it is due.
+    pub ahead: Duration,
     /// Where receiver state changes go.
     pub events: Events,
     /// The instant of media time 0, when the input knows it; else the
@@ -60,6 +66,7 @@ impl Default for FanoutConfig {
             max_frames: 96,
             max_age: Duration::from_millis(300),
             max_bytes: 16 << 20,
+            ahead: Duration::ZERO,
             events: Events::none(),
             epoch: None,
         }
@@ -101,7 +108,8 @@ pub enum SinkEnd {
 
 /// A queued frame with the instant the session scheduled it at.
 struct Queued {
-    enqueued: Instant,
+    /// Since when the sink could have it, or from when on it can.
+    since: Instant,
     frame: EncodedFrame,
     /// `(rate, instant)`; `None` for audio without an audio track.
     at: Option<(u32, Instant)>,
@@ -122,6 +130,8 @@ struct State {
     started: bool,
     /// The receiver is out of reach.
     away: bool,
+    /// [`Sink::ahead`].
+    ahead: Duration,
     /// The sink wanted or needed a keyframe when last asked (before
     /// pushing a video frame).
     sink_wants_key: bool,
@@ -156,6 +166,16 @@ impl Shared {
         loop {
             if st.closed && (st.abort || st.queue.is_empty()) {
                 return Next::End;
+            }
+            let early = match st.queue.front() {
+                // It goes on somewhere else once the receiver is back.
+                Some(q) if !st.away => q.since.saturating_duration_since(Instant::now()),
+                _ => Duration::ZERO,
+            };
+            if !early.is_zero() {
+                let waited = self.cond.wait_timeout(st, early);
+                st = waited.unwrap_or_else(|e| e.into_inner()).0;
+                continue;
             }
             if let Some(q) = st.queue.pop_front() {
                 st.bytes -= q.frame.data.len();
@@ -219,6 +239,7 @@ impl Fanout {
                     dead: false,
                     started: false,
                     away: false,
+                    ahead: Duration::ZERO,
                     sink_wants_key: false,
                     progress: VideoProgress::default(),
                     stats: SinkStats::default(),
@@ -261,12 +282,12 @@ impl Fanout {
             TrackKind::Audio => self.audio_rate,
         };
         let now = Instant::now();
-        let at = rate.map(|rate| {
-            let t = self
-                .clock
-                .schedule(frame.pts, rate, now, Tolerance::DEFAULT);
-            (rate, t)
-        });
+        let ahead = self.config.ahead;
+        let tolerance = Tolerance {
+            early: Tolerance::DEFAULT.early + ahead,
+            ..Tolerance::DEFAULT
+        };
+        let at = rate.map(|rate| (rate, self.clock.schedule(frame.pts, rate, now, tolerance)));
         for h in &self.sinks {
             let mut st = h.shared.lock();
             if st.dead || st.closed {
@@ -295,8 +316,10 @@ impl Fanout {
                 continue;
             }
             st.bytes += frame.data.len();
+            let from = at.and_then(|(_, at)| at.checked_sub(EARLY + st.ahead));
+            let from = from.filter(|_| !ahead.is_zero());
             st.queue.push_back(Queued {
-                enqueued: now,
+                since: from.map_or(now, |from| from.max(now)),
                 frame: frame.clone(),
                 at,
             });
@@ -483,7 +506,10 @@ fn run_sink(
 ) -> SinkEnd {
     let name = sink.name().to_owned();
     let started = sink.start(video, audio);
-    shared.lock().started = true;
+    let mut st = shared.lock();
+    st.started = true;
+    st.ahead = sink.ahead();
+    drop(st);
     shared.cond.notify_all();
     if let Err(e) = started {
         error!("{name}: start failed: {e}");
@@ -508,12 +534,8 @@ fn run_sink(
             },
             Next::End => break,
         };
-        let Queued {
-            frame,
-            at,
-            enqueued,
-        } = queued;
-        if enqueued.elapsed() > shared.max_age {
+        let Queued { frame, at, since } = queued;
+        if since.elapsed() > shared.max_age {
             let mut st = shared.lock();
             st.stats.dropped_stale += 1;
             if frame.track == TrackKind::Video {
@@ -632,6 +654,7 @@ mod tests {
         need: KeyframeNeed,
         finish_after: Option<usize>,
         progress: VideoProgress,
+        ahead: Duration,
     }
 
     impl Sink for MockSink {
@@ -643,6 +666,9 @@ mod tests {
         }
         fn set_clock(&mut self, clock: SessionClock) {
             *self.log.clock.lock().unwrap() = Some(clock);
+        }
+        fn ahead(&self) -> Duration {
+            self.ahead
         }
         fn start(&mut self, _v: &VideoInfo, a: Option<&AudioInfo>) -> Result<()> {
             *self.log.started_audio.lock().unwrap() = a.cloned();
@@ -710,6 +736,7 @@ mod tests {
                 need: KeyframeNeed::Required,
                 finish_after: None,
                 progress: VideoProgress::default(),
+                ahead: Duration::ZERO,
             },
             log,
             wants,
@@ -826,6 +853,33 @@ mod tests {
         assert_eq!(ca.instant_for(4_800, 48_000), Some(at));
     }
 
+    /// The input is ahead for one of them; for the other one that changes nothing.
+    #[test]
+    fn who_wants_a_film_ahead_gets_it_so() {
+        let ahead = Duration::from_secs(1);
+        let (mut a, alog, _) = mock("a");
+        a.ahead = ahead;
+        let (c, clog, _) = mock("c");
+        let config = FanoutConfig {
+            ahead,
+            ..FanoutConfig::default()
+        };
+        let mut f = Fanout::new(vec![Box::new(a), Box::new(c)], &info(), config).unwrap();
+        assert!(f.wait_started(Duration::from_secs(5), &Stop::new()));
+        let t0 = Instant::now();
+        // 1.2 s, in no time.
+        for n in 0..12 {
+            f.push(&video(n * 9_000, n == 0));
+        }
+        std::thread::sleep(Duration::from_millis(550).saturating_sub(t0.elapsed()));
+        assert_eq!(videos(&alog).len(), 12);
+        let (got, passed) = (videos(&clog).len(), t0.elapsed().as_millis() as usize);
+        assert!(got >= 6 && got <= passed / 100 + 2, "{got} in {passed} ms");
+        f.close(true);
+        assert_eq!(videos(&clog).len(), 12);
+        assert_eq!(f.stats()[1].1.dropped_stale, 0);
+    }
+
     #[test]
     fn slow_sink_skips_to_next_keyframe_without_blocking_others() {
         let (mut slow, slog, _) = mock("slow");
@@ -906,7 +960,7 @@ mod tests {
             .queue
             .front_mut()
             .unwrap()
-            .enqueued -= Duration::from_secs(1);
+            .since -= Duration::from_secs(1);
         fanout.push(&video(2, false));
         fanout.push(&video(3, true));
         drop(release);

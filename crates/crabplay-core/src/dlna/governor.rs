@@ -163,6 +163,13 @@ impl Governor {
         self.delay
     }
 
+    /// What its clock shows means nothing for now.
+    pub fn look_away(&mut self, now: Instant) {
+        if let Some((_, since)) = &mut self.clock {
+            *since = now;
+        }
+    }
+
     /// Whether another interruption is allowed; counts it if so.
     pub fn may_reload(&mut self, now: Instant) -> bool {
         let old = |at: &Instant| now.saturating_duration_since(*at) > RELOADS_WITHIN;

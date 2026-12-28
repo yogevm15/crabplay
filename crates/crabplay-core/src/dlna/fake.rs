@@ -179,6 +179,7 @@ impl FakeRenderer {
             live: Some(Memory {
                 start: memory,
                 again: memory,
+                ..Memory::default()
             }),
             ..Habits::default()
         })
@@ -273,6 +274,14 @@ impl State {
         if let Some(viewer) = &mut self.viewer {
             self.pictures.extend(viewer.take_pictures());
             self.sound += viewer.take_sound();
+        }
+    }
+
+    /// What its clock shows.
+    fn clock_now(&mut self) -> Duration {
+        match &mut self.viewer {
+            Some(viewer) => viewer.clock(),
+            None => self.position_now(),
         }
     }
 
@@ -400,7 +409,7 @@ impl Shared {
                 ));
             }
             "GetPositionInfo" => {
-                let position = state.position_now();
+                let position = state.clock_now();
                 let mut position_text = clock(position);
                 if !habits.whole_seconds {
                     position_text += &format!(".{:03}", position.subsec_millis());

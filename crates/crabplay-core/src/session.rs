@@ -41,7 +41,7 @@ use crate::events::{
 };
 #[cfg(feature = "h264")]
 use crate::media::builtin::{BuiltinInput, BuiltinOptions, VideoOut};
-use crate::media::fanout::{Fanout, FanoutConfig, SinkEnd, SinkStats};
+use crate::media::fanout::{Fanout, FanoutConfig, SinkEnd, SinkStats, EARLY};
 #[cfg(feature = "ffmpeg")]
 use crate::media::ffmpeg::{self, Source};
 #[cfg(feature = "ffmpeg")]
@@ -249,9 +249,6 @@ fn probe_input(ffmpeg: &Path, url: &OsString, stop: &Stop) -> InputInfo {
 const LEFT: Duration = Duration::from_secs(2);
 /// How often a file that waits looks for a receiver.
 const LOOK: Duration = Duration::from_millis(20);
-/// How long before its time a frame of a file is sent at the most: more than
-/// sound and picture are apart when they leave ffmpeg.
-const AHEAD: Duration = Duration::from_millis(100);
 
 /// Where a file of this `length` starts that is wanted from `at` on.
 fn start(at: Duration, length: Option<Duration>) -> Duration {
@@ -272,7 +269,7 @@ struct Place {
     /// Pictures that receivers got, and the position then.
     seen: (u64, Duration),
     /// The last keyframe that a receiver has shown, and those after it: when
-    /// each was made, and its timestamp.
+    /// each was due, and its timestamp.
     made: VecDeque<(Instant, Duration)>,
     /// No receiver is there.
     waits: bool,
@@ -309,10 +306,10 @@ impl Place {
         self.seen.1
     }
 
-    /// The keyframe `played` was made `now`; a receiver has shown everything up
-    /// to `shown`.
-    fn made(&mut self, played: Duration, now: Instant, shown: Option<Instant>) {
-        self.made.push_back((now, played));
+    /// The keyframe `played` is due `at`; a receiver has shown everything up to
+    /// `shown`.
+    fn made(&mut self, played: Duration, at: Instant, shown: Option<Instant>) {
+        self.made.push_back((at, played));
         while self.made.get(1).is_some_and(|(at, _)| Some(*at) <= shown) {
             self.made.pop_front();
         }
@@ -529,6 +526,7 @@ fn plan(
         },
         audio,
         latency_ms: latency(d, caps),
+        ahead: Duration::ZERO,
     })
 }
 
@@ -1040,8 +1038,13 @@ fn play_with(
         let start = start(opts.start_at, Some(length));
         Place::new(start, length, opts.looped)
     });
+    let ahead = match place {
+        Some(_) => sinks.iter().map(|sink| sink.ahead()).max(),
+        None => None,
+    };
+    let ahead = ahead.unwrap_or_default();
     let opened = open_input(
-        route, &opts, &d, &input, audio, &sinks, frames, &mut tools, ctx,
+        route, &opts, &d, &input, audio, ahead, &sinks, frames, &mut tools, ctx,
     );
     let (input, latency_ms, route) = match opened {
         Ok(v) => v,
@@ -1054,7 +1057,7 @@ fn play_with(
             return Err(e);
         }
     };
-    if stream(input, place, route, latency_ms, sinks, ctx)? == EndReason::Interrupted {
+    if stream(input, place, route, latency_ms, ahead, sinks, ctx)? == EndReason::Interrupted {
         info!("stopped");
     }
     Ok(())
@@ -1069,6 +1072,7 @@ fn open_input(
     d: &Desired,
     input: &InputInfo,
     audio: bool,
+    ahead: Duration,
     sinks: &[Box<dyn Sink>],
     frames: Frames,
     tools: &mut Tools<'_>,
@@ -1147,7 +1151,7 @@ fn open_input(
         }
         #[cfg(not(feature = "ffmpeg"))]
         Route::Ffmpeg => {
-            let _ = (input, tools);
+            let _ = (input, ahead, tools);
             Err(Error::feature("ffmpeg", "this input"))
         }
         #[cfg(feature = "ffmpeg")]
@@ -1191,6 +1195,7 @@ fn open_input(
                             &slower,
                             input,
                             audio,
+                            ahead,
                             sinks,
                             frames,
                             tools,
@@ -1206,6 +1211,7 @@ fn open_input(
                 let found = ffmpeg::working(bin, probe, &plan, ffmpeg::hardware());
                 plan.video.encoder = found.unwrap_or(Encoder::Auto);
             }
+            plan.ahead = ahead;
             let source = ffmpeg_source(opts, input)?;
             let i = FfmpegInput::start(bin, probe, &source, &plan, stop.clone())?;
             Ok((Box::new(i), plan.latency_ms, events::Route::Ffmpeg))
@@ -1244,6 +1250,7 @@ fn stream(
     mut place: Option<Place>,
     route: events::Route,
     latency_ms: u32,
+    ahead: Duration,
     sinks: Vec<Box<dyn Sink>>,
     ctx: &Ctx,
 ) -> Result<EndReason> {
@@ -1263,6 +1270,7 @@ fn stream(
             .collect::<String>()
     );
     // On failure the sinks are dropped, which stops them.
+    let usual = FanoutConfig::default();
     let config = FanoutConfig {
         events: ctx.events.clone(),
         // At the minimum playout lead, tolerate one frame of scheduling jitter.
@@ -1270,7 +1278,9 @@ fn stream(
         max_age: Duration::from_millis(u64::from(latency_ms))
             .max(Duration::from_secs_f64(1.0 / v.fps.as_f64().max(1.0))),
         epoch: input.epoch().map(|t| t + LIVE_ENCODE),
-        ..FanoutConfig::default()
+        ahead,
+        max_frames: usual.max_frames * (1 + 2 * ahead.as_secs() as usize),
+        ..usual
     };
     let mut fanout = match Fanout::new(sinks, &info, config) {
         Ok(f) => f,
@@ -1299,7 +1309,8 @@ fn stream(
     let t0 = Instant::now();
     let mut frames = [0u64; 2];
     let mut video_bytes = 0u64;
-    let mut played = Duration::ZERO;
+    // The newest picture, and when it is due.
+    let mut newest = (Duration::ZERO, t0);
     let mut input_error = None;
     let mut next_stats = t0 + STATS_INTERVAL;
     let end = loop {
@@ -1310,10 +1321,13 @@ fn stream(
             debug!("every receiver ended the session");
             break EndReason::ReceiversGone;
         }
-        if ctx.events.active() && Instant::now() >= next_stats {
-            next_stats = Instant::now() + STATS_INTERVAL;
+        let now = Instant::now();
+        if ctx.events.active() && now >= next_stats {
+            next_stats = now + STATS_INTERVAL;
             let sinks = fanout.stats();
             let pictures = sinks.iter().map(|(_, st)| st.video_sent).sum();
+            let (played, due) = newest;
+            let played = played.saturating_sub(due.saturating_duration_since(now));
             ctx.events.emit(Event::Stats(stats_event(
                 t0.elapsed(),
                 frames,
@@ -1342,28 +1356,35 @@ fn stream(
         };
         match next {
             Ok(Some(f)) => {
+                let due = fanout.push(&f).unwrap_or_else(Instant::now);
                 if f.track == TrackKind::Video {
                     frames[0] += 1;
                     video_bytes += f.data.len() as u64;
-                    played = ticks_to_duration(f.pts, VIDEO_CLOCK_RATE);
+                    let played = ticks_to_duration(f.pts, VIDEO_CLOCK_RATE);
+                    newest = (played, due);
+                    if let Some(place) = place.as_mut().filter(|_| f.keyframe) {
+                        place.made(played, due, fanout.shown());
+                    }
                 } else {
                     frames[1] += 1;
                 }
-                let due = fanout.push(&f);
                 input.want_keyframe(fanout.keyframe_wanted());
                 input.network_wait(fanout.backlog());
-                if let Some(place) = &mut place {
-                    if f.track == TrackKind::Video && f.keyframe {
-                        place.made(played, Instant::now(), fanout.shown());
-                    }
-                    // Where it could not go on for a while, as the computer
-                    // slept, ffmpeg would make up for that.
-                    while due.is_some_and(|due| due > Instant::now() + AHEAD) && !stop.requested() {
-                        std::thread::sleep(LOOK);
-                    }
+                // Where it could not go on for a while, as the computer slept,
+                // ffmpeg would make up for that.
+                let early = || due > Instant::now() + EARLY + ahead;
+                while place.is_some() && early() && !stop.requested() {
+                    std::thread::sleep(LOOK);
                 }
             }
             Ok(None) if stop.requested() => break EndReason::Interrupted,
+            Ok(None) if newest.1 > Instant::now() => {
+                if let Some(place) = &mut place {
+                    // They have got every picture, and it still goes on.
+                    place.seen.0 = 0;
+                }
+                std::thread::sleep(LOOK);
+            }
             Ok(None) => break EndReason::Eof,
             Err(e) if stop.requested() => {
                 debug!("input after stop request: {e}");

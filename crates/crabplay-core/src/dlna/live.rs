@@ -10,6 +10,9 @@
 //! timeline closes over the gap: the renderer gets less to play, not something
 //! to wait for. [`Stream::trim`] does the same on purpose.
 //!
+//! A film comes ahead of its time, and goes to the renderer at once. What a
+//! client begins with is due, as with the screen, so it is no further behind.
+//!
 //! All times are 90 kHz ticks since a point before the session.
 
 use std::collections::VecDeque;
@@ -71,7 +74,7 @@ struct Unit {
     kind: Kind,
     /// When it was captured.
     pts: u64,
-    /// When it got here.
+    /// When it got here, or when it is due if that is later.
     at: Instant,
     data: Arc<[u8]>,
 }
@@ -85,6 +88,10 @@ struct Gap {
     until: u64,
 }
 
+fn ticks(time: Duration) -> u64 {
+    rescale(time.as_micros() as u64, 1_000_000, VIDEO_CLOCK_RATE)
+}
+
 struct Client {
     id: u64,
     /// The number of the offer that it came for.
@@ -92,8 +99,9 @@ struct Client {
     /// It gets the sound, too.
     sound: bool,
     opened: Instant,
-    /// When it last asked for more.
+    /// When it last asked for more, and when it last got something.
     asked: Instant,
+    got: Instant,
     queue: VecDeque<Arc<Unit>>,
     /// Since when the unit that is being written waits.
     writing: Option<(Instant, Kind)>,
@@ -175,10 +183,10 @@ struct State {
     next_id: u64,
     /// In the order in which they came.
     clients: Vec<Client>,
-    /// Everything since the last keyframe.
-    latest: Vec<Arc<Unit>>,
-    /// The newest picture.
-    newest: Option<u64>,
+    /// Everything since the last keyframe that is due.
+    latest: VecDeque<Arc<Unit>>,
+    /// The newest picture, and when it is due.
+    newest: Option<(u64, Instant)>,
     patience: Duration,
     paused: bool,
     closed: bool,
@@ -197,6 +205,12 @@ impl State {
         let mut started = self.clients.iter().filter(|c| c.shift.is_some());
         let last = started.clone().map(|c| c.asked).max()?;
         started.rfind(|c| last - c.asked <= STUCK)
+    }
+
+    /// Whether it is a film, which comes ahead of its time.
+    fn is_ahead(&self) -> bool {
+        self.newest
+            .is_some_and(|(_, at)| at > Instant::now() + FRESH)
     }
 
     /// Forgets who takes nothing while the client that plays does.
@@ -231,6 +245,9 @@ impl State {
             return;
         };
         client.asked = Instant::now();
+        if client.writing.is_some() {
+            client.got = client.asked;
+        }
         let Some((at, kind)) = client.writing.take().filter(|_| plays) else {
             return;
         };
@@ -263,7 +280,7 @@ impl Stream {
                 offer: 0,
                 next_id: 0,
                 clients: Vec::new(),
-                latest: Vec::new(),
+                latest: VecDeque::new(),
                 newest: None,
                 patience: STUCK,
                 paused: false,
@@ -280,32 +297,37 @@ impl Stream {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Hands over a picture or some sound. Returns whether it can be of use:
-    /// no picture decodes before the first keyframe.
-    pub fn push(&self, kind: Kind, pts: u64, data: Arc<[u8]>) -> bool {
+    /// Hands over a picture or some sound that is due at `at`. Returns whether it
+    /// can be of use: no picture decodes before the first keyframe.
+    pub fn push(&self, at: Instant, kind: Kind, pts: u64, data: Arc<[u8]>) -> bool {
         let now = Instant::now();
+        let at = at.max(now);
         let mut st = self.lock();
         let st = &mut *st;
         let unit = Arc::new(Unit {
             kind,
             pts,
-            at: now,
+            at,
             data,
         });
         if let Kind::Picture { keyframe } = kind {
             if !keyframe && st.newest.is_none() {
                 return false;
             }
-            if keyframe {
-                st.latest.clear();
-            }
-            st.newest = Some(pts);
+            st.newest = Some((pts, at));
         }
-        let first = st.latest.first().unwrap_or(&unit);
+        let keyframe = Kind::Picture { keyframe: true };
+        let is_due = |u: &Arc<Unit>| u.kind == keyframe && u.at <= now + HARMLESS;
+        if is_due(&unit) {
+            st.latest.clear();
+        } else if let Some(last) = st.latest.iter().rposition(is_due) {
+            st.latest.drain(..last);
+        }
+        let first = st.latest.front().unwrap_or(&unit);
         if now.saturating_duration_since(first.at) > KEPT {
             st.latest.clear();
         } else if !st.latest.is_empty() || kind != Kind::Sound {
-            st.latest.push(unit.clone());
+            st.latest.push_back(unit.clone());
         }
         st.clean(now);
         let player = st.player().map(|c| c.id);
@@ -354,20 +376,35 @@ impl Stream {
     /// Whether some client gets no picture until the next keyframe.
     pub fn wants_keyframe(&self) -> bool {
         let st = self.lock();
-        let newest = st.newest.unwrap_or(0);
+        let newest = st.newest.map_or(0, |(pts, _)| pts);
         let gap = st.player().and_then(|c| c.gap);
         gap.is_some_and(|gap| gap.until <= newest) || st.clients.iter().any(|c| c.shift.is_none())
     }
 
-    /// How much the renderer got, from its first picture to the newest one:
-    /// what its clock would show without a delay. `None` if it is not
+    /// How much the renderer got, from its first picture to the newest one that
+    /// is due: what its clock would show without a delay. `None` if it is not
     /// connected.
     pub fn length(&self) -> Option<Duration> {
         let st = self.lock();
         let player = st.player()?;
-        let newest = player.gap.and_then(|gap| gap.from).or(st.newest)?;
+        let (newest, at) = st.newest?;
+        let early = at.saturating_duration_since(Instant::now());
+        let due = newest.saturating_sub(ticks(early));
+        let newest = player.gap.and_then(|gap| gap.from).unwrap_or(due).min(due);
         let length = newest.saturating_sub(player.shift? + START);
         Some(ticks_to_duration(length, VIDEO_CLOCK_RATE))
+    }
+
+    /// Whether it is a film, which comes ahead of its time.
+    pub fn is_ahead(&self) -> bool {
+        self.lock().is_ahead()
+    }
+
+    /// Whether the renderer has got nothing for a while, and has to play what is in
+    /// its memory: the film is over, or the network does not work.
+    pub fn rests(&self) -> bool {
+        let st = self.lock();
+        st.player().is_some_and(|c| c.got.elapsed() > STUCK)
     }
 
     /// How long there has been something for the renderer that it does not get.
@@ -397,7 +434,7 @@ impl Stream {
     /// had that much in its memory.
     pub fn trim(&self, time: Duration) {
         let mut st = self.lock();
-        let until = st.newest.unwrap_or(0) + rescale(time.as_millis() as u64, 1000, TICKS as u32);
+        let until = st.newest.map_or(0, |(pts, _)| pts) + ticks(time);
         let player = st.player().map(|c| c.id);
         if let Some(player) = st.clients.iter_mut().find(|c| Some(c.id) == player) {
             player.gap.get_or_insert(Gap { from: None, until });
@@ -448,6 +485,8 @@ impl Stream {
             if st.closed {
                 return Next::End;
             }
+            // There is no need to wait for a keyframe then.
+            let ahead = st.is_ahead();
             let State {
                 clients,
                 latest,
@@ -458,7 +497,7 @@ impl Stream {
                 return Next::End;
             };
             let first = client.shift.is_none();
-            if first && client.opened.elapsed() > FRESH {
+            if first && (ahead || client.opened.elapsed() > FRESH) {
                 client.queue = latest.iter().cloned().collect();
             }
             while let Some(unit) = client.queue.pop_front() {
@@ -534,6 +573,7 @@ impl Body for Live {
             sound,
             opened: Instant::now(),
             asked: Instant::now(),
+            got: Instant::now(),
             queue: VecDeque::new(),
             writing: None,
             shift: None,
@@ -679,11 +719,15 @@ mod tests {
     /// Hands over picture `n`, every tenth of them a keyframe, and the sound
     /// that begins with it.
     fn push(stream: &Stream, n: u64) {
+        push_at(stream, n, Instant::now());
+    }
+
+    fn push_at(stream: &Stream, n: u64, at: Instant) {
         let keyframe = n.is_multiple_of(10);
         let picture = [0, 0, 0, 2, if keyframe { 0x65 } else { 0x41 }, 0x88];
         let pts = 10 * TICKS + n * FRAME;
-        stream.push(Kind::Picture { keyframe }, pts, picture.into());
-        stream.push(Kind::Sound, pts, [0xff; 20].into());
+        stream.push(at, Kind::Picture { keyframe }, pts, picture.into());
+        stream.push(at, Kind::Sound, pts, [0xff; 20].into());
     }
 
     fn forms(sound: bool) -> Vec<LiveForm> {
@@ -761,6 +805,33 @@ mod tests {
         let mut reader = open(&stream, true);
         std::thread::sleep(FRESH);
         assert_eq!(read(&mut *reader).0, [0, 1, 2]);
+    }
+
+    /// A film comes ahead of its time. A client gets all of it that there is, but
+    /// is no further behind, or ahead.
+    #[test]
+    fn begins_a_film_with_what_is_due() {
+        let stream = Arc::new(Stream::new());
+        // Picture 22 is due now.
+        let due = Instant::now();
+        let time = |n: u64| Duration::from_secs(1) * n as u32 / 30;
+        for n in 0..100 {
+            push_at(&stream, n, due + time(n) - time(22));
+        }
+        let mut reader = open(&stream, true);
+        let expected = Vec::from_iter(0..80);
+        assert_eq!(read(&mut *reader), (expected.clone(), expected));
+        let length = stream.length().unwrap();
+        let passed = time(2) + due.elapsed();
+        assert!(length.abs_diff(passed) < Duration::from_millis(100));
+
+        // It has enough for now, and takes no more.
+        push_at(&stream, 100, due + time(78));
+        std::thread::sleep(STUCK + HUNG);
+        push_at(&stream, 101, due + time(79));
+        assert!(!stream.is_stuck());
+        assert_eq!(stream.progress().dropped, 0);
+        assert_eq!(read(&mut *reader).0, [80, 81]);
     }
 
     #[test]

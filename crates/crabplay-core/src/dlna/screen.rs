@@ -45,12 +45,20 @@ const MAX_KBPS: u32 = 6000;
 /// a frame over.
 const LATENCY_MS: u32 = 200;
 
+/// How long before its time it gets a film. Some renderers begin with what they
+/// have just got, and stop for many seconds when that is played. It is also more
+/// than TCP takes to go on after a second without a network.
+const AHEAD: Duration = Duration::from_secs(5);
+
 /// The keys in the [`Memory`](crate::storage::Memory) for the form that a
 /// renderer took, with sound and without, and for what the governor knows.
 const FORM: &str = "dlna.live";
 const MUTE_FORM: &str = "dlna.live.mute";
 const DELAY: &str = "dlna.delay";
 const MUTE_DELAY: &str = "dlna.delay.mute";
+/// With a film, a renderer has more in its memory for the same delay.
+const FILM_DELAY: &str = "dlna.delay.film";
+const MUTE_FILM_DELAY: &str = "dlna.delay.film.mute";
 
 /// How long it may play without a connection.
 const ALONE: Duration = Duration::from_secs(4);
@@ -151,10 +159,13 @@ impl Show {
         let pts = self.ticks(captured).max(self.last + 1);
         self.last = pts;
         let keyframe = frame.keyframe;
-        let used = self
-            .stream
-            .push(Kind::Picture { keyframe }, pts, frame.data.clone());
-        self.sound.fill(pts, &self.stream);
+        let used = self.stream.push(
+            captured,
+            Kind::Picture { keyframe },
+            pts,
+            frame.data.clone(),
+        );
+        self.sound.fill(captured, pts, &self.stream);
         match used {
             true => SinkStatus::Accepted,
             false => SinkStatus::Dropped,
@@ -168,7 +179,7 @@ impl Show {
         let captured = self.clock.instant(frame.pts, input.rate, Instant::now());
         for (at, data) in input.encode(frame, captured)? {
             let pts = self.ticks(at);
-            self.sound.push(pts, data.into(), &self.stream);
+            self.sound.push(at, pts, data.into(), &self.stream);
         }
         // Nobody listens before that.
         Ok(match self.stream.length().is_some() {
@@ -253,22 +264,25 @@ impl Sound {
         })
     }
 
-    /// Adds a frame that was captured at `pts`, unless there is silence
-    /// already.
-    fn push(&mut self, pts: u64, data: Arc<[u8]>, stream: &Stream) {
+    /// Adds a frame that was captured at `at`, which is `pts`, unless there is
+    /// silence already.
+    fn push(&mut self, at: Instant, pts: u64, data: Arc<[u8]>, stream: &Stream) {
         if self.end.is_none_or(|end| pts + SOUND_FRAME / 2 >= end) {
             self.end = Some(pts + SOUND_FRAME);
-            stream.push(Kind::Sound, pts, data);
+            stream.push(at, Kind::Sound, pts, data);
         }
     }
 
-    /// Makes up for sound that should have come with a picture of `now`.
-    fn fill(&mut self, now: u64, stream: &Stream) {
+    /// Makes up for sound that should have come with a picture that was captured
+    /// at `at`, which is `now`.
+    fn fill(&mut self, at: Instant, now: u64, stream: &Stream) {
         let until = now.saturating_sub(SILENCE_AFTER);
         let least = until.saturating_sub(MAX_SILENCE);
         let mut end = self.end.unwrap_or(until).max(least);
         while end + SOUND_FRAME <= until {
-            stream.push(Kind::Sound, end, self.silence.clone());
+            let before = ticks_to_duration(now - end, VIDEO_CLOCK_RATE);
+            let at = at.checked_sub(before).unwrap_or(at);
+            stream.push(at, Kind::Sound, end, self.silence.clone());
             end += SOUND_FRAME;
         }
         self.end = Some(end);
@@ -302,6 +316,10 @@ impl Sink for ScreenSink {
 
     fn set_clock(&mut self, clock: SessionClock) {
         self.clock = Some(clock);
+    }
+
+    fn ahead(&self) -> Duration {
+        AHEAD
     }
 
     fn start(&mut self, video: &VideoInfo, audio: Option<&AudioInfo>) -> Result<()> {
@@ -514,8 +532,18 @@ impl Director {
 
     /// Watches the renderer play the stream in this form.
     fn follow(&mut self, form: LiveForm) -> Result<Over> {
-        let key = if self.loud { DELAY } else { MUTE_DELAY };
+        let film = self.stream.is_ahead();
+        let key = match (film, self.loud) {
+            (false, true) => DELAY,
+            (false, false) => MUTE_DELAY,
+            (true, true) => FILM_DELAY,
+            (true, false) => MUTE_FILM_DELAY,
+        };
         let mut known = Known::read(&self.device.recall(key).unwrap_or_default());
+        if film {
+            // Nobody sees how late it is, but everybody what is left out.
+            known.trims = Some(false);
+        }
         let begun = Instant::now();
         let mut governor = Governor::new(known, begun);
         let mut last_answer = begun;
@@ -585,6 +613,11 @@ impl Director {
             let action = match (look.position, length) {
                 // What it has in its memory is from before the pause.
                 _ if gave_up || paused => Action::Reload,
+                // Some clocks stand still then, although the film goes on.
+                _ if film && self.stream.rests() => {
+                    governor.look_away(now);
+                    Action::Nothing
+                }
                 (Some(clock), Some(length)) if !self.stream.is_stuck() => {
                     governor.update(now, clock, length, hung)
                 }
@@ -631,6 +664,7 @@ mod tests {
     use super::super::fake::{FakeRenderer, Habits, Memory, Trouble};
     use super::super::player::tests::target;
     use super::*;
+    use crate::media::clock::MediaClock;
     use crate::net::http::Headers;
     use crate::session::contract::{self, Arrival, Screen};
     use crate::storage::Storage;
@@ -826,6 +860,7 @@ mod tests {
             live: Some(Memory {
                 start: secs(2),
                 again: secs(2),
+                ..Memory::default()
             }),
             ..Habits::default()
         };
@@ -864,6 +899,34 @@ mod tests {
         assert_eq!(fake.log().last().unwrap(), "Stop");
     }
 
+    /// The clock of one like Kodi stands still once it has got everything.
+    #[test]
+    fn a_film_is_played_to_its_end() {
+        let habits = Habits {
+            live: Some(Memory {
+                stands: true,
+                ..Memory::default()
+            }),
+            ..Habits::default()
+        };
+        let fake = FakeRenderer::start(habits);
+        let mut sink = Screen::connect(&fake, &wish(false)).unwrap();
+        let begun = Instant::now();
+        let clock = Arc::new(MediaClock::fixed(begun));
+        sink.set_clock(SessionClock::new(clock));
+        sink.start(&contract::video(), None).unwrap();
+        for n in 0..8 * contract::FPS {
+            let due = begun + Duration::from_secs(1) * n / contract::FPS;
+            let from = due.checked_sub(sink.ahead()).unwrap_or(begun);
+            std::thread::sleep(from.saturating_duration_since(Instant::now()));
+            sink.push(&contract::picture(n, n % 15 == 0, 1000)).unwrap();
+        }
+        std::thread::sleep(secs(8).saturating_sub(begun.elapsed()));
+        let loads = |a: &&String| *a == "SetAVTransportURI";
+        assert_eq!(fake.log().iter().filter(loads).count(), 1);
+        sink.stop().unwrap();
+    }
+
     /// One like Kodi: after a hole in the network it would wait for a long
     /// time.
     #[test]
@@ -872,6 +935,7 @@ mod tests {
             live: Some(Memory {
                 start: Duration::from_millis(500),
                 again: secs(20),
+                ..Memory::default()
             }),
             ..Habits::default()
         };

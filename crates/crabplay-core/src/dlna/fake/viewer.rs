@@ -14,7 +14,15 @@ pub struct Memory {
     pub start: Duration,
     /// After it had nothing left.
     pub again: Duration,
+    /// What it has to have besides, a few seconds after it began: its output
+    /// takes that much.
+    pub output: Duration,
+    /// Its clock stands still while nothing comes, whether it plays or not.
+    pub stands: bool,
 }
+
+/// When it begins to look at its [output](Memory::output).
+const OUTPUT_FULL: Duration = Duration::from_secs(3);
 
 /// What is known of a PES packet that has begun.
 struct Unit {
@@ -27,6 +35,9 @@ struct Unit {
 
 pub struct Viewer {
     memory: Memory,
+    /// When something came last, and what its clock showed then.
+    got: Instant,
+    shown: Duration,
     /// Received, but not a whole packet yet.
     rest: Vec<u8>,
     picture: Option<Unit>,
@@ -50,6 +61,8 @@ impl Viewer {
     pub fn new(memory: Memory) -> Viewer {
         Viewer {
             memory,
+            got: Instant::now(),
+            shown: Duration::ZERO,
             rest: Vec::new(),
             picture: None,
             pictures: None,
@@ -77,17 +90,31 @@ impl Viewer {
     }
 
     /// What its clock shows.
+    pub fn clock(&mut self) -> Duration {
+        let position = self.position();
+        let quiet = self.got.elapsed() > Duration::from_millis(200);
+        if !(self.memory.stands && quiet) {
+            self.shown = position;
+        }
+        self.shown
+    }
+
+    /// Where it is.
     pub fn position(&mut self) -> Duration {
         let now = Instant::now();
         let (first, newest) = self.pictures.unwrap_or_default();
         let has = ticks(newest - first);
         if let Some(clock) = self.clock {
             let position = now.saturating_duration_since(clock);
-            if position <= has || position < Duration::from_millis(50) {
+            let output = match position > OUTPUT_FULL {
+                true => self.memory.output,
+                false => Duration::ZERO,
+            };
+            if position + output <= has || position < Duration::from_millis(50) {
                 return position;
             }
             self.clock = None;
-            self.waits = (has, self.memory.again);
+            self.waits = (position.min(has), self.memory.again);
         }
         let (position, wanted) = self.waits;
         if self.pictures.is_some() && has >= position + wanted {
@@ -162,6 +189,7 @@ impl Viewer {
         let Some(Unit { pts, at, bytes, .. }) = self.picture.take() else {
             return;
         };
+        self.got = at;
         // It may have run dry before this one.
         self.position();
         let first = self.pictures.map_or(pts, |(first, _)| first);

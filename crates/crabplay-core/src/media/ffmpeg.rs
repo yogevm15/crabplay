@@ -495,15 +495,16 @@ struct InputMaps {
 /// `-fflags +nobuffer`: it makes ffmpeg drop the packets it read while
 /// probing (half the frames of a short file in tests).
 const LOW_DELAY_INPUT: [&str; 2] = ["-flags", "low_delay"];
-/// `-re` for the next input, without ffmpeg's default initial burst
-/// (`-readrate_initial_burst`, 0.5 s since ffmpeg 6.1): a burst arrives
-/// faster than real time and overruns the sinks' in-flight windows. ffmpeg
-/// 8 treats `0` as "default", so the burst is 1 ms.
-fn push_realtime(a: &mut ArgList, probe: &Probe) {
+/// `-re` for the next input, which is read so long `ahead` of its time and no
+/// further: ffmpeg's default initial burst (`-readrate_initial_burst`, 0.5 s
+/// since ffmpeg 6.1) overruns the in-flight windows of sinks that did not ask
+/// for it. ffmpeg 8 treats `0` as "default", so the burst is 1 ms at least.
+fn push_realtime(a: &mut ArgList, probe: &Probe, ahead: Duration) {
     a.push("-re");
     // Unknown versions are git builds, i.e. new.
     if probe.version.is_none_or(|v| v >= (6, 1)) {
-        a.extend(["-readrate_initial_burst", "0.001"]);
+        let burst = ahead.max(Duration::from_millis(1)).as_secs_f64();
+        a.push("-readrate_initial_burst").push(burst.to_string());
     }
 }
 
@@ -546,7 +547,7 @@ fn push_inputs(
                 && !(*mpeg && !start.is_zero());
             for _ in 0..if split { 2 } else { 1 } {
                 if *realtime {
-                    push_realtime(a, probe);
+                    push_realtime(a, probe, plan.ahead);
                 }
                 push_span(a, *start, *looped);
                 a.extend(LOW_DELAY_INPUT).push("-i").push(url);
@@ -580,9 +581,9 @@ fn push_inputs(
                     ",drawtext=text='{safe}':fontsize=56:fontcolor=white:x=(w-tw)/2:y=(h-th)/2"
                 ));
             }
-            push_realtime(a, probe);
+            push_realtime(a, probe, plan.ahead);
             a.extend(["-f", "lavfi", "-i"]).push(card);
-            push_realtime(a, probe);
+            push_realtime(a, probe, plan.ahead);
             push_span(a, *start, *looped);
             a.push("-i").push(url);
             Ok(InputMaps {
@@ -618,10 +619,10 @@ fn push_inputs(
                     debug!("ffmpeg lacks the drawtext filter; test pattern without wallclock");
                 }
             }
-            push_realtime(a, probe);
+            push_realtime(a, probe, plan.ahead);
             a.extend(["-f", "lavfi", "-i"]).push(video);
             // A 1 kHz beep at every full second (beep_factor: louder beep).
-            push_realtime(a, probe);
+            push_realtime(a, probe, plan.ahead);
             a.extend([
                 "-f",
                 "lavfi",
@@ -1029,6 +1030,7 @@ pub(crate) mod tests {
                 channels: 2,
             }),
             latency_ms: 200,
+            ahead: Duration::ZERO,
         }
     }
 
@@ -1219,6 +1221,12 @@ pub(crate) mod tests {
         );
         assert!(j.contains("-map 0:v:0 "), "{j}");
         assert_eq!(j.matches("-map 1:a:0? ").count(), 1, "{j}");
+        // Both are read ahead.
+        let mut ahead = plan();
+        ahead.ahead = Duration::from_secs(3);
+        let inv = build(&src(true), &ahead, &probe(), "warning").unwrap();
+        let burst = "-re -readrate_initial_burst 3 ";
+        assert_eq!(joined(&inv).matches(burst).count(), 2);
         // Not paced, or video only: one input as before.
         let inv = build(&src(false), &plan(), &probe(), "warning").unwrap();
         assert_eq!(joined(&inv).matches(" -i ").count(), 1);

@@ -80,7 +80,7 @@ mod tests {
     use crate::media::ffmpeg::tests::real_ffmpeg;
     use crate::session::contract::{picture, video, FPS};
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     /// The pictures come through at once, and with sound that is made of
     /// silence here.
@@ -100,14 +100,16 @@ mod tests {
             for n in 0..2 * FPS {
                 let keyframe = n % 15 == 0;
                 let data = picture(n, keyframe, 100).data;
+                let now = Instant::now();
                 source.push(
+                    now,
                     Kind::Picture { keyframe },
                     start + u64::from(n * 3000),
                     data,
                 );
                 for part in 0..2 {
                     let at = start + u64::from(n * 3000) + part * 1500;
-                    source.push(Kind::Sound, at, silence.clone().into());
+                    source.push(now, Kind::Sound, at, silence.clone().into());
                 }
             }
             // It ends the connections at once.

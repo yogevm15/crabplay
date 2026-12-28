@@ -8,7 +8,7 @@ use super::rejoin::Backoff;
 use super::*;
 use crate::airplay::fake_mirror::FakeMirror;
 use crate::cast::fake::FakeCast;
-use crate::dlna::fake::FakeRenderer;
+use crate::dlna::fake::{FakeRenderer, Habits, Memory};
 use crate::events::Events;
 use crate::miracast::fake_sink::FakeSink;
 use crate::storage::{tests::temp_dir, Storage};
@@ -239,6 +239,49 @@ fn waits_for(what: &str, input: InputSpec, [before, after]: [Tv; 2]) {
         assert!(got + secs(3) > time, "{what}: {pictures:?}, {sound:?}");
     }
     show.end();
+}
+
+/// One like Kodi: it begins with the little that it has just got, and as soon as
+/// it notices that this is not enough, it waits for a long time.
+#[test]
+fn a_film_does_not_run_dry() {
+    let Some(film) = film("dry") else {
+        return;
+    };
+    let renderer = || {
+        let memory = Memory {
+            start: Duration::from_millis(300),
+            again: secs(8),
+            output: Duration::from_millis(500),
+            stands: true,
+        };
+        let habits = Habits {
+            live: Some(memory),
+            ..Habits::default()
+        };
+        Arc::new(FakeRenderer::start(habits))
+    };
+    let (dlna, airplay) = (renderer(), pair(FakeMirror::tv));
+    let mirror = airplay[0].clone();
+    let input = InputSpec::Path(film.clone().into());
+    let show = Show::start(input, vec![[dlna.clone(), renderer()], airplay]);
+    show.wait("the film", |(_, e)| match e {
+        Event::Stats(s) if s.position? >= START + secs(8) => Some(()),
+        _ => None,
+    });
+    let position = dlna.position();
+    let time = show.position() - START;
+    // It plays from the beginning, or nearly so, and is in step.
+    assert!(
+        position > secs(6) && position < time + secs(1),
+        "{position:?} of {time:?}"
+    );
+    let loads = |a: &&String| *a == "SetAVTransportURI";
+    assert_eq!(dlna.log().iter().filter(loads).count(), 1);
+    // The other one does not get more at once than it takes.
+    steady("AirPlay", &mirror);
+    show.end();
+    std::fs::remove_dir_all(film.parent().unwrap()).unwrap();
 }
 
 /// The others go on without the one that is lost.

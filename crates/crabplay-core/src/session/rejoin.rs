@@ -409,6 +409,13 @@ impl Sink for Rejoining {
         }
     }
 
+    fn ahead(&self) -> Duration {
+        match &self.state {
+            State::Live { sink, .. } => sink.ahead(),
+            _ => Duration::ZERO,
+        }
+    }
+
     fn start(&mut self, video: &VideoInfo, audio: Option<&AudioInfo>) -> Result<()> {
         let State::Live { sink, .. } = &mut self.state else {
             return Err(Error::protocol("rejoin: start after a loss"));

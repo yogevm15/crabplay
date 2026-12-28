@@ -211,6 +211,8 @@ pub struct EncodePlan {
     pub audio: Option<AudioInfo>,
     /// Target playout delay shared by all sinks.
     pub latency_ms: u32,
+    /// How long before its time a file is read.
+    pub ahead: Duration,
 }
 
 /// Result of [`Sink::push`].
@@ -276,6 +278,12 @@ pub trait Sink: Send {
     /// anchoring a clock of its own on the first frame it gets, so every
     /// receiver shares one timeline.
     fn set_clock(&mut self, clock: crate::media::clock::SessionClock);
+
+    /// How long before its time it takes what comes from a file, to have
+    /// something to play while nothing comes.
+    fn ahead(&self) -> Duration {
+        Duration::ZERO
+    }
 
     /// Sets up the media streams; `audio` is `None` for video only.
     fn start(&mut self, video: &VideoInfo, audio: Option<&AudioInfo>) -> Result<()>;
