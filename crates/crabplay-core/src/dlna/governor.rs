@@ -110,10 +110,12 @@ impl Known {
 
 pub struct Governor {
     known: Known,
-    /// The least delay since the stream was offered, and how far it was
+    /// The least delay since the stream was offered, and whether it was
     /// trimmed.
     normal: Option<Duration>,
     trimmed: bool,
+    /// The network hung since then.
+    holed: bool,
     /// The last delays.
     recent: VecDeque<Duration>,
     /// Since when it counts.
@@ -139,8 +141,9 @@ impl Governor {
     pub fn new(known: Known, now: Instant) -> Governor {
         Governor {
             known,
-            normal: known.delay,
+            normal: None,
             trimmed: false,
+            holed: false,
             recent: VecDeque::new(),
             since: now,
             delay: None,
@@ -201,6 +204,7 @@ impl Governor {
     ) -> Action {
         let last = *self.clock.get_or_insert((clock, now));
         self.runs |= !clock.is_zero();
+        self.holed |= hung;
         if last.0 != clock {
             self.clock = Some((clock, now));
         } else if self.stands(now - last.1, hung) {
@@ -274,7 +278,11 @@ impl Governor {
     }
 
     fn judge(&mut self, now: Instant, delay: Duration, hung: bool) -> Action {
-        let normal = *self.normal.get_or_insert(delay);
+        let normal = *self.normal.get_or_insert(match self.known.delay {
+            // It is not only that some begin further behind than the last time.
+            Some(known) if self.holed || delay > known + LATEST => known,
+            _ => delay,
+        });
         // What came of it cannot be told from what the network did.
         if let Some(before) = self.before.take().filter(|_| !hung) {
             let works = delay + EFFECT <= before;
@@ -302,9 +310,10 @@ impl Governor {
             self.normal = Some(delay);
             self.known.delay = Some(delay);
         } else {
-            self.normal = Some(normal.min(delay));
+            let normal = normal.min(delay);
+            self.normal = Some(normal);
             if !self.trimmed {
-                self.known.delay = self.normal;
+                self.known.delay = Some(self.known.delay.map_or(normal, |d| d.min(normal)));
             }
         }
         self.grown = None;
@@ -568,6 +577,35 @@ mod tests {
         assert!(hour.delay >= millis(1200), "{hour:?}");
         assert!(hour.delay <= millis(2200), "{hour:?}");
         assert_eq!(hour.reloads, 0);
+    }
+
+    /// Many are not equally far behind each time they begin. To interrupt them
+    /// gains nothing.
+    #[test]
+    fn a_late_start_is_no_delay_to_take_back() {
+        let mut known = Known {
+            delay: None,
+            trims: Some(false),
+        };
+        for start in [3000, 4500, 3000, 4500, 3200, 4600] {
+            let calm = Renderer::new(start, None).play(known, 60, &[]);
+            assert_eq!((calm.reloads, calm.stood), (0, Duration::ZERO), "{calm:?}");
+            // Nor does a short hole that they do not notice.
+            let hung = Renderer::new(start, None).play(known, 60, &[(30.0, 1.0)]);
+            assert_eq!((hung.reloads, hung.stood), (0, Duration::ZERO), "{hung:?}");
+            known = calm.known;
+        }
+        // But a hole right at the beginning is told by what they did before.
+        let hung = Renderer::new(1400, None).play(
+            Known {
+                delay: Some(millis(1400)),
+                ..known
+            },
+            60,
+            &[(3.0, 3.0)],
+        );
+        assert_eq!(hung.reloads, 1, "{hung:?}");
+        assert!(hung.delay <= millis(1500), "{hung:?}");
     }
 
     /// Some want back what was taken from them.
