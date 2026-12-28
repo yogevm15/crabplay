@@ -87,6 +87,21 @@ class Timeline(private val firstUs: Long, private val isReady: () -> Boolean, pr
 class LatePictures {
     /** When the last picture was drawn: drawing may be what is slow. */
     var shownNs = 0L
+    private var wentBack = false
+    private var patientUntilNs = 0L
+
+    /** The file goes on from somewhere else: the decoder begins at the keyframe before that, and is late at first. */
+    fun goBack() {
+        wentBack = true
+    }
+
+    /** Whether to skip to a keyframe: the decoder does not catch up by itself, and the sound does not wait for it. */
+    fun isTooLate(timeNs: Long, nowNs: Long): Boolean {
+        if (wentBack) patientUntilNs = nowNs + CATCH_UP_NS
+        wentBack = false
+        if (nowNs - timeNs <= LATE_NS) patientUntilNs = 0
+        return nowNs - timeNs > TOO_LATE_NS && nowNs >= patientUntilNs
+    }
 
     /** When to show the picture for [timeNs]; null: not at all, it is late and the last one is not old yet. */
     fun show(timeNs: Long, nowNs: Long): Long? {
@@ -98,6 +113,8 @@ class LatePictures {
 
     private companion object {
         const val LATE_NS = 50_000_000L
+        const val TOO_LATE_NS = 500_000_000L
+        const val CATCH_UP_NS = 5_000_000_000L
     }
 }
 
@@ -298,6 +315,7 @@ class VideoSession(context: Context, job: Job, options: Options) : FileSession(c
                 // Decoding starts at the keyframe before it.
                 var fromUs = Long.MIN_VALUE
                 val reader = Reader(timeline) { us ->
+                    late.goBack()
                     codec.flush()
                     extractor.seekTo(us, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
                     inputDone = false
@@ -325,8 +343,7 @@ class VideoSession(context: Context, job: Job, options: Options) : FileSession(c
                         late.shownNs = System.nanoTime()
                     }
                     if (end) return
-                    // The decoder does not catch up by itself; the sound does not wait for it.
-                    if (now - timeNs > TOO_LATE_NS && moreKeyframes && !inputDone) {
+                    if (late.isTooLate(timeNs, now) && moreKeyframes && !inputDone) {
                         moreKeyframes = extractor.skipTo(info.presentationTimeUs + (now - timeNs) / 1000)
                         if (moreKeyframes) codec.flush()
                     }
@@ -339,7 +356,6 @@ class VideoSession(context: Context, job: Job, options: Options) : FileSession(c
 
     private companion object {
         const val MAX_FPS = 60
-        const val TOO_LATE_NS = 500_000_000L
     }
 }
 

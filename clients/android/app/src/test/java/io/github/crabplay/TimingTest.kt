@@ -119,6 +119,51 @@ class TimingTest {
         assertEquals(60 * 60 * .022, (times.last() - times.first()) / 1e9, .2)
     }
 
+    /**
+     * How long the picture of a film at 24 fps stands still at the most, when it goes on 5 s after a keyframe, the only
+     * one for 10.4 s: from the first picture on. And how late the last one is.
+     */
+    private fun goBack(decodeMs: Double): Pair<Double, Double> {
+        val late = LatePictures()
+        late.goBack()
+        val (fps, every) = 24 to 250
+        var now = 0L
+        // When the first picture that is wanted is due.
+        val from = 5 * fps
+        val start = 300_000_000L
+        val times = mutableListOf<Long>()
+        var lateNs = 0L
+        var n = 0
+        while (n < 60 * fps) {
+            now += (decodeMs * 1e6).toLong()
+            if (n < from) {
+                n++
+                continue
+            }
+            val due = start + (n - from) * 1_000_000_000L / fps
+            now = maxOf(now, due)
+            lateNs = now - due
+            late.show(due, now)?.let {
+                late.shownNs = now
+                times += it
+            }
+            n = if (late.isTooLate(due, now)) ((n + lateNs * fps / 1_000_000_000) / every + 1).toInt() * every else n + 1
+        }
+        return times.zipWithNext { a, b -> (b - a) / 1e9 }.max() to lateNs / 1e9
+    }
+
+    @Test
+    fun `a phone that decodes in time catches up after it went back`() {
+        for (decodeMs in listOf(3.0, 8.0, 12.0)) {
+            val (stands, late) = goBack(decodeMs)
+            assertTrue("$decodeMs: $stands s", stands < .2)
+            assertEquals(0.0, late, .05)
+        }
+        // One that does not catch up skips the rest, after a while.
+        val (_, late) = goBack(45.0)
+        assertTrue("$late s", late < 1)
+    }
+
     @Test
     fun `a phone very slow to show pictures still skips the rest`() {
         val shown = play(seconds = 12, decodeMs = 5.0, showMs = 200.0)
