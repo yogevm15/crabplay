@@ -27,6 +27,9 @@ const POLL: Duration = Duration::from_millis(100);
 /// How far a file has to get beyond the place at which it broke off last to be
 /// loaded again when it breaks off once more. Else it is the file that is broken.
 const PROGRESS: Duration = Duration::from_secs(10);
+/// How many times it is loaded again at one place while the connection is lost in
+/// between: that may be why, but a file can also bring a receiver down.
+const TRIES: u32 = 5;
 
 /// Controls a file that the receiver plays by itself. Made up front and given
 /// to [`Options::remote`](crate::Options::remote); cloning shares it.
@@ -224,8 +227,10 @@ fn play_file(
     let mut last: Option<Playback> = None;
     // Where to load the file again.
     let mut again = None;
-    // Where it broke off last.
-    let mut broke_off: Option<Duration> = None;
+    // Where it broke off last, how many times it did there, and whether the
+    // connection was lost since then.
+    let mut broke_off: Option<(Duration, u32)> = None;
+    let mut lost = false;
     while !ctx.stop.requested() {
         let loaded = match again {
             // Each time adds what it offers.
@@ -242,16 +247,19 @@ fn play_file(
             Err(e) if e.code() == Some("taken") => return Ok(EndReason::ReceiversGone),
             Err(e) if is_loss(&e) && !opts.reconnect.is_zero() => {
                 reconnect(player, e, opts.reconnect, ctx)?;
+                lost = true;
                 continue;
             }
             Err(e) if e.code() == Some(BROKE_OFF) => {
                 let first = || start(opts.start_at, item.contents.duration);
                 let at = last.map_or_else(first, |last| last.position);
-                if broke_off.is_some_and(|before| at.abs_diff(before) < PROGRESS) {
+                let same = broke_off.filter(|(before, _)| at.abs_diff(*before) < PROGRESS);
+                let times = same.map_or(0, |(_, times)| times);
+                if times >= if lost { TRIES } else { 1 } {
                     return Err(e);
                 }
                 info!("{}: {e}; loading it again from {at:?}", player.name());
-                (again, broke_off) = (Some(at), Some(at));
+                (again, broke_off, lost) = (Some(at), Some((at, times + 1)), false);
                 if last.is_some_and(|last| last.state == PlayState::Paused) {
                     opts.remote.lock().playing.get_or_insert(false);
                 }
@@ -774,6 +782,34 @@ mod tests {
         });
         assert_eq!(played.result.unwrap_err().kind(), ErrorKind::Protocol);
         assert_eq!(played.log, ["load 0", "load 14", "stop"]);
+    }
+
+    /// A network that comes and goes is no broken file. But what always takes the
+    /// receiver down with it is one.
+    #[test]
+    fn a_file_breaks_off_each_time_the_network_is_away() {
+        let broke_off = || Error::protocol("it cannot fetch it").with_code(BROKE_OFF);
+        let gone = || Error::closed("gone");
+        let played = play(&options(), ctx(), move |look, _| match look {
+            5 | 12 => Err(gone()),
+            6 | 13 => Err(broke_off()),
+            _ => Ok(()),
+        });
+        played.result.as_ref().unwrap();
+        assert_eq!(played.end().0, EndReason::Eof);
+        let loads = |played: &Played| {
+            let loads = played.log.iter().filter(|l| l.starts_with("load"));
+            loads.count() as u32
+        };
+        assert_eq!(loads(&played), 3);
+
+        let played = play(&options(), ctx(), move |look, _| match look % 3 {
+            0 => Err(gone()),
+            1 if look > 3 => Err(broke_off()),
+            _ => Ok(()),
+        });
+        played.result.as_ref().unwrap_err();
+        assert_eq!(loads(&played), 1 + TRIES);
     }
 
     #[test]
